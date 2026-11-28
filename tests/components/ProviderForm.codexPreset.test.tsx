@@ -566,7 +566,7 @@ describe("ProviderForm Codex preset selection", () => {
       "https://open.bigmodel.cn/api/v1",
     );
     expect(screen.getByTestId("codex-catalog")).toHaveTextContent(
-      "glm-5.3,glm-5-turbo",
+      "glm-5.4,glm-5.3,glm-5-turbo",
     );
   });
 
@@ -685,7 +685,7 @@ describe("ProviderForm Codex preset selection", () => {
       });
       expect(screen.getByRole("button", { name: "Save" })).not.toBeDisabled();
       expect(screen.getByTestId("codex-catalog")).toHaveTextContent(
-        "glm-5.3,glm-5-turbo",
+        "glm-5.4,glm-5.3,glm-5-turbo",
       );
     } finally {
       errorToast.mockRestore();
@@ -1277,7 +1277,7 @@ describe("ProviderForm Codex preset selection", () => {
       );
     });
     expect(screen.getByTestId("codex-catalog")).toHaveTextContent(
-      "glm-5.3,glm-5-turbo",
+      "glm-5.4,glm-5.3,glm-5-turbo",
     );
     expect(screen.getByTestId("codex-takeover")).toHaveTextContent("enabled");
     await waitFor(() => {
@@ -1878,7 +1878,7 @@ describe("ProviderForm Codex preset selection", () => {
     fireEvent.click(screen.getByRole("button", { name: /Zhipu GLM$/ }));
     await waitFor(() => {
       expect(screen.getByTestId("codex-catalog")).toHaveTextContent(
-        "glm-5.3,glm-5-turbo",
+        "glm-5.4,glm-5.3,glm-5-turbo",
       );
     });
     fireEvent.click(screen.getByRole("button", { name: "mock-set-api-key" }));
@@ -1888,8 +1888,13 @@ describe("ProviderForm Codex preset selection", () => {
     expect(onSubmit.mock.calls[0][0].meta.codexPresetId).toBe("zhipu-glm-cn");
     expect(
       screen.getByTestId("codex-preset-reasoning-models"),
-    ).toHaveTextContent("glm-5.3,glm-5-turbo");
-    expect(savedSettings.modelCatalog.models).toHaveLength(2);
+    ).toHaveTextContent("glm-5.4,glm-5.3,glm-5-turbo");
+    expect(savedSettings.modelCatalog.models).toHaveLength(3);
+    expect(
+      savedSettings.modelCatalog.models.map(
+        (entry: { model: string }) => entry.model,
+      ),
+    ).toEqual(["glm-5.4", "glm-5.3", "glm-5-turbo"]);
     expect(savedSettings.modelCatalog.models[0].reasoning).toMatchObject({
       supportedEfforts: ["low", "high", "max"],
       defaultEffort: "max",
@@ -1902,6 +1907,17 @@ describe("ProviderForm Codex preset selection", () => {
       source: "builtin",
     });
     expect(savedSettings.modelCatalog.models[1].reasoning).toMatchObject({
+      supportedEfforts: ["low", "high", "max"],
+      defaultEffort: "max",
+      disableAllowed: false,
+      upstream: {
+        format: "reasoning_object",
+        parameter: "reasoning.effort",
+      },
+      outputFormat: "reasoning",
+      source: "builtin",
+    });
+    expect(savedSettings.modelCatalog.models[2].reasoning).toMatchObject({
       supportedEfforts: ["max"],
       defaultEffort: "max",
       disableAllowed: false,
@@ -1949,7 +1965,7 @@ describe("ProviderForm Codex preset selection", () => {
     await waitFor(() => {
       expect(
         screen.getByTestId("codex-preset-reasoning-models"),
-      ).toHaveTextContent("glm-5.3,glm-5-turbo");
+      ).toHaveTextContent("glm-5.4,glm-5.3,glm-5-turbo");
     });
     expect(screen.getByTestId("codex-catalog")).toHaveTextContent("glm-5.2");
   });
@@ -2014,7 +2030,7 @@ describe("ProviderForm Codex preset selection", () => {
     fireEvent.click(presets.getByRole("button", { name: /Zhipu GLM$/ }));
     await waitFor(() => {
       expect(screen.getByTestId("codex-catalog")).toHaveTextContent(
-        "glm-5.3,glm-5-turbo",
+        "glm-5.4,glm-5.3,glm-5-turbo",
       );
     });
     fireEvent.click(
@@ -2052,7 +2068,7 @@ describe("ProviderForm Codex preset selection", () => {
     fireEvent.click(screen.getByRole("button", { name: /Zhipu GLM$/ }));
     await waitFor(() => {
       expect(screen.getByTestId("codex-catalog")).toHaveTextContent(
-        "glm-5.3,glm-5-turbo",
+        "glm-5.4,glm-5.3,glm-5-turbo",
       );
     });
     fireEvent.click(screen.getByRole("button", { name: "mock-set-api-key" }));

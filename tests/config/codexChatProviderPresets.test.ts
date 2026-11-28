@@ -60,6 +60,20 @@ const expectedChatPresets = new Map<
     },
   ],
   [
+    "Zhipu GLM Coding Plan",
+    {
+      baseUrl: "https://open.bigmodel.cn/api/coding/paas/v4",
+      contextWindows: { "glm-5.4": 1048576 },
+    },
+  ],
+  [
+    "Zhipu GLM Coding Plan en",
+    {
+      baseUrl: "https://api.z.ai/api/coding/paas/v4",
+      contextWindows: { "glm-5.4": 1048576 },
+    },
+  ],
+  [
     "ModelScope",
     {
       baseUrl: "https://api-inference.modelscope.cn/v1",
@@ -241,14 +255,18 @@ describe("Codex Chat provider presets", () => {
         "Zhipu GLM",
         {
           baseUrl: "https://open.bigmodel.cn/api/v1",
-          contextWindows: { "glm-5.3": 1048576, "glm-5-turbo": 204800 },
+          contextWindows: {
+            "glm-5.4": 1048576,
+            "glm-5.3": 1048576,
+            "glm-5-turbo": 204800,
+          },
         },
       ],
       [
         "Zhipu GLM en",
         {
           baseUrl: "https://api.z.ai/api/v1",
-          contextWindows: { "glm-5.3": 1048576 },
+          contextWindows: { "glm-5.4": 1048576, "glm-5.3": 1048576 },
         },
       ],
     ]);

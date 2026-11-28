@@ -138,6 +138,55 @@ describe("Codex preset reasoning capabilities", () => {
     );
   });
 
+  it("declares GLM-5.4 native Responses input and efforts", () => {
+    for (const provider of ["Zhipu GLM", "Zhipu GLM en"]) {
+      expect(presetModel(provider, "glm-5.4")).toEqual(
+        expect.objectContaining({
+          contextWindow: 1048576,
+          inputModalities: ["text", "image"],
+          textOnly: false,
+          supportsImage: true,
+          reasoning: expect.objectContaining({
+            supportedEfforts: ["low", "high", "max"],
+            defaultEffort: "max",
+            disableAllowed: false,
+            upstream: {
+              format: "reasoning_object",
+              parameter: "reasoning.effort",
+            },
+            outputFormat: "reasoning",
+          }),
+        }),
+      );
+    }
+  });
+
+  it("declares GLM-5.4 Coding Plan Chat efforts", () => {
+    for (const provider of [
+      "Zhipu GLM Coding Plan",
+      "Zhipu GLM Coding Plan en",
+    ]) {
+      expect(presetModel(provider, "glm-5.4")).toEqual(
+        expect.objectContaining({
+          contextWindow: 1048576,
+          inputModalities: ["text", "image"],
+          textOnly: false,
+          supportsImage: true,
+          reasoning: expect.objectContaining({
+            supportedEfforts: ["low", "high", "max"],
+            defaultEffort: "max",
+            disableAllowed: false,
+            upstream: {
+              format: "string",
+              parameter: "reasoning_effort",
+            },
+            outputFormat: "reasoning_content",
+          }),
+        }),
+      );
+    }
+  });
+
   it("keeps Step model effort sets model-specific", () => {
     expect(presetModel("StepFun", "step-3.7-flash").reasoning).toEqual(
       expect.objectContaining({
