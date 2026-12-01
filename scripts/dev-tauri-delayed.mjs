@@ -42,7 +42,6 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { maintainDevCargoTarget } from "./prune-cargo-target.mjs";
 import {
   createDevReconnectTracker,
   createDevWatchdogOutputReader,
@@ -3317,11 +3316,6 @@ Use "pnpm dev:immediate" for the same verified lifecycle with no quiet delay.`);
   };
 
   const startTauri = () => {
-    try {
-      maintainDevCargoTarget();
-    } catch (error) {
-      console.warn(`[cargo-clean] Development cache maintenance skipped: ${error.message}`);
-    }
     let outputTail = "";
     let appStarted = false;
     const sessionStartedAt = Date.now();

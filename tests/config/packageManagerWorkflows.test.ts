@@ -29,6 +29,20 @@ describe("GitHub workflow toolchain ownership", () => {
     );
   });
 
+  it("locks the desktop crate at the manifest version", () => {
+    const cargoManifest = readFileSync("src-tauri/Cargo.toml", "utf8");
+    const cargoLock = readFileSync("src-tauri/Cargo.lock", "utf8");
+    const manifestVersion = cargoManifest.match(
+      /^version = "([^"]+)"\r?$/m,
+    )?.[1];
+    const lockedVersion = cargoLock.match(
+      /^name = "cc-switch"\r?\nversion = "([^"]+)"\r?$/m,
+    )?.[1];
+
+    expect(manifestVersion).toBeDefined();
+    expect(lockedVersion).toBe(manifestVersion);
+  });
+
   it.each([ciWorkflow, ...releaseWorkflows])(
     "%s installs Node and pnpm from the checked-in versions with a frozen lockfile",
     (workflow) => {
