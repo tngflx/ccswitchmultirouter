@@ -55,14 +55,11 @@ function fixture(t) {
   const cwd = path.join(root, "work with spaces 'quotes' & characters");
   mkdirSync(cwd);
   const globalConfig = path.join(root, "empty-global.gitconfig");
-  const systemConfig = path.join(root, "empty-system.gitconfig");
   writeFileSync(globalConfig, "");
-  writeFileSync(systemConfig, "");
   const fixtureEnv = {
     ...process.env,
-    GIT_CONFIG_NOSYSTEM: "0",
+    GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: globalConfig,
-    GIT_CONFIG_SYSTEM: systemConfig,
   };
   const run = (args, options = {}) =>
     spawnSync("git", args, {
@@ -93,8 +90,8 @@ function fixture(t) {
   const script = path.join(cwd, "scripts", "git-remote-safety.mjs");
   mkdirSync(path.dirname(script));
   copyFileSync(source, script);
-  const cli = (...args) =>
-    spawnSync(process.execPath, [script, ...args], {
+  const runCli = (args, { entry = script, ...options } = {}) =>
+    spawnSync(process.execPath, [entry, ...args], {
       cwd,
       env: fixtureEnv,
       encoding: "utf8",
@@ -103,16 +100,10 @@ function fixture(t) {
       // The installer starts many Git processes. On Windows, the full child
       // can exceed 15 seconds under normal process and antivirus load.
       timeout: 60_000,
+      ...options,
     });
-  const cliWithInput = (input, ...args) =>
-    spawnSync(process.execPath, [script, ...args], {
-      cwd,
-      env: fixtureEnv,
-      encoding: "utf8",
-      input,
-      windowsHide: true,
-      timeout: 60_000,
-    });
+  const cli = (...args) => runCli(args);
+  const cliWithInput = (input, ...args) => runCli(args, { input });
   const install = () => {
     const result = cli("--install");
     assert.equal(result.status, 0, result.stderr);
@@ -125,6 +116,7 @@ function fixture(t) {
     cwd,
     run,
     git,
+    runCli,
     cli,
     cliWithInput,
     install,
@@ -214,6 +206,24 @@ test("new untracked branches inherit safe defaults without being repointed or bl
   assert.equal(f.cli("--check").status, 0);
   assert.equal(f.cli("--hook", "origin", OWNED_REPOSITORY).status, 0);
   assert.equal(f.git("branch", "--show-current"), "new-local-branch");
+});
+
+test("installer and check recognize the local Git config through a directory alias", (t) => {
+  const f = fixture(t);
+  const alias = path.join(f.root, "checkout alias");
+  symlinkSync(f.cwd, alias, process.platform === "win32" ? "junction" : "dir");
+  f.git("config", "--local", "branch.main.remote", "upstream");
+
+  const install = f.runCli(["--install"], { cwd: alias });
+  assert.equal(install.status, 0, install.stderr);
+  assert.equal(existsSync(f.hook), true);
+  assert.equal(f.git("config", "branch.main.remote"), "origin");
+  const check = f.runCli(["--check"], {
+    cwd: alias,
+    entry: path.relative(f.cwd, f.script),
+  });
+  assert.equal(check.status, 0, check.stderr);
+  assert.match(check.stdout, /Remote safety passed/);
 });
 
 test("hook accepts origin's verified destination and an explicit owned URL", (t) => {
@@ -368,6 +378,23 @@ test("installer rejects inherited upstream push URLs before creating a hook", (t
   f.git("config", "--local", "include.path", included);
   const before = readFileSync(f.configPath);
   const result = f.cli("--install");
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Inherited Git configuration/i);
+  assert.deepEqual(readFileSync(f.configPath), before);
+  assert.equal(existsSync(f.hook), false);
+});
+
+test("installer rejects command-scope branch overrides before creating a hook", (t) => {
+  const f = fixture(t);
+  const before = readFileSync(f.configPath);
+  const result = f.runCli(["--install"], {
+    env: {
+      ...f.env,
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: "branch.main.remote",
+      GIT_CONFIG_VALUE_0: "origin",
+    },
+  });
   assert.equal(result.status, 1);
   assert.match(result.stderr, /Inherited Git configuration/i);
   assert.deepEqual(readFileSync(f.configPath), before);

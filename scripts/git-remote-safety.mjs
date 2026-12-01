@@ -102,11 +102,11 @@ function originPath(cwd, origin) {
 }
 
 function samePath(left, right) {
-  const normalizedLeft = path.normalize(left);
-  const normalizedRight = path.normalize(right);
-  return process.platform === "win32"
-    ? normalizedLeft.toLowerCase() === normalizedRight.toLowerCase()
-    : normalizedLeft === normalizedRight;
+  try {
+    return realpathSync.native(left) === realpathSync.native(right);
+  } catch {
+    return false;
+  }
 }
 
 function rejectInheritedConfig(cwd, key) {
@@ -494,8 +494,9 @@ export function checkPushTarget(
 }
 
 if (
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+  import.meta.main ||
+  (process.argv[1] &&
+    path.resolve(process.argv[1]) === fileURLToPath(import.meta.url))
 ) {
   try {
     const [command, ...args] = process.argv.slice(2);

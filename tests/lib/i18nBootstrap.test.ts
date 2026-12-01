@@ -7,13 +7,18 @@ vi.mock("i18next", async (importOriginal) => {
 
 async function initializeWithPreference(preference: string | null) {
   vi.resetModules();
-  vi.spyOn(window.localStorage, "getItem").mockReturnValue(preference);
+  if (preference === null) {
+    window.localStorage.removeItem("language");
+  } else {
+    window.localStorage.setItem("language", preference);
+  }
   const { default: i18n } = await import("@/i18n");
   return i18n;
 }
 
 afterEach(() => {
   vi.restoreAllMocks();
+  window.localStorage.removeItem("language");
 });
 
 describe("application language bootstrap", () => {
@@ -44,7 +49,14 @@ describe("application language bootstrap", () => {
 
   it("uses English when storage is unavailable", async () => {
     vi.resetModules();
-    vi.spyOn(window.localStorage, "getItem").mockImplementation(() => {
+    const storage = window.localStorage;
+    const storageTarget = Object.prototype.hasOwnProperty.call(
+      storage,
+      "getItem",
+    )
+      ? storage
+      : Object.getPrototypeOf(storage);
+    vi.spyOn(storageTarget, "getItem").mockImplementation(() => {
       throw new Error("storage unavailable");
     });
     const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
