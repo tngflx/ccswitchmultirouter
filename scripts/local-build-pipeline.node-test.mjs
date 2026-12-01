@@ -36,10 +36,13 @@ function fixture(t) {
   const root = mkdtempSync(path.join(os.tmpdir(), "ccsm JS build & fixture-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(path.join(root, "src-tauri", "resources"), { recursive: true });
-  writeFileSync(
-    path.join(root, "src-tauri", "Cargo.toml"),
-    '[package]\nname="build-fixture"\nversion="0.1.0"\nedition="2021"\n',
-  );
+  mkdirSync(path.join(root, "src-tauri", "vendor", "tao"), { recursive: true });
+  for (const file of ["Cargo.toml", "Cargo.lock", "vendor/tao/Cargo.toml"]) {
+    cpSync(
+      new URL(`../src-tauri/${file}`, import.meta.url),
+      path.join(root, "src-tauri", file),
+    );
+  }
   writeFileSync(
     path.join(root, "src-tauri", "resources", "capabilities.json"),
     '{"models":[]}',
@@ -95,6 +98,7 @@ function controlledRunner(
       if (args[0] === "build") {
         assert.deepEqual(args, [
           "build",
+          "--locked",
           "--release",
           "--bin",
           "codex-history-repairer",
@@ -122,7 +126,7 @@ function controlledRunner(
     return (
       onBuild({
         target: options.env.CARGO_TARGET_DIR,
-        config: args.at(-1),
+        config: args[args.indexOf("--config") + 1],
         executable,
         args,
         options,
@@ -189,6 +193,7 @@ test("history repair sidecar build uses the isolated target and canonical featur
       executable: "cargo",
       args: [
         "build",
+        "--locked",
         "--release",
         "--bin",
         "codex-history-repairer",
@@ -235,11 +240,14 @@ test("successful isolated build preserves binaries/resources after cleanup and l
       JSON.parse(readFileSync(config, "utf8")).bundle.createUpdaterArtifacts,
       false,
     );
-    assert.deepEqual(build.args.slice(1, -1), [
+    assert.deepEqual(build.args.slice(1), [
       "build",
       "--bundles",
       "nsis",
       "--config",
+      config,
+      "--",
+      "--locked",
     ]);
     writeArtifacts(target);
   });
@@ -762,7 +770,7 @@ console.error('successful fixture build progress');`;
   assert.deepEqual(
     JSON.parse(
       readFileSync(path.join(cliRoot, "captured-args.json"), "utf8"),
-    ).slice(0, -1),
+    ).slice(0, 4),
     ["build", "--bundles", "nsis", "--config"],
   );
 });

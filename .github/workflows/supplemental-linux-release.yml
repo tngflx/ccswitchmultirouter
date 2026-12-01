@@ -24,10 +24,10 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v6
         with:
-          node-version: "20"
+          node-version-file: .node-version
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        run: rustup toolchain install --no-self-update
 
       - name: Install Linux system deps
         shell: bash
@@ -53,10 +53,16 @@ jobs:
           sudo apt-get install -y --no-install-recommends libsoup-3.0-dev \
             || sudo apt-get install -y --no-install-recommends libsoup2.4-dev
 
-      - name: Setup pnpm
+      - name: Setup repository pnpm
         uses: pnpm/action-setup@v6
         with:
           run_install: false
+
+      - name: Verify installed pnpm version
+        shell: bash
+        run: |
+          expected="$(node -p "require('./package.json').packageManager.split('@').pop()")"
+          test "$(pnpm --version)" = "$expected"
 
       - name: Install frontend deps
         run: pnpm install --frozen-lockfile
@@ -71,7 +77,7 @@ jobs:
           test "$actual" = "$expected"
 
       - name: Build history repair sidecar
-        run: cargo build --manifest-path src-tauri/Cargo.toml --bin codex-history-repairer --features history-repairer --release
+        run: cargo build --locked --manifest-path src-tauri/Cargo.toml --bin codex-history-repairer --features history-repairer --release
 
       - name: Build Linux bundles
         shell: bash
@@ -79,7 +85,7 @@ jobs:
           set -euxo pipefail
           config="$(mktemp)"
           printf '{"bundle":{"createUpdaterArtifacts":false}}' > "$config"
-          pnpm tauri build --bundles appimage,deb,rpm --config "$config"
+          pnpm tauri build --bundles appimage,deb,rpm --config "$config" -- --locked
           rm -f "$config"
 
       - name: Stage release assets

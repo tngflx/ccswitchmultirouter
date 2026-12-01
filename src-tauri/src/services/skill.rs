@@ -28,14 +28,22 @@ fn skill_state_lock() -> &'static RwLock<()> {
 }
 
 pub(crate) fn skill_state_read_guard() -> RwLockReadGuard<'static, ()> {
-    skill_state_lock().read().unwrap_or_else(|poisoned| {
+    read_skill_state(skill_state_lock())
+}
+
+pub(crate) fn skill_state_write_guard() -> RwLockWriteGuard<'static, ()> {
+    write_skill_state(skill_state_lock())
+}
+
+fn read_skill_state(lock: &RwLock<()>) -> RwLockReadGuard<'_, ()> {
+    lock.read().unwrap_or_else(|poisoned| {
         log::warn!("Skills state read lock was poisoned; recovering protected state");
         poisoned.into_inner()
     })
 }
 
-pub(crate) fn skill_state_write_guard() -> RwLockWriteGuard<'static, ()> {
-    skill_state_lock().write().unwrap_or_else(|poisoned| {
+fn write_skill_state(lock: &RwLock<()>) -> RwLockWriteGuard<'_, ()> {
+    lock.write().unwrap_or_else(|poisoned| {
         log::warn!("Skills state write lock was poisoned; recovering protected state");
         poisoned.into_inner()
     })
@@ -4197,12 +4205,22 @@ mod tests {
 
     #[test]
     fn upstream_sync_reliability_skill_state_lock_allows_readers_and_excludes_writers() {
-        let first_reader = skill_state_read_guard();
-        let second_reader = skill_state_read_guard();
-        assert!(skill_state_lock().try_write().is_err());
-        drop(second_reader);
+        use std::sync::TryLockError::WouldBlock;
+
+        // Other skill and sync tests use the process-wide lock concurrently.
+        let lock = RwLock::new(());
+        let first_reader = read_skill_state(&lock);
+        let second_reader = read_skill_state(&lock);
+        assert!(matches!(lock.try_write(), Err(WouldBlock)));
         drop(first_reader);
-        assert!(skill_state_lock().try_write().is_ok());
+        assert!(matches!(lock.try_write(), Err(WouldBlock)));
+        drop(second_reader);
+        assert!(lock.try_write().is_ok());
+
+        let writer = write_skill_state(&lock);
+        assert!(matches!(lock.try_read(), Err(WouldBlock)));
+        drop(writer);
+        assert!(lock.try_read().is_ok());
     }
 
     /// 构造一个模拟 GitHub 归档的 ZIP：带一层 `repo-main/` 根目录，

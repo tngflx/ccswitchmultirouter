@@ -8,6 +8,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { checkVendoredTao } from "./check-vendored-tao.mjs";
 import {
   assertLocalTauriCliVersion,
   assertReleaseOutputRoot,
@@ -153,11 +154,13 @@ export function buildHistoryRepairSidecar(
   const repo = path.resolve(repoRoot);
   const target = path.resolve(cargoTargetDir);
   const manifest = path.join(repo, "src-tauri", "Cargo.toml");
+  checkVendoredTao(repo);
   requireBuildCommandSuccess(
     run(
       "cargo",
       [
         "build",
+        "--locked",
         "--release",
         "--bin",
         "codex-history-repairer",
@@ -219,7 +222,16 @@ export function invokeLocalProductionBuild(
       requireBuildCommandSuccess(
         run(
           process.execPath,
-          [cliPath, "build", "--bundles", "nsis", "--config", config.path],
+          [
+            cliPath,
+            "build",
+            "--bundles",
+            "nsis",
+            "--config",
+            config.path,
+            "--",
+            "--locked",
+          ],
           {
             cwd: repo,
             env: { ...buildEnvironment, CARGO_TARGET_DIR: target },

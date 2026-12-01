@@ -38,34 +38,21 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v6
         with:
-          node-version: '20'
+          node-version-file: .node-version
 
-      - name: Setup pinned pnpm with Corepack
-        if: runner.os != 'Windows' || runner.arch != 'ARM64'
+      - name: Setup repository pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          cache: true
+
+      - name: Verify installed pnpm version
         shell: bash
-        env:
-          COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
         run: |
-          set -euo pipefail
-          corepack enable
-          corepack install
-          node --version
-          test "$(pnpm --version)" = "$(node -p "require('./package.json').packageManager.split('@').pop()")"
-
-      - name: Setup pinned pnpm with Corepack (Windows ARM64)
-        if: runner.os == 'Windows' && runner.arch == 'ARM64'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $env:COREPACK_ENABLE_DOWNLOAD_PROMPT = '0'
-          corepack enable
-          corepack install
-          node --version
-          $expected = node -p "require('./package.json').packageManager.split('@').pop()"
-          if ((pnpm --version) -ne $expected) { throw "pnpm version does not match packageManager" }
+          expected="$(node -p "require('./package.json').packageManager.split('@').pop()")"
+          test "$(pnpm --version)" = "$expected"
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        run: rustup toolchain install --no-self-update
 
       - name: Add Windows ARM64 target
         if: runner.os == 'Windows' && matrix.arch == 'arm64'
@@ -82,8 +69,8 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
-          cargo build --manifest-path src-tauri/Cargo.toml --bin codex-history-repairer --features history-repairer --target aarch64-apple-darwin --release
-          cargo build --manifest-path src-tauri/Cargo.toml --bin codex-history-repairer --features history-repairer --target x86_64-apple-darwin --release
+          cargo build --locked --manifest-path src-tauri/Cargo.toml --bin codex-history-repairer --features history-repairer --target aarch64-apple-darwin --release
+          cargo build --locked --manifest-path src-tauri/Cargo.toml --bin codex-history-repairer --features history-repairer --target x86_64-apple-darwin --release
           mkdir -p src-tauri/target/universal-apple-darwin/release
           lipo -create \
             src-tauri/target/aarch64-apple-darwin/release/codex-history-repairer \
@@ -95,8 +82,8 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
-          cargo build --manifest-path src-tauri/Cargo.toml --bin ccsm --target aarch64-apple-darwin --release
-          cargo build --manifest-path src-tauri/Cargo.toml --bin ccsm --target x86_64-apple-darwin --release
+          cargo build --locked --manifest-path src-tauri/Cargo.toml --bin ccsm --target aarch64-apple-darwin --release
+          cargo build --locked --manifest-path src-tauri/Cargo.toml --bin ccsm --target x86_64-apple-darwin --release
           mkdir -p src-tauri/target/universal-apple-darwin/release
           lipo -create \
             src-tauri/target/aarch64-apple-darwin/release/ccsm \
@@ -157,20 +144,6 @@ jobs:
           # libsoup also changed major version; prefer 3.0 with fallback to 2.4
           apt_get install -y --no-install-recommends libsoup-3.0-dev \
             || apt_get install -y --no-install-recommends libsoup2.4-dev
-
-      - name: Get pnpm store directory
-        if: runner.os != 'Windows' || runner.arch != 'ARM64'
-        id: pnpm-store
-        shell: bash
-        run: echo "path=$(pnpm store path --silent)" >> $GITHUB_OUTPUT
-
-      - name: Setup pnpm cache
-        if: runner.os != 'Windows' || runner.arch != 'ARM64'
-        uses: actions/cache@v6
-        with:
-          path: ${{ steps.pnpm-store.outputs.path }}
-          key: ${{ runner.os }}-${{ runner.arch }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
-          restore-keys: ${{ runner.os }}-${{ runner.arch }}-pnpm-store-
 
       - name: Setup LLVM for Windows ARM64
         if: runner.os == 'Windows' && matrix.arch == 'arm64'
@@ -345,7 +318,7 @@ jobs:
           max_attempts=3
           for attempt in $(seq 1 "$max_attempts"); do
             echo "=== macOS build/notarization attempt ${attempt}/${max_attempts} ==="
-            if pnpm tauri build --target universal-apple-darwin; then
+            if pnpm tauri build --target universal-apple-darwin -- --locked; then
               echo "✅ macOS build/notarization succeeded"
               exit 0
             fi
@@ -368,10 +341,10 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           if ($env:WINDOWS_RELEASE_ARCH -eq 'arm64') {
-            cargo build --manifest-path src-tauri/Cargo.toml --bin codex-history-repairer --features history-repairer --target aarch64-pc-windows-msvc --release
+            cargo build --locked --manifest-path src-tauri/Cargo.toml --bin codex-history-repairer --features history-repairer --target aarch64-pc-windows-msvc --release
             $sidecar = 'src-tauri/target/aarch64-pc-windows-msvc/release/codex-history-repairer.exe'
           } else {
-            cargo build --manifest-path src-tauri/Cargo.toml --bin codex-history-repairer --features history-repairer --release
+            cargo build --locked --manifest-path src-tauri/Cargo.toml --bin codex-history-repairer --features history-repairer --release
             $sidecar = 'src-tauri/target/release/codex-history-repairer.exe'
           }
           if (-not (Test-Path $sidecar)) {
@@ -386,9 +359,9 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           if ($env:WINDOWS_RELEASE_ARCH -eq 'arm64') {
-            pnpm tauri build --target aarch64-pc-windows-msvc --bundles nsis
+            pnpm tauri build --target aarch64-pc-windows-msvc --bundles nsis -- --locked
           } else {
-            pnpm tauri build --bundles nsis
+            pnpm tauri build --bundles nsis -- --locked
           }
 
       - name: Build Linux history repair sidecar
@@ -396,11 +369,11 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
-          cargo build --manifest-path src-tauri/Cargo.toml --bin codex-history-repairer --features history-repairer --release
+          cargo build --locked --manifest-path src-tauri/Cargo.toml --bin codex-history-repairer --features history-repairer --release
 
       - name: Build Tauri App (Linux)
         if: runner.os == 'Linux'
-        run: pnpm tauri build --bundles appimage,deb,rpm
+        run: pnpm tauri build --bundles appimage,deb,rpm -- --locked
 
       - name: Prepare macOS Assets
         if: runner.os == 'macOS'

@@ -24,21 +24,19 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v6
         with:
-          node-version: "20"
+          node-version-file: .node-version
 
-      - name: Setup pinned pnpm with Corepack
+      - name: Setup repository pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Verify installed pnpm version
         shell: bash
-        env:
-          COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
         run: |
-          set -euo pipefail
-          corepack enable
-          corepack install
-          node --version
-          test "$(pnpm --version)" = "$(node -p "require('./package.json').packageManager.split('@').pop()")"
+          expected="$(node -p "require('./package.json').packageManager.split('@').pop()")"
+          test "$(pnpm --version)" = "$expected"
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        run: rustup toolchain install --no-self-update
 
       - name: Add macOS targets
         shell: bash
@@ -50,8 +48,8 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
-          cargo build --manifest-path src-tauri/Cargo.toml --bin codex-history-repairer --features history-repairer --target aarch64-apple-darwin --release
-          cargo build --manifest-path src-tauri/Cargo.toml --bin codex-history-repairer --features history-repairer --target x86_64-apple-darwin --release
+          cargo build --locked --manifest-path src-tauri/Cargo.toml --bin codex-history-repairer --features history-repairer --target aarch64-apple-darwin --release
+          cargo build --locked --manifest-path src-tauri/Cargo.toml --bin codex-history-repairer --features history-repairer --target x86_64-apple-darwin --release
           mkdir -p src-tauri/target/universal-apple-darwin/release
           lipo -create \
             src-tauri/target/aarch64-apple-darwin/release/codex-history-repairer \
@@ -120,7 +118,7 @@ jobs:
         timeout-minutes: 120
         run: |
           set -euxo pipefail
-          pnpm tauri build --target universal-apple-darwin
+          pnpm tauri build --target universal-apple-darwin -- --locked
 
       - name: Stage macOS release assets
         shell: bash

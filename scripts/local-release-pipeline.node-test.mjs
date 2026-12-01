@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {
+  cpSync,
   existsSync,
   utimesSync,
   mkdirSync,
@@ -55,10 +56,13 @@ function fixture(t) {
     path.join(root, "node_modules", "@tauri-apps", "cli", "tauri.js"),
     "fixture",
   );
-  writeFileSync(
-    path.join(root, "src-tauri", "Cargo.toml"),
-    "[package]\nname='fixture'\n",
-  );
+  mkdirSync(path.join(root, "src-tauri", "vendor", "tao"), { recursive: true });
+  for (const file of ["Cargo.toml", "Cargo.lock", "vendor/tao/Cargo.toml"]) {
+    cpSync(
+      new URL(`../src-tauri/${file}`, import.meta.url),
+      path.join(root, "src-tauri", file),
+    );
+  }
   writeFileSync(
     path.join(root, "src-tauri", "target", "release", "cc-switch.exe"),
     "before__TAURI_BUNDLE_TYPE_VAR_UNKafter",
@@ -288,43 +292,67 @@ test("export accepts the Tauri signer's stdout fallback and writes latest.json",
   );
 });
 
-test("skip-build release runs catalog verification and atomically promotes staged output", (t) => {
-  const root = fixture(t);
-  const output = path.join(root, "output", "release-output");
-  const calls = [];
-  const identity = {
-    commit: "commit-a",
-    branch: "main",
-    version: "3.20.4-1",
-    trackedWorktree: "clean",
-  };
-  runLocalRelease(
-    { releaseRoot: output, skipBuild: true, noTypecheck: true, reason: "test" },
-    {
-      repoRoot: root,
-      getIdentity: () => identity,
-      resolveRoot: (_repo, requested) => requested,
-      run: (executable, args, options) => {
-        calls.push({ executable, args, options });
-        if (executable === process.execPath && args.includes("--version"))
-          return { status: 0, stdout: "tauri-cli 2.10.1\n" };
-        return { status: 0 };
+for (const skipBuild of [true, false]) {
+  test(`${skipBuild ? "Skip-build" : "Full"} release verifies the catalog once and promotes staged output`, (t) => {
+    const root = fixture(t);
+    const output = path.join(root, "output", "release-output");
+    const verificationPaths = [];
+    const identity = {
+      commit: "commit-a",
+      branch: "main",
+      version: "3.20.4-1",
+      trackedWorktree: "clean",
+    };
+    runLocalRelease(
+      { releaseRoot: output, skipBuild, noTypecheck: true, reason: "test" },
+      {
+        repoRoot: root,
+        environment: { USERPROFILE: root },
+        getIdentity: () => identity,
+        resolveRoot: (_repo, requested) => requested,
+        run: (executable, args, options) => {
+          if (executable === process.execPath && args.includes("--version"))
+            return { status: 0, stdout: "tauri-cli 2.10.1\n" };
+          if (executable === "cargo" && args[0] === "build") {
+            const release = path.join(options.env.CARGO_TARGET_DIR, "release");
+            mkdirSync(release, { recursive: true });
+            writeFileSync(
+              path.join(release, "codex-history-repairer.exe"),
+              "fixture sidecar",
+            );
+          }
+          if (executable === "pnpm" && args[0] === "catalog:verify")
+            verificationPaths.push("catalog:verify");
+          if (
+            executable === "pnpm" &&
+            args[0] === "tauri" &&
+            args[1] === "build"
+          ) {
+            assert.deepEqual(args.slice(-2), ["--", "--locked"]);
+            verificationPaths.push("tauri build");
+            cpSync(
+              path.join(root, "src-tauri", "target", "release"),
+              path.join(options.env.CARGO_TARGET_DIR, "release"),
+              { recursive: true },
+            );
+          }
+          return { status: 0 };
+        },
+        log() {},
+        warn() {},
       },
-      log() {},
-      warn() {},
-    },
-  );
-  assert.equal(existsSync(path.join(output, "RELEASE-METADATA.md")), true);
-  assert.equal(existsSync(path.join(output, "SHA256SUMS.txt")), true);
-  assert.equal(
-    calls.some(({ args }) => args.join(" ") === "catalog:verify"),
-    true,
-  );
-  assert.equal(
-    existsSync(path.join(root, "scripts", "logs", "local-release.lock")),
-    false,
-  );
-});
+    );
+    assert.equal(existsSync(path.join(output, "RELEASE-METADATA.md")), true);
+    assert.equal(existsSync(path.join(output, "SHA256SUMS.txt")), true);
+    assert.deepEqual(verificationPaths, [
+      skipBuild ? "catalog:verify" : "tauri build",
+    ]);
+    assert.equal(
+      existsSync(path.join(root, "scripts", "logs", "local-release.lock")),
+      false,
+    );
+  });
+}
 
 test("signing replaces copied stale signatures and targets this fork's release URL", (t) => {
   const root = fixture(t);

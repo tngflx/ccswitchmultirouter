@@ -18,7 +18,7 @@ const countKeys = [
   "unfinished",
 ];
 
-export function validateCompletionReport(report, runId) {
+export function validateCompletionReport(report, runId, requiredFiles = []) {
   const fail = (reason) => {
     throw new Error(`Incomplete Vitest run: ${reason}`);
   };
@@ -56,6 +56,7 @@ export function validateCompletionReport(report, runId) {
     fail(
       `only ${actual.length} file results for ${expected.length} discovered files (or mismatched paths)`,
     );
+  const remainingRequired = new Set(requiredFiles.map(canonical));
   let tests = 0;
   for (const file of report.files) {
     if (
@@ -72,14 +73,22 @@ export function validateCompletionReport(report, runId) {
       fail("failed or unfinished tasks");
     if (file.total !== file.passed + file.skipped + file.todo)
       fail("inconsistent test counters");
+    if (
+      remainingRequired.size &&
+      remainingRequired.delete(canonical(file.path)) &&
+      (file.state !== "pass" || !file.passed || file.skipped || file.todo)
+    )
+      fail(`required test file did not run all its tests: ${file.path}`);
     tests += file.total;
   }
+  if (remainingRequired.size)
+    fail(`missing required test files: ${[...remainingRequired].join(", ")}`);
   return { files: actual.length, tests };
 }
 
 /** Invoke the installed Node entry directly and require a fresh completion receipt.
  * A reporter sees Vitest's actual discovery, so filters/excludes/projects remain
- * authoritative; there is no hardcoded suite count or second discovery glob.
+ * authoritative. Callers can also require a manifest of specific test files.
  */
 export async function runVerifiedVitest(args = [], options = {}) {
   const terminator = args.indexOf("--");
@@ -96,6 +105,7 @@ export async function runVerifiedVitest(args = [], options = {}) {
   );
   const reportPath = path.join(directory, "completion.json");
   const runId = randomUUID();
+  const cwd = options.cwd ?? root;
   const hasReporter = optionArgs.some(
     (arg) => arg === "--reporter" || arg.startsWith("--reporter="),
   );
@@ -110,8 +120,9 @@ export async function runVerifiedVitest(args = [], options = {}) {
   try {
     await new Promise((resolve, reject) => {
       const child = spawn(process.execPath, childArgs, {
-        cwd: options.cwd ?? root,
+        cwd,
         stdio: options.stdio ?? "inherit",
+        windowsHide: true,
         env: {
           ...process.env,
           CCSM_VITEST_COMPLETION_FILE: reportPath,
@@ -136,7 +147,10 @@ export async function runVerifiedVitest(args = [], options = {}) {
         "Incomplete Vitest run: child exited without a valid completion report",
       );
     }
-    return validateCompletionReport(report, runId);
+    const requiredFiles = options.requiredFiles?.map((file) =>
+      path.resolve(cwd, file),
+    );
+    return validateCompletionReport(report, runId, requiredFiles);
   } finally {
     // Remove only this run's known file and now-empty directory, never recursively.
     await unlink(reportPath).catch(() => {});

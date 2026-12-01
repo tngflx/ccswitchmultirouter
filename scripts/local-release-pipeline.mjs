@@ -615,12 +615,14 @@ export function runLocalRelease(
               environment,
               log,
             });
-          runCommand("pnpm", ["catalog:verify"], {
-            run,
-            cwd: repo,
-            environment,
-            log,
-          });
+          // Full builds verify the catalog through Tauri's renderer build hook.
+          if (options.skipBuild)
+            runCommand("pnpm", ["catalog:verify"], {
+              run,
+              cwd: repo,
+              environment,
+              log,
+            });
 
           const selectedTarget =
             cargoTargetDir ||
@@ -643,6 +645,8 @@ export function runLocalRelease(
                 "nsis",
                 "--config",
                 config.path,
+                "--",
+                "--locked",
               ],
               { run, cwd: repo, environment, log },
             );

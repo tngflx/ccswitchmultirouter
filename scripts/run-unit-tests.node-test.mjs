@@ -58,6 +58,32 @@ test("a complete report passes; missing, stale, failed and incomplete reports do
     assert.throws(() => validateCompletionReport(invalid, "current-run"));
   }
 });
+test("required test files must be present and run every test", () => {
+  const requiredFiles = ["a.test.ts"];
+  const complete = report();
+  assert.deepEqual(
+    validateCompletionReport(complete, "current-run", requiredFiles),
+    { files: 1, tests: 1 },
+  );
+  assert.throws(
+    () =>
+      validateCompletionReport(complete, "current-run", ["missing.test.ts"]),
+    /missing required test files: .*missing\.test\.ts/,
+  );
+  for (const overrides of [
+    { state: "skip", passed: 0, skipped: 1 },
+    { total: 2, skipped: 1 },
+    { total: 2, todo: 1 },
+    { total: 0, passed: 0 },
+  ]) {
+    const skipped = report({ files: [{ ...complete.files[0], ...overrides }] });
+    assert.doesNotThrow(() => validateCompletionReport(skipped, "current-run"));
+    assert.throws(
+      () => validateCompletionReport(skipped, "current-run", requiredFiles),
+      /required test file did not run all its tests: a\.test\.ts/,
+    );
+  }
+});
 test("task summarization rejects unfinished runnable tasks and respects intentional skips/todos", () => {
   const file = {
     filepath: "a.test.ts",

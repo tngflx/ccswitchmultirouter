@@ -56,11 +56,21 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("python3 -B scripts/ci/changed_files.py", scope)
         self.assertIn("scope: ${{ steps.changes.outputs.scope }}", scope)
 
-    def test_windows_javascript_lifecycle_suite_remains_gated(self):
+    def test_windows_javascript_lifecycle_suite_installs_dependencies_first(self):
         backend = job_block(self.source, "backend")
-        step = next(block for block in step_blocks(backend) if "npm run test:lifecycle" in block)
-        self.assertIn(f"if: {DOCS_CONDITION} && runner.os == 'Windows'", step)
-        self.assertIn("actions/setup-node@", backend)
+        steps = step_blocks(backend)
+        positions = []
+        for command in (
+            "uses: actions/setup-node@",
+            "uses: pnpm/action-setup@",
+            "run: pnpm install --frozen-lockfile",
+            "run: npm run test:lifecycle",
+        ):
+            with self.subTest(command=command):
+                position = next(index for index, step in enumerate(steps) if command in step)
+                self.assertIn(f"if: {DOCS_CONDITION} && runner.os == 'Windows'", steps[position])
+                positions.append(position)
+        self.assertEqual(positions, sorted(positions))
 
     def test_frontend_retains_every_existing_gate(self):
         frontend = job_block(self.source, "frontend")
@@ -69,11 +79,12 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("if: ${{ always() }}", frontend)
         for command in (
             "pnpm install --frozen-lockfile",
+            "node --test scripts/check-vendored-tao.node-test.mjs",
+            "pnpm remote:assets:check",
             "pnpm typecheck",
-            "pnpm catalog:verify",
             "pnpm format:check",
             "pnpm test:runner",
-            "pnpm test:unit",
+            "pnpm catalog:verify --with-unit-suite",
             "pnpm contract:check",
             "pnpm contract:test",
             "python -m unittest discover -s scripts/tests -p test_hosted_web_search_canary.py",
@@ -81,6 +92,13 @@ class WorkflowTests(unittest.TestCase):
             with self.subTest(command=command):
                 step = next(block for block in step_blocks(frontend) if command in block)
                 self.assertIn(f"if: {DOCS_CONDITION}", step)
+
+    def test_frontend_runs_catalog_and_unit_suites_once(self):
+        frontend = job_block(self.source, "frontend")
+        test_commands = re.findall(
+            r"^\s*run: pnpm (catalog:verify.*|test:unit.*)$", frontend, re.M
+        )
+        self.assertEqual(test_commands, ["catalog:verify --with-unit-suite"])
 
     def test_rustfmt_is_a_standalone_gate(self):
         rustfmt = job_block(self.source, "rustfmt")
@@ -107,8 +125,8 @@ class WorkflowTests(unittest.TestCase):
             self.assertIn(condition, runner)
         steps = step_blocks(backend)
         self.assertNotIn("cargo fmt", backend)
-        self.assertTrue(any("cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings" in step for step in steps))
-        self.assertTrue(any("cargo test --manifest-path src-tauri/Cargo.toml" in step for step in steps))
+        self.assertTrue(any("cargo clippy --locked --manifest-path src-tauri/Cargo.toml -- -D warnings" in step for step in steps))
+        self.assertTrue(any("cargo test --locked --manifest-path src-tauri/Cargo.toml" in step for step in steps))
         for step in steps[1:]:
             with self.subTest(step=step.splitlines()[0]):
                 self.assertIn(f"if: {DOCS_CONDITION}", step)

@@ -362,8 +362,27 @@ test("renderer builds fail on a corrupt contract before catalog/Vite and retain 
     );
   }
   await writeFile(
+    path.join(root, "scripts", "no-powershell-scripts.mjs"),
+    'export function checkRepositoryScriptPolicy() { console.log("SCRIPT_POLICY_GATE"); }',
+  );
+  await writeFile(
+    path.join(root, "scripts", "check-vendored-tao.mjs"),
+    `export function checkVendoredTao() {
+      if (process.env.CCSM_FIXTURE_FAIL_TAO === "1") throw new Error("Vendored tao gate failed");
+      console.log("TAO_GATE");
+    }`,
+  );
+  await writeFile(
+    path.join(root, "scripts", "build-owner-remote-assets.mjs"),
+    'export async function buildOwnerRemoteAssets() { console.log("REMOTE_ASSET_GATE"); }',
+  );
+  await writeFile(
     path.join(root, "scripts", "verify-codex-catalog.mjs"),
-    'export function verifyCodexCatalog(){console.log("CATALOG_GATE")}',
+    `export async function verifyCodexCatalog() {
+      await Promise.resolve();
+      if (process.env.CCSM_FIXTURE_FAIL_CATALOG === "1") throw new Error("Catalog gate failed");
+      console.log("CATALOG_GATE");
+    }`,
   );
   await writeFile(
     path.join(root, "node_modules", "vite", "bin", "vite.js"),
@@ -375,11 +394,20 @@ test("renderer builds fail on a corrupt contract before catalog/Vite and retain 
     fixturePath,
     JSON.stringify({ ...snapshot, declarations_sha256: "0".repeat(64) }),
   );
-  const run = () =>
+  const run = ({ failCatalog = false, failTao = false } = {}) =>
     spawnSync(
       process.execPath,
       [path.join(root, "scripts", "build-renderer.mjs")],
-      { cwd: root, encoding: "utf8" },
+      {
+        cwd: root,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          CCSM_FIXTURE_FAIL_CATALOG: failCatalog ? "1" : "0",
+          CCSM_FIXTURE_FAIL_TAO: failTao ? "1" : "0",
+        },
+        windowsHide: true,
+      },
     );
   const failed = run();
   assert.notEqual(
@@ -388,13 +416,24 @@ test("renderer builds fail on a corrupt contract before catalog/Vite and retain 
     "invalid embedded contract must fail the build",
   );
   assert.match(failed.stderr, /declaration.*digest|digest.*declaration/i);
-  assert.doesNotMatch(failed.stdout, /CATALOG_GATE|VITE_BUILD/);
+  assert.doesNotMatch(
+    failed.stdout,
+    /REMOTE_ASSET_GATE|CATALOG_GATE|VITE_BUILD/,
+  );
   await writeFile(fixturePath, JSON.stringify(snapshot));
+  const failedTao = run({ failTao: true });
+  assert.notEqual(failedTao.status, 0);
+  assert.match(failedTao.stderr, /Vendored tao gate failed/);
+  assert.doesNotMatch(failedTao.stdout, /VITE_BUILD/);
+  const failedCatalog = run({ failCatalog: true });
+  assert.notEqual(failedCatalog.status, 0);
+  assert.match(failedCatalog.stderr, /Catalog gate failed/);
+  assert.doesNotMatch(failedCatalog.stdout, /VITE_BUILD/);
   const passed = run();
   assert.equal(passed.status, 0, passed.stderr);
   assert.match(
     passed.stdout,
-    /offline checks passed[\s\S]*CATALOG_GATE[\s\S]*VITE_BUILD/,
+    /SCRIPT_POLICY_GATE[\s\S]*TAO_GATE[\s\S]*offline checks passed[\s\S]*REMOTE_ASSET_GATE[\s\S]*CATALOG_GATE[\s\S]*VITE_BUILD/,
   );
 });
 

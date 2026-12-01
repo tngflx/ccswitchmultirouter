@@ -20,7 +20,7 @@ There are many ways to contribute:
 
 ### Prerequisites
 
-- Node.js from `.node-version` (22.12.0) and pnpm from `package.json`'s
+- Node.js from `.node-version` and pnpm from `package.json`'s
   `packageManager` field
 - Rust and Cargo from `rust-toolchain.toml`
 - Current PowerShell 7 on Windows (7.5 or newer) for process identity and Task
@@ -28,13 +28,10 @@ There are many ways to contribute:
   with `ConvertFrom-Json -DateKind String`
 - [Tauri 2.0 prerequisites](https://v2.tauri.app/start/prerequisites/)
 
-> **pnpm version**: the exact version is pinned via the `packageManager` field
-> in `package.json` (and used by CI, which sets pnpm up through Corepack).
-> With Corepack enabled locally (`corepack enable`), your pnpm shim switches
-> to the pinned version automatically, with a one-time download on first use;
-> without Corepack, install the pinned version explicitly. To upgrade pnpm,
-> edit the `packageManager` field — Dependabot
-> bumps no longer cover the version.
+> CI and release workflows install the pnpm version declared in `packageManager`
+> through `pnpm/action-setup`. Install that version locally or use a Corepack
+> installation that supports it. To upgrade pnpm, edit `packageManager` in
+> `package.json`.
 
 ### Quick Start
 
@@ -305,17 +302,15 @@ CC Switch supports three languages. When modifying user-facing text:
 
 ### 前提条件
 
-- `.node-version` 固定的 Node.js（22.12.0）和 `package.json` 的
+- `.node-version` 固定的 Node.js 和 `package.json` 的
   `packageManager` 固定的 pnpm
 - `rust-toolchain.toml` 固定的 Rust 和 Cargo
 - Windows 进程身份和计划任务查询需要 PowerShell 7
 - [Tauri 2.0 开发环境](https://v2.tauri.app/start/prerequisites/)
 
-> **pnpm 版本**：确切版本由 `package.json` 的 `packageManager` 字段固定
-> （CI 通过 Corepack 按此字段安装）。本地启用 Corepack（`corepack enable`）
-> 后，pnpm shim 会自动切到该版本（首次使用需一次性下载）；未启用 Corepack
-> 时请显式安装固定版本。
-> 升级 pnpm 请直接修改 `packageManager` 字段，不再由 Dependabot 代劳。
+> CI 和发布工作流通过 `pnpm/action-setup` 安装 `packageManager` 声明的 pnpm 版本。
+> 请在本地安装该版本，或使用支持该版本的 Corepack。升级 pnpm 时，修改
+> `package.json` 中的 `packageManager` 字段。
 
 ### 快速开始
 

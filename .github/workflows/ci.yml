@@ -54,42 +54,29 @@ jobs:
         if: needs.scope.outputs.scope != 'docs'
         uses: actions/setup-node@v6
         with:
-          node-version: "20"
+          node-version-file: .node-version
 
-      - name: Setup pnpm
+      - name: Setup repository pnpm
         if: needs.scope.outputs.scope != 'docs'
-        env:
-          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
-        run: |
-          corepack enable
-          corepack install
-          pnpm --version
-
-      - name: Get pnpm store directory
-        if: needs.scope.outputs.scope != 'docs'
-        id: pnpm-store
-        shell: bash
-        run: echo "path=$(pnpm store path --silent)" >> $GITHUB_OUTPUT
-
-      - name: Cache pnpm store
-        if: needs.scope.outputs.scope != 'docs'
-        uses: actions/cache@v6
+        uses: pnpm/action-setup@v6
         with:
-          path: ${{ steps.pnpm-store.outputs.path }}
-          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
-          restore-keys: ${{ runner.os }}-pnpm-store-
+          cache: true
 
       - name: Install dependencies
         if: needs.scope.outputs.scope != 'docs'
         run: pnpm install --frozen-lockfile
 
+      - name: Verify vendored Tao dependency
+        if: needs.scope.outputs.scope != 'docs'
+        run: node --test scripts/check-vendored-tao.node-test.mjs
+
+      - name: Verify owner remote assets
+        if: needs.scope.outputs.scope != 'docs'
+        run: pnpm remote:assets:check
+
       - name: TypeScript type check
         if: needs.scope.outputs.scope != 'docs'
         run: pnpm typecheck
-
-      - name: Catalog authority and regression checks
-        if: needs.scope.outputs.scope != 'docs'
-        run: pnpm catalog:verify
 
       - name: Check formatting
         if: needs.scope.outputs.scope != 'docs'
@@ -99,9 +86,9 @@ jobs:
         if: needs.scope.outputs.scope != 'docs'
         run: pnpm test:runner
 
-      - name: Unit tests
+      - name: Unit tests and catalog authority checks
         if: needs.scope.outputs.scope != 'docs'
-        run: pnpm test:unit
+        run: pnpm catalog:verify --with-unit-suite
 
       - name: Offline Responses contract checks
         if: needs.scope.outputs.scope != 'docs'
@@ -185,9 +172,7 @@ jobs:
 
       - name: Setup Rust
         if: needs.scope.outputs.scope != 'docs'
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
+        run: rustup toolchain install --no-self-update
 
       - name: Check Rust formatting
         if: needs.scope.outputs.scope != 'docs'
@@ -229,9 +214,7 @@ jobs:
 
       - name: Setup Rust
         if: needs.scope.outputs.scope != 'docs'
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
+        run: rustup toolchain install --no-self-update
 
       - name: Setup Node.js for Windows development recovery tests
         if: needs.scope.outputs.scope != 'docs' && runner.os == 'Windows'
@@ -242,6 +225,16 @@ jobs:
       - name: Windows development recovery regression tests
         if: needs.scope.outputs.scope != 'docs' && runner.os == 'Windows'
         run: npm run test:dev-recovery
+
+      - name: Setup repository pnpm for Windows lifecycle tests
+        if: needs.scope.outputs.scope != 'docs' && runner.os == 'Windows'
+        uses: pnpm/action-setup@v6
+        with:
+          cache: true
+
+      - name: Install Windows lifecycle test dependencies
+        if: needs.scope.outputs.scope != 'docs' && runner.os == 'Windows'
+        run: pnpm install --frozen-lockfile
 
       - name: Windows JavaScript lifecycle regression tests
         if: needs.scope.outputs.scope != 'docs' && runner.os == 'Windows'
@@ -267,8 +260,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             src-tauri/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('src-tauri/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('rust-toolchain.toml') }}-
 
       - name: Create frontend dist placeholder
         if: needs.scope.outputs.scope != 'docs'
@@ -277,8 +270,8 @@ jobs:
 
       - name: Clippy
         if: needs.scope.outputs.scope != 'docs'
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
+        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml -- -D warnings
 
       - name: Run tests
         if: needs.scope.outputs.scope != 'docs'
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml

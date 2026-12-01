@@ -4,13 +4,15 @@ import { fileURLToPath } from "node:url";
 import { verifyCodexCatalog } from "./verify-codex-catalog.mjs";
 import { buildOwnerRemoteAssets } from "./build-owner-remote-assets.mjs";
 import { main as verifyResponsesContract } from "./check-openai-responses-contract.mjs";
+import { checkVendoredTao } from "./check-vendored-tao.mjs";
 
 checkRepositoryScriptPolicy();
+checkVendoredTao();
 
 // Validate the embedded baseline offline; builds must not depend on live docs.
 await verifyResponsesContract([]);
 await buildOwnerRemoteAssets({ check: true });
-verifyCodexCatalog();
+await verifyCodexCatalog();
 const result = spawnSync(
   process.execPath,
   [
