@@ -5352,6 +5352,37 @@ mod tests {
         fs::write(path, contents).unwrap();
     }
 
+    fn rewrite_with_restored_mtime(path: &Path, mut rewrite: impl FnMut()) {
+        use std::time::{Duration, Instant};
+
+        let before = fs::metadata(path).unwrap();
+        let modified = before.modified().unwrap();
+        let revision = FileRevision::read(path);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            rewrite();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(modified))
+                .unwrap();
+            if revision.is_none()
+                || FileRevision::read(path).is_some_and(|after| Some(after) != revision)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "file revision did not advance after rewriting the fixture"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let after = fs::metadata(path).unwrap();
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after.modified().unwrap(), modified);
+    }
+
     const CHILD_A_PAGE_1_ID: &str = "00000000-0000-4000-8000-000000000004";
     const CHILD_A_PAGE_2_ID: &str = "00000000-0000-4000-8000-000000000005";
 
@@ -6103,14 +6134,7 @@ mod tests {
             );
             CODEX_CONTINUATION_VERIFY_BYTES
                 .with(|bytes| assert_eq!(bytes.get(), before.len() * verifications));
-            write(&root, 150);
-            fs::OpenOptions::new()
-                .write(true)
-                .open(&root)
-                .unwrap()
-                .set_times(fs::FileTimes::new().set_modified(before.modified().unwrap()))
-                .unwrap();
-            assert_eq!(fs::metadata(&root).unwrap().len(), before.len());
+            rewrite_with_restored_mtime(&root, || write(&root, 150));
             let updated = sources.read(&root, &cutoff).unwrap();
             assert_eq!(updated.latest_total.unwrap().input, 150);
 
@@ -8394,13 +8418,7 @@ mod tests {
             .unwrap()
             .replace("\"input_tokens\":200", "\"input_tokens\":300");
         assert_ne!(rewritten.as_bytes(), before);
-        fs::write(&parent, rewritten).unwrap();
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&parent)
-            .unwrap()
-            .set_times(fs::FileTimes::new().set_modified(metadata.modified().unwrap()))
-            .unwrap();
+        rewrite_with_restored_mtime(&parent, || fs::write(&parent, &rewritten).unwrap());
         let result = parent_signatures_before(&parent, cutoff).unwrap();
         assert_eq!(result[1].total.as_ref().unwrap().input, Some(300));
         let replacement = dir.path().join("replacement.jsonl");

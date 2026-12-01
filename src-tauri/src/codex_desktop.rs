@@ -25,6 +25,7 @@ use crate::proxy::codex_turn_recovery::{
     UnreadyUsageLimitTurn,
 };
 
+#[cfg(any(target_os = "windows", test))]
 #[path = "codex_windows_launch.rs"]
 mod windows_launch;
 
@@ -88,6 +89,7 @@ fn codex_request_health_warning_sync_lock() -> &'static tokio::sync::Mutex<()> {
     CODEX_REQUEST_HEALTH_WARNING_SYNC.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
+#[cfg(target_os = "windows")]
 pub(crate) fn show_codex_request_health_warning(warning: CodexRequestHealthWarning) {
     let settings = crate::settings::get_settings();
     if !crate::settings::request_health_windows_notifications_active(&settings.request_health) {
@@ -111,6 +113,7 @@ pub(crate) fn clear_codex_request_health_warnings() {
     spawn_codex_request_health_warning_sync();
 }
 
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn hide_codex_request_health_warning(token: &str) {
     if codex_request_health_warnings()
         .lock()

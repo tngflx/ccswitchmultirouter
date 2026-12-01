@@ -72,12 +72,6 @@ ConvertTo-Json -InputObject $items -Compress
         })
 }
 
-#[cfg(not(target_os = "windows"))]
-pub(crate) fn resolve_app_id(executable: &Path) -> Result<Option<String>, String> {
-    let _ = executable;
-    Ok(None)
-}
-
 #[cfg(target_os = "windows")]
 pub(crate) fn activate(aumid: &str, debug_port: Option<u16>) -> Result<(), String> {
     use windows::core::HSTRING;
@@ -113,11 +107,6 @@ pub(crate) fn activate(aumid: &str, debug_port: Option<u16>) -> Result<(), Strin
         unsafe { CoUninitialize() };
     }
     result
-}
-
-#[cfg(not(target_os = "windows"))]
-pub(crate) fn activate(_aumid: &str, _debug_port: Option<u16>) -> Result<(), String> {
-    Err("codex_aumid_windows_only".to_string())
 }
 
 #[cfg(test)]

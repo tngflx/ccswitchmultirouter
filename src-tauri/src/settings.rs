@@ -1280,6 +1280,7 @@ pub fn set_tool_auto_update(tool: &str, enabled: bool) -> Result<(), AppError> {
     mutate_settings(|settings| settings.set_tool_auto_update(tool, enabled))
 }
 
+#[cfg(target_os = "windows")]
 pub fn snooze_request_health_windows_notifications() -> Result<(), AppError> {
     mutate_settings(|settings| {
         let hours = settings

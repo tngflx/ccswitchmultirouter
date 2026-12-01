@@ -15,7 +15,9 @@ use crate::proxy::providers::{
 use crate::proxy::types::*;
 use crate::proxy::{CircuitBreakerConfig, CircuitBreakerStats};
 use crate::store::AppState;
-use serde::{Deserialize, Serialize};
+#[cfg(any(target_os = "windows", test))]
+use serde::Deserialize;
+use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -1266,6 +1268,7 @@ fn parse_rfc3339_to_local(text: &str) -> Option<chrono::DateTime<chrono::Local>>
         .map(|datetime| datetime.with_timezone(&chrono::Local))
 }
 
+#[cfg(any(target_os = "windows", test))]
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -1278,10 +1281,12 @@ struct RawWindowsCodexProcess {
     started_at: Option<String>,
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn normalized_windows_path(path: &str) -> String {
     path.trim().replace('/', "\\").to_ascii_lowercase()
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn is_known_legacy_codex_desktop_path(path: &str) -> bool {
     path.contains("\\windowsapps\\openai.codex_")
         || path.contains("\\windowsapps\\openai.codex.preview_")
@@ -1294,6 +1299,7 @@ fn is_known_legacy_codex_desktop_path(path: &str) -> bool {
         || path.contains("\\scoop\\apps\\codex\\")
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn is_official_codex_desktop_shell(process: &RawWindowsCodexProcess) -> bool {
     let Some(name) = process.name.as_deref() else {
         return false;
@@ -1325,6 +1331,7 @@ fn is_official_codex_desktop_shell(process: &RawWindowsCodexProcess) -> bool {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn is_codex_app_server(process: &RawWindowsCodexProcess, shell_pids: &HashSet<u32>) -> bool {
     let Some(name) = process.name.as_deref() else {
         return false;

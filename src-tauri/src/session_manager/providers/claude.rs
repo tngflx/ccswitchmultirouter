@@ -360,6 +360,9 @@ mod tests {
             .expect("write session");
         };
         write_session("Initial title");
+        filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(1_700_000_000, 0))
+            .expect("set initial session mtime");
+        let original_size = path.metadata().unwrap().len();
 
         let mut listing = SessionListing::default();
         for _ in 0..5 {
@@ -368,6 +371,7 @@ mod tests {
         assert_eq!(listing.sessions.loads, 1);
 
         write_session("Updated title");
+        assert_eq!(path.metadata().unwrap().len(), original_size);
         let sessions = listing.scan(&root);
         assert_eq!(sessions[0].title.as_deref(), Some("Updated title"));
         assert_eq!(listing.sessions.loads, 2);

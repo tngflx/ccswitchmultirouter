@@ -1114,6 +1114,8 @@ mod tests {
             r#"{"id":"ses_1","title":"One","directory":"/tmp/project","time":{"created":1}}"#,
         )
         .expect("repair session");
+        let original_metadata = session_path.metadata().unwrap();
+        let original_mtime = filetime::FileTime::from_last_modification_time(&original_metadata);
         let sessions = scan_sessions_json();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].title.as_deref(), Some("One"));
@@ -1130,14 +1132,29 @@ mod tests {
             loads
         );
 
-        // Keep the byte length stable to exercise revision fields beyond size.
+        let replacement = temp.path().join("replacement.json");
         std::fs::write(
-            &session_path,
+            &replacement,
             r#"{"id":"ses_1","title":"Two","directory":"/tmp/project","time":{"created":1}}"#,
         )
-        .expect("rewrite session");
+        .expect("write replacement session");
+        filetime::set_file_mtime(&replacement, original_mtime).expect("set replacement mtime");
+        std::fs::rename(replacement, &session_path).expect("replace session");
+        let updated_metadata = session_path.metadata().unwrap();
+        assert_eq!(updated_metadata.len(), original_metadata.len());
+        assert_eq!(
+            filetime::FileTime::from_last_modification_time(&updated_metadata),
+            original_mtime
+        );
         let sessions = scan_sessions_json();
         assert_eq!(sessions[0].title.as_deref(), Some("Two"));
+        assert_eq!(
+            JSON_SESSIONS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .loads,
+            loads + 1
+        );
 
         if let Some(value) = original_xdg {
             std::env::set_var("XDG_DATA_HOME", value);
@@ -1174,6 +1191,11 @@ mod tests {
         .expect("write message");
         let part_path = part_dir.join("part_1.json");
         std::fs::write(&part_path, r#"{"type":"text","text":"Hello"}"#).expect("write part");
+        filetime::set_file_mtime(
+            &part_path,
+            filetime::FileTime::from_unix_time(1_700_000_000, 0),
+        )
+        .expect("set initial part mtime");
 
         let before = JSON_SUMMARIES
             .lock()
@@ -1295,6 +1317,11 @@ mod tests {
         )
         .expect("insert first session");
         drop(conn);
+        filetime::set_file_mtime(
+            &db_path,
+            filetime::FileTime::from_unix_time(1_700_000_000, 0),
+        )
+        .expect("set initial database mtime");
 
         assert_eq!(scan_sessions_sqlite().len(), 1);
         let loads = SQLITE_SESSIONS

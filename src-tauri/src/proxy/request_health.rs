@@ -15,10 +15,13 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Write};
 use std::sync::{Mutex, OnceLock};
+#[cfg(target_os = "windows")]
 use std::time::Duration;
+#[cfg(any(target_os = "windows", test))]
 use tokio::sync::oneshot;
 
 const MAX_DIAGNOSTICS: usize = 100;
+#[cfg(any(target_os = "windows", test))]
 const MAX_APPROVED_PAYLOADS: usize = 100;
 const LARGE_ITEM_BYTES: usize = 64 * 1024;
 const ESTIMATED_BYTES_PER_TOKEN: usize = 4;
@@ -144,6 +147,7 @@ fn recommended_action(
     }
 }
 
+#[cfg(target_os = "windows")]
 fn current_time_millis() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -155,13 +159,17 @@ fn current_time_millis() -> u64 {
 static DIAGNOSTICS: OnceLock<Mutex<VecDeque<RequestHealthDiagnostic>>> = OnceLock::new();
 static SESSION_REVIEW_RISKS: OnceLock<Mutex<HashMap<String, RequestHealthFinding>>> =
     OnceLock::new();
+#[cfg(any(target_os = "windows", test))]
 static PENDING_REVIEWS: OnceLock<Mutex<HashMap<String, PendingReview>>> = OnceLock::new();
+#[cfg(any(target_os = "windows", test))]
 static APPROVED_PAYLOADS: OnceLock<Mutex<VecDeque<ApprovedPayload>>> = OnceLock::new();
 static ACTIVE_SUMMARY_HANDOFFS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
+#[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReviewDecision {
     ContinueOnce,
+    #[cfg(target_os = "windows")]
     Block,
     SummarizeAndRestart,
 }
@@ -169,10 +177,13 @@ enum ReviewDecision {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PreflightReviewOutcome {
     NotRequired,
+    #[cfg_attr(not(any(target_os = "windows", test)), expect(dead_code))]
     ContinueOnce,
+    #[cfg_attr(not(target_os = "windows"), expect(dead_code))]
     SummarizeAndRestart,
 }
 
+#[cfg(any(target_os = "windows", test))]
 struct PendingReview {
     trace_id: String,
     session_id: String,
@@ -181,6 +192,7 @@ struct PendingReview {
     sender: oneshot::Sender<ReviewDecision>,
 }
 
+#[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ApprovedPayload {
     trace_id: String,
@@ -189,11 +201,13 @@ struct ApprovedPayload {
     dispatch_hash: String,
 }
 
+#[cfg(target_os = "windows")]
 struct PendingReviewGuard {
     token: String,
     body_hash: String,
 }
 
+#[cfg(target_os = "windows")]
 impl Drop for PendingReviewGuard {
     fn drop(&mut self) {
         let _ = resolve_pending_review(&self.token, &self.body_hash, ReviewDecision::Block);
@@ -208,10 +222,12 @@ fn session_review_risks() -> &'static Mutex<HashMap<String, RequestHealthFinding
     SESSION_REVIEW_RISKS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn pending_reviews() -> &'static Mutex<HashMap<String, PendingReview>> {
     PENDING_REVIEWS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn approved_payloads() -> &'static Mutex<VecDeque<ApprovedPayload>> {
     APPROVED_PAYLOADS.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_APPROVED_PAYLOADS)))
 }
@@ -675,6 +691,7 @@ pub(crate) fn mark_review_action_for_session(session_id: &str, action: &str) {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn payload_was_approved(
     trace_id: &str,
     session_id: &str,
@@ -693,6 +710,7 @@ fn payload_was_approved(
         })
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn remember_approved_payload(
     trace_id: &str,
     session_id: &str,
@@ -713,6 +731,7 @@ fn remember_approved_payload(
     });
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn resolve_pending_review(token: &str, body_hash: &str, decision: ReviewDecision) -> bool {
     let pending = {
         let mut reviews = pending_reviews()
@@ -743,9 +762,17 @@ fn resolve_pending_review(token: &str, body_hash: &str, decision: ReviewDecision
 /// user has explicitly turned the gate off; stale injected warnings are hidden
 /// by the caller that changes the setting.
 pub(crate) fn cancel_pending_reviews() -> usize {
-    cancel_reviews_in(pending_reviews())
+    #[cfg(any(target_os = "windows", test))]
+    {
+        cancel_reviews_in(pending_reviews())
+    }
+    #[cfg(not(any(target_os = "windows", test)))]
+    {
+        0
+    }
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn cancel_reviews_in(reviews: &Mutex<HashMap<String, PendingReview>>) -> usize {
     let pending = {
         let mut reviews = reviews
@@ -763,6 +790,7 @@ fn cancel_reviews_in(reviews: &Mutex<HashMap<String, PendingReview>>) -> usize {
     count
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn review_finding(
     config: &RequestHealthConfig,
     trace_id: &str,
@@ -909,7 +937,7 @@ async fn review_before_upstream_with_config(
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (model, dispatch_scope);
-        return Ok(PreflightReviewOutcome::NotRequired);
+        Ok(PreflightReviewOutcome::NotRequired)
     }
 
     #[cfg(target_os = "windows")]
@@ -3038,7 +3066,7 @@ mod tests {
 
         assert!(matches!(
             registration.join().expect("registration thread"),
-            Ok(ReviewRegistration::Waiting(_))
+            Ok(ReviewRegistration::Waiting(config)) if config.enabled
         ));
         assert_eq!(cancellation.join().expect("cancellation thread"), 1);
         assert_eq!(
@@ -3092,6 +3120,38 @@ mod tests {
             compress,
         )
         .expect("finalize review payload")
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[tokio::test]
+    async fn oversized_request_is_diagnosed_without_native_review_on_other_platforms() {
+        let session_id = "portable-request-review-session";
+        let trace_id = "portable-request-review-trace";
+        let config = RequestHealthConfig {
+            large_request_threshold_bytes: 64 * 1024,
+            ..RequestHealthConfig::default()
+        };
+        let mut body = json!({"input": "x".repeat(70_000)});
+        let mut request_context = context();
+        request_context.session_id = session_id;
+        request_context.trace_id = Some(trace_id);
+        inspect_and_optimize(&mut body, &config, request_context).expect("request diagnostic");
+        assert!(review_finding(&config, trace_id, session_id).is_some());
+        let body = serde_json::to_vec(&body).expect("request JSON");
+
+        let result = review_before_upstream_with_config(
+            || config.clone(),
+            trace_id,
+            session_id,
+            true,
+            "gpt-test",
+            &review_payload(&body, false),
+            "provider|POST|https://example.test/responses",
+            false,
+        )
+        .await;
+
+        assert_eq!(result, Ok(PreflightReviewOutcome::NotRequired));
     }
 
     #[tokio::test]
