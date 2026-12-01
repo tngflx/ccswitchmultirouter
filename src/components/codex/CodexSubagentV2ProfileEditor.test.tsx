@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  fireEvent,
   getDefaultNormalizer,
   render,
   screen,
@@ -10,8 +11,15 @@ import {
 import userEvent, { type UserEvent } from "@testing-library/user-event";
 import { invoke } from "@tauri-apps/api/core";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { providersApi } from "@/lib/api/providers";
+import {
+  providersApi,
+  type CodexMultiRouterModelCatalog,
+} from "@/lib/api/providers";
 import { codexSubagentV2Api } from "@/lib/api/codexSubagentV2";
+import {
+  buildCodexModelReferenceIndex,
+  resolveCodexRouteModelReference,
+} from "@/lib/codexConfigSanitizer";
 import type { Provider } from "@/types";
 import { createDefaultCodexSubagentV2Config } from "@/types/codexSubagentV2";
 import type {
@@ -19,9 +27,15 @@ import type {
   CodexSubagentReasoningCapability,
   CodexSubagentV2Profile,
 } from "@/types/codexSubagentV2";
+import { readCodexModelCatalog } from "@/utils/codexSpawnAgentCandidates";
 import { CodexMultiRouterWizard } from "./CodexMultiRouterWizard";
 import { CodexSubagentProfileEditor } from "./CodexSubagentProfileEditor";
-import { CodexRouterWorkspacePage } from "./CodexRouterWorkspacePage";
+import {
+  buildModelCatalogForRoutes,
+  CodexRouterWorkspacePage,
+  projectCodexModelCatalog,
+  readCodexRouting,
+} from "./CodexRouterWorkspacePage";
 
 const deepseekReasoningCapability: CodexSubagentReasoningCapability = {
   supportKind: "effort_levels" as const,
@@ -273,6 +287,8 @@ vi.mock("@tauri-apps/api/core", () => ({
     switch (command) {
       case "get_providers":
         return JSON.parse(JSON.stringify(ipcState.providers));
+      case "get_codex_multirouter_model_catalog":
+        return savedRouterCatalog(args?.providerId as string);
       case "preflight_codex_provider_protocol_compatibility": {
         const source = args?.provider as Provider;
         const models = source.settingsConfig.modelCatalog.models.map(
@@ -647,6 +663,77 @@ vi.mock("@tauri-apps/api/core", () => ({
     }
   }),
 }));
+
+function savedRouterCatalog(providerId: string): CodexMultiRouterModelCatalog {
+  const providers = new Map(Object.entries(ipcState.providers));
+  const router = providers.get(providerId);
+  const routing = readCodexRouting(router ?? null);
+  if (!router || !routing?.routes) {
+    throw new Error("Router catalog requires a saved routing plan");
+  }
+
+  const catalog = projectCodexModelCatalog(router, providers);
+  const models = catalog.models.map((model) => ({
+    ...model,
+    upstreamModel: model.upstreamModel ?? model.upstream_model ?? model.model,
+    displayName: model.displayName ?? model.display_name ?? model.model,
+    apiFormat: model.apiFormat ?? model.api_format ?? "openai_chat",
+    apiFormatSource: model.apiFormat
+      ? (model.apiFormatSource ?? "provider")
+      : "default",
+  }));
+
+  return {
+    routerProviderId: router.id,
+    modelCatalog: {
+      models,
+      spawnAgentModels: catalog.spawnAgentModels ?? [],
+      displayNameStyle: catalog.displayNameStyle ?? "provider-model",
+    },
+    sourceModelOrder: buildModelCatalogForRoutes(
+      router,
+      routing.routes,
+      providers,
+      { ignorePersistedModelOrder: true },
+    ).models.map(({ model }) => model),
+    routes: models.flatMap((model) => {
+      const source = providers.get(model.targetProviderId ?? "");
+      const route = routing.routes?.find(
+        (entry) =>
+          entry.enabled !== false && entry.targetProviderId === source?.id,
+      );
+      if (!source || !route?.id) return [];
+      const index = buildCodexModelReferenceIndex(
+        readCodexModelCatalog(source).models,
+      );
+      return [
+        {
+          routeId: route.id,
+          routeLabel: route.label,
+          targetProviderId: source.id,
+          targetProviderName: source.name,
+          visibleModel: model.model,
+          canonicalModel:
+            resolveCodexRouteModelReference(
+              model.model,
+              index,
+              route.aliases,
+            ) ?? model.model,
+          upstreamModel: model.upstreamModel,
+          apiFormat: model.apiFormat,
+          apiFormatSource: model.apiFormatSource,
+          authOwner: route.authPolicy?.source ?? "provider_config",
+          capabilitySources: {
+            contextWindow: "provider_model",
+            inputModalities: "provider_model",
+            reasoning: "provider_model",
+            codexCache: "provider_model",
+          },
+        },
+      ];
+    }),
+  };
+}
 
 function currentV2Route() {
   return {
@@ -2528,13 +2615,12 @@ describe("Codex Sub-Agent V2 searchable Accordion workspace", () => {
   });
 
   it("通过搜索模型、profile key 和 Provider 类型快速定位配置", async () => {
-    const user = userEvent.setup();
     await renderWorkspace();
     const search = await screen.findByRole("searchbox", {
       name: "Search sub-agent models",
     });
 
-    await user.type(search, "offline-writer");
+    fireEvent.change(search, { target: { value: "offline-writer" } });
     expect(
       screen.getByRole("button", { name: /Configure deepseek-v4-pro/i }),
     ).toBeVisible();
@@ -2542,8 +2628,7 @@ describe("Codex Sub-Agent V2 searchable Accordion workspace", () => {
       screen.queryByRole("button", { name: /Configure deepseek-v4-flash/i }),
     ).not.toBeInTheDocument();
 
-    await user.clear(search);
-    await user.type(search, "third_party");
+    fireEvent.change(search, { target: { value: "third_party" } });
     expect(
       screen.getAllByRole("button", { name: /Configure deepseek-v4-/i }),
     ).toHaveLength(2);
@@ -4727,12 +4812,15 @@ describe("Codex Sub-Agent V2 preview visible output", () => {
       ...provider().settingsConfig.modelCatalog,
       displayNameStyle: "provider-model",
       models: provider().settingsConfig.modelCatalog.models.map(
-        (model: Record<string, unknown>) => ({
+        (model: { model: string; contextWindow: number }) => ({
           ...model,
+          upstreamModel: model.model,
+          displayName: model.model,
           providerName: "DeepSeek",
           // Diagnostic-only route provenance; source catalogs remain unchanged.
           targetProviderId: provider().id,
-          apiFormatSource: "provider",
+          apiFormat: "openai_chat",
+          apiFormatSource: "default",
         }),
       ),
       spawnAgentModels: ["deepseek-v4-flash", "deepseek-v4-pro"],
@@ -4838,12 +4926,15 @@ describe("Codex Sub-Agent V2 authoritative status visible output", () => {
       ...provider().settingsConfig.modelCatalog,
       displayNameStyle: "provider-model",
       models: provider().settingsConfig.modelCatalog.models.map(
-        (model: Record<string, unknown>) => ({
+        (model: { model: string; contextWindow: number }) => ({
           ...model,
+          upstreamModel: model.model,
+          displayName: model.model,
           providerName: "DeepSeek",
           // Diagnostic-only route provenance; source catalogs remain unchanged.
           targetProviderId: provider().id,
-          apiFormatSource: "provider",
+          apiFormat: "openai_chat",
+          apiFormatSource: "default",
         }),
       ),
       spawnAgentModels: ["deepseek-v4-flash", "deepseek-v4-pro"],

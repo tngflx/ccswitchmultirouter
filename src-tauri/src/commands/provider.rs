@@ -4,8 +4,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::app_config::AppType;
 use crate::codex_multirouter::catalog::provider_catalog_models;
 use crate::commands::copilot::CopilotAuthState;
-use crate::commands::run_app_state_blocking;
 use crate::commands::xai_oauth::XaiOAuthState;
+use crate::commands::{run_app_state_blocking, run_codex_projection_command};
 use crate::error::AppError;
 use crate::protocol_compatibility::ProtocolCompatibilityRecord;
 use crate::provider::{ClaudeDesktopMode, CodexProtocolOverride, Provider};
@@ -1168,7 +1168,7 @@ pub async fn update_codex_router_if_unchanged(
     app_handle: AppHandle,
     provider: Provider,
     #[allow(non_snake_case)] expectedProvider: Provider,
-) -> Result<bool, String> {
+) -> Result<Option<crate::codex_multirouter::projection::CodexRoutingProjectionStatus>, String> {
     run_app_state_blocking(&app_handle, move |state| {
         ProviderService::update_codex_router_if_unchanged(state, provider, &expectedProvider)
             .map_err(|e| e.to_string())
@@ -1628,13 +1628,39 @@ pub async fn inspect_active_codex_multirouter_projection(
 #[allow(non_snake_case)]
 pub async fn retry_codex_multirouter_projection(
     app_handle: AppHandle,
-    providerId: String,
-) -> Result<crate::codex_multirouter::projection::CodexRoutingProjectionStatus, String> {
+    providerId: Option<String>,
+) -> Result<Option<crate::codex_multirouter::projection::CodexRoutingProjectionStatus>, String> {
+    use crate::codex_multirouter::projection::{
+        active_codex_multirouter_v2_id, ensure_codex_multirouter_projection,
+    };
+
+    let state = app_handle
+        .try_state::<AppState>()
+        .ok_or_else(|| "Application state is not initialized".to_string())?;
+    run_codex_projection_command(&state, move |state| {
+        if let Some(id) = providerId {
+            return ProviderService::retry_codex_router_projection_after_switch_lock(state, &id)
+                .map(Some)
+                .map_err(|error| error.to_string());
+        }
+        active_codex_multirouter_v2_id(&state.db)
+            .map_err(|error| error.to_string())?
+            .map(|id| ensure_codex_multirouter_projection(&state.db, &id, false))
+            .transpose()
+            .map_err(|error| error.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_codex_multirouter_model_catalog(
+    app_handle: AppHandle,
+    provider_id: String,
+) -> Result<crate::codex_multirouter::projection::CodexMultiRouterModelCatalog, String> {
     run_app_state_blocking(&app_handle, move |state| {
-        crate::codex_multirouter::projection::ensure_codex_multirouter_projection(
+        crate::codex_multirouter::projection::get_codex_multirouter_model_catalog(
             &state.db,
-            &providerId,
-            true,
+            &provider_id,
         )
         .map_err(|error| error.to_string())
     })
@@ -1680,7 +1706,10 @@ pub async fn apply_codex_multirouter_migration(
     expectedRevision: String,
     planToken: String,
 ) -> Result<crate::codex_multirouter::migration::CodexMultiRouterMigrationApplyOutcome, String> {
-    run_app_state_blocking(&app_handle, move |state| {
+    let state = app_handle
+        .try_state::<AppState>()
+        .ok_or_else(|| "Application state is not initialized".to_string())?;
+    run_codex_projection_command(&state, move |state| {
         let outcome = crate::codex_multirouter::migration::apply_codex_multirouter_migration(
             &state.db,
             &providerId,
@@ -2729,13 +2758,31 @@ pub async fn update_providers_sort_order(
     updates: Vec<ProviderSortUpdate>,
 ) -> Result<bool, String> {
     let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
+    let state = app_handle
+        .try_state::<AppState>()
+        .ok_or_else(|| "应用状态不可用".to_string())?;
+    let switch_guard = state
+        .proxy_service
+        .lock_switch_for_app(app_type.as_str())
+        .await;
     run_app_state_blocking(&app_handle, move |state| {
+        let _switch_guard = switch_guard;
         ProviderService::update_sort_order(state, app_type, updates).map_err(|e| e.to_string())
     })
     .await
 }
 
 use crate::provider::UniversalProvider;
+use crate::{
+    codex_multirouter::provider_set::{
+        CodexProviderSetPlan, CodexProviderSetPreview, PreparedCodexProviderSetMutation,
+    },
+    commands::protocol_compatibility::{
+        load_codex_provider_set_probe_receipts, prepare_codex_provider_set_plan,
+        protocol_state_from_provider_set_receipt_bundles, CodexProviderSetCommitIntent,
+    },
+    database::CodexProviderSetSnapshot,
+};
 use std::collections::HashMap;
 
 #[derive(Clone, serde::Serialize)]
@@ -2867,31 +2914,105 @@ fn prepare_universal_provider_set_internal(
     request: PrepareUniversalProviderSetRequest,
     now: i64,
 ) -> Result<UniversalProviderSetPreview, String> {
-    let codex_provider =
-        ProviderService::prepare_universal_codex_provider_from_definition(state, &request.provider)
-            .map_err(|error| error.to_string())?;
-    let codex = match codex_provider {
-        Some(provider) => Some(
-            crate::commands::protocol_compatibility::prepare_codex_provider_set_internal(
-                state,
-                crate::commands::protocol_compatibility::PrepareCodexProviderSetRequest {
-                    provider,
-                    receipt_ids: request.receipt_ids.clone(),
-                },
-                now,
-            )?,
-        ),
-        None => {
-            if !request.receipt_ids.is_empty() {
-                return Err("codex_provider_set_probe_target_mismatch".to_string());
-            }
-            None
-        }
+    if !request.provider.apps.codex && !request.receipt_ids.is_empty() {
+        return Err("codex_provider_set_probe_target_mismatch".to_string());
+    }
+    let snapshot = read_universal_codex_provider_set_snapshot(state, &request.provider)?;
+    let (records, _) = load_codex_provider_set_probe_receipts(state, &request.receipt_ids)?;
+    let (prepared, _) = plan_universal_codex_provider_set(
+        state,
+        &request.provider,
+        snapshot.as_ref(),
+        &records,
+        None,
+        now,
+    )?;
+    prepare_universal_provider_set_preview(
+        state,
+        &request.provider,
+        snapshot.as_ref(),
+        prepared.map(|plan| plan.preview),
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    static UNIVERSAL_CODEX_DERIVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn read_universal_codex_provider_set_snapshot(
+    state: &AppState,
+    provider: &UniversalProvider,
+) -> Result<Option<CodexProviderSetSnapshot>, String> {
+    provider
+        .apps
+        .codex
+        .then(|| state.db.read_codex_provider_set_snapshot())
+        .transpose()
+        .map_err(|error| error.to_string())
+}
+
+fn plan_universal_codex_provider_set(
+    state: &AppState,
+    provider: &UniversalProvider,
+    snapshot: Option<&CodexProviderSetSnapshot>,
+    records: &[ProtocolCompatibilityRecord],
+    observations: Option<&[ProtocolCompatibilityRecord]>,
+    now: i64,
+) -> Result<
+    (
+        Option<PreparedCodexProviderSetMutation>,
+        Vec<ProtocolCompatibilityRecord>,
+    ),
+    String,
+> {
+    let Some(snapshot) = snapshot else {
+        return Ok((None, Vec::new()));
     };
-    let digest = universal_provider_set_digest(state, &request.provider, codex.as_ref())?;
+    #[cfg(test)]
+    UNIVERSAL_CODEX_DERIVATIONS.with(|count| count.set(count.get() + 1));
+    let codex_provider =
+        ProviderService::derive_universal_codex_provider(state, provider, Some(snapshot))
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "codex_provider_set_dependency_changed".to_string())?;
+    if observations.is_some_and(|records| {
+        records
+            .iter()
+            .any(|record| record.target.provider_id != codex_provider.id)
+    }) {
+        return Err(
+            "Universal Codex protocol observation does not belong to the generated Provider"
+                .to_string(),
+        );
+    }
+    let (prepared, reconciled) = prepare_codex_provider_set_plan(
+        state,
+        codex_provider,
+        snapshot,
+        records,
+        observations,
+        now,
+    )?;
+    let source = prepared.source_draft();
+    let observations =
+        if source.uses_manual_codex_protocol() && !source.has_codex_protocol_overrides() {
+            observations.unwrap_or_default().to_vec()
+        } else {
+            reconciled
+        };
+    Ok((Some(prepared), observations))
+}
+
+fn prepare_universal_provider_set_preview(
+    state: &AppState,
+    provider: &UniversalProvider,
+    snapshot: Option<&CodexProviderSetSnapshot>,
+    codex: Option<CodexProviderSetPreview>,
+) -> Result<UniversalProviderSetPreview, String> {
+    let digest = universal_provider_set_digest(state, provider, codex.as_ref(), snapshot)?;
     Ok(UniversalProviderSetPreview {
         digest,
-        universal_provider_id: request.provider.id,
+        universal_provider_id: provider.id.clone(),
         codex,
     })
 }
@@ -2901,13 +3022,19 @@ fn commit_universal_provider_set_internal(
     request: CommitUniversalProviderSetRequest,
     now: i64,
 ) -> Result<UniversalProviderSetCommitOutcome, String> {
-    commit_universal_provider_set_internal_with_publisher(state, request, now, |artifact| {
-        crate::codex_config::publish_codex_multirouter_projection_for_database(
-            state.db.as_ref(),
-            artifact,
-        )
-        .map_err(|error| error.to_string())
-    })
+    commit_universal_provider_set_internal_with_publisher(
+        state,
+        request,
+        now,
+        |artifact, provider_config| {
+            crate::codex_config::publish_codex_multirouter_projection_with_provider_config(
+                state.db.as_ref(),
+                artifact,
+                provider_config,
+            )
+            .map_err(|error| error.to_string())
+        },
+    )
 }
 
 fn commit_universal_provider_set_internal_with_publisher<F>(
@@ -2919,85 +3046,78 @@ fn commit_universal_provider_set_internal_with_publisher<F>(
 where
     F: FnMut(
         &crate::codex_multirouter::projection::CodexRoutingProjectionArtifact,
+        Option<&str>,
     ) -> Result<crate::codex_multirouter::projection::ProjectionReadBack, String>,
 {
     let _commit = state.lock_codex_provider_set_commit();
+    let _switch_guard = ProviderService::lock_codex_provider_switch(state);
     let receipt_claim = state.claim_codex_provider_set_probe_receipts(&request.receipt_ids)?;
-    let preview = prepare_universal_provider_set_internal(
+    if !request.provider.apps.codex && !request.receipt_ids.is_empty() {
+        return Err("codex_provider_set_probe_target_mismatch".to_string());
+    }
+    let snapshot = read_universal_codex_provider_set_snapshot(state, &request.provider)?;
+    let (records, observations) =
+        protocol_state_from_provider_set_receipt_bundles(receipt_claim.bundles());
+    let (prepared, observations) = plan_universal_codex_provider_set(
         state,
-        PrepareUniversalProviderSetRequest {
-            provider: request.provider.clone(),
-            receipt_ids: request.receipt_ids.clone(),
-        },
+        &request.provider,
+        snapshot.as_ref(),
+        &records,
+        Some(&observations),
         now,
+    )?;
+    let preview = prepare_universal_provider_set_preview(
+        state,
+        &request.provider,
+        snapshot.as_ref(),
+        prepared.as_ref().map(|plan| plan.preview.clone()),
     )?;
     if preview.digest != request.digest {
         return Err("codex_provider_set_dependency_changed".to_string());
     }
-    let codex_provider =
-        ProviderService::prepare_universal_codex_provider_from_definition(state, &request.provider)
-            .map_err(|error| error.to_string())?;
-    match (codex_provider.as_ref(), preview.codex.as_ref(), request.intent) {
-        (None, None, crate::commands::protocol_compatibility::CodexProviderSetCommitIntent::AcceptAuto) => {}
-        (Some(provider), Some(codex), intent) if provider.uses_manual_codex_protocol() => {
+    match (prepared.as_ref(), request.intent) {
+        (None, CodexProviderSetCommitIntent::AcceptAuto) => {}
+        (Some(plan), intent) if plan.source_draft().uses_manual_codex_protocol() => {
             if !matches!(
-                (&codex.plan, intent),
+                (&plan.preview.plan, intent),
                 (
-                    crate::codex_multirouter::provider_set::CodexProviderSetPlan::Single { .. }
-                        | crate::codex_multirouter::provider_set::CodexProviderSetPlan::Split { .. },
-                    crate::commands::protocol_compatibility::CodexProviderSetCommitIntent::ConfirmManual
+                    CodexProviderSetPlan::Single { .. } | CodexProviderSetPlan::Split { .. },
+                    CodexProviderSetCommitIntent::ConfirmManual
                 )
             ) {
                 return Err("codex_provider_set_manual_intent_required".to_string());
             }
         }
-        (
-            Some(_),
-            Some(crate::codex_multirouter::provider_set::CodexProviderSetPreview {
-                plan: crate::codex_multirouter::provider_set::CodexProviderSetPlan::Single { .. },
-                ..
-            }),
-            crate::commands::protocol_compatibility::CodexProviderSetCommitIntent::AcceptAuto,
-        ) => {}
-        (
-            Some(_),
-            Some(crate::codex_multirouter::provider_set::CodexProviderSetPreview {
-                plan: crate::codex_multirouter::provider_set::CodexProviderSetPlan::Split { .. },
-                ..
-            }),
-            crate::commands::protocol_compatibility::CodexProviderSetCommitIntent::AcceptAuto,
-        ) => {}
-        (
-            Some(_),
-            Some(crate::codex_multirouter::provider_set::CodexProviderSetPreview {
-                plan: crate::codex_multirouter::provider_set::CodexProviderSetPlan::Blocked { .. },
-                ..
-            }),
-            _,
-        ) => return Err("codex_provider_set_model_blocked".to_string()),
-        (Some(_), Some(_), _) => {
-            return Err("codex_provider_set_single_intent_required".to_string())
+        (Some(plan), _) if matches!(plan.preview.plan, CodexProviderSetPlan::Blocked { .. }) => {
+            return Err("codex_provider_set_model_blocked".to_string());
         }
+        (Some(_), CodexProviderSetCommitIntent::AcceptAuto) => {}
+        (Some(_), _) => return Err("codex_provider_set_single_intent_required".to_string()),
         _ => return Err("codex_provider_set_dependency_changed".to_string()),
     }
 
-    let codex_provider_id = codex_provider.as_ref().map(|provider| provider.id.clone());
-    let (records, observations) = match codex_provider.as_ref() {
-        Some(_) => crate::commands::protocol_compatibility::protocol_state_from_provider_set_receipt_bundles(
-            receipt_claim.bundles(),
-        ),
-        _ => (Vec::new(), Vec::new()),
-    };
-    let sync_outcome =
-        ProviderService::save_and_sync_universal_to_apps_with_codex_protocol_state_and_publisher(
-            state,
-            request.provider,
-            codex_provider,
-            &records,
-            &observations,
-            publish,
-        )
-        .map_err(|error| error.to_string())?;
+    let codex_provider_id = prepared.as_ref().map(|plan| plan.source_draft().id.clone());
+    let prepared = snapshot
+        .as_ref()
+        .zip(prepared)
+        .map(|(snapshot, plan)| {
+            let mut commit =
+                crate::codex_multirouter::mutation::prepare_codex_provider_set_commit_from_snapshot(
+                    snapshot, plan,
+                )
+                .map_err(|error| error.to_string())?;
+            commit.transaction.observations = observations;
+            Ok::<_, String>((snapshot, commit))
+        })
+        .transpose()?;
+    let sync_outcome = ProviderService::sync_prepared_universal_definition_to_apps_with_publisher(
+        state,
+        request.provider,
+        true,
+        prepared,
+        publish,
+    )
+    .map_err(|error| error.to_string())?;
     receipt_claim.consume_after_database_commit();
     let codex_snapshot = codex_provider_id
         .as_deref()
@@ -3019,8 +3139,9 @@ where
 
 fn universal_provider_set_digest(
     state: &AppState,
-    provider: &crate::provider::UniversalProvider,
-    codex: Option<&crate::codex_multirouter::provider_set::CodexProviderSetPreview>,
+    provider: &UniversalProvider,
+    codex: Option<&CodexProviderSetPreview>,
+    snapshot: Option<&CodexProviderSetSnapshot>,
 ) -> Result<String, String> {
     let existing_definition = state
         .db
@@ -3041,10 +3162,13 @@ fn universal_provider_set_digest(
                 .map_err(|error| error.to_string())
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let current_codex = state
-        .db
-        .get_current_provider(AppType::Codex.as_str())
-        .map_err(|error| error.to_string())?;
+    let current_codex = match snapshot {
+        Some(snapshot) => snapshot.current_provider.clone(),
+        None => state
+            .db
+            .get_current_provider(AppType::Codex.as_str())
+            .map_err(|error| error.to_string())?,
+    };
     let encoded = serde_json::to_vec(&(
         1_u32,
         provider,
@@ -3368,7 +3492,8 @@ mod provider_read_dispatch_tests {
         assert_async_command(list_codex_provider_adaptation_summaries);
         assert_async_command(|app| inspect_codex_multirouter_projection(app, String::new()));
         assert_async_command(inspect_active_codex_multirouter_projection);
-        assert_async_command(|app| retry_codex_multirouter_projection(app, String::new()));
+        assert_async_command(|app| retry_codex_multirouter_projection(app, Some(String::new())));
+        assert_async_command(|app| get_codex_multirouter_model_catalog(app, String::new()));
         assert_async_command(|app| get_codex_multirouter_revision(app, String::new()));
         assert_async_command(|app| {
             preview_codex_multirouter_migration(app, String::new(), String::new())
@@ -4763,6 +4888,44 @@ mod codex_protocol_preflight_save_tests {
 
     #[test]
     #[serial_test::serial]
+    fn active_codex_router_update_publishes_projection_once() {
+        let _home = crate::config::TestHomeGuard::new();
+        let db = Arc::new(Database::memory().expect("memory database"));
+        let state = AppState::new(db.clone());
+        let source = codex_provider();
+        let mut router = codex_router("active-router-update");
+        db.save_provider("codex", &source).expect("seed source");
+        db.save_provider("codex", &router).expect("seed router");
+        db.set_current_provider("codex", &router.id)
+            .expect("activate router");
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE projection_writes (key TEXT);
+                 CREATE TRIGGER count_projection_writes AFTER INSERT ON settings
+                 WHEN NEW.key = 'codex_multirouter_projection:active-router-update'
+                 BEGIN INSERT INTO projection_writes VALUES (NEW.key); END;",
+            )
+            .unwrap();
+
+        router.notes = Some("Updated router notes".to_string());
+        super::ProviderService::update(&state, AppType::Codex, None, router)
+            .expect("save active router");
+
+        let writes: i64 = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM projection_writes", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(writes, 1);
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn codex_router_order_update_uses_its_own_compare_and_set_boundary() {
         let _home = crate::config::TestHomeGuard::new();
         let db = Arc::new(Database::memory().expect("memory database"));
@@ -5796,7 +5959,7 @@ mod universal_codex_protocol_preflight_tests {
         prepare_universal_provider_set_internal,
         save_and_sync_universal_provider_internal_with_probe,
         sync_universal_provider_internal_with_probe, CommitUniversalProviderSetRequest,
-        PrepareUniversalProviderSetRequest,
+        PrepareUniversalProviderSetRequest, UNIVERSAL_CODEX_DERIVATIONS,
     };
     use crate::commands::protocol_compatibility::CodexProviderSetCommitIntent;
     use crate::{
@@ -6062,7 +6225,9 @@ mod universal_codex_protocol_preflight_tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn legacy_universal_save_and_sync_accepts_the_automatic_split() {
+        let _home = crate::config::TestHomeGuard::new();
         let db = Arc::new(Database::memory().expect("memory database"));
         let state = AppState::new(db.clone());
         let mut universal = UniversalProvider::new(
@@ -6154,8 +6319,10 @@ mod universal_codex_protocol_preflight_tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn disabling_split_universal_codex_removes_facade_owned_leaves_and_profiles_atomically(
     ) -> Result<(), AppError> {
+        let _home = crate::config::TestHomeGuard::new();
         let db = Arc::new(Database::memory().expect("memory database"));
         let state = AppState::new(db.clone());
         let mut universal = UniversalProvider::new(
@@ -6256,7 +6423,9 @@ mod universal_codex_protocol_preflight_tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn universal_mixed_prepare_is_zero_write_and_accept_auto_commits_split_once() {
+        let _home = crate::config::TestHomeGuard::new();
         let db = Arc::new(Database::memory().expect("memory database"));
         let state = AppState::new(db.clone());
         let mut universal = UniversalProvider::new(
@@ -6347,6 +6516,8 @@ mod universal_codex_protocol_preflight_tests {
             .expect("read Gemini child")
             .is_none());
 
+        UNIVERSAL_CODEX_DERIVATIONS.set(0);
+        let provider_lists_before_commit = Database::codex_provider_list_read_count();
         let outcome = commit_universal_provider_set_internal(
             &state,
             CommitUniversalProviderSetRequest {
@@ -6358,6 +6529,16 @@ mod universal_codex_protocol_preflight_tests {
             now,
         )
         .expect("accept and commit the automatic Universal split");
+        assert_eq!(
+            UNIVERSAL_CODEX_DERIVATIONS.get(),
+            1,
+            "commit should derive the child once from current saved state"
+        );
+        assert_eq!(
+            Database::codex_provider_list_read_count() - provider_lists_before_commit,
+            2,
+            "commit should load the planning snapshot once and read the editor inventory after saving"
+        );
         let serialized = serde_json::to_value(&outcome).expect("serialize Universal outcome");
         assert_eq!(serialized["status"], "committed");
         assert!(outcome.projections.is_empty());
@@ -6384,7 +6565,7 @@ mod universal_codex_protocol_preflight_tests {
 
     #[test]
     #[serial_test::serial]
-    fn universal_projection_failure_reports_committed_warning_without_rolling_back_data() {
+    fn universal_projection_failure_retries_with_saved_config_without_recommitting() {
         let _home = crate::config::TestHomeGuard::new();
         let db = Arc::new(Database::memory().expect("memory database"));
         let state = AppState::new(db.clone());
@@ -6395,6 +6576,35 @@ mod universal_codex_protocol_preflight_tests {
             "universal-codex-universal-projection",
         )
         .expect("activate existing Universal Codex child");
+        db.set_config_snippet(
+            AppType::Codex.as_str(),
+            Some("approval_policy = \"on-request\"\n".to_string()),
+        )
+        .expect("seed Common Config");
+        crate::codex_config::write_codex_live_config_atomic(Some(
+            r#"approval_policy = "never"
+model_provider = "codex_model_router_v2"
+
+[model_providers.codex_model_router_v2]
+name = "CC Switch Codex Router"
+base_url = "https://router.example.test/v1"
+wire_api = "responses"
+
+[features]
+user_preference = true
+"#,
+        ))
+        .expect("seed active live facade with an old preference");
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE projection_writes (key TEXT);
+                 CREATE TRIGGER count_projection_writes AFTER INSERT ON settings
+                 WHEN NEW.key = 'codex_multirouter_projection:universal-codex-universal-projection'
+                 BEGIN INSERT INTO projection_writes VALUES (NEW.key); END;",
+            )
+            .unwrap();
         let now = chrono::Utc::now().timestamp();
         let preview = prepare_universal_provider_set_internal(
             &state,
@@ -6406,6 +6616,7 @@ mod universal_codex_protocol_preflight_tests {
         )
         .expect("prepare Universal Provider Set");
 
+        let mut publishes = 0;
         let outcome = commit_universal_provider_set_internal_with_publisher(
             &state,
             CommitUniversalProviderSetRequest {
@@ -6415,7 +6626,20 @@ mod universal_codex_protocol_preflight_tests {
                 intent: CodexProviderSetCommitIntent::AcceptAuto,
             },
             now,
-            |_| Err("simulated projection publish failure".to_string()),
+            |_, provider_config| {
+                publishes += 1;
+                assert!(crate::services::provider::block_on_tauri_runtime(
+                    state
+                        .proxy_service
+                        .is_switch_in_progress_for_app(AppType::Codex.as_str())
+                ));
+                let config: toml::Value = provider_config
+                    .expect("active child should receive its live config")
+                    .parse()
+                    .expect("parse effective config");
+                assert_eq!(config["approval_policy"].as_str(), Some("on-request"));
+                Err("simulated projection publish failure".to_string())
+            },
         )
         .expect("database commit remains successful when live projection fails");
 
@@ -6436,6 +6660,27 @@ mod universal_codex_protocol_preflight_tests {
             outcome.projections[0].last_error_code.as_deref(),
             Some("projection_publish_failed")
         );
+        assert_eq!(publishes, 1);
+        let writes: i64 = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM projection_writes", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(writes, 1);
+        let stored = crate::codex_multirouter::projection::read_projection_status(
+            db.as_ref(),
+            "universal-codex-universal-projection",
+        )
+        .expect("read live projection status")
+        .expect("active child has a projection status");
+        assert_eq!(stored.state, outcome.projections[0].state);
+        assert_eq!(
+            stored.last_error_code,
+            outcome.projections[0].last_error_code
+        );
         assert!(db
             .get_universal_provider("universal-projection")
             .expect("read committed Universal definition")
@@ -6455,10 +6700,47 @@ mod universal_codex_protocol_preflight_tests {
             Err(error) => error.contains("codex_provider_set_probe_required"),
         };
         assert!(consumed, "successful database commit must consume receipts");
+
+        let live_before = crate::codex_config::read_codex_config_text()
+            .expect("read live config before retry")
+            .parse::<toml::Value>()
+            .expect("parse live config before retry");
+        assert_eq!(live_before["approval_policy"].as_str(), Some("never"));
+        let provider_revision = db.provider_revision().expect("read revision after commit");
+        let _switch_guard = ProviderService::lock_codex_provider_switch(&state);
+        let projection = ProviderService::retry_codex_router_projection_after_switch_lock(
+            &state,
+            &stored.router_provider_id,
+        )
+        .expect("retry only the failed live projection");
+        assert_eq!(
+            projection.state,
+            crate::codex_multirouter::projection::ProjectionState::Ready
+        );
+        let live_after = crate::codex_config::read_codex_config_text()
+            .expect("read live config after retry")
+            .parse::<toml::Value>()
+            .expect("parse live config after retry");
+        assert_eq!(live_after["approval_policy"].as_str(), Some("on-request"));
+        assert_eq!(
+            live_after["features"]["user_preference"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            live_after["model_providers"]["codex_model_router_v2"]["base_url"].as_str(),
+            Some("https://router.example.test/v1")
+        );
+        assert_eq!(
+            db.provider_revision().expect("read revision after retry"),
+            provider_revision,
+            "the retry must not save the provider set again"
+        );
     }
 
     #[test]
+    #[serial_test::serial]
     fn universal_disable_collects_dependent_router_projection_failure_after_atomic_delete() {
+        let _home = crate::config::TestHomeGuard::new();
         let db = Arc::new(Database::memory().expect("memory database"));
         let state = AppState::new(db.clone());
         let (mut universal, receipt_ids) = mixed_universal_fixture(
@@ -6485,7 +6767,7 @@ mod universal_codex_protocol_preflight_tests {
                 intent: CodexProviderSetCommitIntent::AcceptAuto,
             },
             now,
-            |artifact| {
+            |artifact, _| {
                 Ok(
                     crate::codex_multirouter::projection::ProjectionReadBack::verified(
                         artifact.dependency_fingerprint.clone(),
@@ -6518,6 +6800,8 @@ mod universal_codex_protocol_preflight_tests {
 
         universal.apps.codex = false;
         universal.models.codex = None;
+        let _commit_guard = state.lock_codex_provider_set_commit();
+        let _switch_guard = ProviderService::lock_codex_provider_switch(&state);
         let outcome =
             ProviderService::save_and_sync_universal_to_apps_with_codex_protocol_state_and_publisher(
                 &state,
@@ -6525,7 +6809,7 @@ mod universal_codex_protocol_preflight_tests {
                 None,
                 &[],
                 &[],
-                |_| Err("simulated dependent Router projection failure".to_string()),
+                |_, _| Err("simulated dependent Router projection failure".to_string()),
             )
             .expect("database deletion remains successful when derived projection fails");
 
@@ -6563,7 +6847,9 @@ mod universal_codex_protocol_preflight_tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn universal_per_model_manual_override_commits_a_split_with_only_auto_receipts() {
+        let _home = crate::config::TestHomeGuard::new();
         let db = Arc::new(Database::memory().expect("memory database"));
         let state = AppState::new(db.clone());
         let (mut universal, receipt_ids) =
@@ -6627,7 +6913,9 @@ mod universal_codex_protocol_preflight_tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn universal_provider_set_commit_rejects_receipts_claimed_by_another_commit() {
+        let _home = crate::config::TestHomeGuard::new();
         let db = Arc::new(Database::memory().expect("memory database"));
         let state = AppState::new(db.clone());
         let (universal, receipt_ids) =
@@ -6781,7 +7069,93 @@ mod universal_codex_protocol_preflight_tests {
     }
 
     #[test]
+    #[serial_test::serial]
+    fn universal_disable_commit_revalidates_digest_after_waiting_for_codex_switch() {
+        use crate::services::provider::block_on_tauri_runtime;
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let _home = crate::config::TestHomeGuard::new();
+        let db = Arc::new(Database::memory().expect("memory database"));
+        let state = AppState::new(db.clone());
+        let mut universal = UniversalProvider::new(
+            "disable-while-switching".into(),
+            "Shared".into(),
+            "custom".into(),
+            "https://example.invalid/v1".into(),
+            "test-key".into(),
+        );
+        universal.apps.codex = true;
+        universal.models.codex = Some(CodexModelConfig {
+            model: Some("shared-model".into()),
+            reasoning_effort: None,
+        });
+        let child = universal.to_codex_provider().expect("generate Codex child");
+        let codex = AppType::Codex.as_str();
+        db.save_provider(codex, &child).expect("save Codex child");
+        db.save_universal_provider(&universal)
+            .expect("save Universal definition");
+        let other = Provider::with_id("other".into(), "Other".into(), json!({}), None);
+        db.save_provider(codex, &other)
+            .expect("save other provider");
+
+        universal.apps.codex = false;
+        universal.models.codex = None;
+        let now = chrono::Utc::now().timestamp();
+        let preview = prepare_universal_provider_set_internal(
+            &state,
+            PrepareUniversalProviderSetRequest {
+                provider: universal.clone(),
+                receipt_ids: Vec::new(),
+            },
+            now,
+        )
+        .expect("preview disabled Codex child");
+        let request = CommitUniversalProviderSetRequest {
+            provider: universal,
+            receipt_ids: Vec::new(),
+            digest: preview.digest,
+            intent: CodexProviderSetCommitIntent::AcceptAuto,
+        };
+        let state = &state;
+
+        thread::scope(|scope| {
+            let switch_guard =
+                block_on_tauri_runtime(state.proxy_service.lock_switch_for_app(codex));
+            let (commit_started, started) = mpsc::sync_channel(0);
+            let (commit_finished, finished) = mpsc::channel();
+            scope.spawn(move || {
+                commit_started.send(()).expect("notify commit start");
+                commit_finished
+                    .send(commit_universal_provider_set_internal(state, request, now))
+                    .expect("report commit result");
+            });
+
+            started
+                .recv_timeout(Duration::from_secs(5))
+                .expect("join commit start");
+            let before_switch = finished.recv_timeout(Duration::from_millis(250));
+            let selection = db.set_current_provider(codex, &other.id);
+            drop(switch_guard);
+
+            assert!(matches!(
+                before_switch,
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+            selection.expect("select a different provider while holding the switch lock");
+            let error = finished
+                .recv_timeout(Duration::from_secs(5))
+                .expect("commit completed after the switch")
+                .expect_err("digest must be revalidated after the selection changes");
+            assert_eq!(error, "codex_provider_set_dependency_changed");
+        });
+
+        assert!(db.get_provider_by_id(&child.id, codex).unwrap().is_some());
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn universal_manual_override_commits_probe_observations_and_consumes_receipt() {
+        let _home = crate::config::TestHomeGuard::new();
         let db = Arc::new(Database::memory().expect("memory database"));
         let state = AppState::new(db.clone());
         let mut universal = UniversalProvider::new(
@@ -6961,7 +7335,9 @@ mod universal_codex_protocol_preflight_tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn universal_save_and_sync_commits_definition_all_children_and_profile_together() {
+        let _home = crate::config::TestHomeGuard::new();
         let db = Arc::new(Database::memory().expect("memory database"));
         let state = AppState::new(db.clone());
         let mut universal = UniversalProvider::new(
@@ -7068,7 +7444,9 @@ mod universal_codex_protocol_preflight_tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn universal_without_codex_skips_probe_and_atomically_saves_other_children() {
+        let _home = crate::config::TestHomeGuard::new();
         let db = Arc::new(Database::memory().expect("memory database"));
         let state = AppState::new(db.clone());
         let mut universal = UniversalProvider::new(
@@ -7335,7 +7713,9 @@ mod universal_codex_protocol_preflight_tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn universal_sync_rolls_back_codex_disable_when_gemini_update_fails() -> Result<(), AppError> {
+        let _home = crate::config::TestHomeGuard::new();
         let db = Arc::new(Database::memory().expect("memory database"));
         let state = AppState::new(db.clone());
         let mut universal = UniversalProvider::new(
@@ -7396,8 +7776,10 @@ mod universal_codex_protocol_preflight_tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn universal_sync_disables_existing_codex_child_without_manual_deletion() -> Result<(), AppError>
     {
+        let _home = crate::config::TestHomeGuard::new();
         let db = Arc::new(Database::memory().expect("memory database"));
         let state = AppState::new(db.clone());
         let mut universal = UniversalProvider::new(
@@ -7448,7 +7830,9 @@ mod universal_codex_protocol_preflight_tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn universal_codex_sync_runs_preflight_and_atomically_saves_its_profile() {
+        let _home = crate::config::TestHomeGuard::new();
         let db = Arc::new(Database::memory().expect("memory database"));
         let state = AppState::new(db.clone());
         let mut universal = UniversalProvider::new(
@@ -7549,7 +7933,9 @@ mod universal_codex_protocol_preflight_tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn legacy_universal_sync_accepts_the_automatic_split() {
+        let _home = crate::config::TestHomeGuard::new();
         let db = Arc::new(Database::memory().expect("memory database"));
         let state = AppState::new(db.clone());
         let mut universal = UniversalProvider::new(

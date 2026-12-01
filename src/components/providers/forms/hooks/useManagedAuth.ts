@@ -122,7 +122,6 @@ export function useManagedAuth(
           setPollingState("idle");
           setDeviceCode(null);
           setError(null);
-          await queryClient.invalidateQueries({ queryKey });
           if (authProvider === "codex_oauth") {
             await queryClient.invalidateQueries({
               queryKey: ["codex_oauth", "quota"],
@@ -143,14 +142,7 @@ export function useManagedAuth(
         setError("Device code expired. Please try again.");
       }
     },
-    [
-      authProvider,
-      finishFlow,
-      queryClient,
-      queryKey,
-      refetchStatus,
-      stopPolling,
-    ],
+    [authProvider, finishFlow, queryClient, refetchStatus, stopPolling],
   );
 
   const startLoginMutation = useMutation({
@@ -207,7 +199,6 @@ export function useManagedAuth(
             retryTargetAccountIdRef.current = undefined;
             setPollingState("success");
             await refetchStatus();
-            await queryClient.invalidateQueries({ queryKey });
             if (authProvider === "codex_oauth") {
               await queryClient.invalidateQueries({
                 queryKey: ["codex_oauth", "quota"],
@@ -272,7 +263,6 @@ export function useManagedAuth(
       setDeviceCode(null);
       setError(null);
       await refetchStatus();
-      await queryClient.invalidateQueries({ queryKey });
     },
     onError: (e) => {
       console.error("[ManagedAuth] Failed to remove account:", e);
@@ -285,7 +275,6 @@ export function useManagedAuth(
       authApi.authSetDefaultAccount(authProvider, accountId),
     onSuccess: async () => {
       await refetchStatus();
-      await queryClient.invalidateQueries({ queryKey });
     },
     onError: (e) => {
       console.error("[ManagedAuth] Failed to set default account:", e);

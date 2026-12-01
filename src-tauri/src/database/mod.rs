@@ -32,7 +32,10 @@ mod schema;
 mod tests;
 
 // DAO 类型导出供外部使用
-pub(crate) use dao::providers::{ProviderSetDatabaseMutation, ProviderSetDatabaseTransaction};
+pub(crate) use dao::providers::{
+    CodexProviderSetSnapshot, CurrentProviderSelection, ProviderSetDatabaseMutation,
+    ProviderSetDatabaseTransaction,
+};
 pub(crate) use dao::providers_seed::{
     is_official_seed_id, CLAUDE_DESKTOP_OFFICIAL_PROVIDER_ID, CODEX_OFFICIAL_PROVIDER_ID,
     GROKBUILD_OFFICIAL_PROVIDER_ID,
@@ -48,7 +51,7 @@ use crate::config::get_app_config_dir;
 use crate::error::AppError;
 use rusqlite::{hooks::Action, Connection, OpenFlags};
 use serde::Serialize;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 // DAO 方法通过 impl Database 提供，无需额外导出
@@ -82,6 +85,8 @@ pub(crate) use lock_conn;
 pub struct Database {
     pub(crate) conn: Mutex<Connection>,
     provider_changes: Arc<AtomicU64>,
+    cloud_changes: Arc<AtomicU64>,
+    pub(crate) cloud_publication: Mutex<crate::services::sync_protocol::CloudPublication>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,43 +95,124 @@ pub(crate) struct ProviderRevision {
     external: i64,
 }
 
-fn register_db_change_hook(conn: &Connection, provider_changes: Arc<AtomicU64>) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CloudRevision {
+    local: u64,
+    external: i64,
+}
+
+fn register_db_change_hook(
+    conn: &Connection,
+    provider_changes: Arc<AtomicU64>,
+    cloud_changes: Arc<AtomicU64>,
+) {
+    let cloud_dirty = Arc::new(AtomicBool::new(false));
+    let row_dirty = cloud_dirty.clone();
     conn.update_hook(Some(
         move |action: Action, database: &str, table: &str, _row_id: i64| match action {
-            Action::SQLITE_INSERT | Action::SQLITE_UPDATE | Action::SQLITE_DELETE => {
-                if database == "main" && table == "providers" {
+            Action::SQLITE_INSERT | Action::SQLITE_UPDATE | Action::SQLITE_DELETE
+                if database == "main" =>
+            {
+                if matches!(table, "providers" | "provider_endpoints") {
                     provider_changes.fetch_add(1, Ordering::Relaxed);
                 }
-                crate::services::webdav_auto_sync::notify_db_changed(table);
-                crate::services::s3_auto_sync::notify_db_changed(table);
+                if !row_dirty.load(Ordering::Relaxed)
+                    && crate::services::sync_protocol::should_trigger_auto_sync_for_table(table)
+                {
+                    row_dirty.store(true, Ordering::Relaxed);
+                }
             }
             _ => {}
         },
     ));
+    let commit_dirty = cloud_dirty.clone();
+    conn.commit_hook(Some(move || {
+        if commit_dirty.swap(false, Ordering::Relaxed) {
+            cloud_changes.fetch_add(1, Ordering::Relaxed);
+            crate::services::auto_sync::notify_database_changed();
+        }
+        false
+    }));
+    conn.rollback_hook(Some(move || cloud_dirty.store(false, Ordering::Relaxed)));
+}
+
+#[cfg(test)]
+#[test]
+fn cloud_revision_advances_for_tracked_commits_only() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE settings (value TEXT); CREATE TABLE proxy_request_logs (value TEXT);",
+    )
+    .unwrap();
+    let db = Database::from_connection(conn);
+    let before = db.cloud_revision().unwrap();
+    {
+        let conn = db.conn.lock().unwrap();
+        conn.execute_batch("BEGIN; INSERT INTO settings VALUES ('discarded'); ROLLBACK;")
+            .unwrap();
+        conn.execute_batch("INSERT INTO proxy_request_logs VALUES ('local telemetry');")
+            .unwrap();
+    }
+    assert_eq!(db.cloud_revision().unwrap(), before);
+
+    let conn = db.conn.lock().unwrap();
+    conn.execute_batch("BEGIN; INSERT INTO settings VALUES ('first'), ('second'); COMMIT;")
+        .unwrap();
+    let committed = db.cloud_revision_on_conn(&conn).unwrap();
+    assert_eq!(committed.local, before.local + 1);
 }
 
 impl Database {
     pub(crate) fn from_connection(conn: Connection) -> Self {
         let provider_changes = Arc::new(AtomicU64::new(0));
-        register_db_change_hook(&conn, provider_changes.clone());
+        let cloud_changes = Arc::new(AtomicU64::new(0));
+        register_db_change_hook(&conn, provider_changes.clone(), cloud_changes.clone());
         Self {
             conn: Mutex::new(conn),
             provider_changes,
+            cloud_changes,
+            cloud_publication: Mutex::default(),
         }
+    }
+
+    pub(crate) fn cloud_revision(&self) -> Result<CloudRevision, AppError> {
+        let conn = lock_conn!(self.conn);
+        self.cloud_revision_on_conn(&conn)
+    }
+
+    fn cloud_revision_on_conn(&self, conn: &Connection) -> Result<CloudRevision, AppError> {
+        Ok(CloudRevision {
+            local: self.cloud_changes.load(Ordering::Relaxed),
+            external: Self::data_version(conn)?,
+        })
     }
 
     /// Sample under the connection lock so a row update cannot be observed
     /// halfway through its transaction. Rollbacks may invalidate conservatively.
     pub(crate) fn provider_revision(&self) -> Result<ProviderRevision, AppError> {
         let conn = lock_conn!(self.conn);
-        let external = conn
-            .prepare_cached("PRAGMA main.data_version")
-            .and_then(|mut statement| statement.query_row([], |row| row.get(0)))
-            .map_err(|error| AppError::Database(error.to_string()))?;
+        self.provider_revision_on_conn(&conn)
+    }
+
+    /// Read the provider revision while the caller already owns the connection lock.
+    ///
+    /// Provider-selection mutations use this to prove that no external SQLite
+    /// writer or provider-row trigger changed the inputs between preparation and
+    /// commit. The helper stays private to the database module and its DAO.
+    pub(crate) fn provider_revision_on_conn(
+        &self,
+        conn: &Connection,
+    ) -> Result<ProviderRevision, AppError> {
         Ok(ProviderRevision {
             local: self.provider_changes.load(Ordering::Relaxed),
-            external,
+            external: Self::data_version(conn)?,
         })
+    }
+
+    fn data_version(conn: &Connection) -> Result<i64, AppError> {
+        conn.prepare_cached("PRAGMA main.data_version")
+            .and_then(|mut statement| statement.query_row([], |row| row.get(0)))
+            .map_err(|error| AppError::Database(error.to_string()))
     }
 
     /// 初始化数据库连接并创建表

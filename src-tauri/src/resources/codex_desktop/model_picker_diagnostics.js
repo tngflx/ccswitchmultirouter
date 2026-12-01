@@ -170,11 +170,26 @@ const codexModelPickerDiagnostics = (options) => {
   // Keep old hooks for orderly release, but a complete current owner snapshot
   // can exclude orphaned cache observers from readiness after navigation. An
   // incomplete/unloaded snapshot is unknown, never an authoritative empty set.
+  const ownerInspection =
+    modelObservations &&
+    typeof codexNativeReasoningOwnerInspection === "function"
+      ? codexNativeReasoningOwnerInspection()
+      : undefined;
   const ownerProof =
     state.nativeReasoningVisibilityRequired === true &&
     typeof codexCurrentNativeReasoningOwnerProof === "function"
-      ? codexCurrentNativeReasoningOwnerProof()
+      ? codexCurrentNativeReasoningOwnerProof(ownerInspection)
       : null;
+  if (ownerInspection) {
+    diagnostics.ownerInspection = {
+      ...ownerInspection,
+      status: ownerProof
+        ? "verified"
+        : state.nativeReasoningVisibilityRequired === true
+          ? "unverified"
+          : "not_required",
+    };
+  }
   const currentNativeCaches = ownerProof?.caches ?? null;
   const nativeVisibilityPending =
     state.nativeReasoningVisibilityRequired === true &&

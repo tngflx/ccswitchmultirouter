@@ -4,9 +4,10 @@
 //! 凭据、prompt、原始 JSONL、工作目录或请求内容带入协作数据。
 
 use std::collections::BTreeMap;
+use std::future::Future;
 
 use chrono::{Local, TimeZone};
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -60,7 +61,11 @@ pub struct QuotaCollaborationOverview {
 pub fn codex_account_scope() -> Option<String> {
     let auth: serde_json::Value =
         crate::config::read_json_file(&crate::get_codex_auth_path()).ok()?;
-    let account_id = auth.pointer("/tokens/account_id")?.as_str()?.trim();
+    account_scope_for_id(auth.pointer("/tokens/account_id")?.as_str()?)
+}
+
+pub(crate) fn account_scope_for_id(account_id: &str) -> Option<String> {
+    let account_id = account_id.trim();
     (!account_id.is_empty()).then(|| {
         hex::encode(Sha256::digest(
             format!("ccswitchmulti-quota-v1:{account_id}").as_bytes(),
@@ -72,24 +77,24 @@ pub fn codex_account_scope() -> Option<String> {
 pub fn record_codex_quota_snapshot(
     db: &Database,
     quota: &SubscriptionQuota,
+    account_scope: &str,
 ) -> Result<(), AppError> {
-    if !quota.success || quota.tool != "codex" {
+    if !quota.success
+        || quota.tool != "codex"
+        || codex_account_scope().as_deref() != Some(account_scope)
+    {
         return Ok(());
     }
-    let Some(account_scope) = codex_account_scope() else {
-        return Ok(());
-    };
     let config = settings::get_settings().quota_collaboration;
-    let captured_at = quota.queried_at.unwrap_or_else(now_seconds);
-    let report = build_report(db, account_scope, &config, quota, captured_at)?;
-    save_report(db, &report)?;
-    update_window_cache(&load_reports(db, &report.account_scope)?);
+    save_codex_quota_report(db, quota, account_scope, &config)?;
+    update_window_cache(&load_reports(db, account_scope)?);
     Ok(())
 }
 
 /// 返回当前账号的本地协作缓存；远端同步后同样写入这个缓存。
 pub fn get_overview(db: &Database) -> Result<QuotaCollaborationOverview, AppError> {
     let app_settings = settings::get_settings();
+    let configured = collaboration_transport_enabled(&app_settings);
     let config = app_settings.quota_collaboration;
     let Some(scope) = codex_account_scope() else {
         return Ok(QuotaCollaborationOverview {
@@ -103,14 +108,7 @@ pub fn get_overview(db: &Database) -> Result<QuotaCollaborationOverview, AppErro
     let reports = load_reports(db, &scope)?;
     let projection = fresh_window_projection(&reports, now_seconds());
     Ok(QuotaCollaborationOverview {
-        configured: app_settings
-            .webdav_sync
-            .as_ref()
-            .is_some_and(|value| value.enabled)
-            || app_settings
-                .s3_sync
-                .as_ref()
-                .is_some_and(|value| value.enabled),
+        configured,
         mode: config.mode,
         enforce_remaining_percent: config.enforce_remaining_percent,
         device_id: config.device_id,
@@ -122,16 +120,16 @@ pub fn get_overview(db: &Database) -> Result<QuotaCollaborationOverview, AppErro
 }
 
 /// 合并已验证的远端报告。相同设备只接受更新时间更晚的报告。
-pub fn merge_remote_reports(db: &Database, reports: &[QuotaDeviceReport]) -> Result<(), AppError> {
-    let Some(scope) = codex_account_scope() else {
-        return Ok(());
-    };
+fn merge_remote_reports(
+    db: &Database,
+    scope: &str,
+    reports: &[QuotaDeviceReport],
+) -> Result<(), AppError> {
     for report in reports {
-        if is_valid_report(report, &scope) {
+        if is_valid_report(report, scope) {
             save_report(db, report)?;
         }
     }
-    update_window_cache(&load_reports(db, &scope)?);
     Ok(())
 }
 
@@ -139,7 +137,10 @@ pub fn merge_remote_reports(db: &Database, reports: &[QuotaDeviceReport]) -> Res
 ///
 /// 一个设备只覆盖自己的 `{device_id}.json`，不会覆盖其它设备，避免多机写入
 /// 同一个全局文件时发生“最后一次上传丢掉其它设备”的竞态。
-pub async fn sync_reports(db: &Database) -> Result<QuotaCollaborationOverview, AppError> {
+pub async fn sync_reports(
+    db: &Database,
+    refresh: impl Future<Output = (Option<String>, Result<SubscriptionQuota, String>)>,
+) -> Result<QuotaCollaborationOverview, AppError> {
     let scope = codex_account_scope().ok_or_else(|| {
         AppError::localized(
             "quota.collaboration.account_missing",
@@ -148,30 +149,115 @@ pub async fn sync_reports(db: &Database) -> Result<QuotaCollaborationOverview, A
         )
     })?;
     let app_settings = settings::get_settings();
-    let device_id = app_settings.quota_collaboration.device_id.clone();
-    let local = load_reports(db, &scope)?
-        .into_iter()
-        .find(|report| report.device_id == device_id)
-        .ok_or_else(|| {
-            AppError::localized(
-                "quota.collaboration.snapshot_missing",
-                "请先刷新一次 Codex 官方额度，再同步多设备报告。",
-                "Refresh the official Codex quota once before syncing device reports.",
-            )
-        })?;
+    if !collaboration_transport_enabled(&app_settings) {
+        return Err(sync_unconfigured());
+    }
+    let local = prepare_local_report(
+        db,
+        &scope,
+        &app_settings.quota_collaboration,
+        codex_account_scope,
+        refresh,
+    )
+    .await?;
+    ensure_current_account(&scope, codex_account_scope().as_deref())?;
+    let app_settings = settings::get_settings();
     let reports = if let Some(sync) = app_settings.webdav_sync.filter(|value| value.enabled) {
         sync_webdav(&sync, &scope, &local).await?
     } else if let Some(sync) = app_settings.s3_sync.filter(|value| value.enabled) {
         sync_s3(&sync, &scope, &local).await?
     } else {
-        return Err(AppError::localized(
-            "quota.collaboration.sync_unconfigured",
-            "请先在设置中启用 WebDAV 或 S3 同步，再使用多设备额度协作。",
-            "Enable WebDAV or S3 sync before using device quota collaboration.",
-        ));
+        return Err(sync_unconfigured());
     };
-    merge_remote_reports(db, &reports)?;
-    get_overview(db)
+    ensure_current_account(&scope, codex_account_scope().as_deref())?;
+    merge_remote_reports(db, &scope, &reports)?;
+    let overview = get_overview(db)?;
+    update_window_cache(&overview.reports);
+    Ok(overview)
+}
+
+fn collaboration_transport_enabled(app_settings: &settings::AppSettings) -> bool {
+    app_settings
+        .webdav_sync
+        .as_ref()
+        .is_some_and(|sync| sync.enabled)
+        || app_settings
+            .s3_sync
+            .as_ref()
+            .is_some_and(|sync| sync.enabled)
+}
+
+fn sync_unconfigured() -> AppError {
+    AppError::localized(
+        "quota.collaboration.sync_unconfigured",
+        "请先在设置中启用 WebDAV 或 S3 同步，再使用多设备额度协作。",
+        "Enable WebDAV or S3 sync before using device quota collaboration.",
+    )
+}
+
+fn ensure_current_account(scope: &str, current_scope: Option<&str>) -> Result<(), AppError> {
+    if current_scope == Some(scope) {
+        return Ok(());
+    }
+    Err(AppError::localized(
+        "quota.collaboration.account_changed",
+        "同步期间 Codex 登录已更改，请重试。",
+        "The Codex login changed during this sync. Try again.",
+    ))
+}
+
+async fn prepare_local_report(
+    db: &Database,
+    scope: &str,
+    config: &QuotaCollaborationSettings,
+    current_scope: impl FnOnce() -> Option<String>,
+    refresh: impl Future<Output = (Option<String>, Result<SubscriptionQuota, String>)>,
+) -> Result<QuotaDeviceReport, AppError> {
+    if let Some(report) = load_fresh_local_report(db, scope, &config.device_id)? {
+        return Ok(report);
+    }
+    let (fetched_scope, quota) = refresh.await;
+    let quota = quota.map_err(|_| quota_refresh_failed())?;
+    if !quota.success || quota.tool != "codex" {
+        return Err(quota_refresh_failed());
+    }
+    ensure_current_account(scope, fetched_scope.as_deref())?;
+    ensure_current_account(scope, current_scope().as_deref())?;
+    save_codex_quota_report(db, &quota, scope, config)?;
+    load_fresh_local_report(db, scope, &config.device_id)?.ok_or_else(quota_refresh_failed)
+}
+
+fn quota_refresh_failed() -> AppError {
+    AppError::localized(
+        "quota.collaboration.snapshot_failed",
+        "无法读取 Codex 官方额度，请检查登录状态后重试同步。",
+        "Could not read the official Codex quota. Check your sign-in and try syncing again.",
+    )
+}
+
+fn load_fresh_local_report(
+    db: &Database,
+    scope: &str,
+    device_id: &str,
+) -> Result<Option<QuotaDeviceReport>, AppError> {
+    let now = now_seconds();
+    let payload: Option<String> = {
+        let conn = lock_conn!(db.conn);
+        conn.query_row(
+            "SELECT payload FROM quota_collaboration_reports
+             WHERE account_scope = ?1 AND device_id = ?2",
+            params![scope, device_id],
+            |row| row.get(0),
+        )
+        .optional()?
+    };
+    Ok(payload
+        .and_then(|payload| serde_json::from_str::<QuotaDeviceReport>(&payload).ok())
+        .filter(|report| {
+            report.device_id == device_id
+                && is_valid_report(report, scope)
+                && is_fresh(report.captured_at, now)
+        }))
 }
 
 /// 代理热路径的约束判定。陈旧、未来或缺失的快照不会造成误拦截。
@@ -211,11 +297,7 @@ fn codex_enforcement_reason_for_scope(
 /// 不访问全局状态，不会写入磁盘。
 fn codex_enforcement_reason_inner(now: i64, config: &QuotaCollaborationSettings) -> Option<String> {
     let captured_at = config.latest_window_captured_at?;
-    if config.mode != "enforce"
-        || captured_at <= 0
-        || captured_at > now
-        || now.saturating_sub(captured_at) > FRESH_WINDOW_MAX_AGE_SECS
-    {
+    if config.mode != "enforce" || !is_fresh(captured_at, now) {
         return None;
     }
     let highest_used = config
@@ -273,6 +355,19 @@ fn build_report(
     })
 }
 
+fn save_codex_quota_report(
+    db: &Database,
+    quota: &SubscriptionQuota,
+    scope: &str,
+    config: &QuotaCollaborationSettings,
+) -> Result<(), AppError> {
+    let now = now_seconds();
+    // Subscription responses use Unix milliseconds. Reports use Unix seconds.
+    let captured_at = quota.queried_at.map_or(now, |millis| millis / 1_000);
+    let report = build_report(db, scope.to_string(), config, quota, captured_at)?;
+    save_report(db, &report)
+}
+
 /// 汇总本机已记录的 Codex token 和请求数，不读取请求内容。
 fn usage_totals(db: &Database, start_at: i64) -> Result<(u64, u64), AppError> {
     let conn = lock_conn!(db.conn);
@@ -289,8 +384,12 @@ fn usage_totals(db: &Database, start_at: i64) -> Result<(u64, u64), AppError> {
     Ok((tokens.max(0) as u64, requests.max(0) as u64))
 }
 
-/// 使用设备维度 UPSERT 保存当前报告。
+/// 使用设备维度 UPSERT 保存当前报告。旧版本误存的毫秒时间戳允许被有效报告替换。
 fn save_report(db: &Database, report: &QuotaDeviceReport) -> Result<(), AppError> {
+    let now = now_seconds();
+    if report.captured_at > now {
+        return Ok(());
+    }
     let payload = serde_json::to_string(report)
         .map_err(|error| AppError::Database(format!("序列化协作报告失败: {error}")))?;
     let conn = lock_conn!(db.conn);
@@ -302,13 +401,15 @@ fn save_report(db: &Database, report: &QuotaDeviceReport) -> Result<(), AppError
              device_name = excluded.device_name,
              captured_at = excluded.captured_at,
              payload = excluded.payload
-             WHERE excluded.captured_at >= quota_collaboration_reports.captured_at",
+             WHERE excluded.captured_at >= quota_collaboration_reports.captured_at
+                OR quota_collaboration_reports.captured_at > ?6",
         params![
             report.account_scope,
             report.device_id,
             report.device_name,
             report.captured_at,
-            payload
+            payload,
+            now,
         ],
     )
     .map_err(|error| AppError::Database(format!("保存协作报告失败: {error}")))?;
@@ -366,10 +467,7 @@ struct WindowProjection {
 fn fresh_window_projection(reports: &[QuotaDeviceReport], now: i64) -> WindowProjection {
     let mut projection = WindowProjection::default();
     for report in reports {
-        if report.captured_at <= 0
-            || report.captured_at > now
-            || now.saturating_sub(report.captured_at) > FRESH_WINDOW_MAX_AGE_SECS
-        {
+        if !is_fresh(report.captured_at, now) {
             continue;
         }
         for tier in &report.tiers {
@@ -386,6 +484,12 @@ fn fresh_window_projection(reports: &[QuotaDeviceReport], now: i64) -> WindowPro
         );
     }
     projection
+}
+
+fn is_fresh(captured_at: i64, now: i64) -> bool {
+    captured_at > 0
+        && captured_at <= now
+        && now.saturating_sub(captured_at) <= FRESH_WINDOW_MAX_AGE_SECS
 }
 
 /// Keep legacy settings readers compatible with the current derived display
@@ -782,9 +886,6 @@ mod tests {
 
     #[test]
     fn merge_remote_reports_filters_invalid_scope() {
-        // 注：merge_remote_reports 内部调用 codex_account_scope() 读取文件系统，
-        // 在测试环境中返回 None 导致操作跳过。
-        // 这里改用 save_report + load_reports 直接验证 scope 隔离。
         let db = Database::memory().expect("create mem db");
         let valid = QuotaDeviceReport {
             protocol_version: 1,
@@ -810,14 +911,12 @@ mod tests {
             seven_day_requests: 0,
             tiers: vec![],
         };
-        save_report(&db, &valid).expect("save valid");
-        save_report(&db, &bad).expect("save bad");
+        merge_remote_reports(&db, "scope", &[valid, bad]).expect("merge reports");
         let loaded_scope = load_reports(&db, "scope").expect("load scope");
         assert_eq!(loaded_scope.len(), 1, "scope 下只应有合法报告");
         assert_eq!(loaded_scope[0].device_id, "good");
         let loaded_wrong = load_reports(&db, "wrong-scope").expect("load wrong");
-        assert_eq!(loaded_wrong.len(), 1, "wrong-scope 下应有 bad");
-        assert_eq!(loaded_wrong[0].device_id, "bad");
+        assert!(loaded_wrong.is_empty());
     }
 
     #[test]
@@ -1033,6 +1132,143 @@ mod tests {
                 resets_at: None,
             }],
         }
+    }
+
+    fn quota_at(unix_seconds: i64) -> SubscriptionQuota {
+        use crate::services::subscription::{CredentialStatus, QuotaTier};
+
+        SubscriptionQuota {
+            tool: "codex".into(),
+            credential_status: CredentialStatus::Valid,
+            credential_message: None,
+            success: true,
+            tiers: vec![QuotaTier {
+                name: "five_hour".into(),
+                utilization: 42.0,
+                resets_at: None,
+                used_value_usd: None,
+                max_value_usd: None,
+            }],
+            extra_usage: None,
+            reset_credits: None,
+            reset_credits_error: None,
+            error: None,
+            queried_at: Some(unix_seconds * 1_000 + 321),
+        }
+    }
+
+    #[tokio::test]
+    async fn device_sync_prepares_missing_stale_and_legacy_future_local_reports() {
+        let captured_at = now_seconds();
+        let config = QuotaCollaborationSettings {
+            device_id: "local-test-device".into(),
+            device_name: "Local test device".into(),
+            ..Default::default()
+        };
+        for prior_timestamp in [
+            None,
+            Some(captured_at - FRESH_WINDOW_MAX_AGE_SECS - 1),
+            Some(captured_at * 1_000),
+        ] {
+            let db = Database::memory().expect("create mem db");
+            if let Some(prior_timestamp) = prior_timestamp {
+                let prior = window_report(&config.device_id, prior_timestamp, 99.0);
+                // Seed the raw row as written by older versions, which accepted milliseconds.
+                db.conn
+                    .lock()
+                    .unwrap()
+                    .execute(
+                        "INSERT INTO quota_collaboration_reports
+                         (account_scope, device_id, device_name, captured_at, payload)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![
+                            prior.account_scope,
+                            prior.device_id,
+                            prior.device_name,
+                            prior.captured_at,
+                            serde_json::to_string(&prior).unwrap(),
+                        ],
+                    )
+                    .unwrap();
+            }
+
+            let report =
+                prepare_local_report(&db, "scope", &config, || Some("scope".into()), async {
+                    (Some("scope".into()), Ok(quota_at(captured_at)))
+                })
+                .await
+                .expect("sync prepares a fresh local report");
+            assert_eq!(report.captured_at, captured_at);
+            assert_eq!(report.tiers[0].utilization, 42.0);
+            let saved = load_reports(&db, "scope").unwrap();
+            assert_eq!(saved.len(), 1);
+            assert_eq!(
+                fresh_window_projection(&saved, captured_at)
+                    .utilization
+                    .get("five_hour"),
+                Some(&42.0),
+            );
+
+            let reused = prepare_local_report(&db, "scope", &config, || None, async {
+                panic!("a fresh local report should avoid an official quota fetch");
+            })
+            .await
+            .expect("reuse the persisted report");
+            assert_eq!(reused.captured_at, captured_at);
+        }
+    }
+
+    #[tokio::test]
+    async fn device_sync_keeps_a_stale_report_when_official_quota_fails() {
+        let db = Database::memory().expect("create mem db");
+        let captured_at = now_seconds() - FRESH_WINDOW_MAX_AGE_SECS - 1;
+        let config = QuotaCollaborationSettings::default();
+        let stale = window_report(&config.device_id, captured_at, 20.0);
+        save_report(&db, &stale).unwrap();
+
+        for result in [
+            Err("synthetic fetch failure".into()),
+            Ok(SubscriptionQuota::not_found("codex")),
+        ] {
+            let error = prepare_local_report(&db, "scope", &config, || None, async {
+                (Some("scope".into()), result)
+            })
+            .await
+            .expect_err("failed quota must not be uploaded");
+            assert!(matches!(
+                error,
+                AppError::Localized {
+                    key: "quota.collaboration.snapshot_failed",
+                    ..
+                }
+            ));
+            let reports = load_reports(&db, "scope").unwrap();
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0].captured_at, captured_at);
+        }
+    }
+
+    #[tokio::test]
+    async fn device_sync_rejects_quota_if_the_account_changes() {
+        let db = Database::memory().expect("create mem db");
+        let config = QuotaCollaborationSettings::default();
+        for (fetched, current) in [("other", "scope"), ("scope", "other")] {
+            let error =
+                prepare_local_report(&db, "scope", &config, || Some(current.into()), async {
+                    (Some(fetched.into()), Ok(quota_at(now_seconds())))
+                })
+                .await
+                .expect_err("a different account cannot provide a report");
+            assert!(matches!(
+                error,
+                AppError::Localized {
+                    key: "quota.collaboration.account_changed",
+                    ..
+                }
+            ));
+        }
+        assert!(load_reports(&db, "scope").unwrap().is_empty());
+        assert!(load_reports(&db, "other").unwrap().is_empty());
     }
 
     #[test]

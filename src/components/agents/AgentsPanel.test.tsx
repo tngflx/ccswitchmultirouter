@@ -1,8 +1,20 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentsPanel } from "./AgentsPanel";
+import { OrchestrationSummaryCard } from "./OrchestrationSummaryCard";
 import i18n from "i18next";
 import english from "@/i18n/locales/en.json";
+import type { CodexRoutingProjectionStatus } from "@/lib/api/providers";
+import { captureCodexProjectionQueries } from "@/lib/query/orchestration";
+import { codexMultiRouterProjectionQueryKey } from "@/lib/query/queries";
 
 const orchestrationMocks = vi.hoisted(() => ({
   getSettings: vi.fn(),
@@ -14,12 +26,36 @@ const orchestrationMocks = vi.hoisted(() => ({
 const providerMocks = vi.hoisted(() => ({
   getAll: vi.fn(),
   inspectActiveCodexMultiRouterProjection: vi.fn(),
+  retryCodexMultiRouterProjection: vi.fn(),
 }));
 
 vi.mock("@/lib/api", () => ({
   orchestrationApi: orchestrationMocks,
   providersApi: providerMocks,
 }));
+
+const readyProjection: CodexRoutingProjectionStatus = {
+  schemaVersion: 1,
+  routerProviderId: "router",
+  state: "ready",
+  dependencyFingerprint: "published",
+  generatedAt: "2026-08-21T00:00:00Z",
+  warnings: [],
+  routes: [],
+};
+
+function renderPanel(showSummary = false) {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  render(
+    <QueryClientProvider client={client}>
+      {showSummary && <OrchestrationSummaryCard onOpen={vi.fn()} />}
+      <AgentsPanel onOpenChange={vi.fn()} />
+    </QueryClientProvider>,
+  );
+  return client;
+}
 
 describe("AgentsPanel orchestration profile editor", () => {
   beforeEach(async () => {
@@ -77,7 +113,7 @@ describe("AgentsPanel orchestration profile editor", () => {
           },
     );
 
-    render(<AgentsPanel onOpenChange={vi.fn()} />);
+    renderPanel();
     await screen.findByText("Multimodel orchestration");
 
     fireEvent.click(screen.getByTitle("Add profile"));
@@ -141,7 +177,7 @@ describe("AgentsPanel orchestration profile editor", () => {
             },
           },
     );
-    render(<AgentsPanel onOpenChange={vi.fn()} />);
+    renderPanel();
     await screen.findByText("Multimodel orchestration");
     fireEvent.click(screen.getByTitle("Add profile"));
     expect(screen.getByLabelText("Worker model ID")).toBeDisabled();
@@ -155,7 +191,7 @@ describe("AgentsPanel orchestration profile editor", () => {
     expect(screen.queryByText("stale")).not.toBeInTheDocument();
   });
 
-  it("shows a retry when settings save but catalog publication fails", async () => {
+  it("retries publication without saving or discarding an unsaved draft", async () => {
     providerMocks.getAll.mockImplementation(async (app: string) => ({
       source: { id: "source", name: app, settingsConfig: { model: "model" } },
     }));
@@ -164,17 +200,69 @@ describe("AgentsPanel orchestration profile editor", () => {
       codexProjection: null,
       publicationError: "projection_publish_failed",
     }));
-    render(<AgentsPanel onOpenChange={vi.fn()} />);
+    providerMocks.retryCodexMultiRouterProjection.mockResolvedValue(
+      readyProjection,
+    );
+    const client = renderPanel();
     await screen.findByText("Multimodel orchestration");
     fireEvent.click(screen.getByTitle("Add profile"));
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     expect(
       await screen.findByRole("button", { name: "Retry publication" }),
     ).toBeInTheDocument();
+    const displayName = screen.getByLabelText("Display name");
+    fireEvent.change(displayName, { target: { value: "Unsaved name" } });
     fireEvent.click(screen.getByRole("button", { name: "Retry publication" }));
     await waitFor(() =>
-      expect(orchestrationMocks.saveSettings).toHaveBeenCalledTimes(2),
+      expect(
+        screen.queryByRole("button", { name: "Retry publication" }),
+      ).toBeNull(),
     );
+    expect(providerMocks.retryCodexMultiRouterProjection.mock.calls).toEqual([
+      [],
+    ]);
+    expect(orchestrationMocks.saveSettings).toHaveBeenCalledTimes(1);
+    expect(screen.getByLabelText("Display name")).toHaveValue("Unsaved name");
+    expect(
+      client.getQueryData(
+        codexMultiRouterProjectionQueryKey(readyProjection.routerProviderId),
+      ),
+    ).toEqual(readyProjection);
+  });
+
+  it("clears the retry action when a Status refresh confirms publication", async () => {
+    mockExistingProfiles();
+    providerMocks.inspectActiveCodexMultiRouterProjection.mockResolvedValue({
+      ...readyProjection,
+      state: "pending",
+    });
+    const client = renderPanel(true);
+    const summary = within(screen.getByTestId("orchestration-summary-card"));
+    await summary.findByText(english.orchestration.mainPagePending);
+    const retry = await screen.findByRole("button", {
+      name: "Retry publication",
+    });
+    fireEvent.change(screen.getByLabelText("Display name"), {
+      target: { value: "Unsaved name" },
+    });
+    const projectionReads =
+      providerMocks.inspectActiveCodexMultiRouterProjection.mock.calls.length;
+
+    await act(async () => {
+      await captureCodexProjectionQueries(client).applyActiveProjection(
+        readyProjection,
+      );
+    });
+
+    expect(await summary.findByText("Published")).toBeInTheDocument();
+    await waitFor(() => expect(retry).not.toBeInTheDocument());
+    expect(screen.getByLabelText("Display name")).toHaveValue("Unsaved name");
+    expect(
+      providerMocks.inspectActiveCodexMultiRouterProjection,
+    ).toHaveBeenCalledTimes(projectionReads);
+    expect(
+      providerMocks.retryCodexMultiRouterProjection,
+    ).not.toHaveBeenCalled();
   });
 
   function settingsWithProfiles() {
@@ -219,9 +307,38 @@ describe("AgentsPanel orchestration profile editor", () => {
     });
   }
 
+  it("updates the mounted summary from the verified publication reply", async () => {
+    mockExistingProfiles();
+    providerMocks.inspectActiveCodexMultiRouterProjection.mockResolvedValue({
+      state: "pending",
+    });
+    orchestrationMocks.saveSettings.mockImplementation(async (settings) => ({
+      settings,
+      codexProjection: readyProjection,
+      publicationError: null,
+    }));
+    const client = renderPanel(true);
+    const summary = within(screen.getByTestId("orchestration-summary-card"));
+    await summary.findByText(english.orchestration.mainPagePending);
+    await screen.findByRole("button", { name: "Save" });
+    const projectionReads =
+      providerMocks.inspectActiveCodexMultiRouterProjection.mock.calls.length;
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await summary.findByText("Published")).toBeInTheDocument();
+    expect(
+      client.getQueryData(
+        codexMultiRouterProjectionQueryKey(readyProjection.routerProviderId),
+      ),
+    ).toEqual(readyProjection);
+    expect(orchestrationMocks.getSettings).toHaveBeenCalledTimes(1);
+    expect(
+      providerMocks.inspectActiveCodexMultiRouterProjection,
+    ).toHaveBeenCalledTimes(projectionReads);
+  });
+
   it("does not activate a profile just by browsing it", async () => {
     mockExistingProfiles();
-    render(<AgentsPanel onOpenChange={vi.fn()} />);
+    renderPanel();
     fireEvent.click(await screen.findByRole("button", { name: /secondary/ }));
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() =>
@@ -233,7 +350,7 @@ describe("AgentsPanel orchestration profile editor", () => {
 
   it("preserves the active profile and default modes when adding a draft", async () => {
     mockExistingProfiles();
-    render(<AgentsPanel onOpenChange={vi.fn()} />);
+    renderPanel();
     await screen.findByText("Multimodel orchestration");
     fireEvent.click(screen.getByTitle("Add profile"));
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
@@ -261,7 +378,7 @@ describe("AgentsPanel orchestration profile editor", () => {
         settingsConfig: { model: "model" },
       },
     });
-    render(<AgentsPanel onOpenChange={vi.fn()} />);
+    renderPanel();
     fireEvent.click(await screen.findByRole("button", { name: /primary/ }));
     fireEvent.click(screen.getByTitle("Delete profile"));
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
@@ -277,7 +394,7 @@ describe("AgentsPanel orchestration profile editor", () => {
     const settings = settingsWithProfiles();
     settings.profiles = settings.profiles.slice(0, 1);
     orchestrationMocks.getSettings.mockResolvedValue(settings);
-    render(<AgentsPanel onOpenChange={vi.fn()} />);
+    renderPanel();
     await screen.findByText("Multimodel orchestration");
     fireEvent.click(screen.getByTitle("Delete profile"));
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
@@ -294,7 +411,7 @@ describe("AgentsPanel orchestration profile editor", () => {
 
   it("can save incomplete disabled drafts without any providers", async () => {
     providerMocks.getAll.mockResolvedValue({});
-    render(<AgentsPanel onOpenChange={vi.fn()} />);
+    renderPanel();
     await screen.findByText("Multimodel orchestration");
     fireEvent.click(screen.getByTitle("Add profile"));
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
@@ -315,7 +432,7 @@ describe("AgentsPanel orchestration profile editor", () => {
 
   it("changes the active profile only through the explicit default-profile action", async () => {
     mockExistingProfiles();
-    render(<AgentsPanel onOpenChange={vi.fn()} />);
+    renderPanel();
     fireEvent.click(await screen.findByRole("button", { name: /secondary/ }));
     fireEvent.click(
       screen.getByRole("button", { name: "Use as default profile" }),

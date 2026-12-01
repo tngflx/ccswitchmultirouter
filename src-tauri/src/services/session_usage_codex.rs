@@ -5923,7 +5923,8 @@ mod tests {
                 "expected missing history-base prefix proof, got {initial_reason:?}"
             );
             CODEX_SNAPSHOT_PARSE_COUNT.with(|count| count.set(0));
-            match correction {
+            CODEX_CONTINUATION_SOURCE_BYTES.with(|count| count.set(0));
+            let expected_predecessor_bytes = match correction {
                 "replacement" => {
                     let modified = fs::metadata(&page).unwrap().modified().unwrap();
                     let stamp =
@@ -5940,23 +5941,27 @@ mod tests {
                     assert!(!stamp.same_identity(
                         &ParentFileStamp::from_file(&fs::File::open(&page).unwrap()).unwrap()
                     ));
+                    0
                 }
                 "shrink" => {
                     values[0]["payload"]["history_mode"] = json!("unpagedxx");
                     values.pop();
                     write_paginated_jsonl(&page, &values);
+                    0
                 }
                 _ => {
+                    let cutoff = history_base_cutoff(&root, 2);
                     values[0] = paginated_session_meta_at(
                         CHILD_A_ID,
                         None,
                         Some(CHILD_A_ID),
-                        Some(history_base_cutoff(&root, 2)),
+                        Some(cutoff),
                         "2026-07-10T03:02:00Z",
                     );
                     write_paginated_jsonl(&page, &values);
+                    cutoff.1 as usize
                 }
-            }
+            };
             let recovered = sync_test_file(&db, &page, &[&root, &page])?;
             let recovery_reason = replay_caches()
                 .lock()
@@ -5966,11 +5971,9 @@ mod tests {
                 .map(|entry| entry.reason.clone());
             assert!(!recovered.deferred, "{correction}: {recovery_reason:?}");
             assert_eq!(recovered.imported, 1);
-            CODEX_SNAPSHOT_PARSE_COUNT.with(|count| {
-                assert_eq!(
-                    count.get(),
-                    if correction == "history_link" { 2 } else { 1 }
-                );
+            CODEX_SNAPSHOT_PARSE_COUNT.with(|count| assert_eq!(count.get(), 1, "{correction}"));
+            CODEX_CONTINUATION_SOURCE_BYTES.with(|count| {
+                assert_eq!(count.get(), expected_predecessor_bytes, "{correction}");
             });
         }
         Ok(())
@@ -7150,8 +7153,11 @@ mod tests {
                 turn_context_at("2026-07-10T03:00:10Z"),
             ],
         );
-        let padding =
-            json!({"type": "fixture", "payload": "x".repeat(2 * CODEX_FINGERPRINT_BYTES)});
+        let padding = json!({
+            "timestamp": "2026-07-10T03:00:05Z",
+            "type": "fixture",
+            "payload": "x".repeat(2 * CODEX_FINGERPRINT_BYTES),
+        });
         write_jsonl(
             &child,
             &[
@@ -7169,6 +7175,10 @@ mod tests {
         assert!(matches!(
             checkpoint.state.parent,
             ParentResolution::Parent(_)
+        ));
+        assert!(matches!(
+            checkpoint.state.replay_verification,
+            Some(CodexReplayVerification::Legacy { prefix: 1 })
         ));
         checkpoint.state.replay_verification = None;
         checkpoint.state.checkpoint_proof = None;

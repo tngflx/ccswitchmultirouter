@@ -1,5 +1,6 @@
 import { useQuery, type QueryClient } from "@tanstack/react-query";
 import { piApi } from "@/lib/api/pi";
+import { invalidateQueriesAfterWrite } from "./invalidateAfterWrite";
 
 export const piKeys = {
   all: ["pi"] as const,
@@ -7,12 +8,11 @@ export const piKeys = {
   sessionDiscovery: ["pi", "sessionDiscovery"] as const,
 };
 
-export const invalidatePiProviderCaches = async (queryClient: QueryClient) => {
-  await Promise.all([
-    queryClient.invalidateQueries({ queryKey: piKeys.currentState }),
-    queryClient.invalidateQueries({ queryKey: ["providers", "pi"] }),
+export const invalidatePiProviderCaches = (queryClient: QueryClient) =>
+  invalidateQueriesAfterWrite(queryClient, [
+    piKeys.currentState,
+    ["providers", "pi"],
   ]);
-};
 
 export const invalidatePiDirectoryCaches = async (queryClient: QueryClient) => {
   await Promise.all([

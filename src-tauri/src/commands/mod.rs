@@ -28,6 +28,7 @@ mod protocol_compatibility;
 mod provider;
 mod proxy;
 mod recovery;
+mod repository_push;
 mod session_manager;
 mod settings;
 pub mod skill;
@@ -73,6 +74,7 @@ pub use protocol_compatibility::*;
 pub use provider::*;
 pub use proxy::*;
 pub use recovery::*;
+pub use repository_push::*;
 pub use session_manager::*;
 pub use settings::*;
 pub use skill::*;
@@ -127,6 +129,23 @@ where
     run_command_blocking(move || work(&state)).await
 }
 
+/// Order owner-sensitive projection work with provider and takeover switches.
+/// Move the guard into the worker so cancellation cannot release it mid-write.
+pub(crate) async fn run_codex_projection_command<T>(
+    state: &crate::store::AppState,
+    work: impl FnOnce(&crate::store::AppState) -> Result<T, String> + Send + 'static,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+{
+    let switch_guard = state.proxy_service.lock_switch_for_app("codex").await;
+    run_state_blocking(state, move |state| {
+        let _switch_guard = switch_guard;
+        work(state)
+    })
+    .await
+}
+
 pub(crate) async fn run_command_blocking<T>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String>
@@ -140,7 +159,12 @@ where
 
 #[cfg(test)]
 mod blocking_command_tests {
-    use super::run_command_blocking;
+    use super::{run_codex_projection_command, run_command_blocking};
+    use crate::codex_multirouter::projection::ensure_codex_multirouter_projection;
+    use crate::database::Database;
+    use crate::provider::Provider;
+    use crate::store::AppState;
+    use std::sync::{mpsc, Arc};
     use std::time::Duration;
 
     #[tokio::test]
@@ -170,5 +194,40 @@ mod blocking_command_tests {
         );
 
         command.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn projection_retry_waits_for_switch_and_rejects_the_outgoing_owner() {
+        const OUTGOING: &str = "projection-retry-test-outgoing";
+        const INCOMING: &str = "projection-retry-test-incoming";
+        let state = AppState::new(Arc::new(Database::memory().unwrap()));
+        for id in [OUTGOING, INCOMING] {
+            let provider =
+                Provider::with_id(id.to_string(), id.to_string(), serde_json::json!({}), None);
+            state.db.save_provider("codex", &provider).unwrap();
+        }
+        state.db.set_current_provider("codex", OUTGOING).unwrap();
+        let switch_guard = state.proxy_service.lock_switch_for_app("codex").await;
+        let (switch_committed, wait_for_commit) = mpsc::channel();
+
+        let retry = run_codex_projection_command(&state, move |state| {
+            // Sample the worker lock after the previous holder has released it,
+            // independent of when the blocking worker was scheduled.
+            wait_for_commit.recv().unwrap();
+            assert!(tauri::async_runtime::block_on(
+                state.proxy_service.is_switch_in_progress_for_app("codex")
+            ));
+            ensure_codex_multirouter_projection(&state.db, OUTGOING, false)
+                .map_err(|error| error.to_string())
+        });
+        tokio::pin!(retry);
+        assert!(futures::poll!(retry.as_mut()).is_pending());
+
+        state.db.set_current_provider("codex", INCOMING).unwrap();
+        drop(switch_guard);
+        switch_committed.send(()).unwrap();
+
+        let error = retry.await.expect_err("reject the outgoing Router");
+        assert!(error.contains("codex_multirouter_projection_not_active"));
     }
 }

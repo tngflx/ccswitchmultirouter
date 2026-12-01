@@ -45,6 +45,7 @@ import {
   useFailoverQueue,
   useAddToFailoverQueue,
   useRemoveFromFailoverQueue,
+  useProviderHealth,
 } from "@/lib/query/failover";
 import {
   useCurrentOmoProviderId,
@@ -60,6 +61,8 @@ import {
   listCodexProviderAdaptationSummaries,
   type CodexProviderAdaptationSummary,
 } from "@/lib/api/protocol-compatibility";
+import { refreshCodexProviderWriteViews } from "@/lib/query/orchestration";
+import type { ProviderHealth } from "@/types/proxy";
 
 interface ProviderListProps {
   providers: Record<string, Provider>;
@@ -119,7 +122,7 @@ export function ProviderList({
   });
   const codexAdaptationSummaryByProvider = useMemo(
     () =>
-      new Map(
+      new Map<string, CodexProviderAdaptationSummary>(
         codexAdaptationSummaries.map((summary) => [
           summary.providerId,
           summary,
@@ -195,22 +198,13 @@ export function ProviderList({
   const { data: currentOmoId } = useCurrentOmoProviderId(isOpenCode);
   const { data: currentOmoSlimId } = useCurrentOmoSlimProviderId(isOpenCode);
 
-  const getFailoverPriority = useCallback(
-    (providerId: string): number | undefined => {
-      if (!isFailoverModeActive || !failoverQueue) return undefined;
-      const index = failoverQueue.findIndex(
-        (item) => item.providerId === providerId,
-      );
-      return index >= 0 ? index + 1 : undefined;
-    },
-    [isFailoverModeActive, failoverQueue],
-  );
-
-  const isInFailoverQueue = useCallback(
-    (providerId: string): boolean => {
-      if (!isFailoverModeActive || !failoverQueue) return false;
-      return failoverQueue.some((item) => item.providerId === providerId);
-    },
+  const failoverPriorities = useMemo(
+    () =>
+      new Map(
+        isFailoverModeActive
+          ? failoverQueue?.map((item, index) => [item.providerId, index + 1])
+          : [],
+      ),
     [isFailoverModeActive, failoverQueue],
   );
 
@@ -279,9 +273,15 @@ export function ProviderList({
       }
       return providersApi.importDefault(appId);
     },
-    onSuccess: (imported) => {
+    onSuccess: async (imported) => {
       if (imported) {
-        queryClient.invalidateQueries({ queryKey: ["providers", appId] });
+        if (appId === "codex") {
+          await refreshCodexProviderWriteViews(queryClient);
+        } else {
+          await queryClient.invalidateQueries({
+            queryKey: ["providers", appId],
+          });
+        }
         if (appId === "claude-desktop") {
           queryClient.invalidateQueries({ queryKey: ["claudeDesktopStatus"] });
         }
@@ -290,21 +290,25 @@ export function ProviderList({
         toast.info(t("provider.noProviders"));
       }
     },
-    onError: (error: unknown) => {
+    onError: async (error: unknown) => {
       // Tauri invoke 的 reject 值是后端序列化出的纯字符串而非 Error 对象，
       // 取 .message 只会得到 undefined（空 toast）。
       toast.error(extractErrorMessage(error) || t("settings.importFailed"));
       // 导入失败前也可能已产生需要上屏的副作用：GrokBuild 官方登录态下点
       // 导入，命令层会先补种官方条目、随后才因 live 不可导入而报错。
-      queryClient.invalidateQueries({ queryKey: ["providers", appId] });
+      if (appId === "codex") {
+        await refreshCodexProviderWriteViews(queryClient);
+      } else {
+        await queryClient.invalidateQueries({ queryKey: ["providers", appId] });
+      }
     },
   });
 
   // 一键切官方走专用后端事务入口，避免普通 provider 切换在接管状态下被安全门拦截。
   const restoreCodexOfficialMutation = useMutation({
     mutationFn: () => providersApi.switchCodexToOfficialAndRepairHistory(),
-    onSuccess: (outcome) => {
-      void queryClient.invalidateQueries({ queryKey: ["providers", "codex"] });
+    onSuccess: async (outcome) => {
+      await refreshCodexProviderWriteViews(queryClient);
       void queryClient.invalidateQueries({ queryKey: ["proxyStatus"] });
       void queryClient.invalidateQueries({ queryKey: ["proxyTakeoverStatus"] });
       void queryClient.invalidateQueries({ queryKey: ["settings"] });
@@ -377,6 +381,14 @@ export function ProviderList({
       );
     });
   }, [searchTerm, sortedProviders]);
+
+  const { data: failoverHealth } = useProviderHealth(
+    appId,
+    supportsFailover &&
+      isProxyRunning &&
+      !isLoading &&
+      filteredProviders.some((provider) => failoverPriorities.has(provider.id)),
+  );
 
   const claudeDesktopStatusMessages = useMemo(() => {
     if (appId !== "claude-desktop" || !claudeDesktopStatus) return [];
@@ -588,8 +600,13 @@ export function ProviderList({
                 isProxyRunning={supportsFailover && isProxyRunning}
                 isProxyTakeover={supportsFailover && isProxyTakeover}
                 isAutoFailoverEnabled={isFailoverModeActive}
-                failoverPriority={getFailoverPriority(provider.id)}
-                isInFailoverQueue={isInFailoverQueue(provider.id)}
+                failoverPriority={failoverPriorities.get(provider.id)}
+                isInFailoverQueue={failoverPriorities.has(provider.id)}
+                failoverHealth={
+                  failoverHealth
+                    ? (failoverHealth.get(provider.id) ?? null)
+                    : undefined
+                }
                 onToggleFailover={
                   supportsFailover
                     ? (enabled) => handleToggleFailover(provider.id, enabled)
@@ -748,6 +765,7 @@ interface SortableProviderCardProps {
   isAutoFailoverEnabled: boolean;
   failoverPriority?: number;
   isInFailoverQueue: boolean;
+  failoverHealth?: ProviderHealth | null;
   onToggleFailover?: (enabled: boolean) => void;
   activeProviderId?: string;
   // OpenClaw: default model
@@ -782,6 +800,7 @@ function SortableProviderCard({
   isAutoFailoverEnabled,
   failoverPriority,
   isInFailoverQueue,
+  failoverHealth,
   onToggleFailover,
   activeProviderId,
   isDefaultModel,
@@ -837,6 +856,7 @@ function SortableProviderCard({
         isAutoFailoverEnabled={isAutoFailoverEnabled}
         failoverPriority={failoverPriority}
         isInFailoverQueue={isInFailoverQueue}
+        failoverHealth={failoverHealth}
         onToggleFailover={onToggleFailover}
         activeProviderId={activeProviderId}
         // OpenClaw: default model

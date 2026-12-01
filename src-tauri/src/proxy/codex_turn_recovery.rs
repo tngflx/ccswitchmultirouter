@@ -15,6 +15,7 @@ use futures::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::codex_desktop::NativeUsageLimitSnapshot;
 use crate::database::{Database, ProviderRevision};
 
 use super::providers::codex_terminal::{
@@ -255,11 +256,30 @@ impl ProxyUsageLimitTurn {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UnreadyUsageLimitTurn {
+    pub(crate) thread_id: String,
+    pub(crate) turn_id: String,
+    pub(crate) read_at_ms: i64,
+}
+
+impl UnreadyUsageLimitTurn {
+    pub(crate) fn is_valid(&self) -> bool {
+        valid_continuation_identifier(&self.thread_id)
+            && valid_continuation_identifier(&self.turn_id)
+            && self.read_at_ms > 0
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NativeUsageLimitEvidence {
     Absent,
     Confirmed {
         observed_at_ms: i64,
+        confirmed_at: Instant,
+    },
+    ConfirmedProxyMainChat {
         confirmed_at: Instant,
     },
     Conflicting,
@@ -329,18 +349,21 @@ impl UsageLimitCandidate {
     }
 
     fn has_current_evidence(&self, now: Instant) -> bool {
-        !matches!(
-            self.native_evidence,
-            NativeUsageLimitEvidence::Conflicting | NativeUsageLimitEvidence::Displaced
-        ) && self.has_current_observation(now)
+        if let NativeUsageLimitEvidence::ConfirmedProxyMainChat { confirmed_at } =
+            self.native_evidence
+        {
+            return now.saturating_duration_since(confirmed_at)
+                <= NATIVE_USAGE_LIMIT_CONFIRMATION_TTL
+                && self.has_current_proxy_observation(now);
+        }
+        self.native_evidence.confirmed_at_ms(now).is_some()
     }
 
     fn continuation_observation(&self) -> (i64, bool) {
-        let native_observed_at_ms = self.native_evidence.confirmed_at_ms(Instant::now());
-        (
-            native_observed_at_ms.unwrap_or(self.turn.observed_at_ms),
-            native_observed_at_ms.is_some(),
-        )
+        match self.native_evidence {
+            NativeUsageLimitEvidence::Confirmed { observed_at_ms, .. } => (observed_at_ms, true),
+            _ => (self.turn.observed_at_ms, false),
+        }
     }
 
     fn operation_id(&self) -> String {
@@ -361,12 +384,7 @@ fn usage_limit_candidate_is_current(
     state.usage_limit.as_ref().is_some_and(|current| {
         current.turn == candidate.turn
             && current.proxy_observed_at == candidate.proxy_observed_at
-            && candidate
-                .native_evidence
-                .confirmed_at_ms(now)
-                .is_none_or(|expected| {
-                    current.native_evidence.confirmed_at_ms(now) == Some(expected)
-                })
+            && current.continuation_observation() == candidate.continuation_observation()
             && current.has_current_evidence(now)
     })
 }
@@ -435,6 +453,7 @@ struct NativeUsageLimitScanReceipt {
     verified_at: Instant,
     verified_at_ms: i64,
     complete: bool,
+    scan_in_progress: bool,
 }
 
 impl Deref for RecoveryStates {
@@ -2042,6 +2061,10 @@ fn record_proxy_usage_limit(context: &TurnRecoveryContext) {
 }
 
 impl ObservedUsageLimitTurn {
+    pub(crate) fn thread_id(&self) -> &str {
+        &self.thread_id
+    }
+
     pub(crate) fn is_valid(&self) -> bool {
         valid_continuation_identifier(&self.thread_id)
             && valid_continuation_identifier(&self.turn_id)
@@ -2049,6 +2072,10 @@ impl ObservedUsageLimitTurn {
                 valid_continuation_identifier(model) && !model.eq_ignore_ascii_case("unknown")
             })
             && self.observed_at_ms > 0
+    }
+
+    pub(crate) fn is_valid_main_chat_proxy_turn(&self) -> bool {
+        self.model.is_some() && self.is_valid()
     }
 }
 
@@ -2060,9 +2087,7 @@ pub(crate) fn proxy_usage_limit_turns() -> Vec<ProxyUsageLimitTurn> {
         .unwrap_or_default()
 }
 
-pub(crate) fn replace_native_usage_limit_candidates(
-    snapshot: Option<crate::codex_desktop::NativeUsageLimitSnapshot>,
-) {
+pub(crate) fn replace_native_usage_limit_candidates(snapshot: Option<NativeUsageLimitSnapshot>) {
     ensure_owner_ledger_loaded();
     let Ok(mut states) = recovery_states().lock() else {
         return;
@@ -2100,45 +2125,41 @@ impl RecoveryStates {
         conflicting_thread_ids: Vec<String>,
         complete: bool,
     ) {
-        self.apply_native_usage_limit_snapshot(Some(
-            crate::codex_desktop::NativeUsageLimitSnapshot {
-                candidates: turns,
-                conflicting_thread_ids,
-                complete,
-                ..Default::default()
-            },
-        ));
+        self.apply_native_usage_limit_snapshot(Some(NativeUsageLimitSnapshot {
+            candidates: turns,
+            conflicting_thread_ids,
+            complete,
+            ..Default::default()
+        }));
     }
 
-    fn apply_native_usage_limit_snapshot(
-        &mut self,
-        snapshot: Option<crate::codex_desktop::NativeUsageLimitSnapshot>,
-    ) {
-        let scan_was_verified = snapshot.is_some();
-        let snapshot = snapshot.unwrap_or_default();
-        merge_native_usage_limit_candidates(
-            &mut self.threads,
-            snapshot.candidates,
-            snapshot.conflicting_thread_ids,
-            snapshot.stale_proxy_turns,
-            snapshot.complete,
-        );
-        self.native_usage_limit_scan = scan_was_verified.then(|| NativeUsageLimitScanReceipt {
+    fn apply_native_usage_limit_snapshot(&mut self, snapshot: Option<NativeUsageLimitSnapshot>) {
+        let Some(snapshot) = snapshot else {
+            // An unavailable scan provides no new thread evidence. Retain
+            // existing exact bindings only through their normal expiry.
+            self.native_usage_limit_scan = None;
+            return;
+        };
+        let complete = snapshot.complete;
+        let scan_in_progress = snapshot.scan_in_progress;
+        merge_native_usage_limit_candidates(&mut self.threads, snapshot);
+        self.native_usage_limit_scan = Some(NativeUsageLimitScanReceipt {
             verified_at: Instant::now(),
             verified_at_ms: chrono::Utc::now().timestamp_millis(),
-            complete: snapshot.complete,
+            complete,
+            scan_in_progress,
         });
     }
 
     fn clear_native_usage_limit_snapshot(&mut self) {
+        self.native_usage_limit_scan = None;
         merge_native_usage_limit_candidates(
             &mut self.threads,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            true,
+            NativeUsageLimitSnapshot {
+                complete: true,
+                ..Default::default()
+            },
         );
-        self.native_usage_limit_scan = None;
     }
 
     fn usage_limit_resume_count(&self) -> UsageLimitResumeCount {
@@ -2146,26 +2167,47 @@ impl RecoveryStates {
             .native_usage_limit_scan
             .as_ref()
             .filter(|scan| scan.verified_at.elapsed() <= NATIVE_USAGE_LIMIT_CONFIRMATION_TTL);
+        let complete = scan.is_some_and(|scan| scan.complete);
         UsageLimitResumeCount {
             count: self
                 .threads
                 .values()
                 .filter_map(eligible_usage_limit_candidate)
                 .count(),
-            complete: scan.is_some_and(|scan| scan.complete),
+            complete,
+            scan_state: match scan {
+                Some(scan) if scan.complete => "complete",
+                Some(scan) if scan.scan_in_progress => "partial",
+                Some(_) => "incomplete",
+                None => "unverified",
+            },
             scan_verified_at_ms: scan.map(|scan| scan.verified_at_ms),
         }
     }
 }
 
+enum UsageLimitScanObservation {
+    Native(ObservedUsageLimitTurn),
+    ProxyMainChat,
+    Conflicting,
+}
+
 fn merge_native_usage_limit_candidates(
     states: &mut HashMap<String, RecoveryState>,
-    turns: Vec<ObservedUsageLimitTurn>,
-    conflicting_thread_ids: Vec<String>,
-    stale_proxy_turns: Vec<ProxyUsageLimitTurn>,
-    complete: bool,
+    snapshot: NativeUsageLimitSnapshot,
 ) {
-    let mut observed: HashMap<String, Option<ObservedUsageLimitTurn>> = HashMap::new();
+    use UsageLimitScanObservation::{Conflicting, Native, ProxyMainChat};
+
+    let NativeUsageLimitSnapshot {
+        candidates: turns,
+        conflicting_thread_ids,
+        stale_proxy_turns,
+        main_chat_proxy_turns,
+        unready_turns,
+        complete,
+        ..
+    } = snapshot;
+    let mut observed = HashMap::new();
     for turn in turns.into_iter().filter(ObservedUsageLimitTurn::is_valid) {
         observed
             .entry(turn.thread_id.clone())
@@ -2173,25 +2215,90 @@ fn merge_native_usage_limit_candidates(
                 // Renderer windows can overlap. Conflicting turn/model
                 // bindings cannot pick an arbitrary winner for this thread.
                 match previous {
-                    Some(old) if old.turn_id == turn.turn_id => match (&old.model, &turn.model) {
+                    Native(old) if old.turn_id == turn.turn_id => match (&old.model, &turn.model) {
                         (None, Some(_)) => *old = turn.clone(),
                         (Some(_), None) => {}
                         (left, right) if left == right => {
                             old.observed_at_ms = old.observed_at_ms.min(turn.observed_at_ms);
                         }
-                        _ => *previous = None,
+                        _ => *previous = Conflicting,
                     },
-                    _ => *previous = None,
+                    _ => *previous = Conflicting,
                 }
             })
-            .or_insert(Some(turn));
+            .or_insert(Native(turn));
     }
     for thread_id in conflicting_thread_ids {
         // A reported conflict takes precedence over a positive observation
         // from another renderer during the same scan.
-        observed.insert(thread_id, None);
+        observed.insert(thread_id, Conflicting);
     }
     let now = Instant::now();
+    for confirmation in main_chat_proxy_turns
+        .into_iter()
+        .filter(ObservedUsageLimitTurn::is_valid_main_chat_proxy_turn)
+    {
+        let Some(candidate) = states
+            .get(&confirmation.thread_id)
+            .and_then(|state| state.usage_limit.as_ref())
+            .filter(|candidate| {
+                candidate.has_current_proxy_observation(now)
+                    && candidate.turn.turn_id == confirmation.turn_id
+                    && candidate.turn.observed_at_ms == confirmation.observed_at_ms
+            })
+        else {
+            continue;
+        };
+        // A proxy error identifies the failed request. Only the Desktop
+        // read can verify it is a settled turn in a main chat.
+        if candidate.turn.model != confirmation.model {
+            observed.insert(confirmation.thread_id, Conflicting);
+            continue;
+        }
+        observed
+            .entry(confirmation.thread_id)
+            .and_modify(|previous| {
+                if let Native(turn) = previous {
+                    if turn.turn_id != confirmation.turn_id
+                        || (turn.model.is_some() && turn.model != confirmation.model)
+                    {
+                        *previous = Conflicting;
+                    }
+                }
+            })
+            .or_insert(ProxyMainChat);
+    }
+    for unready in unready_turns
+        .into_iter()
+        .filter(UnreadyUsageLimitTurn::is_valid)
+    {
+        let stored = states
+            .get(&unready.thread_id)
+            .and_then(|state| state.usage_limit.as_ref());
+        let turn = match observed.get(&unready.thread_id) {
+            Some(Native(turn)) => Some(turn),
+            Some(Conflicting) => continue,
+            Some(ProxyMainChat) | None => stored.map(|candidate| &candidate.turn),
+        };
+        let Some(turn) = turn.filter(|turn| turn.turn_id == unready.turn_id) else {
+            continue;
+        };
+        let stored_observed_at_ms = stored
+            .filter(|candidate| candidate.turn.turn_id == turn.turn_id)
+            .map_or(0, |candidate| {
+                candidate.turn.observed_at_ms.max(
+                    candidate
+                        .native_evidence
+                        .confirmed_at_ms(now)
+                        .unwrap_or_default(),
+                )
+            });
+        if turn.observed_at_ms.max(stored_observed_at_ms) <= unready.read_at_ms {
+            // A fresh same-turn blocker wins over ready evidence from a peer.
+            // Unlike displacement, a later ready scan can confirm it again.
+            observed.insert(unready.thread_id, Conflicting);
+        }
+    }
     for stale in stale_proxy_turns {
         let Some(candidate) = states
             .get_mut(&stale.thread_id)
@@ -2211,19 +2318,25 @@ fn merge_native_usage_limit_candidates(
     // request as active, which would otherwise block the native observation
     // forever. Reconcile only an exact, current tracked turn. A mismatched
     // turn, model, or action epoch must remain blocked by the normal guards.
-    for turn in observed.values().filter_map(Option::as_ref) {
-        if let Some(state) = states.get_mut(&turn.thread_id) {
+    for observation in observed.values() {
+        if let Native(turn) = observation {
+            let Some(state) = states.get_mut(&turn.thread_id) else {
+                continue;
+            };
             if native_terminal_turn_matches_active_state(state, turn) {
                 reset_automatic_state(state, false);
             }
         }
     }
     let reconcile_candidate =
-        |state: &mut RecoveryState, observation: Option<&Option<ObservedUsageLimitTurn>>| {
+        |state: &mut RecoveryState, observation: Option<&UsageLimitScanObservation>| {
             let Some(candidate) = state.usage_limit.as_mut() else {
                 return true;
             };
-            let observed_turn = observation.and_then(Option::as_ref);
+            let observed_turn = match observation {
+                Some(Native(turn)) => Some(turn),
+                _ => None,
+            };
             if candidate.native_evidence == NativeUsageLimitEvidence::Displaced
                 && !observed_turn.is_some_and(|turn| {
                     turn.turn_id != candidate.turn.turn_id
@@ -2236,7 +2349,7 @@ fn merge_native_usage_limit_candidates(
                 return true;
             }
             candidate.native_evidence = match observation {
-                Some(Some(turn))
+                Some(Native(turn))
                     if turn.turn_id == candidate.turn.turn_id
                         && (turn.model == candidate.turn.model
                             || (turn.model.is_none() && candidate.proxy_observed_at.is_some())) =>
@@ -2246,10 +2359,12 @@ fn merge_native_usage_limit_candidates(
                         confirmed_at: now,
                     }
                 }
-                Some(native)
+                Some(ProxyMainChat) => {
+                    NativeUsageLimitEvidence::ConfirmedProxyMainChat { confirmed_at: now }
+                }
+                Some(_)
                     if candidate.proxy_observed_at.is_some()
-                        && native
-                            .as_ref()
+                        && observed_turn
                             .is_none_or(|turn| turn.turn_id == candidate.turn.turn_id) =>
                 {
                     // Keep the proxy's binding while the renderer disagrees, so a
@@ -2257,7 +2372,7 @@ fn merge_native_usage_limit_candidates(
                     NativeUsageLimitEvidence::Conflicting
                 }
                 _ if candidate.native_evidence == NativeUsageLimitEvidence::Conflicting
-                    && !observation.and_then(Option::as_ref).is_some_and(|turn| {
+                    && !observed_turn.is_some_and(|turn| {
                         turn.observed_at_ms > candidate.turn.observed_at_ms
                     }) =>
                 {
@@ -2289,10 +2404,10 @@ fn merge_native_usage_limit_candidates(
             }
         }
     }
-    for (thread_id, turn) in observed
-        .into_iter()
-        .filter_map(|(id, turn)| Some((id, turn?)))
-    {
+    for (thread_id, observation) in observed {
+        let Native(turn) = observation else {
+            continue;
+        };
         let state = states.entry(thread_id).or_default();
         if state.usage_limit.as_ref().is_some_and(|candidate| {
             candidate.native_evidence != NativeUsageLimitEvidence::Absent
@@ -2388,25 +2503,35 @@ fn usage_limit_resume_snapshot(
         .collect())
 }
 
-#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct UsageLimitResumeCount {
     count: usize,
     complete: bool,
+    /// `"complete"`, `"partial"` (enumeration is in progress),
+    /// `"incomplete"` (the scan ended with gaps), or `"unverified"`
+    /// (no verified snapshot within the confirmation window).
+    #[serde(rename = "scanState")]
+    scan_state: &'static str,
     #[serde(rename = "scanVerifiedAtMs", skip_serializing_if = "Option::is_none")]
     scan_verified_at_ms: Option<i64>,
+}
+
+impl Default for UsageLimitResumeCount {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            complete: false,
+            scan_state: "unverified",
+            scan_verified_at_ms: None,
+        }
+    }
 }
 
 pub(crate) fn codex_usage_limit_resume_count() -> Result<UsageLimitResumeCount, String> {
     let (count, scan, changed) = {
         let mut states = usage_limit_resume_states()?;
         let count = states.usage_limit_resume_count();
-        let scan = if count.complete {
-            "complete"
-        } else if count.scan_verified_at_ms.is_some() {
-            "partial"
-        } else {
-            "unverified"
-        };
+        let scan = count.scan_state;
         // Report the same projection that the ribbon reads. New timestamps
         // from unchanged polling results don't create additional log entries.
         let current = (count.count, scan);
@@ -2434,6 +2559,7 @@ enum UsageLimitResumeOutcome {
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageLimitResumeReport {
+    candidate_count: usize,
     submitted: usize,
     deferred: usize,
     desktop_unavailable: usize,
@@ -2463,13 +2589,24 @@ pub(crate) async fn resume_usage_limited_turns() -> Result<UsageLimitResumeRepor
         .try_lock()
         .map_err(|_| "CC Switch is already sending continue to usage-limited Codex sessions")?;
     let candidates = usage_limit_resume_snapshot()?;
+    let mut report = UsageLimitResumeReport {
+        candidate_count: candidates.len(),
+        ..Default::default()
+    };
     let mut outcomes = futures::stream::iter(candidates)
         .map(|(epoch, candidate)| resume_usage_limited_turn(epoch, candidate))
         .buffer_unordered(4);
-    let mut report = UsageLimitResumeReport::default();
     while let Some(outcome) = outcomes.next().await {
         report.record(outcome);
     }
+    log::info!(
+        "[Codex/Recovery] usage-limit batch candidates={} submitted={} skipped={} deferred={} uncertain={}",
+        report.candidate_count,
+        report.submitted,
+        report.skipped,
+        report.deferred,
+        report.uncertain,
+    );
     Ok(report)
 }
 
@@ -3290,6 +3427,24 @@ mod tests {
         turn
     }
 
+    fn confirm_proxy_main_chats(contexts: &[&TurnRecoveryContext]) {
+        recovery_states()
+            .lock()
+            .unwrap()
+            .apply_native_usage_limit_snapshot(Some(NativeUsageLimitSnapshot {
+                main_chat_proxy_turns: contexts
+                    .iter()
+                    .map(|context| ObservedUsageLimitTurn {
+                        thread_id: context.desktop_thread_id.clone(),
+                        turn_id: context.desktop_turn_id.clone().unwrap(),
+                        model: Some(context.desktop_model.clone()),
+                        observed_at_ms: context.observed_at_ms,
+                    })
+                    .collect(),
+                ..Default::default()
+            }));
+    }
+
     fn temporary_usage_limit_error() -> Value {
         serde_json::json!({
             "type": "usage_limit_reached",
@@ -3303,6 +3458,7 @@ mod tests {
 
         let http = exact_usage_limit_context("bulk-resume-http", 0);
         let sse = exact_usage_limit_context("bulk-resume-sse", 0);
+        let unconfirmed = exact_usage_limit_context("bulk-resume-unconfirmed", 0);
         let pending = exact_usage_limit_context("bulk-resume-pending", 0);
         let cancelled = exact_usage_limit_context("bulk-resume-cancelled", 0);
         let hard_limit = exact_usage_limit_context("bulk-resume-quota", 0);
@@ -3313,7 +3469,7 @@ mod tests {
             status: 429,
             body: Some(serde_json::json!({"error": temporary_usage_limit_error()}).to_string()),
         };
-        for turn in [&http, &no_turn_id, &external] {
+        for turn in [&http, &unconfirmed, &no_turn_id, &external] {
             let tracking = track_turn(turn);
             handle_recovery_forward_error(turn.clone(), &temporary, "upstream_request_failed");
             drop(tracking);
@@ -3348,22 +3504,51 @@ mod tests {
         );
         drop(quota_tracking);
 
-        let candidates = usage_limit_resume_snapshot().unwrap();
-        for turn in [&http, &sse] {
-            let candidate = &candidates
+        let proxy_turns = proxy_usage_limit_turns();
+        for turn in [&http, &sse, &unconfirmed] {
+            let proxy_turn = proxy_turns
                 .iter()
-                .find(|(epoch, _)| epoch.thread_id == turn.desktop_thread_id)
-                .unwrap()
-                .1;
-            assert_eq!(Some(&candidate.turn.turn_id), turn.desktop_turn_id.as_ref());
+                .find(|proxy_turn| proxy_turn.thread_id == turn.desktop_thread_id)
+                .unwrap();
+            assert_eq!(Some(&proxy_turn.turn_id), turn.desktop_turn_id.as_ref());
+            assert_eq!(proxy_turn.observed_at_ms, turn.observed_at_ms);
         }
         for turn in [&pending, &cancelled, &hard_limit, &no_turn_id, &external] {
+            assert!(proxy_turns
+                .iter()
+                .all(|proxy_turn| proxy_turn.thread_id != turn.desktop_thread_id));
+        }
+
+        let candidates = usage_limit_resume_snapshot().unwrap();
+        for turn in [&http, &sse, &unconfirmed] {
+            assert!(candidates
+                .iter()
+                .all(|(epoch, _)| epoch.thread_id != turn.desktop_thread_id));
+        }
+
+        confirm_proxy_main_chats(&[&http, &sse]);
+        let candidates = usage_limit_resume_snapshot().unwrap();
+        for turn in [&http, &sse] {
+            let (_, candidate) = candidates
+                .iter()
+                .find(|(epoch, _)| epoch.thread_id == turn.desktop_thread_id)
+                .unwrap();
+            assert_eq!(Some(&candidate.turn.turn_id), turn.desktop_turn_id.as_ref());
+        }
+        for turn in [
+            &pending,
+            &cancelled,
+            &hard_limit,
+            &no_turn_id,
+            &external,
+            &unconfirmed,
+        ] {
             assert!(candidates
                 .iter()
                 .all(|(epoch, _)| epoch.thread_id != turn.desktop_thread_id));
         }
         drop(pending_tracking);
-        for turn in [&http, &sse] {
+        for turn in [&http, &sse, &unconfirmed] {
             mark_turn_completed(&turn.desktop_thread_id);
         }
     }
@@ -3411,6 +3596,7 @@ mod tests {
         apply_recovery_decision(&context, RecoveryDecision::UsageLimit("response_failed"));
         drop(tracking);
         assert!(recovery_is_active(&context));
+        confirm_proxy_main_chats(&[&context]);
         let (epoch, candidate) = usage_limit_resume_snapshot()
             .unwrap()
             .into_iter()
@@ -3445,6 +3631,7 @@ mod tests {
         let tracking = track_turn(&context);
         record_proxy_usage_limit(&context);
         drop(tracking);
+        confirm_proxy_main_chats(&[&context]);
         let (epoch, candidate) = usage_limit_resume_snapshot()
             .unwrap()
             .into_iter()
@@ -3462,7 +3649,11 @@ mod tests {
         recovery_states()
             .lock()
             .unwrap()
-            .replace_native_usage_limit_snapshot(Vec::new(), vec![epoch.thread_id.clone()], false);
+            .apply_native_usage_limit_snapshot(Some(NativeUsageLimitSnapshot {
+                main_chat_proxy_turns: vec![candidate.turn.clone()],
+                conflicting_thread_ids: vec![epoch.thread_id.clone()],
+                ..Default::default()
+            }));
         assert!(!authorize_continuation_commit(
             &operation,
             Some(&candidate),
@@ -3511,6 +3702,7 @@ mod tests {
         let tracking = track_turn(&context);
         record_proxy_usage_limit(&context);
         drop(tracking);
+        confirm_proxy_main_chats(&[&context]);
         let (epoch, candidate) = usage_limit_resume_snapshot()
             .unwrap()
             .into_iter()
@@ -3565,6 +3757,7 @@ mod tests {
         let tracking = track_turn(&context);
         record_proxy_usage_limit(&context);
         drop(tracking);
+        confirm_proxy_main_chats(&[&context]);
         let (epoch, candidate) = usage_limit_resume_snapshot()
             .unwrap()
             .into_iter()
@@ -3605,12 +3798,16 @@ mod tests {
                 if receipt.status == OwnerContinuationStatus::Uncertain
         ));
 
-        let mut report = UsageLimitResumeReport::default();
+        let mut report = UsageLimitResumeReport {
+            candidate_count: 2,
+            ..Default::default()
+        };
         report.record(deferred);
         report.record(uncertain);
         assert_eq!(
             serde_json::to_value(report).unwrap(),
             serde_json::json!({
+                "candidateCount": 2,
                 "submitted": 0,
                 "deferred": 1,
                 "desktopUnavailable": 1,
@@ -3634,10 +3831,11 @@ mod tests {
         let mut states = HashMap::new();
         merge_native_usage_limit_candidates(
             &mut states,
-            vec![duplicate, turn.clone()],
-            Vec::new(),
-            Vec::new(),
-            true,
+            NativeUsageLimitSnapshot {
+                candidates: vec![duplicate, turn.clone()],
+                complete: true,
+                ..Default::default()
+            },
         );
         let state = &states[&turn.thread_id];
         assert_eq!(eligible_usage_limit_candidate(state).unwrap().turn, turn);
@@ -3646,10 +3844,11 @@ mod tests {
         conflict.turn_id = "conflicting-turn".into();
         merge_native_usage_limit_candidates(
             &mut states,
-            vec![turn.clone(), conflict],
-            Vec::new(),
-            Vec::new(),
-            true,
+            NativeUsageLimitSnapshot {
+                candidates: vec![turn.clone(), conflict],
+                complete: true,
+                ..Default::default()
+            },
         );
         assert!(!states.contains_key(&turn.thread_id));
 
@@ -3667,13 +3866,20 @@ mod tests {
         states.insert(turn.thread_id.clone(), state);
         merge_native_usage_limit_candidates(
             &mut states,
-            vec![turn.clone()],
-            Vec::new(),
-            Vec::new(),
-            true,
+            NativeUsageLimitSnapshot {
+                candidates: vec![turn.clone()],
+                complete: true,
+                ..Default::default()
+            },
         );
         assert!(eligible_usage_limit_candidate(&states[&turn.thread_id]).is_some());
-        merge_native_usage_limit_candidates(&mut states, Vec::new(), Vec::new(), Vec::new(), true);
+        merge_native_usage_limit_candidates(
+            &mut states,
+            NativeUsageLimitSnapshot {
+                complete: true,
+                ..Default::default()
+            },
+        );
         assert!(!states.contains_key(&turn.thread_id));
     }
 
@@ -3696,15 +3902,16 @@ mod tests {
 
         merge_native_usage_limit_candidates(
             &mut states,
-            vec![ObservedUsageLimitTurn {
-                thread_id: tracked.desktop_thread_id.clone(),
-                turn_id: tracked.desktop_turn_id.clone().unwrap(),
-                model: Some(tracked.desktop_model.clone()),
-                observed_at_ms: tracked.observed_at_ms + 1,
-            }],
-            Vec::new(),
-            Vec::new(),
-            true,
+            NativeUsageLimitSnapshot {
+                candidates: vec![ObservedUsageLimitTurn {
+                    thread_id: tracked.desktop_thread_id.clone(),
+                    turn_id: tracked.desktop_turn_id.clone().unwrap(),
+                    model: Some(tracked.desktop_model.clone()),
+                    observed_at_ms: tracked.observed_at_ms + 1,
+                }],
+                complete: true,
+                ..Default::default()
+            },
         );
 
         let state = &states[&tracked.desktop_thread_id];
@@ -3732,15 +3939,16 @@ mod tests {
 
         merge_native_usage_limit_candidates(
             &mut states,
-            vec![ObservedUsageLimitTurn {
-                thread_id: tracked.desktop_thread_id.clone(),
-                turn_id: "different-turn".into(),
-                model: Some(tracked.desktop_model.clone()),
-                observed_at_ms: tracked.observed_at_ms + 1,
-            }],
-            Vec::new(),
-            Vec::new(),
-            true,
+            NativeUsageLimitSnapshot {
+                candidates: vec![ObservedUsageLimitTurn {
+                    thread_id: tracked.desktop_thread_id.clone(),
+                    turn_id: "different-turn".into(),
+                    model: Some(tracked.desktop_model.clone()),
+                    observed_at_ms: tracked.observed_at_ms + 1,
+                }],
+                complete: true,
+                ..Default::default()
+            },
         );
 
         let state = &states[&tracked.desktop_thread_id];
@@ -3816,10 +4024,11 @@ mod tests {
             false,
         );
 
-        assert_eq!(
-            states.usage_limit_resume_count(),
-            UsageLimitResumeCount::default()
-        );
+        let count = states.usage_limit_resume_count();
+        assert_eq!(count.count, 0);
+        assert!(!count.complete);
+        assert_eq!(count.scan_state, "incomplete");
+        assert!(count.scan_verified_at_ms.is_some());
         assert!(!states.contains_key(&native.thread_id));
         let proxy_candidate = states[&proxy.thread_id].usage_limit.as_ref().unwrap();
         assert_eq!(proxy_candidate.turn, proxy);
@@ -3860,6 +4069,10 @@ mod tests {
             .entry(proxy.thread_id.clone())
             .or_default()
             .usage_limit = Some(proxy_candidate.clone());
+        states.apply_native_usage_limit_snapshot(Some(NativeUsageLimitSnapshot {
+            main_chat_proxy_turns: vec![proxy.clone()],
+            ..Default::default()
+        }));
         assert_eq!(states.usage_limit_resume_count().count, 3);
 
         states.replace_native_usage_limit_snapshot(
@@ -3889,6 +4102,113 @@ mod tests {
             NativeUsageLimitEvidence::Conflicting
         );
         assert!(eligible_usage_limit_candidate(&states[&unrelated.thread_id]).is_some());
+    }
+
+    #[test]
+    fn incomplete_scan_withholds_exact_unready_turns_until_they_are_ready_again() {
+        let native = ObservedUsageLimitTurn {
+            thread_id: "native-unready-thread".into(),
+            turn_id: "failed-turn".into(),
+            model: Some("gpt-test".into()),
+            observed_at_ms: 200,
+        };
+        let proxy = ObservedUsageLimitTurn {
+            thread_id: "proxy-unready-thread".into(),
+            ..native.clone()
+        };
+        let unrelated = ObservedUsageLimitTurn {
+            thread_id: "unrelated-thread".into(),
+            ..native.clone()
+        };
+        let mut states = RecoveryStates::default();
+        states
+            .entry(proxy.thread_id.clone())
+            .or_default()
+            .usage_limit = Some(UsageLimitCandidate {
+            turn: proxy.clone(),
+            proxy_observed_at: Some(Instant::now()),
+            native_evidence: NativeUsageLimitEvidence::Absent,
+        });
+        let seed = NativeUsageLimitSnapshot {
+            candidates: vec![native.clone(), unrelated.clone()],
+            main_chat_proxy_turns: vec![proxy.clone()],
+            complete: true,
+            ..Default::default()
+        };
+        states.apply_native_usage_limit_snapshot(Some(seed));
+        assert_eq!(states.usage_limit_resume_count().count, 3);
+
+        let unready = |turn: &ObservedUsageLimitTurn, read_at_ms| UnreadyUsageLimitTurn {
+            thread_id: turn.thread_id.clone(),
+            turn_id: turn.turn_id.clone(),
+            read_at_ms,
+        };
+        states.apply_native_usage_limit_snapshot(Some(NativeUsageLimitSnapshot {
+            unready_turns: vec![
+                unready(&native, 199),
+                UnreadyUsageLimitTurn {
+                    turn_id: "older-turn".into(),
+                    ..unready(&proxy, 201)
+                },
+            ],
+            ..Default::default()
+        }));
+        assert_eq!(states.usage_limit_resume_count().count, 3);
+
+        states.apply_native_usage_limit_snapshot(Some(NativeUsageLimitSnapshot {
+            // A positive peer cannot override a current same-turn blocker.
+            candidates: vec![native.clone()],
+            main_chat_proxy_turns: vec![proxy.clone()],
+            unready_turns: vec![unready(&native, 201), unready(&proxy, 201)],
+            ..Default::default()
+        }));
+        assert_eq!(states.usage_limit_resume_count().count, 1);
+        assert!(eligible_usage_limit_candidate(&states[&unrelated.thread_id]).is_some());
+        assert!(!states.contains_key(&native.thread_id));
+        assert!(eligible_usage_limit_candidate(&states[&proxy.thread_id]).is_none());
+        assert_eq!(states.proxy_usage_limit_turns().len(), 1);
+
+        states.apply_native_usage_limit_snapshot(Some(NativeUsageLimitSnapshot {
+            candidates: vec![native],
+            main_chat_proxy_turns: vec![proxy],
+            ..Default::default()
+        }));
+        assert_eq!(states.usage_limit_resume_count().count, 3);
+    }
+
+    #[test]
+    fn delayed_blocker_cannot_veto_a_newer_same_turn_confirmation() {
+        let mut states = RecoveryStates::default();
+        let turn = ObservedUsageLimitTurn {
+            thread_id: "reconfirmed-thread".into(),
+            turn_id: "failed-turn".into(),
+            model: Some("gpt-test".into()),
+            observed_at_ms: 200,
+        };
+        let reconfirmed = ObservedUsageLimitTurn {
+            observed_at_ms: 300,
+            ..turn.clone()
+        };
+        for confirmation in [turn.clone(), reconfirmed] {
+            states.apply_native_usage_limit_snapshot(Some(NativeUsageLimitSnapshot {
+                candidates: vec![confirmation],
+                ..Default::default()
+            }));
+        }
+        let blocker = |read_at_ms| NativeUsageLimitSnapshot {
+            unready_turns: vec![UnreadyUsageLimitTurn {
+                thread_id: turn.thread_id.clone(),
+                turn_id: turn.turn_id.clone(),
+                read_at_ms,
+            }],
+            ..Default::default()
+        };
+
+        states.apply_native_usage_limit_snapshot(Some(blocker(250)));
+        assert_eq!(states.usage_limit_resume_count().count, 1);
+
+        states.apply_native_usage_limit_snapshot(Some(blocker(301)));
+        assert_eq!(states.usage_limit_resume_count().count, 0);
     }
 
     #[test]
@@ -4008,6 +4328,10 @@ mod tests {
             .entry(turn.thread_id.clone())
             .or_default()
             .usage_limit = Some(proxy.clone());
+        states.apply_native_usage_limit_snapshot(Some(NativeUsageLimitSnapshot {
+            main_chat_proxy_turns: vec![turn.clone()],
+            ..Default::default()
+        }));
         assert_eq!(states.usage_limit_resume_count().count, 1);
         assert_eq!(
             proxy.continuation_observation(),
@@ -4109,17 +4433,30 @@ mod tests {
     }
 
     #[test]
-    fn usage_limit_count_identifies_current_verified_scans_even_when_partial() {
+    fn usage_limit_count_serializes_current_scan_state_and_verification_time() {
         let mut states = RecoveryStates::default();
         let before_publish_ms = chrono::Utc::now().timestamp_millis();
-        for complete in [true, false] {
-            states.replace_native_usage_limit_snapshot(Vec::new(), Vec::new(), complete);
+        for (complete, scan_in_progress, scan_state) in [
+            (true, false, "complete"),
+            (false, true, "partial"),
+            (false, false, "incomplete"),
+        ] {
+            states.apply_native_usage_limit_snapshot(Some(NativeUsageLimitSnapshot {
+                complete,
+                scan_in_progress,
+                ..Default::default()
+            }));
             let count = states.usage_limit_resume_count();
             let verified_at_ms = count.scan_verified_at_ms.unwrap();
             assert!(verified_at_ms >= before_publish_ms);
             assert_eq!(
                 serde_json::to_value(count).unwrap(),
-                serde_json::json!({"count": 0, "complete": complete, "scanVerifiedAtMs": verified_at_ms})
+                serde_json::json!({
+                    "count": 0,
+                    "complete": complete,
+                    "scanState": scan_state,
+                    "scanVerifiedAtMs": verified_at_ms,
+                })
             );
 
             states.native_usage_limit_scan.as_mut().unwrap().verified_at =
@@ -4134,12 +4471,51 @@ mod tests {
         states.apply_native_usage_limit_snapshot(None);
         assert_eq!(
             serde_json::to_value(states.usage_limit_resume_count()).unwrap(),
-            serde_json::json!({"count": 0, "complete": false})
+            serde_json::json!({"count": 0, "complete": false, "scanState": "unverified"})
         );
     }
 
     #[test]
-    fn usage_limit_count_keeps_eligible_proxy_evidence_when_native_observation_is_unavailable() {
+    fn usage_limit_count_distinguishes_active_incomplete_and_unverified_scans() {
+        let mut states = RecoveryStates::default();
+        // No verified snapshot has been published at all.
+        assert_eq!(states.usage_limit_resume_count().scan_state, "unverified");
+
+        states.apply_native_usage_limit_snapshot(Some(NativeUsageLimitSnapshot {
+            scan_in_progress: true,
+            ..Default::default()
+        }));
+        let partial = states.usage_limit_resume_count();
+        assert_eq!(partial.scan_state, "partial");
+        assert!(!partial.complete);
+        assert!(partial.scan_verified_at_ms.is_some());
+
+        states.replace_native_usage_limit_snapshot(Vec::new(), Vec::new(), false);
+        let incomplete = states.usage_limit_resume_count();
+        assert_eq!(incomplete.scan_state, "incomplete");
+        assert!(!incomplete.complete);
+        assert!(incomplete.scan_verified_at_ms.is_some());
+
+        states.replace_native_usage_limit_snapshot(Vec::new(), Vec::new(), true);
+        assert_eq!(states.usage_limit_resume_count().scan_state, "complete");
+
+        // An observer that could not read the renderer withdraws its receipt
+        // rather than claiming a scan is still running.
+        states.apply_native_usage_limit_snapshot(None);
+        let unverified = states.usage_limit_resume_count();
+        assert_eq!(unverified.scan_state, "unverified");
+        assert!(!unverified.complete);
+        assert!(unverified.scan_verified_at_ms.is_none());
+
+        // So does a receipt that outlived its confirmation window.
+        states.replace_native_usage_limit_snapshot(Vec::new(), Vec::new(), true);
+        states.native_usage_limit_scan.as_mut().unwrap().verified_at =
+            Instant::now() - NATIVE_USAGE_LIMIT_CONFIRMATION_TTL - Duration::from_secs(1);
+        assert_eq!(states.usage_limit_resume_count().scan_state, "unverified");
+    }
+
+    #[test]
+    fn proxy_usage_limit_requires_an_exact_current_main_chat_confirmation() {
         let turn = ObservedUsageLimitTurn {
             thread_id: "proxy-count-thread".into(),
             turn_id: "proxy-count-turn".into(),
@@ -4155,16 +4531,47 @@ mod tests {
         });
         assert_eq!(
             states.usage_limit_resume_count(),
-            UsageLimitResumeCount {
-                count: 1,
-                ..Default::default()
-            }
+            UsageLimitResumeCount::default()
         );
+        assert_eq!(states.proxy_usage_limit_turns().len(), 1);
 
-        states.replace_native_usage_limit_snapshot(vec![turn.clone()], Vec::new(), true);
+        let publish = |states: &mut RecoveryStates, confirmation| {
+            states.apply_native_usage_limit_snapshot(Some(NativeUsageLimitSnapshot {
+                main_chat_proxy_turns: vec![confirmation],
+                complete: true,
+                ..Default::default()
+            }));
+        };
+        for mismatched in [
+            ObservedUsageLimitTurn {
+                thread_id: "another-thread".into(),
+                ..turn.clone()
+            },
+            ObservedUsageLimitTurn {
+                turn_id: "another-turn".into(),
+                ..turn.clone()
+            },
+            ObservedUsageLimitTurn {
+                observed_at_ms: 199,
+                ..turn.clone()
+            },
+            ObservedUsageLimitTurn {
+                model: Some("another-model".into()),
+                ..turn.clone()
+            },
+        ] {
+            publish(&mut states, mismatched);
+            assert_eq!(states.usage_limit_resume_count().count, 0);
+        }
+        publish(&mut states, turn.clone());
         let count = states.usage_limit_resume_count();
         assert_eq!(count.count, 1);
         assert!(count.complete);
+        let candidate = eligible_usage_limit_candidate(&states[&turn.thread_id]).unwrap();
+        assert_eq!(
+            candidate.continuation_observation(),
+            (turn.observed_at_ms, false)
+        );
 
         states.apply_native_usage_limit_snapshot(None);
         assert_eq!(
@@ -4175,20 +4582,32 @@ mod tests {
             }
         );
 
-        let state = states.get_mut(&turn.thread_id).unwrap();
-        state.usage_limit.as_mut().unwrap().native_evidence = NativeUsageLimitEvidence::Confirmed {
-            observed_at_ms: turn.observed_at_ms,
-            confirmed_at: Instant::now()
-                - NATIVE_USAGE_LIMIT_CONFIRMATION_TTL
-                - Duration::from_secs(1),
-        };
-        let candidate = eligible_usage_limit_candidate(state).unwrap();
+        states.clear_native_usage_limit_snapshot();
         assert_eq!(
-            candidate.continuation_observation(),
-            (turn.observed_at_ms, false)
+            states.usage_limit_resume_count(),
+            UsageLimitResumeCount::default()
         );
+        assert_eq!(states.proxy_usage_limit_turns().len(), 1);
 
-        advance_action_epoch(states.get_mut(&turn.thread_id).unwrap());
+        publish(&mut states, turn.clone());
+        let state = states.get_mut(&turn.thread_id).unwrap();
+        state.usage_limit.as_mut().unwrap().native_evidence =
+            NativeUsageLimitEvidence::ConfirmedProxyMainChat {
+                confirmed_at: Instant::now()
+                    - NATIVE_USAGE_LIMIT_CONFIRMATION_TTL
+                    - Duration::from_secs(1),
+            };
+        assert!(eligible_usage_limit_candidate(state).is_none());
+        assert_eq!(states.proxy_usage_limit_turns().len(), 1);
+
+        let state = states.get_mut(&turn.thread_id).unwrap();
+        state.usage_limit.as_mut().unwrap().proxy_observed_at =
+            Some(Instant::now() - RECOVERY_STATE_TTL - Duration::from_secs(1));
+        publish(&mut states, turn.clone());
+        assert_eq!(states.usage_limit_resume_count().count, 0);
+        assert!(states.proxy_usage_limit_turns().is_empty());
+
+        states.clear_native_usage_limit_snapshot();
         assert_eq!(
             states.usage_limit_resume_count(),
             UsageLimitResumeCount::default()
@@ -4204,17 +4623,19 @@ mod tests {
             observed_at_ms: 200,
         };
         let mut states = RecoveryStates::default();
-        let candidate = UsageLimitCandidate {
-            turn: turn.clone(),
-            proxy_observed_at: Some(Instant::now()),
-            native_evidence: NativeUsageLimitEvidence::Absent,
-        };
         states
             .entry(turn.thread_id.clone())
             .or_default()
-            .usage_limit = Some(candidate.clone());
+            .usage_limit = Some(UsageLimitCandidate {
+            turn: turn.clone(),
+            proxy_observed_at: Some(Instant::now()),
+            native_evidence: NativeUsageLimitEvidence::Absent,
+        });
         states.replace_native_usage_limit_snapshot(vec![turn.clone()], Vec::new(), true);
         assert_eq!(states.usage_limit_resume_count().count, 1);
+        let candidate = eligible_usage_limit_candidate(&states[&turn.thread_id])
+            .unwrap()
+            .clone();
 
         states.replace_native_usage_limit_snapshot(Vec::new(), vec![turn.thread_id.clone()], false);
         assert_eq!(states.usage_limit_resume_count().count, 0);
@@ -4245,7 +4666,7 @@ mod tests {
         let turn = ObservedUsageLimitTurn {
             thread_id: "proxy-observation-thread".into(),
             turn_id: "proxy-observation-turn".into(),
-            model: None,
+            model: Some("gpt-test".into()),
             observed_at_ms: 200,
         };
         let mut states = RecoveryStates::default();
@@ -4260,8 +4681,13 @@ mod tests {
             .usage_limit = Some(proxy.clone());
         let mut unrelated = proxy.clone();
         unrelated.turn.thread_id = "unrelated-proxy-thread".into();
+        let unrelated_turn = unrelated.turn.clone();
         let unrelated_state = states.entry(unrelated.turn.thread_id.clone()).or_default();
         unrelated_state.usage_limit = Some(unrelated);
+        states.apply_native_usage_limit_snapshot(Some(NativeUsageLimitSnapshot {
+            main_chat_proxy_turns: vec![turn.clone(), unrelated_turn.clone()],
+            ..Default::default()
+        }));
         let mut watched = states.proxy_usage_limit_turns();
         watched.sort_by(|left, right| left.thread_id.cmp(&right.thread_id));
         assert_eq!(watched.len(), 2);
@@ -4290,6 +4716,7 @@ mod tests {
         states.apply_native_usage_limit_snapshot(Some(
             crate::codex_desktop::NativeUsageLimitSnapshot {
                 candidates: vec![turn.clone()],
+                main_chat_proxy_turns: vec![turn.clone(), unrelated_turn.clone()],
                 stale_proxy_turns: vec![observed],
                 complete: true,
                 ..Default::default()
@@ -4301,12 +4728,21 @@ mod tests {
             &proxy
         ));
 
-        states.replace_native_usage_limit_snapshot(Vec::new(), Vec::new(), true);
+        states.apply_native_usage_limit_snapshot(Some(NativeUsageLimitSnapshot {
+            main_chat_proxy_turns: vec![unrelated_turn.clone()],
+            complete: true,
+            ..Default::default()
+        }));
         assert_eq!(states.usage_limit_resume_count().count, 1);
         for complete in [false, true] {
             // The window that disproved this failure can disappear while an
             // older renderer continues to report it.
-            states.replace_native_usage_limit_snapshot(vec![turn.clone()], Vec::new(), complete);
+            states.apply_native_usage_limit_snapshot(Some(NativeUsageLimitSnapshot {
+                candidates: vec![turn.clone()],
+                main_chat_proxy_turns: vec![turn.clone(), unrelated_turn.clone()],
+                complete,
+                ..Default::default()
+            }));
             assert_eq!(states.usage_limit_resume_count().count, 1);
             assert!(!usage_limit_candidate_is_current(
                 &states[&turn.thread_id],
@@ -4318,7 +4754,12 @@ mod tests {
             observed_at_ms: 300,
             ..turn
         };
-        states.replace_native_usage_limit_snapshot(vec![replacement.clone()], Vec::new(), true);
+        states.apply_native_usage_limit_snapshot(Some(NativeUsageLimitSnapshot {
+            candidates: vec![replacement.clone()],
+            main_chat_proxy_turns: vec![unrelated_turn],
+            complete: true,
+            ..Default::default()
+        }));
         assert_eq!(states.usage_limit_resume_count().count, 2);
         assert_eq!(
             eligible_usage_limit_candidate(&states[&replacement.thread_id])
@@ -5106,7 +5547,8 @@ mod tests {
             .contains_key(&epoch.thread_id));
 
         let mut states = recovery_states().lock().unwrap();
-        states.replace_native_usage_limit_snapshot(vec![turn], Vec::new(), true);
+        // Report only this test's thread to the shared recovery state.
+        states.replace_native_usage_limit_snapshot(vec![turn], Vec::new(), false);
         drop(states);
         let (fresh_epoch, fresh_candidate) = usage_limit_resume_snapshot()
             .unwrap()
@@ -5148,6 +5590,7 @@ mod tests {
         let tracking = track_turn(&context);
         record_proxy_usage_limit(&context);
         drop(tracking);
+        confirm_proxy_main_chats(&[&context]);
         let epoch = capture_owner_continuation_epoch(&context.desktop_thread_id).unwrap();
         let (_, candidate) = usage_limit_resume_snapshot()
             .unwrap()
@@ -5207,7 +5650,7 @@ mod tests {
         recovery_states()
             .lock()
             .unwrap()
-            .replace_native_usage_limit_snapshot(vec![turn], Vec::new(), true);
+            .replace_native_usage_limit_snapshot(vec![turn], Vec::new(), false);
         let (_, candidate) = usage_limit_resume_snapshot()
             .unwrap()
             .into_iter()
@@ -6949,6 +7392,7 @@ mod tests {
         );
         drop(tracking);
 
+        confirm_proxy_main_chats(&[&raw_http, &normalized_http, &sse, &json]);
         let candidates = usage_limit_resume_snapshot().unwrap();
         for context in [&raw_http, &normalized_http, &sse, &json] {
             let candidate = candidates
@@ -6988,6 +7432,7 @@ mod tests {
             &Bytes::from_static(b"data: [DONE]\n\n")
         );
 
+        confirm_proxy_main_chats(&[&context]);
         let candidates = usage_limit_resume_snapshot().unwrap();
         let candidate = candidates
             .iter()

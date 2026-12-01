@@ -8,6 +8,12 @@ import { invoke } from "@tauri-apps/api/core";
  */
 export type ProfileScope = "claude" | "claude-desktop" | "codex";
 
+export interface ProfileAppliedEvent {
+  profileId: string | null;
+  scope: ProfileScope;
+  source?: "command" | "tray";
+}
+
 /**
  * 按 app 分槽的载荷容器（与后端 services/profile.rs 的 PerApp<T> 严格对应）
  */

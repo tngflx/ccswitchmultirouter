@@ -125,9 +125,22 @@ impl Database {
 
     /// Export SQL for sync (WebDAV), skipping local-only tables' data.
     pub fn export_sql_string_for_sync(&self, include_keys: bool) -> Result<String, AppError> {
-        let snapshot = self.snapshot_to_memory()?;
+        self.export_cloud_snapshot(include_keys).map(|(sql, _)| sql)
+    }
+
+    pub(crate) fn export_cloud_snapshot(
+        &self,
+        include_keys: bool,
+    ) -> Result<(String, super::CloudRevision), AppError> {
+        let (snapshot, revision) = {
+            let conn = lock_conn!(self.conn);
+            // Sample before the copy so a concurrent external commit cannot be
+            // acknowledged if the SQLite backup did not capture it.
+            let revision = self.cloud_revision_on_conn(&conn)?;
+            (Self::snapshot_to_memory_from_conn(&conn)?, revision)
+        };
         Self::prepare_snapshot_for_sync_export(&snapshot, include_keys)?;
-        Self::dump_sql(&snapshot, SYNC_SKIP_TABLES)
+        Ok((Self::dump_sql(&snapshot, SYNC_SKIP_TABLES)?, revision))
     }
 
     /// 导出为 SQLite 兼容的 SQL 文本
@@ -239,6 +252,11 @@ impl Database {
             // The online backup API replaces pages without provider row hooks.
             self.provider_changes
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.cloud_changes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if preserve_tables.is_empty() {
+                crate::services::auto_sync::notify_database_changed();
+            }
         }
 
         let backup_id = backup_path
@@ -375,12 +393,16 @@ impl Database {
     /// 创建内存快照以避免长时间持有数据库锁
     pub(crate) fn snapshot_to_memory(&self) -> Result<Connection, AppError> {
         let conn = lock_conn!(self.conn);
+        Self::snapshot_to_memory_from_conn(&conn)
+    }
+
+    fn snapshot_to_memory_from_conn(conn: &Connection) -> Result<Connection, AppError> {
         let mut snapshot =
             Connection::open_in_memory().map_err(|e| AppError::Database(e.to_string()))?;
 
         {
             let backup =
-                Backup::new(&conn, &mut snapshot).map_err(|e| AppError::Database(e.to_string()))?;
+                Backup::new(conn, &mut snapshot).map_err(|e| AppError::Database(e.to_string()))?;
             Self::complete_backup(&backup, "创建内存数据库快照")?;
         }
 
@@ -1204,6 +1226,9 @@ impl Database {
             Self::complete_backup(&backup, "恢复主数据库")?;
             self.provider_changes
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.cloud_changes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::services::auto_sync::notify_database_changed();
             safety_backup
         };
         let safety_id = safety_backup

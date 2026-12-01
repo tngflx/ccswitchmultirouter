@@ -1489,6 +1489,42 @@ describe("ProviderForm Codex preset selection", () => {
     },
   );
 
+  it.each(["fallback", undefined])(
+    "uses only a routable default when the saved model has an ambiguous ID (%s)",
+    async (fallback) => {
+      const onSubmit = vi.fn();
+      const models = [
+        { model: "GPT-6.2-Sol" },
+        { model: "gpt-6.2-sol", enabled: false },
+        ...(fallback ? [{ model: fallback }] : []),
+      ];
+      renderProviderForm({
+        showButtons: true,
+        submitLabel: "Save",
+        onSubmit,
+        initialData: {
+          name: "Relay",
+          category: "custom",
+          settingsConfig: {
+            auth: { OPENAI_API_KEY: "fixture-only-key" },
+            config:
+              'model_provider = "relay"\nmodel = "GPT-6.2-Sol"\n[model_providers.relay]\nbase_url = "https://relay.example/v1"\nwire_api = "responses"\n',
+            modelCatalog: { models },
+          },
+          meta: { apiFormat: "openai_responses" },
+        },
+      });
+
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce());
+      const settings = JSON.parse(onSubmit.mock.calls[0][0].settingsConfig);
+      expect(settings.modelCatalog.models).toEqual(models);
+      expect(providerConfigUtils.extractCodexModelName(settings.config)).toBe(
+        fallback,
+      );
+    },
+  );
+
   it("cleans removed defaults and dependent model references when saving a changed catalog", async () => {
     const onSubmit = vi.fn();
     renderProviderForm({

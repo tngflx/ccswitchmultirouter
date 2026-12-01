@@ -2,6 +2,7 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { DeepLinkImportDialog } from "@/components/DeepLinkImportDialog";
+import { deeplinkApi } from "@/lib/api/deeplink";
 import { emitTauriEvent } from "../msw/tauriMocks";
 
 vi.mock("@/components/ui/dialog", () => ({
@@ -98,5 +99,116 @@ describe("DeepLinkImportDialog", () => {
       ),
     ).not.toBeInTheDocument();
     expect(screen.queryByText("脚本代码")).not.toBeInTheDocument();
+  });
+
+  it("refreshes imported MCP servers with one query invalidation", async () => {
+    const queryClient = new QueryClient();
+    const invalidateQueries = vi
+      .spyOn(queryClient, "invalidateQueries")
+      .mockResolvedValue(undefined);
+    const refetchQueries = vi
+      .spyOn(queryClient, "refetchQueries")
+      .mockResolvedValue(undefined);
+    const importFromDeeplink = vi
+      .spyOn(deeplinkApi, "importFromDeeplink")
+      .mockResolvedValue({
+        type: "mcp",
+        importedCount: 1,
+        importedIds: ["example"],
+        failed: [],
+      });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <DeepLinkImportDialog />
+      </QueryClientProvider>,
+    );
+
+    act(() => {
+      emitTauriEvent("deeplink-import", {
+        version: "v1",
+        resource: "mcp",
+        app: "claude",
+        name: "Imported MCP",
+        apps: "claude",
+      });
+    });
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: "deeplink.import" }),
+      ).toBeInTheDocument();
+    });
+    await act(async () => {
+      screen.getByRole("button", { name: "deeplink.import" }).click();
+    });
+
+    expect(importFromDeeplink).toHaveBeenCalledOnce();
+    expect(invalidateQueries).toHaveBeenCalledOnce();
+    expect(invalidateQueries).toHaveBeenCalledWith({
+      queryKey: ["mcp", "all"],
+      refetchType: "all",
+    });
+    expect(refetchQueries).not.toHaveBeenCalled();
+  });
+
+  it("refreshes all Codex provider views after a provider import", async () => {
+    const queryClient = new QueryClient();
+    const invalidateQueries = vi
+      .spyOn(queryClient, "invalidateQueries")
+      .mockResolvedValue(undefined);
+    const importFromDeeplink = vi
+      .spyOn(deeplinkApi, "importFromDeeplink")
+      .mockResolvedValue({ type: "provider", id: "codex-provider" });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <DeepLinkImportDialog />
+      </QueryClientProvider>,
+    );
+
+    act(() => {
+      emitTauriEvent("deeplink-import", {
+        version: "v1",
+        resource: "provider",
+        app: "codex",
+        name: "Imported Codex provider",
+        endpoint: "https://api.example.com",
+        apiKey: "sk-provider-key",
+      });
+    });
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: "deeplink.import" }),
+      ).toBeInTheDocument();
+    });
+    await act(async () => {
+      screen.getByRole("button", { name: "deeplink.import" }).click();
+    });
+
+    expect(importFromDeeplink).toHaveBeenCalledOnce();
+    expect(invalidateQueries).toHaveBeenCalledTimes(2);
+    const inventoryFilters = invalidateQueries.mock.calls[0]?.[0] as {
+      queryKey?: readonly unknown[];
+      predicate?: (query: { queryKey: readonly unknown[] }) => boolean;
+    };
+    expect(inventoryFilters.queryKey).toBeUndefined();
+    expect(
+      inventoryFilters.predicate?.({ queryKey: ["providers", "codex"] }),
+    ).toBe(true);
+    expect(
+      inventoryFilters.predicate?.({
+        queryKey: ["codex-provider-adaptation-summaries"],
+      }),
+    ).toBe(true);
+    expect(
+      inventoryFilters.predicate?.({
+        queryKey: ["orchestration", "projection"],
+      }),
+    ).toBe(false);
+    expect(invalidateQueries).toHaveBeenLastCalledWith({
+      queryKey: ["orchestration", "projection"],
+    });
   });
 });

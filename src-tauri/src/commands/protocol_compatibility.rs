@@ -24,7 +24,9 @@ use crate::{
     codex_multirouter::provider_set::{
         plan_codex_provider_set, plan_manual_codex_provider_set,
         requires_automatic_codex_protocol_probe, CodexProviderSetPlan, CodexProviderSetPreview,
+        PreparedCodexProviderSetMutation,
     },
+    database::CodexProviderSetSnapshot,
     protocol_compatibility::{
         compile_codex_router_probe_candidates, compile_provider_probe_candidates,
         run_protocol_compatibility_probe, run_protocol_compatibility_probe_with_reporter,
@@ -446,10 +448,9 @@ pub async fn commit_codex_provider_set_batch(
     request: CommitCodexProviderSetBatchRequest,
 ) -> Result<CodexProviderSetBatchCommitOutcome, String> {
     crate::commands::run_app_state_blocking(&app_handle, move |state| {
-        commit_codex_provider_set_batch_internal_with_publisher(
+        commit_codex_provider_set_batch_with_publisher_and_sync(
             state,
             request,
-            Utc::now().timestamp(),
             |artifact| {
                 crate::codex_config::publish_codex_multirouter_projection_for_database(
                     state.db.as_ref(),
@@ -457,6 +458,7 @@ pub async fn commit_codex_provider_set_batch(
                 )
                 .map_err(|error| error.to_string())
             },
+            |outcome| sync_current_provider_after_codex_provider_set_batch_commit(state, outcome),
         )
     })
     .await
@@ -551,6 +553,7 @@ where
     ) -> Result<crate::codex_multirouter::projection::ProjectionReadBack, String>,
 {
     let _commit = state.lock_codex_provider_set_commit();
+    let _switch_guard = ProviderService::lock_codex_provider_switch(state);
     let receipt_ids = request
         .sources
         .iter()
@@ -627,6 +630,7 @@ where
             crate::codex_multirouter::mutation::finalize_codex_provider_set_projections_with_publisher(
                 state.db.as_ref(),
                 projection_router_ids,
+                None,
                 publish,
             ),
         );
@@ -664,6 +668,27 @@ pub async fn prepare_codex_provider_set(
     .await
 }
 
+fn commit_codex_provider_set_batch_with_publisher_and_sync<F>(
+    state: &AppState,
+    request: CommitCodexProviderSetBatchRequest,
+    publish: F,
+    sync: impl FnOnce(&mut CodexProviderSetBatchCommitOutcome) -> Result<(), String>,
+) -> Result<CodexProviderSetBatchCommitOutcome, String>
+where
+    F: FnMut(
+        &crate::codex_multirouter::projection::CodexRoutingProjectionArtifact,
+    ) -> Result<crate::codex_multirouter::projection::ProjectionReadBack, String>,
+{
+    let mut outcome = commit_codex_provider_set_batch_internal_with_publisher(
+        state,
+        request,
+        Utc::now().timestamp(),
+        publish,
+    )?;
+    sync(&mut outcome)?;
+    Ok(outcome)
+}
+
 #[tauri::command]
 pub async fn commit_codex_provider_set(
     app_handle: AppHandle,
@@ -698,6 +723,7 @@ where
     ) -> Result<crate::codex_multirouter::projection::ProjectionReadBack, String>,
 {
     let _commit = state.lock_codex_provider_set_commit();
+    let _switch_guard = ProviderService::lock_codex_provider_switch(state);
     let mut outcome = commit_codex_provider_set_internal_with_publisher(
         state,
         request,
@@ -712,27 +738,64 @@ fn sync_current_provider_after_codex_provider_set_commit(
     state: &AppState,
     outcome: &mut CodexProviderSetCommitOutcome,
 ) -> Result<(), String> {
-    let source_is_current = state
+    let sync_live = matches!(outcome.preview.plan, CodexProviderSetPlan::Single { .. });
+    sync_current_provider_after_codex_provider_set_commit_for_sources(
+        state,
+        std::iter::once(outcome.preview.source_provider_id.as_str()),
+        sync_live,
+        &mut outcome.status,
+        &mut outcome.projection_error_code,
+    )
+}
+
+fn sync_current_provider_after_codex_provider_set_batch_commit(
+    state: &AppState,
+    outcome: &mut CodexProviderSetBatchCommitOutcome,
+) -> Result<(), String> {
+    sync_current_provider_after_codex_provider_set_commit_for_sources(
+        state,
+        outcome
+            .preview
+            .source_previews
+            .iter()
+            .map(|preview| preview.source_provider_id.as_str()),
+        true,
+        &mut outcome.status,
+        &mut outcome.projection_error_code,
+    )
+}
+
+fn sync_current_provider_after_codex_provider_set_commit_for_sources<'a>(
+    state: &AppState,
+    source_provider_ids: impl IntoIterator<Item = &'a str>,
+    sync_live: bool,
+    status: &mut CodexProviderSetCommitStatus,
+    projection_error_code: &mut Option<String>,
+) -> Result<(), String> {
+    let current_provider = state
         .db
         .get_current_provider(AppType::Codex.as_str())
-        .map_err(|error| error.to_string())?
-        .as_deref()
-        == Some(outcome.preview.source_provider_id.as_str());
-    if source_is_current {
-        let local_result = crate::settings::set_current_provider(
-            &AppType::Codex,
-            Some(outcome.preview.source_provider_id.as_str()),
-        );
-        let live_result = if matches!(outcome.preview.plan, CodexProviderSetPlan::Single { .. }) {
-            ProviderService::sync_current_provider_for_app(state, AppType::Codex)
-        } else {
-            Ok(())
-        };
-        if local_result.is_err() || live_result.is_err() {
-            outcome.status = CodexProviderSetCommitStatus::CommittedWithProjectionError;
-            outcome.projection_error_code =
-                Some("codex_provider_set_live_projection_failed".to_string());
-        }
+        .map_err(|error| error.to_string())?;
+    let Some(current_provider) = current_provider else {
+        return Ok(());
+    };
+    if !source_provider_ids
+        .into_iter()
+        .any(|source_id| source_id == current_provider.as_str())
+    {
+        return Ok(());
+    }
+
+    let local_result =
+        crate::settings::set_current_provider(&AppType::Codex, Some(&current_provider));
+    let live_result = if sync_live {
+        ProviderService::sync_current_codex_provider_after_switch_lock(state)
+    } else {
+        Ok(())
+    };
+    if local_result.is_err() || live_result.is_err() {
+        *status = CodexProviderSetCommitStatus::CommittedWithProjectionError;
+        *projection_error_code = Some("codex_provider_set_live_projection_failed".to_string());
     }
     Ok(())
 }
@@ -742,47 +805,75 @@ pub(crate) fn prepare_codex_provider_set_internal(
     request: PrepareCodexProviderSetRequest,
     now: i64,
 ) -> Result<CodexProviderSetPreview, String> {
-    let provider =
-        ProviderService::prepare_provider_for_mutation(state, &AppType::Codex, request.provider)
-            .map_err(|error| error.to_string())?;
-    let providers = state
+    let snapshot = state
         .db
-        .get_all_providers(AppType::Codex.as_str())
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .collect::<HashMap<_, _>>();
-    if provider.uses_manual_codex_protocol() {
-        let records = if request.receipt_ids.is_empty() {
-            Vec::new()
-        } else {
-            let (records, _) = load_codex_provider_set_probe_receipts(state, &request.receipt_ids)?;
-            validate_codex_provider_set_probe_records(&provider, &records)?;
-            records
-        };
-        let records = merge_saved_provider_protocol_records(state, &provider, &records, now)?;
-        return if provider.has_codex_protocol_overrides() {
-            plan_codex_provider_set(&provider, &records, &providers, now)
-        } else {
-            let transport = manual_codex_provider_transport(&provider)?;
-            plan_manual_codex_provider_set(&provider, transport, &providers, now)
-        }
-        .map(|prepared| prepared.preview)
-        .map_err(|error| error.to_string());
-    }
-    if request.receipt_ids.is_empty()
-        && requires_automatic_codex_protocol_probe(&provider).map_err(|error| error.to_string())?
-    {
-        return Err("codex_provider_set_probe_required".to_string());
-    }
+        .read_codex_provider_set_snapshot()
+        .map_err(|error| error.to_string())?;
     let (records, _) = load_codex_provider_set_probe_receipts(state, &request.receipt_ids)?;
-    validate_codex_provider_set_probe_records(&provider, &records)?;
-    let records = merge_saved_provider_protocol_records(state, &provider, &records, now)?;
-    plan_codex_provider_set(&provider, &records, &providers, now)
-        .map(|prepared| prepared.preview)
-        .map_err(|error| error.to_string())
+    let (prepared, _) =
+        prepare_codex_provider_set_plan(state, request.provider, &snapshot, &records, None, now)?;
+    Ok(prepared.preview)
 }
 
-pub(crate) fn commit_codex_provider_set_internal_with_publisher<F>(
+pub(crate) fn prepare_codex_provider_set_plan(
+    state: &AppState,
+    provider: Provider,
+    snapshot: &CodexProviderSetSnapshot,
+    records: &[ProtocolCompatibilityRecord],
+    observations: Option<&[ProtocolCompatibilityRecord]>,
+    now: i64,
+) -> Result<
+    (
+        PreparedCodexProviderSetMutation,
+        Vec<ProtocolCompatibilityRecord>,
+    ),
+    String,
+> {
+    let provider = ProviderService::prepare_provider_for_mutation(state, &AppType::Codex, provider)
+        .map_err(|error| error.to_string())?;
+    let is_manual = provider.uses_manual_codex_protocol();
+    if records.is_empty() {
+        if !is_manual
+            && requires_automatic_codex_protocol_probe(&provider)
+                .map_err(|error| error.to_string())?
+        {
+            return Err("codex_provider_set_probe_required".to_string());
+        }
+    } else {
+        validate_codex_provider_set_probe_records(&provider, records)?;
+    }
+    let (records, observations) = match observations {
+        Some(observations) => ProviderService::merge_saved_codex_protocol_state_with_graph(
+            state,
+            &provider,
+            records,
+            observations,
+            Some(&snapshot.providers),
+            now,
+        )
+        .map_err(|error| error.to_string())?,
+        None => (
+            merge_saved_provider_protocol_records_with_graph(
+                state,
+                &provider,
+                records,
+                Some(&snapshot.providers),
+                now,
+            )?,
+            Vec::new(),
+        ),
+    };
+    let prepared = if is_manual && !provider.has_codex_protocol_overrides() {
+        let transport = manual_codex_provider_transport(&provider)?;
+        plan_manual_codex_provider_set(&provider, transport, &snapshot.providers, now)
+    } else {
+        plan_codex_provider_set(&provider, &records, &snapshot.providers, now)
+    }
+    .map_err(|error| error.to_string())?;
+    Ok((prepared, observations))
+}
+
+fn commit_codex_provider_set_internal_with_publisher<F>(
     state: &AppState,
     request: CommitCodexProviderSetRequest,
     now: i64,
@@ -796,50 +887,19 @@ where
     let receipt_claim = state.claim_codex_provider_set_probe_receipts(&request.receipt_ids)?;
     let (claimed_records, observations) =
         protocol_state_from_provider_set_receipt_bundles(receipt_claim.bundles());
-    let provider =
-        ProviderService::prepare_provider_for_mutation(state, &AppType::Codex, request.provider)
-            .map_err(|error| error.to_string())?;
-    let existing = state
+    let snapshot = state
         .db
-        .get_all_providers(AppType::Codex.as_str())
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .collect::<HashMap<_, _>>();
-    let is_manual = provider.uses_manual_codex_protocol();
-    let records = if is_manual {
-        if request.receipt_ids.is_empty() {
-            Vec::new()
-        } else {
-            validate_codex_provider_set_probe_records(&provider, &claimed_records)?;
-            claimed_records
-        }
-    } else {
-        if request.receipt_ids.is_empty()
-            && requires_automatic_codex_protocol_probe(&provider)
-                .map_err(|error| error.to_string())?
-        {
-            return Err("codex_provider_set_probe_required".to_string());
-        }
-        validate_codex_provider_set_probe_records(&provider, &claimed_records)?;
-        claimed_records
-    };
-    let (records, observations) = ProviderService::merge_saved_codex_protocol_state(
+        .read_codex_provider_set_snapshot()
+        .map_err(|error| error.to_string())?;
+    let (prepared, observations) = prepare_codex_provider_set_plan(
         state,
-        &provider,
-        &records,
-        &observations,
+        request.provider,
+        &snapshot,
+        &claimed_records,
+        Some(&observations),
         now,
-    )
-    .map_err(|error| error.to_string())?;
-    let prepared = if is_manual && provider.has_codex_protocol_overrides() {
-        plan_codex_provider_set(&provider, &records, &existing, now)
-    } else if is_manual {
-        let transport = manual_codex_provider_transport(&provider)?;
-        plan_manual_codex_provider_set(&provider, transport, &existing, now)
-    } else {
-        plan_codex_provider_set(&provider, &records, &existing, now)
-    }
-    .map_err(|error| error.to_string())?;
+    )?;
+    let is_manual = prepared.source_draft().uses_manual_codex_protocol();
     if prepared.preview.digest != request.digest {
         return Err("codex_provider_set_dependency_changed".to_string());
     }
@@ -861,15 +921,19 @@ where
         }
     }
     let preview = prepared.preview.clone();
-    let mut commit = crate::codex_multirouter::mutation::prepare_codex_provider_set_commit(
-        state.db.as_ref(),
-        prepared,
-    )
-    .map_err(|error| error.to_string())?;
+    let mut commit =
+        crate::codex_multirouter::mutation::prepare_codex_provider_set_commit_from_snapshot(
+            &snapshot, prepared,
+        )
+        .map_err(|error| error.to_string())?;
     commit.transaction.observations = observations;
     state
         .db
-        .apply_provider_set_database_transaction(commit.transaction)
+        .apply_provider_set_database_transaction_with_snapshot(
+            commit.transaction,
+            None,
+            Some(&snapshot),
+        )
         .map_err(|error| error.to_string())?;
     receipt_claim.consume_after_database_commit();
     let (projections, status, projection_error_code) =
@@ -877,6 +941,7 @@ where
             crate::codex_multirouter::mutation::finalize_codex_provider_set_projections_with_publisher(
                 state.db.as_ref(),
                 commit.projection_router_ids,
+                None,
                 publish,
             ),
         );
@@ -1057,6 +1122,42 @@ pub(crate) fn collect_saved_provider_protocol_evidence(
         .map_err(|error| error.to_string())?
         .into_iter()
         .collect::<HashMap<_, _>>();
+    let Some(evidence) =
+        read_saved_provider_protocol_evidence(state, &provider, Some(&providers), now)?
+    else {
+        return Ok(None);
+    };
+    let adaptation_preview = crate::commands::provider::build_codex_provider_adaptation_preview(
+        &provider,
+        &evidence.records,
+        &evidence.observations,
+        &providers,
+        now,
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(Some(CodexProviderProtocolPreflightOutcome {
+        provider,
+        adaptation_preview,
+        records: evidence.records,
+        observations: evidence.observations,
+        receipt_ids: Vec::new(),
+        receipt_models: BTreeMap::new(),
+        protocol_applied: false,
+        probe_usage: CodexProtocolProbeUsageSummary::default(),
+    }))
+}
+
+pub(crate) struct SavedProviderProtocolEvidence {
+    pub records: Vec<ProtocolCompatibilityRecord>,
+    pub observations: Vec<ProtocolCompatibilityRecord>,
+}
+
+pub(crate) fn read_saved_provider_protocol_evidence(
+    state: &AppState,
+    provider: &Provider,
+    providers: Option<&HashMap<String, Provider>>,
+    now: i64,
+) -> Result<Option<SavedProviderProtocolEvidence>, String> {
     // This endpoint restores source evidence, never an arbitrary router graph.
     if provider.settings_config.get("codexRouting").is_some()
         || provider.uses_fixed_codex_responses_transport()
@@ -1064,11 +1165,11 @@ pub(crate) fn collect_saved_provider_protocol_evidence(
     {
         return Ok(None);
     }
-    let candidates = compile_provider_probe_candidates(&provider)?
+    let candidates = compile_provider_probe_candidates(provider)?
         .into_iter()
         .filter(|candidate| {
             crate::codex_multirouter::provider_set::codex_model_follows_automatic_protocol(
-                &provider,
+                provider,
                 &candidate.public_model,
             )
         })
@@ -1077,15 +1178,28 @@ pub(crate) fn collect_saved_provider_protocol_evidence(
         return Ok(None);
     }
     let has_declaration = candidates.iter().any(|candidate| {
-        provider_api_declared_transport(&provider, &candidate.public_model).is_some()
+        provider_api_declared_transport(provider, &candidate.public_model).is_some()
     });
+    let loaded_providers;
+    let providers = match providers {
+        Some(providers) => providers,
+        None => {
+            loaded_providers = state
+                .db
+                .get_all_providers("codex")
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .collect();
+            &loaded_providers
+        }
+    };
     // Persisted split profiles belong to owned leaves, while original observations
     // belong to the logical source. Rebind only within a validated Provider Set.
     let mut related_ids = vec![provider.id.clone()];
     if let Some(facade) = providers.get(&provider.id).filter(|persisted| {
         crate::codex_multirouter::provider_set::is_codex_provider_set_facade(persisted)
     }) {
-        crate::codex_multirouter::provider_set::restore_logical_codex_provider(facade, &providers)
+        crate::codex_multirouter::provider_set::restore_logical_codex_provider(facade, providers)
             .map_err(|error| error.to_string())?;
         for field in ["responsesProviderId", "chatProviderId"] {
             if let Some(id) = facade.settings_config["codexProtocolSet"][field].as_str() {
@@ -1111,10 +1225,10 @@ pub(crate) fn collect_saved_provider_protocol_evidence(
     }
     let mut records = Vec::new();
     let mut observations = Vec::new();
-    for candidate in candidates {
+    for candidate in &candidates {
         let mut matching = Vec::new();
         for transport in [TransportKind::OpenAiResponses, TransportKind::OpenAiChat] {
-            let target = target_for_candidate(&candidate, transport)?;
+            let target = target_for_candidate(candidate, transport)?;
             for profile in &profiles {
                 let mut rebound = profile.clone();
                 rebound.target.provider_id = target.provider_id.clone();
@@ -1132,7 +1246,7 @@ pub(crate) fn collect_saved_provider_protocol_evidence(
         };
         let mut paired_observations = Vec::new();
         for transport in [TransportKind::OpenAiResponses, TransportKind::OpenAiChat] {
-            let target = target_for_candidate(&candidate, transport)?;
+            let target = target_for_candidate(candidate, transport)?;
             let Some(observation) = stored
                 .iter()
                 .cloned()
@@ -1156,7 +1270,7 @@ pub(crate) fn collect_saved_provider_protocol_evidence(
         records.push(record);
     }
     let live_bundles = state.list_live_codex_provider_set_probe_receipts()?;
-    for active in collect_active_failed_provider_protocol_records(state, &provider, now)? {
+    for active in active_failed_provider_protocol_records(&candidates, &live_bundles, now)? {
         let active_order = state.codex_provider_set_probe_record_order(&active)?;
         let saved_orders = records
             .iter()
@@ -1189,23 +1303,9 @@ pub(crate) fn collect_saved_provider_protocol_evidence(
     if records.is_empty() && !has_declaration {
         return Ok(None);
     }
-    let adaptation_preview = crate::commands::provider::build_codex_provider_adaptation_preview(
-        &provider,
-        &records,
-        &observations,
-        &providers,
-        now,
-    )
-    .map_err(|error| error.to_string())?;
-    Ok(Some(CodexProviderProtocolPreflightOutcome {
-        provider,
-        adaptation_preview,
+    Ok(Some(SavedProviderProtocolEvidence {
         records,
         observations,
-        receipt_ids: Vec::new(),
-        receipt_models: BTreeMap::new(),
-        protocol_applied: false,
-        probe_usage: CodexProtocolProbeUsageSummary::default(),
     }))
 }
 
@@ -1259,10 +1359,37 @@ pub(crate) fn merge_saved_provider_protocol_records(
     records: &[ProtocolCompatibilityRecord],
     now: i64,
 ) -> Result<Vec<ProtocolCompatibilityRecord>, String> {
+    merge_saved_provider_protocol_records_with_graph(state, provider, records, None, now)
+}
+
+fn merge_saved_provider_protocol_records_with_graph(
+    state: &AppState,
+    provider: &Provider,
+    records: &[ProtocolCompatibilityRecord],
+    providers: Option<&HashMap<String, Provider>>,
+    now: i64,
+) -> Result<Vec<ProtocolCompatibilityRecord>, String> {
+    let saved = read_saved_provider_protocol_evidence(state, provider, providers, now)?;
+    merge_provider_protocol_records(
+        state,
+        provider,
+        records,
+        saved
+            .as_ref()
+            .map(|evidence| evidence.records.as_slice())
+            .unwrap_or_default(),
+        now,
+    )
+}
+
+pub(crate) fn merge_provider_protocol_records(
+    state: &AppState,
+    provider: &Provider,
+    records: &[ProtocolCompatibilityRecord],
+    saved_records: &[ProtocolCompatibilityRecord],
+    now: i64,
+) -> Result<Vec<ProtocolCompatibilityRecord>, String> {
     let mut merged = records.to_vec();
-    let saved_records = collect_saved_provider_protocol_evidence(state, provider.clone(), now)?
-        .map(|saved| saved.records)
-        .unwrap_or_default();
     for saved_record in saved_records {
         let newest_incoming_order = records
             .iter()
@@ -1285,7 +1412,7 @@ pub(crate) fn merge_saved_provider_protocol_records(
             .collect::<Result<Vec<_>, _>>()?
             .into_iter()
             .max();
-        let saved_order = state.codex_provider_set_probe_record_order(&saved_record)?;
+        let saved_order = state.codex_provider_set_probe_record_order(saved_record)?;
         if newest_incoming_order.is_some_and(|order| order >= saved_order) {
             continue;
         }
@@ -1293,11 +1420,12 @@ pub(crate) fn merge_saved_provider_protocol_records(
             record.target.public_model != saved_record.target.public_model
                 || record.target.upstream_model != saved_record.target.upstream_model
         });
-        merged.push(saved_record);
+        merged.push(saved_record.clone());
     }
     Ok(merged)
 }
 
+#[cfg(test)]
 fn collect_active_failed_provider_protocol_records(
     state: &AppState,
     provider: &Provider,
@@ -1309,20 +1437,33 @@ fn collect_active_failed_provider_protocol_records(
     {
         return Ok(Vec::new());
     }
-    let candidates = compile_provider_probe_candidates(provider)?;
+    let candidates = compile_provider_probe_candidates(provider)?
+        .into_iter()
+        .filter(|candidate| {
+            crate::codex_multirouter::provider_set::codex_model_follows_automatic_protocol(
+                provider,
+                &candidate.public_model,
+            )
+        })
+        .collect::<Vec<_>>();
+    let live_bundles = state.list_live_codex_provider_set_probe_receipts()?;
+    active_failed_provider_protocol_records(&candidates, &live_bundles, now)
+}
+
+fn active_failed_provider_protocol_records(
+    candidates: &[crate::protocol_compatibility::ProbeCandidate],
+    live_bundles: &[crate::store::CodexProviderSetProbeReceiptBundle],
+    now: i64,
+) -> Result<Vec<ProtocolCompatibilityRecord>, String> {
     let mut current = BTreeMap::new();
-    for bundle in state.list_live_codex_provider_set_probe_receipts()? {
-        let record = bundle.record;
+    for bundle in live_bundles {
+        let record = &bundle.record;
         if record.probe_version != PROBE_PROFILE_VERSION || record.expires_at < now {
             continue;
         }
         let Some(candidate) = candidates.iter().find(|candidate| {
             candidate.public_model == record.target.public_model
                 && candidate.upstream_model == record.target.upstream_model
-                && crate::codex_multirouter::provider_set::codex_model_follows_automatic_protocol(
-                    provider,
-                    &candidate.public_model,
-                )
         }) else {
             continue;
         };
@@ -1339,7 +1480,7 @@ fn collect_active_failed_provider_protocol_records(
                 record.target.public_model.clone(),
                 record.target.upstream_model.clone(),
             ),
-            record,
+            record.clone(),
         );
     }
     Ok(current.into_values().collect())
@@ -2521,6 +2662,7 @@ mod tests {
         remember_candidate_batch_receipts, run_automatic_candidate_result_with,
         run_candidate_batch_with, run_candidate_batch_with_observations,
         run_explicit_candidate_result_with, summarize_protocol_probe_usage,
+        sync_current_provider_after_codex_provider_set_commit_for_sources,
         ApplyReasoningOverrideRequest, ClearReasoningOverrideRequest, CodexProtocolProbeScope,
         CodexProviderSetBatchSourceRequest, CodexProviderSetCommitIntent,
         CodexProviderSetCommitStatus, CommitCodexProviderSetBatchRequest,
@@ -2533,7 +2675,7 @@ mod tests {
         ReasoningProjection, ReasoningSemantic, ReasoningSource, TransportKind,
     };
     use crate::provider::{CodexProtocolMode, CodexProtocolOverride, Provider, ProviderMeta};
-    use crate::{database::Database, store::AppState, AppError};
+    use crate::{app_config::AppType, database::Database, store::AppState, AppError};
     use serde_json::json;
     use std::{
         collections::HashMap,
@@ -3201,6 +3343,7 @@ mod tests {
         let now = chrono::Utc::now().timestamp();
         let (provider, older_id, expected_observations) =
             superseded_positive_receipt_fixture(&state, now);
+        let provider_lists_before_prepare = Database::codex_provider_list_read_count();
         let preview = prepare_codex_provider_set_internal(
             &state,
             PrepareCodexProviderSetRequest {
@@ -3210,12 +3353,18 @@ mod tests {
             now,
         )
         .unwrap();
+        assert_eq!(
+            Database::codex_provider_list_read_count() - provider_lists_before_prepare,
+            1,
+            "preview should use its planning graph to find saved evidence"
+        );
         assert!(matches!(
             preview.plan,
             crate::codex_multirouter::provider_set::CodexProviderSetPlan::Single {
                 transport: TransportKind::OpenAiResponses
             }
         ));
+        let provider_lists_before_commit = Database::codex_provider_list_read_count();
         let committed = commit_codex_provider_set_internal_with_publisher(
             &state,
             CommitCodexProviderSetRequest {
@@ -3234,6 +3383,11 @@ mod tests {
             },
         )
         .unwrap();
+        assert_eq!(
+            Database::codex_provider_list_read_count() - provider_lists_before_commit,
+            2,
+            "commit should read one planning snapshot and one post-save editor inventory"
+        );
         let mut saved_observations = state
             .db
             .list_protocol_probe_observations("provider-a")
@@ -3339,6 +3493,7 @@ mod tests {
                 transport: TransportKind::OpenAiChat
             }
         ));
+        let reads_before_commit = Database::codex_provider_list_read_count();
         let committed = commit_codex_provider_set_internal_with_publisher(
             &state,
             CommitCodexProviderSetRequest {
@@ -3357,6 +3512,11 @@ mod tests {
             },
         )
         .unwrap();
+        assert_eq!(
+            Database::codex_provider_list_read_count() - reads_before_commit,
+            2,
+            "one provider graph to plan the save and one committed editor snapshot"
+        );
         assert_eq!(
             committed.snapshot.logical_provider.settings_config["apiFormat"],
             "openai_chat"
@@ -4850,6 +5010,162 @@ mod tests {
     }
 
     #[test]
+    fn single_provider_set_commit_waits_for_codex_switch_before_writing() {
+        let state = AppState::new(Arc::new(Database::memory().expect("memory database")));
+        let mut provider = ordinary_provider();
+        provider.meta.as_mut().unwrap().codex_protocol_mode = Some(CodexProtocolMode::Manual);
+        let preview = prepare_codex_provider_set_internal(
+            &state,
+            PrepareCodexProviderSetRequest {
+                provider: provider.clone(),
+                receipt_ids: Vec::new(),
+            },
+            chrono::Utc::now().timestamp(),
+        )
+        .expect("prepare single provider set");
+
+        assert_provider_set_waits_for_codex_switch(&state, || {
+            super::commit_codex_provider_set_with_publisher_and_sync(
+                &state,
+                CommitCodexProviderSetRequest {
+                    provider,
+                    receipt_ids: Vec::new(),
+                    digest: preview.digest,
+                    intent: CodexProviderSetCommitIntent::ConfirmManual,
+                },
+                |_| panic!("independent single Provider has no router projection"),
+                |_| {
+                    assert!(crate::services::provider::block_on_tauri_runtime(
+                        state.proxy_service.is_switch_in_progress_for_app("codex")
+                    ));
+                    Ok(())
+                },
+            )
+            .map(|_| ())
+        });
+    }
+
+    #[test]
+    fn batch_provider_set_commit_waits_for_codex_switch_before_writing() {
+        let state = AppState::new(Arc::new(Database::memory().expect("memory database")));
+        let mut provider = ordinary_provider();
+        provider.category = Some("official".to_string());
+        let router = router_provider(&provider.id);
+        let sources = vec![CodexProviderSetBatchSourceRequest {
+            provider,
+            receipt_ids: Vec::new(),
+        }];
+        let now = chrono::Utc::now().timestamp();
+        let (_, preview) = prepare_codex_provider_set_batch_internal(
+            &state,
+            PrepareCodexProviderSetBatchRequest {
+                sources: sources.clone(),
+                router: router.clone(),
+            },
+            now,
+        )
+        .expect("prepare batch");
+
+        assert_provider_set_waits_for_codex_switch(&state, || {
+            commit_codex_provider_set_batch_internal_with_publisher(
+                &state,
+                CommitCodexProviderSetBatchRequest {
+                    sources,
+                    router,
+                    digest: preview.digest,
+                    intent: CodexProviderSetCommitIntent::AcceptAuto,
+                },
+                now,
+                |artifact| {
+                    assert!(crate::services::provider::block_on_tauri_runtime(
+                        state.proxy_service.is_switch_in_progress_for_app("codex")
+                    ));
+                    Ok(
+                        crate::codex_multirouter::projection::ProjectionReadBack::verified(
+                            artifact.dependency_fingerprint.clone(),
+                        ),
+                    )
+                },
+            )
+            .map(|_| ())
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn batch_provider_set_sync_targets_a_current_source_provider() {
+        let _test_home = crate::config::TestHomeGuard::new();
+        let state = AppState::new(Arc::new(Database::memory().expect("memory database")));
+        state
+            .db
+            .save_provider(AppType::Codex.as_str(), &ordinary_provider())
+            .expect("seed source provider");
+        state
+            .db
+            .set_current_provider(AppType::Codex.as_str(), "provider-a")
+            .expect("seed current source provider");
+        let mut status = CodexProviderSetCommitStatus::Committed;
+        let mut error_code = None;
+
+        sync_current_provider_after_codex_provider_set_commit_for_sources(
+            &state,
+            ["provider-a", "provider-b"],
+            false,
+            &mut status,
+            &mut error_code,
+        )
+        .expect("sync current source provider");
+
+        assert_eq!(
+            crate::settings::get_current_provider(&AppType::Codex).as_deref(),
+            Some("provider-a")
+        );
+        assert_eq!(status, CodexProviderSetCommitStatus::Committed);
+        assert_eq!(error_code, None);
+    }
+
+    fn assert_provider_set_waits_for_codex_switch(
+        state: &AppState,
+        commit: impl FnOnce() -> Result<(), String> + Send,
+    ) {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        thread::scope(|scope| {
+            let switch_guard = crate::services::ProviderService::lock_codex_provider_switch(state);
+            let (commit_started, started) = mpsc::sync_channel(0);
+            let (commit_finished, finished) = mpsc::channel();
+            scope.spawn(move || {
+                commit_started.send(()).expect("notify commit start");
+                commit_finished
+                    .send(commit())
+                    .expect("report commit result");
+            });
+
+            let start = started.recv_timeout(Duration::from_secs(5));
+            let before_switch = finished.recv_timeout(Duration::from_millis(250));
+            let saved_before_switch = state.db.get_all_providers("codex");
+            drop(switch_guard);
+
+            start.expect("commit started");
+            assert!(
+                saved_before_switch
+                    .expect("read Providers before releasing switch lock")
+                    .is_empty(),
+                "Provider Set changed the database during a Codex switch"
+            );
+            assert!(matches!(
+                before_switch,
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+            finished
+                .recv_timeout(Duration::from_secs(5))
+                .expect("commit resumed after the switch")
+                .expect("commit Provider Set");
+            assert!(!state.db.get_all_providers("codex").unwrap().is_empty());
+        });
+    }
+
+    #[test]
     fn wizard_batch_prepare_is_zero_write_and_commit_persists_sources_and_router_once() {
         let db = Arc::new(Database::memory().expect("memory database"));
         let state = AppState::new(db.clone());
@@ -4908,6 +5224,11 @@ mod tests {
             },
             now,
             |artifact| {
+                assert!(crate::services::provider::block_on_tauri_runtime(
+                    state
+                        .proxy_service
+                        .is_switch_in_progress_for_app(crate::app_config::AppType::Codex.as_str())
+                ));
                 Ok(
                     crate::codex_multirouter::projection::ProjectionReadBack::verified(
                         artifact.dependency_fingerprint.clone(),

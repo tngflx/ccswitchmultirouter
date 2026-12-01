@@ -7,9 +7,9 @@
 //! 槽位，互不牵连；重命名/删除作用于共享实体本身。
 //! 应用（apply）时复用现有切换原语批量落地：
 //! - 供应商：`ProviderService::switch`（内建代理接管热切换与接管下禁切官方）
-//! - MCP：`McpService::toggle_app`（改标志 + 单 server 物化）
+//! - MCP：`McpService::apply_profile_servers`（按应用应用 MCP 快照）
 //! - Skills：`SkillService::toggle_app`（改标志 + 单 skill 物化）
-//! - Prompt：`PromptService::enable_prompt`（互斥激活 + 原子写 live）
+//! - Prompt：`PromptService::select_profile_prompt`（互斥激活 + 原子写 live）
 //!
 //! apply 为 best-effort：单项失败收集为 warning 继续，不整体回滚。
 
@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::app_config::AppType;
 use crate::database::Profile;
 use crate::error::AppError;
+use crate::services::provider::block_on_tauri_runtime;
 use crate::services::{McpService, PromptService, ProviderService, SkillService};
 use crate::store::AppState;
 
@@ -193,14 +194,12 @@ fn plan_toggles(
 pub struct ProfileService;
 
 impl ProfileService {
-    fn activate_projection_owner_before_apply(
-        state: &AppState,
-        profile_id: &str,
-        scope: ProfileScope,
-    ) -> Result<(), AppError> {
-        state
-            .db
-            .set_current_profile_id(scope.as_str(), Some(profile_id))
+    fn lock_codex_projection_owner(state: &AppState) -> tokio::sync::OwnedMutexGuard<()> {
+        block_on_tauri_runtime(
+            state
+                .proxy_service
+                .lock_switch_for_app(AppType::Codex.as_str()),
+        )
     }
 
     /// 抓取分组内应用的当前配置状态生成快照（组外槽位保持默认值）
@@ -352,12 +351,81 @@ impl ProfileService {
         Ok(profile)
     }
 
+    pub fn clear_current(state: &AppState, scope: ProfileScope) -> Result<(), AppError> {
+        let _codex_switch_guard =
+            (scope == ProfileScope::Codex).then(|| Self::lock_codex_projection_owner(state));
+        state.db.set_current_profile_id(scope.as_str(), None)
+    }
+
     /// 删除项目；若删除的是某分组当前激活项目，一并清除该分组的激活标记
     pub fn delete(state: &AppState, id: &str) -> Result<(), AppError> {
-        state.db.delete_profile(id)?;
-        for scope in ProfileScope::ALL {
-            if state.db.get_current_profile_id(scope.as_str())?.as_deref() == Some(id) {
-                state.db.set_current_profile_id(scope.as_str(), None)?;
+        // A profile can be selected by Codex until its row is deleted. Hold
+        // the lock before deletion and through clearing its current markers.
+        let _codex_switch_guard = Self::lock_codex_projection_owner(state);
+        state.db.delete_profile(id).map(|_| ())
+    }
+
+    /// Profile apply already holds the switch lock for Codex.
+    fn apply_provider(
+        state: &AppState,
+        app: &AppType,
+        target_id: Option<&str>,
+        deferred_mcp: Option<&mut bool>,
+        warnings: &mut Vec<String>,
+    ) -> Result<(), AppError> {
+        let app_str = app.as_str();
+        let is_codex = *app == AppType::Codex;
+        let target = target_id
+            .map(|id| state.db.get_provider_by_id(id, app_str))
+            .transpose()?
+            .flatten();
+
+        // A healthy Codex takeover can switch directly to the destination Router.
+        // Restoring the outgoing backup first would publish its inline catalog and
+        // briefly expose the outgoing provider before the destination is activated.
+        let keep_takeover = target.as_ref().is_some_and(|provider| {
+            ProviderService::is_codex_schema_v2_router(app, provider)
+                && ProviderService::codex_provider_requires_local_proxy(provider)
+                && block_on_tauri_runtime(
+                    state
+                        .proxy_service
+                        .can_hot_switch_codex_for_profile_apply_locked(),
+                )
+        });
+        if !keep_takeover {
+            if let Err(e) = state.proxy_service.disable_takeover_for_app_sync(app) {
+                warnings.push(format!(
+                    "[{app_str}] auto-disable proxy takeover before profile switch failed: {e}"
+                ));
+            }
+        }
+
+        let Some(target_id) = target_id else {
+            return Ok(());
+        };
+        let Some(target) = target else {
+            warnings.push(format!(
+                "[{app_str}] provider '{target_id}' no longer exists, skipped"
+            ));
+            return Ok(());
+        };
+
+        let current = crate::settings::get_effective_current_provider(&state.db, app)?;
+        // Applying the same Codex Router or Chat provider can still change its
+        // live projection or restore its required takeover after the release path.
+        if current.as_deref() != Some(target_id)
+            || (is_codex && ProviderService::codex_provider_requires_local_proxy(&target))
+        {
+            let result = if is_codex {
+                ProviderService::switch_for_codex_profile_locked(state, target_id, deferred_mcp)
+            } else {
+                ProviderService::switch(state, app.clone(), target_id)
+            };
+            match result {
+                Ok(result) => warnings.extend(result.warnings),
+                Err(e) => warnings.push(format!(
+                    "[{app_str}] switch provider '{target_id}' failed: {e}"
+                )),
             }
         }
         Ok(())
@@ -376,14 +444,15 @@ impl ProfileService {
     ///
     /// 应用指定项目的快照到当前分组内的所有应用。
     ///
-    /// 返回 `(warnings, should_stop_proxy)`：当当前分组内所有接管都被关闭、且
-    /// 其它应用也没有接管时，建议调用者停止代理服务，以便 Claude Desktop 的
-    /// "本地路由"总开关同步显示为关闭。
     pub fn apply(
         state: &AppState,
         profile_id: &str,
         scope: ProfileScope,
-    ) -> Result<(Vec<String>, bool), AppError> {
+    ) -> Result<Vec<String>, AppError> {
+        // Refresh and reproject resolve the active Router under this lock. Keep
+        // the workspace marker and its provider switch in the same critical section.
+        let _codex_switch_guard =
+            (scope == ProfileScope::Codex).then(|| Self::lock_codex_projection_owner(state));
         let mut warnings = Vec::new();
 
         // 自动保存旧项目当前状态（仅当前分组），失败不阻塞切换
@@ -411,78 +480,34 @@ impl ProfileService {
             ));
         }
 
-        // Projection ownership follows the active workspace. Publish the new
-        // marker before Provider switches so the target Router, rather than the
-        // previous workspace Router, owns the shared Codex live catalog during
-        // the switch. Profile application is best-effort and marks the selected
-        // workspace current even when an individual component returns a warning.
-        Self::activate_projection_owner_before_apply(state, profile_id, scope)?;
+        // Subsequent snapshot updates belong to the selected workspace. The
+        // committed provider continues to own live output if a switch fails.
+        state
+            .db
+            .set_current_profile_id(scope.as_str(), Some(profile_id))?;
 
         for app in scope.apps().iter() {
             let app_str = app.as_str();
+            let target_mcp = payload.mcp.get(app).and_then(Option::as_deref);
+            let mut deferred_mcp = false;
+            Self::apply_provider(
+                state,
+                app,
+                payload.providers.get(app).and_then(Option::as_deref),
+                (*app == AppType::Codex && target_mcp.is_some()).then_some(&mut deferred_mcp),
+                &mut warnings,
+            )?;
 
-            // 1. 切换项目前无条件关闭当前应用的代理接管。
-            // 接管态下 live 文件属于代理；用户希望切换工作目录时总是退出当前
-            // 代理环境，再按快照写入真实供应商配置。
-            if let Err(e) = state.proxy_service.disable_takeover_for_app_sync(app) {
-                warnings.push(format!(
-                    "[{app_str}] auto-disable proxy takeover before profile switch failed: {e}"
-                ));
+            if let Some(target_ids) = target_mcp {
+                warnings.extend(McpService::apply_profile_servers(
+                    state,
+                    app,
+                    target_ids,
+                    deferred_mcp,
+                )?);
             }
 
-            // 2. 供应商
-            if let Some(Some(target_pid)) = payload.providers.get(app) {
-                let providers = state.db.get_all_providers(app_str)?;
-                if !providers.contains_key(target_pid) {
-                    warnings.push(format!(
-                        "[{app_str}] provider '{target_pid}' no longer exists, skipped"
-                    ));
-                } else {
-                    let current = crate::settings::get_effective_current_provider(&state.db, app)?;
-                    // Applying a profile always disables takeover first. A Codex
-                    // MultiRouter/Chat provider still needs the local proxy even
-                    // when its provider id did not change, so run the switch
-                    // primitive again to restore its required runtime state.
-                    let must_restore_codex_takeover = matches!(app, AppType::Codex)
-                        && ProviderService::codex_provider_requires_local_proxy(
-                            providers
-                                .get(target_pid)
-                                .expect("target provider checked above"),
-                        );
-                    if current.as_deref() != Some(target_pid.as_str())
-                        || must_restore_codex_takeover
-                    {
-                        match ProviderService::switch(state, app.clone(), target_pid) {
-                            Ok(result) => warnings.extend(result.warnings),
-                            Err(e) => warnings.push(format!(
-                                "[{app_str}] switch provider '{target_pid}' failed: {e}"
-                            )),
-                        }
-                    }
-                }
-            }
-
-            // 3. MCP diff（最小 toggle：仅动目标态≠当前态的条目；None = 该侧未拍过，不动）
-            if let Some(Some(target_ids)) = payload.mcp.get(app) {
-                let servers = state.db.get_all_mcp_servers()?;
-                let current: Vec<(String, bool)> = servers
-                    .values()
-                    .map(|s| (s.id.clone(), s.apps.is_enabled_for(app)))
-                    .collect();
-                let (toggles, dangling) = plan_toggles(&current, target_ids);
-                for id in dangling {
-                    warnings.push(format!("[{app_str}] MCP '{id}' no longer exists, skipped"));
-                }
-                for (id, enabled) in toggles {
-                    if let Err(e) = McpService::toggle_app(state, &id, app.clone(), enabled) {
-                        warnings.push(format!(
-                            "[{app_str}] toggle MCP '{id}' -> {enabled} failed: {e}"
-                        ));
-                    }
-                }
-            }
-
-            // 4. Skills diff（SkillService 返回 anyhow::Result，收进 warning）
+            // Skills diff（SkillService 返回 anyhow::Result，收进 warning）
             if let Some(Some(target_ids)) = payload.skills.get(app) {
                 let skills = state.db.get_all_installed_skills()?;
                 let current: Vec<(String, bool)> = skills
@@ -504,39 +529,38 @@ impl ProfileService {
                 }
             }
 
-            // 5. Prompt（None = 不动；已激活则幂等跳过，避免无谓的文件写与备份）
+            // Prompt（None = 不动；已激活则幂等跳过，避免无谓的文件写与备份）
             if let Some(Some(target_prompt)) = payload.prompts.get(app) {
-                let prompts = state.db.get_prompts(app_str)?;
-                match prompts.get(target_prompt) {
-                    None => warnings.push(format!(
+                match PromptService::select_profile_prompt(state, app, target_prompt) {
+                    Ok(false) => warnings.push(format!(
                         "[{app_str}] prompt '{target_prompt}' no longer exists, skipped"
                     )),
-                    Some(p) if p.enabled => {}
-                    Some(_) => {
-                        if let Err(e) =
-                            PromptService::enable_prompt(state, app.clone(), target_prompt)
-                        {
-                            warnings.push(format!(
-                                "[{app_str}] enable prompt '{target_prompt}' failed: {e}"
-                            ));
-                        }
-                    }
+                    Ok(true) => {}
+                    Err(error) => warnings.push(format!(
+                        "[{app_str}] enable prompt '{target_prompt}' failed: {error}"
+                    )),
                 }
             }
         }
 
-        // 当前分组内所有接管已关闭；若其它应用也无接管，可停止代理服务。
-        let should_stop_proxy = !state.db.is_live_takeover_active_sync();
-
-        Ok((warnings, should_stop_proxy))
+        Ok(warnings)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codex_config::{
+        codex_catalog_publication_count, get_codex_model_catalog_path, read_codex_live_settings,
+        write_codex_live_atomic,
+    };
+    use crate::codex_multirouter::projection::{read_projection_status, ProjectionState};
+    use crate::config::{read_json_file, TestHomeGuard};
     use crate::database::{Database, Profile};
-    use crate::provider::Provider;
+    use crate::provider::{Provider, ProviderMeta};
+    use serde_json::{json, Value};
+    use serial_test::serial;
+    use std::sync::Arc;
 
     fn ids(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
@@ -575,47 +599,347 @@ mod tests {
         assert_eq!(back, payload);
     }
 
-    #[test]
-    fn profile_apply_stages_new_codex_projection_owner_before_switch() {
-        let db = std::sync::Arc::new(Database::memory().expect("memory db"));
-        for id in ["router-old", "router-new"] {
-            db.save_provider(
-                "codex",
-                &Provider::with_id(id.to_string(), id.to_string(), serde_json::json!({}), None),
-            )
-            .expect("save router");
-        }
-        for (profile_id, router_id) in
-            [("profile-old", "router-old"), ("profile-new", "router-new")]
+    #[tokio::test]
+    #[serial]
+    async fn profile_ownership_writes_hold_the_codex_switch_lock() {
+        let _home = TestHomeGuard::new();
+        let db = Arc::new(Database::memory().expect("memory db"));
+        db.save_profile(&Profile {
+            id: "profile-new".into(),
+            name: "New profile".into(),
+            payload: "{}".into(),
+            sort_order: None,
+            created_at: None,
+            updated_at: None,
+        })
+        .expect("save profile");
+        db.set_current_profile_id("claude", Some("profile-new"))
+            .expect("select shared profile for Claude");
+        let state = Arc::new(AppState::new(db.clone()));
+        let observed_state = Arc::downgrade(&state);
+        let (owner_written, write_observed) = std::sync::mpsc::channel();
         {
+            let conn = db.conn.lock().unwrap();
+            conn.execute_batch(
+                "CREATE TABLE observed_codex_owner_write (id INTEGER PRIMARY KEY);
+                 CREATE TRIGGER observe_codex_owner_write AFTER INSERT ON settings
+                 WHEN NEW.key = 'current_profile_id_codex' AND NEW.value = 'profile-new'
+                 BEGIN INSERT INTO observed_codex_owner_write (id) VALUES (NULL); END;
+                 CREATE TRIGGER observe_codex_owner_clear AFTER DELETE ON settings
+                 WHEN OLD.key = 'current_profile_id_codex' AND OLD.value = 'profile-new'
+                 BEGIN INSERT INTO observed_codex_owner_write (id) VALUES (NULL); END;
+                 CREATE TRIGGER observe_active_profile_delete AFTER DELETE ON profiles
+                 WHEN OLD.id = 'profile-new'
+                 BEGIN INSERT INTO observed_codex_owner_write (id) VALUES (NULL); END;",
+            )
+            .expect("observe Codex owner writes");
+            conn.update_hook(Some(
+                move |_: rusqlite::hooks::Action, _: &str, table: &str, _: i64| {
+                    if table == "observed_codex_owner_write" {
+                        let state = observed_state.upgrade().expect("observe live test state");
+                        owner_written
+                            .send(block_on_tauri_runtime(
+                                state.proxy_service.is_switch_in_progress_for_app("codex"),
+                            ))
+                            .expect("record lock state");
+                    }
+                },
+            ));
+        }
+
+        ProfileService::apply(&state, "profile-new", ProfileScope::Codex)
+            .expect("apply new profile");
+
+        assert_eq!(write_observed.try_recv(), Ok(true));
+        assert_eq!(
+            db.get_current_profile_id("codex").unwrap().as_deref(),
+            Some("profile-new")
+        );
+
+        ProfileService::clear_current(&state, ProfileScope::Codex).expect("clear Codex profile");
+        assert_eq!(write_observed.try_recv(), Ok(true));
+        assert_eq!(db.get_current_profile_id("codex").unwrap(), None);
+        assert!(db.get_profile("profile-new").unwrap().is_some());
+        assert_eq!(
+            db.get_current_profile_id("claude").unwrap().as_deref(),
+            Some("profile-new")
+        );
+
+        ProfileService::apply(&state, "profile-new", ProfileScope::Codex)
+            .expect("apply profile again");
+        assert_eq!(write_observed.try_recv(), Ok(true));
+        ProfileService::delete(&state, "profile-new").expect("delete active profile");
+        assert_eq!(write_observed.try_recv(), Ok(true), "profile row deletion");
+        assert_eq!(write_observed.try_recv(), Ok(true), "Codex marker deletion");
+        assert_eq!(
+            write_observed.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        );
+        assert!(db.get_profile("profile-new").unwrap().is_none());
+        assert_eq!(db.get_current_profile_id("codex").unwrap(), None);
+        assert_eq!(db.get_current_profile_id("claude").unwrap(), None);
+    }
+
+    async fn profile_apply_with_active_codex_takeover() -> AppState {
+        let db = Arc::new(Database::memory().expect("memory db"));
+        let state = AppState::new(db.clone());
+        let mut proxy_config = db.get_proxy_config().await.expect("read proxy config");
+        proxy_config.listen_port = 0;
+        db.update_proxy_config(proxy_config)
+            .await
+            .expect("use an ephemeral test port");
+        write_codex_live_atomic(
+            &json!({ "tokens": { "refresh_token": "fixture" } }),
+            Some("approval_policy = \"on-request\"\n"),
+        )
+        .expect("seed Codex live settings");
+
+        let mut outgoing = Provider::with_id(
+            "outgoing".into(),
+            "Outgoing".into(),
+            json!({
+                "auth": { "OPENAI_API_KEY": "fixture" },
+                "config": "model = \"deepseek-chat\"\nmodel_provider = \"outgoing\"\n[model_providers.outgoing]\nname = \"Outgoing\"\nbase_url = \"https://example.invalid/v1\"\nwire_api = \"responses\"\n",
+                "modelCatalog": { "models": [{ "model": "deepseek-chat" }] }
+            }),
+            None,
+        );
+        outgoing.meta = Some(ProviderMeta {
+            api_format: Some("openai_chat".into()),
+            ..Default::default()
+        });
+        let router = Provider::with_id(
+            "router".into(),
+            "Router".into(),
+            json!({
+                "auth": {},
+                "config": "model = \"router-model\"\n",
+                "codexRouting": {
+                    "schemaVersion": 2, "enabled": true, "defaultRouteId": "outgoing-route",
+                    "routes": [{
+                        "id": "outgoing-route", "enabled": true, "targetProviderId": "outgoing",
+                        "modelSelection": { "mode": "all" },
+                        "aliases": { "router-model": "deepseek-chat" },
+                        "authPolicy": { "source": "provider_config" }
+                    }]
+                }
+            }),
+            None,
+        );
+        db.save_provider("codex", &outgoing)
+            .expect("save outgoing provider");
+        db.save_provider("codex", &router).expect("save Router");
+        for (id, provider) in [("old", "outgoing"), ("new", "router")] {
             db.save_profile(&Profile {
-                id: profile_id.to_string(),
-                name: profile_id.to_string(),
-                payload: serde_json::json!({"providers": {"codex": router_id}}).to_string(),
+                id: id.into(),
+                name: id.into(),
+                payload: json!({ "providers": { "codex": provider } }).to_string(),
                 sort_order: None,
-                created_at: Some(1),
-                updated_at: Some(1),
+                created_at: None,
+                updated_at: None,
             })
             .expect("save profile");
         }
-        db.set_current_profile_id("codex", Some("profile-old"))
-            .expect("activate old profile");
+        db.set_current_profile_id("codex", Some("old"))
+            .expect("activate outgoing profile");
+        ProviderService::switch(&state, AppType::Codex, "outgoing")
+            .expect("activate outgoing takeover");
+        let backup = db
+            .get_live_backup("codex")
+            .await
+            .unwrap()
+            .expect("live backup");
+        let backup_settings: Value = serde_json::from_str(&backup.original_config).unwrap();
+        assert!(crate::codex_multirouter::catalog::read_catalog(&backup_settings).is_some());
+        assert!(live_catalog_has_model("deepseek-chat"));
+        state
+    }
+
+    fn live_catalog_has_model(slug: &str) -> bool {
+        let catalog: Value =
+            read_json_file(&get_codex_model_catalog_path()).expect("read published catalog");
+        catalog["models"]
+            .as_array()
+            .expect("published models")
+            .iter()
+            .any(|model| model["slug"].as_str() == Some(slug))
+    }
+
+    #[test]
+    #[serial]
+    fn profile_apply_projects_codex_mcp_once_per_direct_provider_switch() {
+        let _home = TestHomeGuard::new();
+        let db = Arc::new(Database::memory().expect("memory db"));
         let state = AppState::new(db.clone());
-
-        ProfileService::activate_projection_owner_before_apply(
-            &state,
-            "profile-new",
-            ProfileScope::Codex,
-        )
-        .expect("stage new profile owner");
-
-        assert_eq!(
-            crate::codex_multirouter::active_codex_router_id_with_local(
-                db.as_ref(),
-                Some("router-old")
+        write_codex_live_atomic(&json!({}), Some("model = \"initial\"\n"))
+            .expect("seed Codex Live config");
+        for (id, enabled) in [("old-server", true), ("new-server", false)] {
+            db.save_mcp_server(&crate::app_config::McpServer {
+                id: id.into(),
+                name: id.into(),
+                server: json!({"type": "stdio", "command": "fixture"}),
+                apps: crate::app_config::McpApps {
+                    codex: enabled,
+                    ..Default::default()
+                },
+                description: None,
+                homepage: None,
+                docs: None,
+                tags: Vec::new(),
+            })
+            .expect("save MCP server");
+        }
+        McpService::sync_enabled_for_app(&state, &AppType::Codex).expect("project old selection");
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TABLE mcp_publications (receipt TEXT NOT NULL);
+                 CREATE TEMP TRIGGER count_mcp_publications AFTER INSERT ON settings
+                 WHEN NEW.key = 'codex_mcp_ownership_receipts_v1'
+                 BEGIN INSERT INTO mcp_publications VALUES (NEW.value); END;",
             )
-            .expect("resolve active router"),
-            Some("router-new".to_string())
+            .expect("observe MCP publication");
+
+        for (id, mcp) in [
+            ("changed", json!({ "codex": ["new-server"] })),
+            ("unchanged", json!({ "codex": ["new-server"] })),
+            ("uncaptured", json!({})),
+        ] {
+            let provider = Provider::with_id(
+                id.into(),
+                id.into(),
+                json!({
+                    "auth": {},
+                    "config": format!("model = \"{id}\"\nmodel_provider = \"custom\"\n[model_providers.custom]\nname = \"Custom\"\nbase_url = \"https://example.invalid/v1\"\nwire_api = \"responses\"\n")
+                }),
+                None,
+            );
+            db.save_provider("codex", &provider).expect("save provider");
+            db.save_profile(&Profile {
+                id: id.into(),
+                name: id.into(),
+                payload: json!({ "providers": { "codex": id }, "mcp": mcp }).to_string(),
+                sort_order: None,
+                created_at: None,
+                updated_at: None,
+            })
+            .expect("save profile");
+            let warnings = ProfileService::apply(&state, id, ProfileScope::Codex)
+                .expect("apply Codex profile");
+            assert!(warnings.is_empty(), "{id}: {warnings:?}");
+            let conn = db.conn.lock().unwrap();
+            let count: usize = conn
+                .query_row("SELECT COUNT(*) FROM mcp_publications", [], |row| {
+                    row.get(0)
+                })
+                .expect("read MCP publication count");
+            assert_eq!(count, 1, "{id}");
+            let receipt: String = conn
+                .query_row("SELECT receipt FROM mcp_publications", [], |row| row.get(0))
+                .expect("read published MCP receipt");
+            assert!(receipt.contains("new-server"), "{id}: {receipt}");
+            assert!(!receipt.contains("old-server"), "{id}: {receipt}");
+            conn.execute("DELETE FROM mcp_publications", [])
+                .expect("clear observed publications");
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn profile_apply_switches_healthy_codex_takeover_with_one_catalog_publication() {
+        let _home = TestHomeGuard::new();
+        let state = profile_apply_with_active_codex_takeover().await;
+        let original_auth = read_codex_live_settings().unwrap()["auth"].clone();
+        let before = codex_catalog_publication_count();
+        let warnings = ProfileService::apply(&state, "new", ProfileScope::Codex)
+            .expect("apply destination profile");
+        state.proxy_service.stop_if_no_takeover().await.unwrap();
+        assert!(state.proxy_service.is_running().await);
+        state.proxy_service.stop().await.expect("stop test proxy");
+
+        assert!(warnings.is_empty(), "profile warnings: {warnings:?}");
+        assert_eq!(codex_catalog_publication_count() - before, 1);
+        assert!(live_catalog_has_model("router-model"));
+        assert_eq!(read_codex_live_settings().unwrap()["auth"], original_auth);
+        assert_eq!(
+            read_projection_status(&state.db, "router")
+                .unwrap()
+                .unwrap()
+                .state,
+            ProjectionState::Ready
+        );
+        assert_eq!(
+            state.db.get_current_provider("codex").unwrap().as_deref(),
+            Some("router")
+        );
+        assert_eq!(
+            state.db.get_current_profile_id("codex").unwrap().as_deref(),
+            Some("new")
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn profile_apply_rolls_back_healthy_codex_takeover_if_provider_commit_fails() {
+        let _home = TestHomeGuard::new();
+        let state = profile_apply_with_active_codex_takeover().await;
+        let original_auth = read_codex_live_settings().unwrap()["auth"].clone();
+        let db = &state.db;
+        let original_backup = db.get_live_backup("codex").await.unwrap().unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_router_profile_apply
+             BEFORE UPDATE OF is_current ON providers
+             WHEN NEW.app_type = 'codex' AND NEW.id = 'router' AND NEW.is_current = 1
+             BEGIN SELECT RAISE(ABORT, 'injected provider commit failure'); END;",
+            )
+            .expect("install provider commit failure");
+
+        let before = codex_catalog_publication_count();
+        let warnings = ProfileService::apply(&state, "new", ProfileScope::Codex)
+            .expect("profile apply reports provider failure as a warning");
+        let refresh = state
+            .proxy_service
+            .reconcile_official_codex_catalog_projection(Some("router"), None)
+            .await;
+        state.proxy_service.stop_if_no_takeover().await.unwrap();
+        assert!(state.proxy_service.is_running().await);
+        state.proxy_service.stop().await.expect("stop test proxy");
+
+        assert!(warnings
+            .iter()
+            .any(|warning| warning.contains("injected provider commit failure")));
+        assert_eq!(refresh.unwrap_err(), "requested_router_not_active");
+        assert_eq!(
+            codex_catalog_publication_count() - before,
+            2,
+            "publish destination and rollback catalog"
+        );
+        assert!(live_catalog_has_model("deepseek-chat"));
+        assert!(!live_catalog_has_model("router-model"));
+        assert_eq!(read_codex_live_settings().unwrap()["auth"], original_auth);
+        assert_eq!(
+            db.get_live_backup("codex")
+                .await
+                .unwrap()
+                .unwrap()
+                .original_config,
+            original_backup.original_config
+        );
+        assert_eq!(
+            db.get_current_provider("codex").unwrap().as_deref(),
+            Some("outgoing")
+        );
+        assert_eq!(
+            crate::settings::get_current_provider(&AppType::Codex).as_deref(),
+            Some("outgoing")
+        );
+        assert_eq!(
+            db.get_current_profile_id("codex").unwrap().as_deref(),
+            Some("new")
         );
     }
 

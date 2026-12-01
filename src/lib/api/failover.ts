@@ -47,11 +47,8 @@ export const failoverApi = {
   // ========== 熔断器 API ==========
 
   // 获取供应商健康状态
-  async getProviderHealth(
-    providerId: string,
-    appType: string,
-  ): Promise<ProviderHealth> {
-    return invoke("get_provider_health", { providerId, appType });
+  async getProviderHealth(appType: string): Promise<ProviderHealth[]> {
+    return invokeFailoverRead("get_provider_health", { appType });
   },
 
   // 重置熔断器

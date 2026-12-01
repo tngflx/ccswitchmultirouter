@@ -26,6 +26,7 @@ import {
   riskI18nKey,
 } from "@/utils/deeplinkRisk";
 import { decodeBase64Utf8 } from "@/lib/utils/base64";
+import { refreshCodexProviderWriteViews } from "@/lib/query/orchestration";
 
 interface DeeplinkError {
   url: string;
@@ -112,14 +113,12 @@ export function DeepLinkImportDialog() {
         importedIds: string[];
         failed: Array<{ id: string; error: string }>;
       }) => {
-        // 强制刷新 MCP 相关缓存，确保管理页重新从数据库加载
+        // Invalidate and refetch the MCP cache in one TanStack Query operation.
+        // invalidateQueries performs the requested refetch itself. A second
+        // refetchQueries call would issue the same database request twice.
         await queryClient.invalidateQueries({
           queryKey: ["mcp", "all"],
           refetchType: "all",
-        });
-        await queryClient.refetchQueries({
-          queryKey: ["mcp", "all"],
-          type: "all",
         });
 
         if (summary.failed.length > 0) {
@@ -142,9 +141,13 @@ export function DeepLinkImportDialog() {
       // Handle different result types
       if ("type" in result) {
         if (result.type === "provider") {
-          await queryClient.invalidateQueries({
-            queryKey: ["providers", request.app],
-          });
+          if (request.app === "codex") {
+            await refreshCodexProviderWriteViews(queryClient);
+          } else {
+            await queryClient.invalidateQueries({
+              queryKey: ["providers", request.app],
+            });
+          }
           toast.success(t("deeplink.importSuccess"), {
             description: t("deeplink.importSuccessDescription", {
               name: request.name,
@@ -167,14 +170,10 @@ export function DeepLinkImportDialog() {
         } else if (result.type === "mcp") {
           await refreshMcp(result);
         } else if (result.type === "skill") {
-          // Refresh Skills with aggressive strategy
-          queryClient.invalidateQueries({
+          // Invalidate and refetch every Skills consumer in one operation.
+          await queryClient.invalidateQueries({
             queryKey: ["skills"],
             refetchType: "all",
-          });
-          await queryClient.refetchQueries({
-            queryKey: ["skills"],
-            type: "all",
           });
           toast.success(t("deeplink.skillImportSuccess"), {
             description: t("deeplink.skillImportSuccessDescription", {
@@ -188,9 +187,13 @@ export function DeepLinkImportDialog() {
         await refreshMcp(result);
       } else {
         // Legacy return type (string ID) - assume provider
-        await queryClient.invalidateQueries({
-          queryKey: ["providers", request.app],
-        });
+        if (request.app === "codex") {
+          await refreshCodexProviderWriteViews(queryClient);
+        } else {
+          await queryClient.invalidateQueries({
+            queryKey: ["providers", request.app],
+          });
+        }
         toast.success(t("deeplink.importSuccess"), {
           description: t("deeplink.importSuccessDescription", {
             name: request.name,

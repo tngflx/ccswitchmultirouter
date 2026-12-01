@@ -299,6 +299,12 @@ export interface CodexGuardianStatus {
   pickerReadyTargetCount?: number;
   pickerStatus?: CodexModelPickerReadiness;
   pickerDiagnostics?: CodexModelPickerDiagnosticsCounts | null;
+  composerEffortOptions?: {
+    model: string;
+    // Efforts with an unlocked row in the mounted composer.
+    efforts: string[];
+    catalogDeclaresMax: boolean;
+  } | null;
   // Only allowlisted, localized reason codes are displayed by the renderer.
   pickerVerificationIssues?: string[];
   lastEvent: string;
@@ -514,13 +520,8 @@ export interface CodexHistorySessionDetailOutcome {
 
 export interface ProviderHealth {
   provider_id: string;
-  app_type: string;
   is_healthy: boolean;
   consecutive_failures: number;
-  last_success_at: string | null;
-  last_failure_at: string | null;
-  last_error: string | null;
-  updated_at: string;
 }
 
 // 熔断器相关类型

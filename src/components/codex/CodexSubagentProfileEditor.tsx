@@ -19,6 +19,7 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
 import { readCodexCatalogSettings } from "@/lib/codexCatalogSchema";
+import { refreshCodexProviderWriteViews } from "@/lib/query/orchestration";
 import {
   normalizeUnavailableFixedReasoningPolicies,
   SUBAGENT_FIXED_REASONING_EFFORTS,
@@ -906,7 +907,7 @@ export function CodexSubagentProfileEditor({
     } finally {
       // The write already succeeded. Refresh canonical providers even when its
       // editor was switched/unmounted or its response cannot safely be adopted.
-      await queryClient.invalidateQueries({ queryKey: ["providers", "codex"] });
+      await refreshCodexProviderWriteViews(queryClient);
     }
   }
 

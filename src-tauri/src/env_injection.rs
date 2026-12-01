@@ -726,20 +726,21 @@ fn failed_report(error: impl ToString) -> EnvInjectionSyncReport {
     )
 }
 
-pub fn sync_to_live_configs(settings: &EnvInjectionSettings) -> EnvInjectionSyncReport {
+pub fn sync_to_live_configs() -> EnvInjectionSyncReport {
     let _guard = match ownership_lock().lock() {
         Ok(guard) => guard,
         Err(error) => {
             return failed_report(format!("environment injection lock poisoned: {error}"))
         }
     };
+    let settings = crate::settings::get_settings().env_injection;
     let mut ledger = match read_ownership_ledger() {
         Ok(ledger) => ledger,
         Err(error) => return failed_report(error),
     };
 
-    let claude = sync_claude_target(settings, &mut ledger);
-    let codex = sync_codex_target(settings, &mut ledger);
+    let claude = sync_claude_target(&settings, &mut ledger);
+    let codex = sync_codex_target(&settings, &mut ledger);
     let codex_include_allowlist = crate::codex_config::read_codex_config_text()
         .is_ok_and(|text| codex_env_policy_has_include_allowlist(&text));
     EnvInjectionSyncReport::new(claude, codex, codex_include_allowlist)

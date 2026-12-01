@@ -105,12 +105,16 @@ impl Database {
         Ok(())
     }
 
-    /// 删除项目，返回是否实际删除了记录
+    /// Delete the profile and its active-scope markers. Return whether the row existed.
     pub fn delete_profile(&self, id: &str) -> Result<bool, AppError> {
-        let conn = lock_conn!(self.conn);
-        let affected = conn
-            .execute("DELETE FROM profiles WHERE id = ?1", params![id])
-            .map_err(|e| AppError::Database(e.to_string()))?;
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn.transaction()?;
+        let affected = tx.execute("DELETE FROM profiles WHERE id = ?1", params![id])?;
+        tx.execute(
+            "DELETE FROM settings WHERE key GLOB ?2 AND value = ?1",
+            params![id, current_profile_key("*")],
+        )?;
+        tx.commit()?;
         Ok(affected > 0)
     }
 
@@ -179,6 +183,51 @@ mod tests {
         assert!(db.delete_profile("a")?);
         assert!(!db.delete_profile("a")?);
         assert!(db.get_profile("a")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn delete_profile_rolls_back_if_scope_marker_cannot_be_removed() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        db.save_profile(&sample("a", "Dev", None))?;
+        db.save_profile(&sample("b", "Other", None))?;
+        db.set_current_profile_id("claude", Some("a"))?;
+        db.set_current_profile_id("codex", Some("a"))?;
+        db.set_current_profile_id("claude-desktop", Some("b"))?;
+        db.set_setting("currentXprofileXidXother", "a")?;
+        lock_conn!(db.conn).execute_batch(
+            "CREATE TEMP TRIGGER fail_profile_marker_delete BEFORE DELETE ON settings
+             WHEN OLD.key = 'current_profile_id_codex'
+             BEGIN SELECT RAISE(ABORT, 'injected marker deletion failure'); END;",
+        )?;
+
+        let error = db
+            .delete_profile("a")
+            .expect_err("marker deletion must fail");
+        assert!(error
+            .to_string()
+            .contains("injected marker deletion failure"));
+        assert!(db.get_profile("a")?.is_some());
+        assert_eq!(db.get_current_profile_id("claude")?.as_deref(), Some("a"));
+        assert_eq!(db.get_current_profile_id("codex")?.as_deref(), Some("a"));
+
+        lock_conn!(db.conn).execute_batch("DROP TRIGGER fail_profile_marker_delete")?;
+        assert!(db.delete_profile("a")?);
+        assert!(db.get_profile("a")?.is_none());
+        assert_eq!(db.get_current_profile_id("claude")?, None);
+        assert_eq!(db.get_current_profile_id("codex")?, None);
+        assert_eq!(
+            db.get_current_profile_id("claude-desktop")?.as_deref(),
+            Some("b")
+        );
+        assert_eq!(
+            db.get_setting("currentXprofileXidXother")?.as_deref(),
+            Some("a")
+        );
+
+        db.set_current_profile_id("codex", Some("a"))?;
+        assert!(!db.delete_profile("a")?);
+        assert_eq!(db.get_current_profile_id("codex")?, None);
         Ok(())
     }
 

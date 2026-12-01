@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use chrono::NaiveDateTime;
@@ -198,10 +198,16 @@ fn write_member(
     copy_member(&mut source, writer, digest)
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ReadPackageMode<'a> {
+    Preview,
+    Restore { manifest_hash: &'a str },
+}
+
 pub(super) fn read_package(
     file: File,
     stage: &Path,
-    expected_hash: Option<&str>,
+    mode: ReadPackageMode<'_>,
 ) -> Result<(Manifest, String, Vec<RolloutSnapshot>), String> {
     let mut directory_reader = file.try_clone().map_err(|error| error.to_string())?;
     let mut archive = ZipArchive::new(file).map_err(|error| error.to_string())?;
@@ -224,7 +230,7 @@ pub(super) fn read_package(
         bytes
     };
     let hash = hex::encode(Sha256::digest(&bytes));
-    if expected_hash.is_some_and(|expected| expected != hash) {
+    if matches!(mode, ReadPackageMode::Restore { manifest_hash } if manifest_hash != hash) {
         return Err(
             "The Codex session backup changed after preview. Open it again to review it.".into(),
         );
@@ -241,7 +247,15 @@ pub(super) fn read_package(
     for session in &manifest.sessions {
         let name = format!("rollouts/{}", session.rollout_name);
         let mut member = open_member(&mut archive, &name, Some(session.digest.size))?;
-        let mut output = BufWriter::new(create_member(stage, &session.rollout_name)?);
+        // Preview only needs the bytes of paginated rollouts to check fork boundaries.
+        let mut staged = (session.paginated || matches!(mode, ReadPackageMode::Restore { .. }))
+            .then(|| create_member(stage, &session.rollout_name).map(BufWriter::new))
+            .transpose()?;
+        let mut discarded = io::sink();
+        let mut output: &mut dyn Write = match staged.as_mut() {
+            Some(file) => file,
+            None => &mut discarded,
+        };
         let mut snapshot = copy_rollout(
             &mut member,
             &mut output,
@@ -429,7 +443,15 @@ mod tests {
         let mut package = tempfile::tempfile().unwrap();
         write_package(&mut package, &manifest, source.path()).unwrap();
 
-        let (restored, hash, snapshots) = read_package(package, destination.path(), None).unwrap();
+        let expected = hex::encode(Sha256::digest(serde_json::to_vec(&manifest).unwrap()));
+        let (restored, hash, snapshots) = read_package(
+            package,
+            destination.path(),
+            ReadPackageMode::Restore {
+                manifest_hash: &expected,
+            },
+        )
+        .unwrap();
         assert_eq!(restored.sessions[0].session_id, CHAT);
         assert_eq!(
             rollout_name_parts(&restored.sessions[0].rollout_name)
@@ -438,13 +460,7 @@ mod tests {
             ROLLOUT_ID
         );
         assert_eq!(snapshots[0].sha256, restored.sessions[0].digest.sha256);
-        assert_eq!(
-            hash,
-            format!(
-                "{}",
-                hex::encode(Sha256::digest(serde_json::to_vec(&manifest).unwrap()))
-            )
-        );
+        assert_eq!(hash, expected);
         assert_eq!(
             fs::read(destination.path().join(ROLLOUT_NAME)).unwrap(),
             bytes
@@ -452,17 +468,39 @@ mod tests {
     }
 
     #[test]
+    fn preview_verifies_legacy_rollouts_without_staging_their_bytes() {
+        let stage = tempfile::tempdir().unwrap();
+        for extra_records in [0, 16_384] {
+            let mut bytes = rollout();
+            bytes.extend(b"{\"type\":\"event_msg\",\"payload\":{}}\n".repeat(extra_records));
+            let manifest = fixture(&bytes);
+            let package = make_archive(&manifest, &format!("rollouts/{ROLLOUT_NAME}"), &bytes);
+
+            let (_, _, snapshots) =
+                read_package(package, stage.path(), ReadPackageMode::Preview).unwrap();
+
+            assert_eq!(snapshots[0].size, bytes.len() as u64);
+            assert_eq!(snapshots[0].sha256, manifest.sessions[0].digest.sha256);
+            assert_eq!(fs::read_dir(stage.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
     fn rejects_a_manifest_changed_since_preview_before_staging_rollouts() {
         let stage = tempfile::tempdir().unwrap();
         let bytes = rollout();
         let mut manifest = fixture(&bytes);
-        let hash = format!(
-            "{}",
-            hex::encode(Sha256::digest(serde_json::to_vec(&manifest).unwrap()))
-        );
+        let hash = hex::encode(Sha256::digest(serde_json::to_vec(&manifest).unwrap()));
         manifest.sessions[0].title = "Different chat title".into();
         let package = make_archive(&manifest, &format!("rollouts/{ROLLOUT_NAME}"), &bytes);
-        let error = read_package(package, stage.path(), Some(&hash)).unwrap_err();
+        let error = read_package(
+            package,
+            stage.path(),
+            ReadPackageMode::Restore {
+                manifest_hash: &hash,
+            },
+        )
+        .unwrap_err();
         assert!(error.contains("changed after preview"), "{error}");
         assert_eq!(fs::read_dir(stage.path()).unwrap().count(), 0);
     }
@@ -475,13 +513,21 @@ mod tests {
         let tampered = String::from_utf8(bytes)
             .unwrap()
             .replace("\"one\"", "\"two\"");
-        let package = make_archive(
-            &manifest,
-            &format!("rollouts/{ROLLOUT_NAME}"),
-            tampered.as_bytes(),
-        );
-        let error = read_package(package, stage.path(), None).unwrap_err();
-        assert!(error.contains("SHA-256"), "{error}");
+        let manifest_hash = hex::encode(Sha256::digest(serde_json::to_vec(&manifest).unwrap()));
+        for mode in [
+            ReadPackageMode::Preview,
+            ReadPackageMode::Restore {
+                manifest_hash: &manifest_hash,
+            },
+        ] {
+            let package = make_archive(
+                &manifest,
+                &format!("rollouts/{ROLLOUT_NAME}"),
+                tampered.as_bytes(),
+            );
+            let error = read_package(package, stage.path(), mode).unwrap_err();
+            assert!(error.contains("SHA-256"), "{error}");
+        }
     }
 
     #[test]
@@ -491,13 +537,13 @@ mod tests {
         let mut manifest = fixture(&bytes);
         manifest.sessions[0].rollout_name = format!("../{ROLLOUT_NAME}");
         let package = make_archive(&manifest, &format!("rollouts/../{ROLLOUT_NAME}"), &bytes);
-        let error = read_package(package, stage.path(), None).unwrap_err();
+        let error = read_package(package, stage.path(), ReadPackageMode::Preview).unwrap_err();
         assert!(error.contains("Invalid rollout filename"), "{error}");
 
         manifest.sessions[0].rollout_name = ROLLOUT_NAME.into();
         manifest.sessions[0].digest.size = MAX_MEMBER_BYTES + 1;
         let package = make_archive(&manifest, &format!("rollouts/{ROLLOUT_NAME}"), &bytes);
-        let error = read_package(package, stage.path(), None).unwrap_err();
+        let error = read_package(package, stage.path(), ReadPackageMode::Preview).unwrap_err();
         assert!(error.contains("expanded size limit"), "{error}");
         assert_eq!(fs::read_dir(stage.path()).unwrap().count(), 0);
     }
@@ -534,7 +580,7 @@ mod tests {
         file.rewind().unwrap();
         file.write_all(&raw).unwrap();
 
-        let error = read_package(file, stage.path(), None).unwrap_err();
+        let error = read_package(file, stage.path(), ReadPackageMode::Preview).unwrap_err();
         assert!(error.contains("duplicate members"), "{error}");
         assert_eq!(fs::read_dir(stage.path()).unwrap().count(), 0);
     }

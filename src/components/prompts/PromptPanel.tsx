@@ -2,9 +2,11 @@ import React, { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { FileText, Search } from "lucide-react";
 import { type AppId } from "@/lib/api";
+import type { ProfileAppliedEvent } from "@/lib/api/profiles";
 import { usePromptActions } from "@/hooks/usePromptActions";
 import { useTauriEvent } from "@/hooks/useTauriEvent";
 import { ManagementListSearch } from "@/components/common/ManagementListSearch";
+import { APP_PROFILE_SCOPE } from "@/components/profiles/scope";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import PromptListItem from "./PromptListItem";
 import PromptFormPanel from "./PromptFormPanel";
@@ -162,8 +164,15 @@ const GenericPromptPanel = React.forwardRef<
       };
     }, [appId, runExternalReload]);
 
-    // 应用项目 Profile 会切换激活的 prompt（prompts 非 react-query，需主动 reload）
-    useTauriEvent("profile-applied", runExternalReload);
+    useTauriEvent<ProfileAppliedEvent>("profile-applied", (event) => {
+      if (
+        open &&
+        event.profileId !== null &&
+        event.scope === APP_PROFILE_SCOPE[appId]
+      ) {
+        return runExternalReload();
+      }
+    });
 
     const handleAdd = () => {
       if (reloadLockRef.current || writeLockRef.current || interactionBlocked) {

@@ -1,21 +1,25 @@
 use super::active_codex_router_id;
-use super::compiler::{compile_v2, compile_v2_strict};
+use super::compiler::{compile_v2, compile_v2_strict, CompiledCodexRoutingPlan};
 use super::projection::{
-    effective_settings_for_candidate_with_providers, ensure_projection_with_publisher,
-    CodexRoutingProjectionArtifact, CodexRoutingProjectionStatus, ProjectionReadBack,
+    effective_settings_for_candidate_with_providers, effective_settings_for_compiled_candidate,
+    ensure_projection_with_publisher, CodexRoutingProjectionArtifact, CodexRoutingProjectionStatus,
+    ProjectionReadBack,
 };
 use super::provider_set::{
     plan_codex_provider_set, plan_manual_codex_provider_set, CodexProviderSetPersistence,
     CodexProviderSetPlan, CodexProviderSetPreview, PreparedCodexProviderSetMutation,
 };
-use super::schema::CodexRoutingDocument;
-use crate::database::{Database, ProviderSetDatabaseMutation, ProviderSetDatabaseTransaction};
+use super::schema::{CodexRoutingConfigV2, CodexRoutingDocument};
+use crate::database::{
+    CodexProviderSetSnapshot, Database, ProviderSetDatabaseMutation, ProviderSetDatabaseTransaction,
+};
 use crate::error::AppError;
 use crate::protocol_compatibility::{
-    compile_codex_router_probe_candidates, ProbeReadiness, ProbeTargetKey,
+    router_probe_candidates_from_compiled, ProbeReadiness, ProbeTargetKey,
     ProtocolCompatibilityRecord, TransportKind, PROBE_PROFILE_VERSION,
 };
 use crate::provider::Provider;
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 #[derive(Debug, Clone)]
@@ -150,9 +154,16 @@ fn current_provider_belongs_to_source(
             == Some(source_provider_id)
 }
 
-struct AffectedRouterIds {
+struct AffectedRouters<'a> {
     projection: Vec<String>,
-    subagent_profiles: Vec<String>,
+    reconciliation: Vec<RouterReconciliation<'a>>,
+}
+
+struct RouterReconciliation<'a> {
+    router: &'a Provider,
+    subagent_profile: Option<&'a Value>,
+    plan: CodexRoutingConfigV2,
+    compiled: Option<CompiledCodexRoutingPlan>,
 }
 
 pub(crate) fn prepare_codex_provider_mutation(
@@ -162,15 +173,34 @@ pub(crate) fn prepare_codex_provider_mutation(
 ) -> Result<PreparedCodexProviderMutation, AppError> {
     crate::codex_multirouter::catalog::normalize_settings(&mut provider.settings_config);
     remove_schema_v2_router_derived_catalog(&mut provider);
-    let affected = validate_and_collect_affected_router_ids(db, &provider)?;
-    let profiles = materialize_equivalent_router_protocol_profiles(
-        db,
-        &provider,
-        &affected.projection,
-        profiles,
+    let mut providers = db
+        .get_all_providers("codex")?
+        .into_iter()
+        .collect::<HashMap<_, _>>();
+    providers.insert(provider.id.clone(), provider.clone());
+    let verified_profiles = profiles
+        .iter()
+        .filter(|profile| {
+            profile.target.provider_id == provider.id
+                && profile.target.route_id.is_none()
+                && profile.probe_version == PROBE_PROFILE_VERSION
+                && profile.result.readiness == ProbeReadiness::Verified
+        })
+        .collect::<Vec<_>>();
+    let affected = validate_and_collect_affected_routers(
+        &provider.id,
+        &providers,
+        !verified_profiles.is_empty(),
     )?;
     let mut router_updates =
-        prepare_router_subagent_profile_updates(db, &provider, &affected.subagent_profiles)?;
+        prepare_router_subagent_profile_updates(&providers, &affected.reconciliation)?;
+    let profiles = materialize_equivalent_router_protocol_profiles(
+        &providers,
+        &provider.id,
+        affected.reconciliation,
+        profiles.to_vec(),
+        &verified_profiles,
+    );
     if let Some(index) = router_updates
         .iter()
         .position(|router| router.id == provider.id)
@@ -308,35 +338,36 @@ pub(crate) fn apply_codex_provider_set_mutation_with_observations_and_publisher_
 where
     F: FnMut(&CodexRoutingProjectionArtifact) -> Result<ProjectionReadBack, String>,
 {
-    let mut commit = prepare_codex_provider_set_commit(db, prepared)?;
+    let snapshot = db.read_codex_provider_set_snapshot()?;
+    let prepared =
+        revalidate_codex_provider_set_plan(&snapshot, &prepared, chrono::Utc::now().timestamp())?;
+    let mut commit = prepare_codex_provider_set_commit_from_snapshot(&snapshot, prepared)?;
     commit.transaction.observations = observations;
-    db.apply_provider_set_database_transaction_if_unchanged(
+    db.apply_provider_set_database_transaction_with_snapshot(
         commit.transaction,
         expected_provider.map(|provider| ("codex", provider)),
+        Some(&snapshot),
     )?;
     finalize_codex_provider_set_projections_with_publisher(
         db,
         commit.projection_router_ids,
+        None,
         publish,
     )
 }
 
-pub(crate) fn prepare_codex_provider_set_commit(
-    db: &Database,
-    prepared: PreparedCodexProviderSetMutation,
-) -> Result<PreparedCodexProviderSetCommit, AppError> {
-    let existing = db
-        .get_all_providers("codex")?
-        .into_iter()
-        .collect::<HashMap<_, _>>();
-    let now = chrono::Utc::now().timestamp();
+fn revalidate_codex_provider_set_plan(
+    snapshot: &CodexProviderSetSnapshot,
+    prepared: &PreparedCodexProviderSetMutation,
+    now: i64,
+) -> Result<PreparedCodexProviderSetMutation, AppError> {
     let replanned = if let Some(transport) = prepared.manual_transport() {
-        plan_manual_codex_provider_set(prepared.source_draft(), transport, &existing, now)
+        plan_manual_codex_provider_set(prepared.source_draft(), transport, &snapshot.providers, now)
     } else {
         plan_codex_provider_set(
             prepared.source_draft(),
             prepared.probe_records(),
-            &existing,
+            &snapshot.providers,
             now,
         )
     }
@@ -347,7 +378,26 @@ pub(crate) fn prepare_codex_provider_set_commit(
                 .to_string(),
         ));
     }
-    if matches!(replanned.persistence, CodexProviderSetPersistence::Blocked) {
+    Ok(replanned)
+}
+
+pub(crate) fn prepare_codex_provider_set_commit_from_snapshot(
+    snapshot: &CodexProviderSetSnapshot,
+    prepared: PreparedCodexProviderSetMutation,
+) -> Result<PreparedCodexProviderSetCommit, AppError> {
+    let now = chrono::Utc::now().timestamp();
+    // Normally the request already planned against this snapshot. Revalidate
+    // only if a probe expired while the request was preparing its commit.
+    let prepared = if prepared
+        .probe_records()
+        .iter()
+        .any(|record| record.expires_at >= prepared.prepared_at() && record.expires_at < now)
+    {
+        revalidate_codex_provider_set_plan(snapshot, &prepared, now)?
+    } else {
+        prepared
+    };
+    if matches!(prepared.persistence, CodexProviderSetPersistence::Blocked) {
         return Err(AppError::InvalidInput(
             "codex_provider_set_model_blocked: Partial/Failed 模型不能保存为可执行 Provider Set"
                 .to_string(),
@@ -356,7 +406,7 @@ pub(crate) fn prepare_codex_provider_set_commit(
 
     let mut mutations = Vec::new();
     let mut projection_router_ids = Vec::new();
-    match &replanned.persistence {
+    match &prepared.persistence {
         CodexProviderSetPersistence::Single { provider, .. } => {
             mutations.push(ProviderSetDatabaseMutation {
                 app_type: "codex".to_string(),
@@ -380,7 +430,7 @@ pub(crate) fn prepare_codex_provider_set_commit(
         }
         CodexProviderSetPersistence::Blocked => unreachable!("blocked was rejected above"),
     }
-    for router in &replanned.router_updates {
+    for router in &prepared.router_updates {
         mutations.push(ProviderSetDatabaseMutation {
             app_type: "codex".to_string(),
             provider_id: router.id.clone(),
@@ -388,7 +438,7 @@ pub(crate) fn prepare_codex_provider_set_commit(
         });
         projection_router_ids.push(router.id.clone());
     }
-    for provider_id in &replanned.delete_provider_ids {
+    for provider_id in &prepared.delete_provider_ids {
         mutations.push(ProviderSetDatabaseMutation {
             app_type: "codex".to_string(),
             provider_id: provider_id.clone(),
@@ -396,27 +446,26 @@ pub(crate) fn prepare_codex_provider_set_commit(
         });
     }
 
-    let current_before = db.get_current_provider("codex")?;
-    let should_activate_source = current_before.as_ref().is_none_or(|current| {
+    let should_activate_source = snapshot.current_provider.as_ref().is_none_or(|current| {
         current_provider_belongs_to_source(
-            &existing,
+            &snapshot.providers,
             current,
-            &replanned.preview.source_provider_id,
+            &prepared.preview.source_provider_id,
         )
     });
     let current_provider_after = should_activate_source.then(|| {
         (
             "codex".to_string(),
-            replanned.preview.source_provider_id.clone(),
+            prepared.preview.source_provider_id.clone(),
         )
     });
-    let mut profile_owner_ids: HashSet<String> = replanned
+    let mut profile_owner_ids: HashSet<String> = prepared
         .profiles
         .iter()
         .map(|record| record.target.provider_id.clone())
         .collect();
-    profile_owner_ids.insert(replanned.preview.source_provider_id.clone());
-    let setting_keys_to_delete = replanned
+    profile_owner_ids.insert(prepared.preview.source_provider_id.clone());
+    let setting_keys_to_delete = prepared
         .delete_provider_ids
         .iter()
         .map(|provider_id| format!("codex_multirouter_projection:{provider_id}"))
@@ -425,9 +474,9 @@ pub(crate) fn prepare_codex_provider_set_commit(
         transaction: ProviderSetDatabaseTransaction {
             mutations,
             profile_owner_ids,
-            records: replanned.profiles.clone(),
+            records: prepared.profiles,
             observations: Vec::new(),
-            replace_profile_provider_ids: replanned.replace_profile_provider_ids.clone(),
+            replace_profile_provider_ids: prepared.replace_profile_provider_ids,
             setting_keys_to_delete,
             universal_provider: None,
             current_provider_after,
@@ -608,15 +657,14 @@ pub(crate) fn prepare_codex_provider_set_batch_commit(
             )));
         }
     }
-    compile_v2_strict(&plan, &virtual_providers)
+    let compiled = compile_v2_strict(&plan, &virtual_providers)
         .map_err(|error| AppError::InvalidInput(format!("{}: {}", error.code, error.message)))?;
     if router
         .settings_config
         .pointer("/codexRouting/subagentV2")
         .is_some()
     {
-        let effective =
-            effective_settings_for_candidate_with_providers(&router, true, &virtual_providers)?;
+        let effective = effective_settings_for_compiled_candidate(&router, &plan, &compiled);
         let provider_context = crate::codex_config::ProviderClassificationContext::from_providers(
             virtual_providers.values(),
         );
@@ -672,6 +720,7 @@ pub(crate) fn prepare_codex_provider_set_batch_commit(
 pub(crate) fn finalize_codex_provider_set_projections_with_publisher<F>(
     db: &Database,
     mut projection_router_ids: Vec<String>,
+    force_router_id: Option<&str>,
     mut publish: F,
 ) -> Result<CodexProviderMutationOutcome, AppError>
 where
@@ -691,11 +740,60 @@ where
         projections.push(ensure_projection_with_publisher(
             db,
             &router_id,
-            false,
+            force_router_id == Some(router_id.as_str()),
             |artifact| publish(artifact),
         )?);
     }
     Ok(CodexProviderMutationOutcome { projections })
+}
+
+/// Commit a legacy MultiRouter migration through the same provider-set
+/// transaction boundary used by interactive saves. Migration planning already
+/// produced complete Provider values, so no protocol probe planning is needed
+/// here. Keeping the write and projection invalidation in this module prevents
+/// the migration path from owning a second persistence implementation.
+pub(crate) fn apply_codex_multirouter_migration_mutation(
+    db: &Database,
+    migrated_router: Provider,
+    generated_providers: &[Provider],
+    updated_providers: &[Provider],
+) -> Result<CodexProviderMutationOutcome, AppError> {
+    let mut mutations = Vec::with_capacity(1 + generated_providers.len() + updated_providers.len());
+    for provider in generated_providers
+        .iter()
+        .chain(updated_providers.iter())
+        .chain(std::iter::once(&migrated_router))
+    {
+        mutations.push(ProviderSetDatabaseMutation {
+            app_type: "codex".to_string(),
+            provider_id: provider.id.clone(),
+            provider: Some(provider.clone()),
+        });
+    }
+    db.apply_provider_set_database_transaction(ProviderSetDatabaseTransaction {
+        mutations,
+        profile_owner_ids: HashSet::new(),
+        records: Vec::new(),
+        observations: Vec::new(),
+        replace_profile_provider_ids: HashSet::new(),
+        setting_keys_to_delete: vec![format!(
+            "codex_multirouter_projection:{}",
+            migrated_router.id
+        )],
+        universal_provider: None,
+        current_provider_after: None,
+        official_seed_current_after: None,
+    })?;
+
+    finalize_codex_provider_set_projections_with_publisher(
+        db,
+        vec![migrated_router.id],
+        None,
+        |artifact| {
+            crate::codex_config::publish_codex_multirouter_projection_for_database(db, artifact)
+                .map_err(|error| error.to_string())
+        },
+    )
 }
 
 pub fn apply_codex_provider_set_mutation(
@@ -859,50 +957,36 @@ where
 }
 
 fn materialize_equivalent_router_protocol_profiles(
-    db: &Database,
-    provider: &Provider,
-    affected_router_ids: &[String],
-    profiles: &[ProtocolCompatibilityRecord],
-) -> Result<Vec<ProtocolCompatibilityRecord>, AppError> {
-    let mut expanded = profiles.to_vec();
-    if !profiles.iter().any(|profile| {
-        profile.target.provider_id == provider.id
-            && profile.target.route_id.is_none()
-            && profile.probe_version == PROBE_PROFILE_VERSION
-            && profile.result.readiness == ProbeReadiness::Verified
-    }) {
-        return Ok(expanded);
+    providers: &HashMap<String, Provider>,
+    provider_id: &str,
+    affected_routers: Vec<RouterReconciliation<'_>>,
+    mut expanded: Vec<ProtocolCompatibilityRecord>,
+    verified_profiles: &[&ProtocolCompatibilityRecord],
+) -> Vec<ProtocolCompatibilityRecord> {
+    if verified_profiles.is_empty() {
+        return expanded;
     }
 
-    let mut providers = db
-        .get_all_providers("codex")?
-        .into_iter()
-        .collect::<HashMap<_, _>>();
-    providers.insert(provider.id.clone(), provider.clone());
-
-    for router_id in affected_router_ids {
-        if router_id == &provider.id {
+    for affected in affected_routers {
+        let router = affected.router;
+        if router.id == provider_id {
             continue;
         }
-        let Some(router) = providers.get(router_id) else {
+        let Some(compiled) = affected.compiled else {
             continue;
         };
-        let candidates = match compile_codex_router_probe_candidates(router, &providers) {
+        let candidates = match router_probe_candidates_from_compiled(router, providers, compiled) {
             Ok(candidates) => candidates,
             Err(error) => {
                 log::warn!(
-                    "Skipping protocol profile synchronization for Codex MultiRouter {router_id}: {error}"
+                    "Skipping protocol profile synchronization for Codex MultiRouter {}: {error}",
+                    router.id,
                 );
                 continue;
             }
         };
         for candidate in candidates {
-            for profile in profiles.iter().filter(|profile| {
-                profile.target.provider_id == provider.id
-                    && profile.target.route_id.is_none()
-                    && profile.probe_version == PROBE_PROFILE_VERSION
-                    && profile.result.readiness == ProbeReadiness::Verified
-            }) {
+            for &profile in verified_profiles {
                 let Some(selected_transport) = profile.result.selected_transport else {
                     continue;
                 };
@@ -924,7 +1008,7 @@ fn materialize_equivalent_router_protocol_profiles(
             }
         }
     }
-    Ok(expanded)
+    expanded
 }
 
 fn probe_target_for_candidate(
@@ -945,41 +1029,47 @@ fn same_protocol_target(left: &ProbeTargetKey, right: &ProbeTargetKey) -> bool {
 }
 
 fn prepare_router_subagent_profile_updates(
-    db: &Database,
-    candidate: &Provider,
-    router_ids: &[String],
+    providers: &HashMap<String, Provider>,
+    affected_routers: &[RouterReconciliation<'_>],
 ) -> Result<Vec<Provider>, AppError> {
-    let mut providers = db
-        .get_all_providers("codex")?
-        .into_iter()
-        .collect::<HashMap<_, _>>();
-    providers.insert(candidate.id.clone(), candidate.clone());
+    if affected_routers
+        .iter()
+        .all(|affected| affected.subagent_profile.is_none())
+    {
+        return Ok(Vec::new());
+    }
     let provider_context =
         crate::codex_config::ProviderClassificationContext::from_providers(providers.values());
     let mut updates = Vec::new();
 
-    for router_id in router_ids {
-        let mut router = providers.get(router_id).cloned().ok_or_else(|| {
-            AppError::Message(format!("Codex MultiRouter provider not found: {router_id}"))
-        })?;
-        let Some(current) = router
-            .settings_config
-            .pointer("/codexRouting/subagentV2")
-            .cloned()
-        else {
+    for affected in affected_routers {
+        let Some(profile) = affected.subagent_profile else {
             continue;
         };
-        let effective =
-            effective_settings_for_candidate_with_providers(&router, false, &providers)?;
+        let router = affected.router;
+        let plan = &affected.plan;
+        // Disabled Routers skip projection validation but still reconcile profiles.
+        let compiled_disabled;
+        let compiled = match &affected.compiled {
+            Some(compiled) => compiled,
+            None => {
+                compiled_disabled = compile_v2(plan, providers).map_err(|error| {
+                    AppError::InvalidInput(format!("{}: {}", error.code, error.message))
+                })?;
+                &compiled_disabled
+            }
+        };
+        let effective = effective_settings_for_compiled_candidate(router, plan, compiled);
         let reconciled = crate::codex_config::reconcile_codex_subagent_v2_for_candidate(
             &effective,
             crate::codex_config::CodexSubagentV2ReconcileAction::SyncCatalog,
-            Some(&current),
+            Some(profile),
             Some(&provider_context),
         )?;
-        if reconciled == current {
+        if &reconciled == profile {
             continue;
         }
+        let mut router = router.clone();
         router.settings_config["codexRouting"]["subagentV2"] = reconciled;
         updates.push(router);
     }
@@ -1006,23 +1096,18 @@ fn remove_derived_catalog_fields(settings_config: &mut serde_json::Value) {
     }
 }
 
-fn validate_and_collect_affected_router_ids(
-    db: &Database,
-    candidate: &Provider,
-) -> Result<AffectedRouterIds, AppError> {
-    let mut providers = db
-        .get_all_providers("codex")?
-        .into_iter()
-        .collect::<HashMap<_, _>>();
-    providers.insert(candidate.id.clone(), candidate.clone());
-
+fn validate_and_collect_affected_routers<'a>(
+    candidate_id: &str,
+    providers: &'a HashMap<String, Provider>,
+    expand_verified_profiles: bool,
+) -> Result<AffectedRouters<'a>, AppError> {
     let mut projection = Vec::new();
-    let mut subagent_profiles = Vec::new();
+    let mut reconciliation = Vec::new();
     for router in providers.values() {
         let Some(routing) = router.settings_config.get("codexRouting") else {
             continue;
         };
-        let declares_candidate_dependency = router.id == candidate.id
+        let declares_candidate_dependency = router.id == candidate_id
             || routing
                 .get("routes")
                 .and_then(serde_json::Value::as_array)
@@ -1031,7 +1116,7 @@ fn validate_and_collect_affected_router_ids(
                         route
                             .get("targetProviderId")
                             .and_then(serde_json::Value::as_str)
-                            == Some(candidate.id.as_str())
+                            == Some(candidate_id)
                     })
                 });
         if !declares_candidate_dependency {
@@ -1043,27 +1128,37 @@ fn validate_and_collect_affected_router_ids(
         let CodexRoutingDocument::V2(plan) = document else {
             continue;
         };
-        if routing.get("subagentV2").is_some() {
-            subagent_profiles.push(router.id.clone());
-        }
-        if !plan.enabled {
-            continue;
-        }
-        let compile_result = if router.id == candidate.id {
-            compile_v2_strict(&plan, &providers)
+        let compiled = if plan.enabled {
+            let compilation = if router.id == candidate_id {
+                compile_v2_strict(&plan, providers)
+            } else {
+                compile_v2(&plan, providers)
+            };
+            let compiled = compilation.map_err(|error| {
+                AppError::InvalidInput(format!("{}: {}", error.code, error.message))
+            })?;
+            projection.push(router.id.clone());
+            Some(compiled)
         } else {
-            compile_v2(&plan, &providers)
+            None
         };
-        compile_result.map_err(|error| {
-            AppError::InvalidInput(format!("{}: {}", error.code, error.message))
-        })?;
-        projection.push(router.id.clone());
+        let subagent_profile = routing.get("subagentV2");
+        if subagent_profile.is_some()
+            || (expand_verified_profiles && router.id != candidate_id && compiled.is_some())
+        {
+            reconciliation.push(RouterReconciliation {
+                router,
+                subagent_profile,
+                plan,
+                compiled,
+            });
+        }
     }
     projection.sort();
-    subagent_profiles.sort();
-    Ok(AffectedRouterIds {
+    reconciliation.sort_unstable_by(|left, right| left.router.id.cmp(&right.router.id));
+    Ok(AffectedRouters {
         projection,
-        subagent_profiles,
+        reconciliation,
     })
 }
 
@@ -1276,8 +1371,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codex_multirouter::compiler::router_compilation_count;
     use crate::codex_multirouter::projection::{ProjectionReadBack, ProjectionState};
     use crate::database::Database;
+    use crate::protocol_compatibility::compile_codex_router_probe_candidates;
     use crate::provider::{Provider, ProviderMeta};
     use serde_json::json;
     use std::cell::{Cell, RefCell};
@@ -1456,7 +1553,11 @@ mod tests {
             now,
         )
         .expect("prepare initial split");
-        let commit = prepare_codex_provider_set_commit(db, prepared).expect("prepare split commit");
+        let snapshot = db
+            .read_codex_provider_set_snapshot()
+            .expect("read providers");
+        let commit = prepare_codex_provider_set_commit_from_snapshot(&snapshot, prepared)
+            .expect("prepare split commit");
         db.apply_provider_set_database_transaction(commit.transaction)
             .expect("commit initial split");
         source
@@ -1538,6 +1639,7 @@ mod tests {
         final_router.settings_config["codexRouting"]["defaultRouteId"] = json!("route-qwen");
         final_router.settings_config["codexRouting"]["subagentVersion"] = json!("v2");
 
+        let before = router_compilation_count();
         let prepared = prepare_codex_provider_set_batch_commit(
             &db,
             vec![(source, records)],
@@ -1545,6 +1647,11 @@ mod tests {
             now,
         )
         .expect("prepare one atomic wizard transaction");
+        assert_eq!(
+            router_compilation_count() - before,
+            2,
+            "initialize profiles once, then validate the prepared Router once"
+        );
 
         assert_eq!(prepared.source_previews.len(), 1);
         assert!(matches!(
@@ -1878,6 +1985,7 @@ mod tests {
         db.save_provider("codex", &router("router-a", "qwen"))
             .expect("seed router");
 
+        let before = router_compilation_count();
         apply_codex_provider_mutation_with_profiles_and_publisher(
             &db,
             target("openai_chat"),
@@ -1890,6 +1998,11 @@ mod tests {
             },
         )
         .expect("save provider profile and rebuild router");
+        assert_eq!(
+            router_compilation_count() - before,
+            2,
+            "Expand verified evidence from the validation compile and publish from committed state"
+        );
 
         let route_target = compiled_router_target(&db);
         let route_profile = db
@@ -2055,12 +2168,18 @@ mod tests {
         let mut updated = target("openai_responses");
         updated.settings_config["modelCatalog"]["models"] =
             json!([{"model": "qwen3.8"}, {"model": "qwen3.9"}]);
+        let before = router_compilation_count();
         apply_codex_provider_mutation_with_publisher(&db, updated, |artifact| {
             Ok(ProjectionReadBack::verified(
                 artifact.dependency_fingerprint.clone(),
             ))
         })
         .expect("apply Provider model addition");
+        assert_eq!(
+            router_compilation_count() - before,
+            2,
+            "compile once for validation and reconciliation, then again from committed state"
+        );
 
         let saved = db
             .get_provider_by_id("router-a", "codex")
@@ -2161,10 +2280,12 @@ mod tests {
         let mut updated = target("openai_responses");
         updated.settings_config["modelCatalog"]["models"] =
             json!([{"model": "qwen3.8"}, {"model": "qwen3.9"}]);
+        let before = router_compilation_count();
         apply_codex_provider_mutation_with_publisher(&db, updated, |_| {
             panic!("a disabled Router must not publish a live projection")
         })
         .expect("sync disabled Router profiles");
+        assert_eq!(router_compilation_count() - before, 1);
 
         let saved = db
             .get_provider_by_id("router-disabled", "codex")

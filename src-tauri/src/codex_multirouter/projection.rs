@@ -1,9 +1,10 @@
+use super::compile_inputs::{routing_inputs_revision, ActivationRoutingInputs};
 use super::compiler::{
     compile_v2, compile_v2_strict, supported_router_default_effort, CompiledCodexModel,
     CompiledCodexRoutingPlan,
 };
-use super::schema::{CodexRouteAuthSource, CodexRoutingDocument};
-use crate::database::Database;
+use super::schema::{CodexRouteAuthSource, CodexRoutingConfigV2, CodexRoutingDocument};
+use crate::database::{Database, ProviderRevision};
 use crate::error::AppError;
 use crate::provider::Provider;
 use crate::proxy::json_canonical::short_value_hash;
@@ -11,7 +12,7 @@ use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 const PROJECTION_SETTING_PREFIX: &str = "codex_multirouter_projection:";
 // Bump when generated Sub-Agent governance/role templates change. Existing
@@ -21,6 +22,27 @@ const SUBAGENT_PROJECTION_TEMPLATE_REVISION: u32 = 1;
 fn projection_publish_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
+}
+
+pub(crate) fn lock_projection_publication() -> MutexGuard<'static, ()> {
+    projection_publish_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) fn assert_projection_publication_locked() {
+    assert!(matches!(
+        projection_publish_lock().try_lock(),
+        Err(std::sync::TryLockError::WouldBlock)
+    ));
+}
+
+pub(crate) fn commit_public_catalog_snapshot<T>(commit: impl FnOnce() -> T) -> T {
+    // A projection reads the public snapshot during compilation, publication,
+    // and verification. Commit the fetched snapshot outside that sequence.
+    let _publish_guard = lock_projection_publication();
+    commit()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +78,15 @@ pub struct ProjectionRouteDiagnostic {
     pub capability_sources: ProjectionCapabilitySources,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexMultiRouterModelCatalog {
+    pub router_provider_id: String,
+    pub model_catalog: Value,
+    pub source_model_order: Vec<String>,
+    pub routes: Vec<ProjectionRouteDiagnostic>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexRoutingProjectionStatus {
@@ -80,7 +111,6 @@ pub struct CodexRoutingProjectionArtifact {
     pub dependency_fingerprint: String,
     pub projection_settings: Value,
     pub compiled: CompiledCodexRoutingPlan,
-    target_provider_names: HashMap<String, String>,
     // Private, ephemeral provenance receipt for the aliases derived from the
     // validated orchestration snapshot. Public projection JSON is mutable for
     // live config merging, but cannot grant additional model capabilities.
@@ -99,6 +129,66 @@ impl CodexRoutingProjectionArtifact {
         &self,
     ) -> Option<crate::proxy::providers::codex_reasoning::CodexReasoningEffort> {
         self.common_reasoning_effort
+    }
+}
+
+pub(crate) struct ActivationProjection {
+    pub(crate) artifact: CodexRoutingProjectionArtifact,
+    inputs: Option<(ProviderRevision, ActivationRoutingInputs)>,
+    orchestration: crate::orchestration::Settings,
+}
+
+impl ActivationProjection {
+    pub(crate) fn build(db: &Database, router_provider_id: &str) -> Result<Self, AppError> {
+        let inputs = db
+            .provider_revision()
+            .ok()
+            .zip(ActivationRoutingInputs::read());
+        let (artifact, orchestration) =
+            build_projection_artifact_with_orchestration(db, router_provider_id)?;
+        let inputs = inputs.filter(|(provider, routing)| {
+            routing_inputs_revision().as_ref() == Some(&routing.revision)
+                && db.provider_revision().ok().as_ref() == Some(provider)
+        });
+        Ok(Self {
+            artifact,
+            inputs,
+            orchestration,
+        })
+    }
+
+    pub(crate) fn provider_revision(&self) -> Option<ProviderRevision> {
+        self.inputs.as_ref().map(|(revision, _)| *revision)
+    }
+
+    pub(crate) fn after_provider_selection(mut self, revision: ProviderRevision) -> Self {
+        if let Some((provider_revision, _)) = self.inputs.as_mut() {
+            *provider_revision = revision;
+        }
+        self
+    }
+
+    fn matches_current_inputs(&self, db: &Database, router_provider_id: &str) -> Option<bool> {
+        let (provider, routing) = self.inputs.as_ref()?;
+        if self.artifact.router_provider_id != router_provider_id
+            || db.provider_revision().ok().as_ref() != Some(provider)
+            || !routing.matches(&ActivationRoutingInputs::read()?)
+        {
+            return Some(false);
+        }
+        let router = db.get_provider_by_id(router_provider_id, "codex").ok()??;
+        let orchestration = db
+            .get_orchestration_settings()
+            .ok()?
+            .routable_settings(db)
+            .ok()?;
+        let effort = crate::services::provider::codex_common_reasoning_effort(db, &router).ok()?;
+        Some(
+            effort == self.artifact.common_reasoning_effort()
+                && serde_json::to_value(orchestration).ok()?
+                    == serde_json::to_value(&self.orchestration).ok()?
+                && db.provider_revision().ok().as_ref() == Some(provider),
+        )
     }
 }
 
@@ -136,22 +226,90 @@ pub fn ensure_codex_multirouter_projection(
     router_provider_id: &str,
     force: bool,
 ) -> Result<CodexRoutingProjectionStatus, AppError> {
+    ensure_codex_multirouter_projection_with_provider_config(db, router_provider_id, force, None)
+}
+
+pub(crate) fn ensure_codex_multirouter_projection_with_provider_config(
+    db: &Database,
+    router_provider_id: &str,
+    force: bool,
+    provider_config: Option<&str>,
+) -> Result<CodexRoutingProjectionStatus, AppError> {
+    let _publish_guard = lock_projection_publication();
+    let provider_revision = db.provider_revision()?;
+    require_active_codex_router(db, router_provider_id)?;
+    let snapshot = db.read_codex_provider_set_snapshot()?;
+    let verify_provider_revision = || {
+        if snapshot.revision() != provider_revision || db.provider_revision()? != provider_revision
+        {
+            return Err(AppError::Conflict(
+                "Codex providers changed during MultiRouter projection".to_string(),
+            ));
+        }
+        Ok(())
+    };
+    let compilation =
+        build_projection_artifact_from_providers(db, router_provider_id, &snapshot.providers);
+    verify_provider_revision()?;
+    let (artifact, _) = compilation?;
+    let projection_inputs =
+        crate::codex_config::CodexProjectionInputs::new(db, &artifact, &snapshot.providers);
+    ensure_compiled_projection(
+        db,
+        &artifact,
+        ProjectionRefresh::for_ensure(force),
+        |_| {
+            projection_inputs
+                .as_ref()
+                .map_err(ToString::to_string)?
+                .publish_with_provider_config(provider_config)
+                .map_err(|error| error.to_string())
+        },
+        |_| {
+            projection_inputs
+                .as_ref()
+                .map_err(ToString::to_string)?
+                .read_back()
+                .map_err(|error| error.to_string())
+        },
+        verify_provider_revision,
+    )
+}
+
+/// A successful switch already wrote the live projection. Verify it against current
+/// dependencies after the active profile points at the new Router and repair any drift.
+pub(crate) fn verify_activated_codex_multirouter_projection(
+    db: &Database,
+    router_provider_id: &str,
+    written_projection: Option<&ActivationProjection>,
+) -> Result<CodexRoutingProjectionStatus, AppError> {
+    ensure_projection_with_refresh(
+        db,
+        router_provider_id,
+        ProjectionRefresh::VerifyActivation(written_projection),
+        |artifact| {
+            crate::codex_config::publish_codex_multirouter_projection_for_database(db, artifact)
+                .map_err(|error| error.to_string())
+        },
+    )
+}
+
+fn require_active_codex_router(db: &Database, router_provider_id: &str) -> Result<(), AppError> {
     if super::active_codex_router_id(db)?.as_deref() != Some(router_provider_id) {
         return Err(AppError::InvalidInput(format!(
             "codex_multirouter_projection_not_active: activate Router {router_provider_id} before publishing its shared live projection"
         )));
     }
-    ensure_projection_with_publisher(db, router_provider_id, force, |artifact| {
-        crate::codex_config::publish_codex_multirouter_projection_for_database(db, artifact)
-            .map_err(|error| error.to_string())
-    })
+    Ok(())
 }
 
 pub fn inspect_codex_multirouter_projection(
     db: &Database,
     router_provider_id: &str,
 ) -> Result<CodexRoutingProjectionStatus, AppError> {
-    let artifact = build_projection_artifact(db, router_provider_id)?;
+    let providers = db.get_all_providers("codex")?.into_iter().collect();
+    let (artifact, _) =
+        build_projection_artifact_from_providers(db, router_provider_id, &providers)?;
     if super::active_codex_router_id(db)?.as_deref() != Some(router_provider_id) {
         return Ok(projection_status(
             &artifact,
@@ -160,9 +318,8 @@ pub fn inspect_codex_multirouter_projection(
             Some("This Router is inactive; its shared live projection will be generated when activated"),
         ));
     }
-    match crate::codex_config::read_back_codex_multirouter_projection_for_database(
-        db,
-        &artifact,
+    match crate::codex_config::read_back_codex_multirouter_projection_with_providers(
+        db, &artifact, &providers,
     ) {
         Ok(read_back) if read_back.agrees_with(&artifact.dependency_fingerprint) => Ok(
             projection_status(&artifact, ProjectionState::Ready, None, None),
@@ -185,6 +342,12 @@ pub fn inspect_codex_multirouter_projection(
 pub fn inspect_active_codex_multirouter_projection(
     db: &Database,
 ) -> Result<Option<CodexRoutingProjectionStatus>, AppError> {
+    active_codex_multirouter_v2_id(db)?
+        .map(|provider_id| inspect_codex_multirouter_projection(db, &provider_id))
+        .transpose()
+}
+
+pub(crate) fn active_codex_multirouter_v2_id(db: &Database) -> Result<Option<String>, AppError> {
     let Some(provider_id) = super::active_codex_router_id(db)? else {
         return Ok(None);
     };
@@ -194,12 +357,9 @@ pub fn inspect_active_codex_multirouter_projection(
     let is_schema_v2_router = provider
         .settings_config
         .get("codexRouting")
-        .and_then(|value| super::schema::CodexRoutingDocument::parse(value).ok())
-        .is_some_and(|document| matches!(document, super::schema::CodexRoutingDocument::V2(_)));
-    if !is_schema_v2_router {
-        return Ok(None);
-    }
-    inspect_codex_multirouter_projection(db, &provider_id).map(Some)
+        .and_then(|value| CodexRoutingDocument::parse(value).ok())
+        .is_some_and(|document| matches!(document, CodexRoutingDocument::V2(_)));
+    Ok(is_schema_v2_router.then_some(provider_id))
 }
 
 pub fn ensure_projection_with_publisher<F>(
@@ -211,10 +371,104 @@ pub fn ensure_projection_with_publisher<F>(
 where
     F: FnMut(&CodexRoutingProjectionArtifact) -> Result<ProjectionReadBack, String>,
 {
+    ensure_projection_with_refresh(
+        db,
+        router_provider_id,
+        ProjectionRefresh::for_ensure(force),
+        publish,
+    )
+}
+
+pub(crate) fn ensure_projection_after_official_catalog_refresh(
+    db: &Database,
+    router_provider_id: &str,
+    scope: crate::codex_config::OfficialCatalogRefreshScope,
+) -> Result<CodexRoutingProjectionStatus, AppError> {
+    let _publish_guard = lock_projection_publication();
+    // Resolve ownership and compile against the same SQLite provider revision.
+    let provider_revision = db.provider_revision()?;
+    require_active_codex_router_for_official_refresh(db, router_provider_id)?;
+    let snapshot = db.read_codex_provider_set_snapshot()?;
+    let verify_provider_revision = || {
+        if snapshot.revision() != provider_revision || db.provider_revision()? != provider_revision
+        {
+            return Err(AppError::Conflict(
+                "Codex providers changed during official catalog refresh".to_string(),
+            ));
+        }
+        Ok(())
+    };
+    let compilation =
+        build_projection_artifact_from_providers(db, router_provider_id, &snapshot.providers);
+    verify_provider_revision()?;
+    let (artifact, _) = compilation?;
+    let projection_inputs =
+        crate::codex_config::CodexProjectionInputs::new(db, &artifact, &snapshot.providers);
+    ensure_compiled_projection(
+        db,
+        &artifact,
+        ProjectionRefresh::ReuseVerifiedLive,
+        |_| {
+            projection_inputs
+                .as_ref()
+                .map_err(ToString::to_string)?
+                .publish_after_official_refresh(scope, &verify_provider_revision)
+                .map_err(|error| error.to_string())
+        },
+        |_| {
+            projection_inputs
+                .as_ref()
+                .map_err(ToString::to_string)?
+                .read_back()
+                .map_err(|error| error.to_string())
+        },
+        verify_provider_revision,
+    )
+}
+
+fn require_active_codex_router_for_official_refresh(
+    db: &Database,
+    router_provider_id: &str,
+) -> Result<(), AppError> {
+    if super::active_codex_router_id(db)?.as_deref() != Some(router_provider_id) {
+        return Err(AppError::Conflict(format!(
+            "codex_multirouter_projection_not_active: activate Router {router_provider_id} before publishing its shared live projection"
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum ProjectionRefresh<'a> {
+    ForcePublish,
+    ReuseReady,
+    ReuseVerifiedLive,
+    VerifyActivation(Option<&'a ActivationProjection>),
+}
+
+impl ProjectionRefresh<'_> {
+    fn for_ensure(force: bool) -> Self {
+        if force {
+            Self::ForcePublish
+        } else {
+            Self::ReuseReady
+        }
+    }
+}
+
+fn ensure_projection_with_refresh<F>(
+    db: &Database,
+    router_provider_id: &str,
+    refresh: ProjectionRefresh<'_>,
+    publish: F,
+) -> Result<CodexRoutingProjectionStatus, AppError>
+where
+    F: FnMut(&CodexRoutingProjectionArtifact) -> Result<ProjectionReadBack, String>,
+{
     ensure_projection_with_publisher_and_verifier(
         db,
         router_provider_id,
-        force,
+        refresh,
         publish,
         |artifact| {
             crate::codex_config::read_back_codex_multirouter_projection_for_database(db, artifact)
@@ -226,8 +480,8 @@ where
 fn ensure_projection_with_publisher_and_verifier<F, V>(
     db: &Database,
     router_provider_id: &str,
-    force: bool,
-    mut publish: F,
+    refresh: ProjectionRefresh<'_>,
+    publish: F,
     mut verify: V,
 ) -> Result<CodexRoutingProjectionStatus, AppError>
 where
@@ -237,34 +491,105 @@ where
     // The catalog/config/cache files are one shared projection. Build, publish,
     // read back and persist status under the same process-wide boundary so an
     // older concurrent rebuild cannot finish after and overwrite newer state.
-    let _publish_guard = projection_publish_lock()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let artifact = build_projection_artifact(db, router_provider_id)?;
-    if !force {
-        if let Some(status) = read_projection_status(db, router_provider_id)? {
-            if status.state == ProjectionState::Ready
-                && status.dependency_fingerprint == artifact.dependency_fingerprint
-                && verify(&artifact)
+    let _publish_guard = lock_projection_publication();
+    if let ProjectionRefresh::VerifyActivation(written_projection) = refresh {
+        require_active_codex_router(db, router_provider_id)?;
+        if let Some(written) = written_projection {
+            let artifact = &written.artifact;
+            if written.matches_current_inputs(db, router_provider_id) == Some(true)
+                && verify(artifact)
                     .is_ok_and(|readback| readback.agrees_with(&artifact.dependency_fingerprint))
+                && written.matches_current_inputs(db, router_provider_id) == Some(true)
             {
+                require_active_codex_router(db, router_provider_id)?;
+                let status = projection_status(artifact, ProjectionState::Ready, None, None);
+                write_projection_status(db, &status)?;
                 return Ok(status);
             }
         }
     }
+    // The normal publication callback derives its provider classification from
+    // the database again. Keep the artifact and that callback tied to the same
+    // provider revision so a concurrent Provider mutation cannot be certified
+    // Ready under the older dependency fingerprint.
+    let provider_revision = db.provider_revision()?;
+    let artifact = build_projection_artifact(db, router_provider_id)?;
+    let verify_provider_revision = || {
+        if db.provider_revision()? != provider_revision {
+            return Err(AppError::Conflict(
+                "Codex providers changed during MultiRouter projection".to_string(),
+            ));
+        }
+        Ok(())
+    };
+    verify_provider_revision()?;
+    ensure_compiled_projection(
+        db,
+        &artifact,
+        refresh,
+        publish,
+        verify,
+        verify_provider_revision,
+    )
+}
 
-    let status = match publish(&artifact) {
+fn ensure_compiled_projection(
+    db: &Database,
+    artifact: &CodexRoutingProjectionArtifact,
+    refresh: ProjectionRefresh<'_>,
+    mut publish: impl FnMut(&CodexRoutingProjectionArtifact) -> Result<ProjectionReadBack, String>,
+    mut verify: impl FnMut(&CodexRoutingProjectionArtifact) -> Result<ProjectionReadBack, String>,
+    verify_inputs: impl Fn() -> Result<(), AppError>,
+) -> Result<CodexRoutingProjectionStatus, AppError> {
+    let mut matches_live = || {
+        let matches = verify(artifact)
+            .is_ok_and(|readback| readback.agrees_with(&artifact.dependency_fingerprint));
+        verify_inputs()?;
+        Ok::<_, AppError>(matches)
+    };
+    match refresh {
+        ProjectionRefresh::ReuseReady | ProjectionRefresh::ReuseVerifiedLive => {
+            // A takeover can already have written the current live projection.
+            // Official refresh can recover a missing or malformed receipt from
+            // verified outputs.
+            let recover_receipt = matches!(refresh, ProjectionRefresh::ReuseVerifiedLive);
+            let ready_status =
+                read_saved_projection_status(db, &artifact.router_provider_id, recover_receipt)?
+                    .filter(|status| {
+                        status.state == ProjectionState::Ready
+                            && status.dependency_fingerprint == artifact.dependency_fingerprint
+                    });
+            if (ready_status.is_some() || recover_receipt) && matches_live()? {
+                if let Some(status) = ready_status {
+                    return Ok(status);
+                }
+                let status = projection_status(artifact, ProjectionState::Ready, None, None);
+                write_projection_status(db, &status)?;
+                return Ok(status);
+            }
+        }
+        ProjectionRefresh::VerifyActivation(_) if matches_live()? => {
+            let status = projection_status(artifact, ProjectionState::Ready, None, None);
+            write_projection_status(db, &status)?;
+            return Ok(status);
+        }
+        ProjectionRefresh::ForcePublish | ProjectionRefresh::VerifyActivation(_) => {}
+    }
+
+    let published = publish(artifact);
+    verify_inputs()?;
+    let status = match published {
         Ok(read_back) if read_back.agrees_with(&artifact.dependency_fingerprint) => {
-            projection_status(&artifact, ProjectionState::Ready, None, None)
+            projection_status(artifact, ProjectionState::Ready, None, None)
         }
         Ok(_) => projection_status(
-            &artifact,
+            artifact,
             ProjectionState::Pending,
             Some("projection_readback_mismatch"),
             Some("Codex MultiRouter projection read-back did not match the current Provider dependencies; retry is available"),
         ),
         Err(_) => projection_status(
-            &artifact,
+            artifact,
             ProjectionState::Pending,
             Some("projection_publish_failed"),
             Some("Codex MultiRouter projection publish failed; the database remains authoritative and retry is available"),
@@ -278,16 +603,24 @@ pub fn read_projection_status(
     db: &Database,
     router_provider_id: &str,
 ) -> Result<Option<CodexRoutingProjectionStatus>, AppError> {
+    read_saved_projection_status(db, router_provider_id, false)
+}
+
+fn read_saved_projection_status(
+    db: &Database,
+    router_provider_id: &str,
+    recover_malformed: bool,
+) -> Result<Option<CodexRoutingProjectionStatus>, AppError> {
     let Some(serialized) = db.get_setting(&projection_setting_key(router_provider_id))? else {
         return Ok(None);
     };
-    serde_json::from_str(&serialized)
-        .map(Some)
-        .map_err(|error| {
-            AppError::Database(format!(
+    match serde_json::from_str(&serialized) {
+        Ok(status) => Ok(Some(status)),
+        Err(_) if recover_malformed => Ok(None),
+        Err(error) => Err(AppError::Database(format!(
             "Failed to parse Codex MultiRouter projection status for {router_provider_id}: {error}"
-        ))
-        })
+        ))),
+    }
 }
 
 fn write_projection_status(
@@ -313,13 +646,95 @@ pub(crate) fn build_projection_artifact(
     db: &Database,
     router_provider_id: &str,
 ) -> Result<CodexRoutingProjectionArtifact, AppError> {
-    let router = db
-        .get_provider_by_id(router_provider_id, "codex")?
-        .ok_or_else(|| {
-            AppError::Message(format!(
-                "Codex MultiRouter provider not found: {router_provider_id}"
-            ))
-        })?;
+    build_projection_artifact_with_orchestration(db, router_provider_id)
+        .map(|(artifact, _)| artifact)
+}
+
+fn build_projection_artifact_with_orchestration(
+    db: &Database,
+    router_provider_id: &str,
+) -> Result<
+    (
+        CodexRoutingProjectionArtifact,
+        crate::orchestration::Settings,
+    ),
+    AppError,
+> {
+    let providers = db.get_all_providers("codex")?.into_iter().collect();
+    build_projection_artifact_from_providers(db, router_provider_id, &providers)
+}
+
+fn build_projection_artifact_from_providers(
+    db: &Database,
+    router_provider_id: &str,
+    providers: &HashMap<String, Provider>,
+) -> Result<
+    (
+        CodexRoutingProjectionArtifact,
+        crate::orchestration::Settings,
+    ),
+    AppError,
+> {
+    let (router, plan, compiled) = compile_saved_router(router_provider_id, providers)?;
+    let orchestration = db.get_orchestration_settings()?.routable_settings(db)?;
+    let common_reasoning_effort =
+        crate::services::provider::codex_common_reasoning_effort(db, router)?;
+    let dependency_fingerprint = projection_dependency_fingerprint(
+        router,
+        &compiled,
+        &plan,
+        &orchestration,
+        common_reasoning_effort,
+    );
+    let mut projection_settings =
+        projection_settings(router, &compiled, &plan, &dependency_fingerprint);
+    orchestration.project_settings(&mut projection_settings);
+    let mut orchestration_catalog = json!({"models": []});
+    orchestration.project_catalog(&mut orchestration_catalog);
+    let orchestration_models = orchestration_catalog["models"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let artifact = CodexRoutingProjectionArtifact {
+        router_provider_id: router.id.clone(),
+        dependency_fingerprint,
+        projection_settings,
+        compiled,
+        orchestration_models,
+        common_reasoning_effort,
+    };
+    Ok((artifact, orchestration))
+}
+
+/// Derive the workspace catalog from the saved Router and its current target providers.
+pub(crate) fn get_codex_multirouter_model_catalog(
+    db: &Database,
+    router_provider_id: &str,
+) -> Result<CodexMultiRouterModelCatalog, AppError> {
+    let providers = db.get_all_providers("codex")?.into_iter().collect();
+    let (router, plan, compiled) = compile_saved_router(router_provider_id, &providers)?;
+    let mut source_order = compiled.model_catalog.iter().collect::<Vec<_>>();
+    source_order.sort_unstable_by_key(|model| model.source_index);
+    Ok(CodexMultiRouterModelCatalog {
+        router_provider_id: router.id.clone(),
+        model_catalog: projection_model_catalog(router, &compiled, &plan),
+        source_model_order: source_order
+            .into_iter()
+            .map(|model| model.visible_model.clone())
+            .collect(),
+        routes: projection_route_diagnostics(&compiled),
+    })
+}
+
+fn compile_saved_router<'a>(
+    router_provider_id: &str,
+    providers: &'a HashMap<String, Provider>,
+) -> Result<(&'a Provider, CodexRoutingConfigV2, CompiledCodexRoutingPlan), AppError> {
+    let router = providers.get(router_provider_id).ok_or_else(|| {
+        AppError::Message(format!(
+            "Codex MultiRouter provider not found: {router_provider_id}"
+        ))
+    })?;
     let routing = router
         .settings_config
         .get("codexRouting")
@@ -331,44 +746,9 @@ pub(crate) fn build_projection_artifact(
             "Codex MultiRouter projection requires schemaVersion 2".to_string(),
         ));
     };
-    let providers = db
-        .get_all_providers("codex")?
-        .into_iter()
-        .collect::<HashMap<_, _>>();
-    let compiled = compile_v2(&plan, &providers)
+    let compiled = compile_v2(&plan, providers)
         .map_err(|error| AppError::Message(format!("{}: {}", error.code, error.message)))?;
-    let orchestration = db.get_orchestration_settings()?.routable_settings(db)?;
-    let common_reasoning_effort =
-        crate::services::provider::codex_common_reasoning_effort(db, &router)?;
-    let dependency_fingerprint = projection_dependency_fingerprint(
-        &router,
-        &compiled,
-        &plan,
-        &orchestration,
-        common_reasoning_effort,
-    );
-    let mut projection_settings =
-        projection_settings(&router, &compiled, &plan, &dependency_fingerprint);
-    orchestration.project_settings(&mut projection_settings);
-    let mut orchestration_catalog = json!({"models": []});
-    orchestration.project_catalog(&mut orchestration_catalog);
-    let orchestration_models = orchestration_catalog["models"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let target_provider_names = providers
-        .iter()
-        .map(|(id, provider)| (id.clone(), provider.name.clone()))
-        .collect();
-    Ok(CodexRoutingProjectionArtifact {
-        router_provider_id: router.id,
-        dependency_fingerprint,
-        projection_settings,
-        compiled,
-        target_provider_names,
-        orchestration_models,
-        common_reasoning_effort,
-    })
+    Ok((router, plan, compiled))
 }
 
 /// Materialize Provider-owned model facts for schema-v2 consumers without persisting the
@@ -410,19 +790,25 @@ pub(crate) fn effective_settings_for_candidate_with_providers(
         compile_v2(&plan, providers)
     }
     .map_err(|error| AppError::InvalidInput(format!("{}: {}", error.code, error.message)))?;
+    Ok(effective_settings_for_compiled_candidate(
+        candidate, &plan, &compiled,
+    ))
+}
+
+/// Materialize settings from a candidate and its compilation in the same Provider snapshot.
+pub(super) fn effective_settings_for_compiled_candidate(
+    candidate: &Provider,
+    plan: &CodexRoutingConfigV2,
+    compiled: &CompiledCodexRoutingPlan,
+) -> Value {
     let dependency_fingerprint = projection_dependency_fingerprint(
         candidate,
-        &compiled,
-        &plan,
+        compiled,
+        plan,
         &crate::orchestration::Settings::default(),
         None,
     );
-    Ok(projection_settings(
-        candidate,
-        &compiled,
-        &plan,
-        &dependency_fingerprint,
-    ))
+    projection_settings(candidate, compiled, plan, &dependency_fingerprint)
 }
 
 fn projection_dependency_fingerprint(
@@ -449,24 +835,34 @@ fn projection_dependency_fingerprint(
 fn projection_settings(
     router: &Provider,
     compiled: &CompiledCodexRoutingPlan,
-    plan: &super::schema::CodexRoutingConfigV2,
+    plan: &CodexRoutingConfigV2,
     dependency_fingerprint: &str,
 ) -> Value {
     let mut settings = router.settings_config.clone();
+    settings["modelCatalog"] = projection_model_catalog(router, compiled, plan);
+    settings["codexRoutingProjection"] = json!({
+        "dependencyFingerprint": dependency_fingerprint,
+        "routerProviderId": router.id
+    });
+    settings
+}
+
+fn projection_model_catalog(
+    router: &Provider,
+    compiled: &CompiledCodexRoutingPlan,
+    plan: &CodexRoutingConfigV2,
+) -> Value {
     let models = projected_model_entries(compiled);
-    settings["modelCatalog"] = json!({
+    let mut catalog = json!({
         "models": models,
         "spawnAgentModels": compiled.spawn_agent_models,
         "displayNameStyle": router.settings_config.pointer("/codexRouting/modelDisplayStyle")
             .and_then(Value::as_str).unwrap_or("provider-model")
     });
-    settings["codexRoutingProjection"] = json!({
-        "dependencyFingerprint": dependency_fingerprint
-    });
     if let Some(effort) = supported_router_default_effort(plan, &compiled.model_catalog) {
-        settings["modelCatalog"]["defaultReasoningEffort"] = json!(effort);
+        catalog["defaultReasoningEffort"] = json!(effort);
     }
-    settings
+    catalog
 }
 
 /// Merge only fields owned by the compiled projection into effective/live settings.
@@ -573,27 +969,42 @@ fn projection_status(
     error_code: Option<&str>,
     error: Option<&str>,
 ) -> CodexRoutingProjectionStatus {
-    let providers = artifact
-        .compiled
+    CodexRoutingProjectionStatus {
+        schema_version: 1,
+        router_provider_id: artifact.router_provider_id.clone(),
+        state,
+        dependency_fingerprint: artifact.dependency_fingerprint.clone(),
+        generated_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+        warnings: artifact
+            .compiled
+            .warnings
+            .iter()
+            .map(|warning| warning.message.clone())
+            .collect(),
+        routes: projection_route_diagnostics(&artifact.compiled),
+        last_error_code: error_code.map(str::to_string),
+        last_error: error.map(str::to_string),
+    }
+}
+
+fn projection_route_diagnostics(
+    compiled: &CompiledCodexRoutingPlan,
+) -> Vec<ProjectionRouteDiagnostic> {
+    let routes = compiled
         .routes
         .iter()
         .map(|route| (route.id.as_str(), route))
         .collect::<HashMap<_, _>>();
-    let routes = artifact
-        .compiled
+    compiled
         .model_catalog
         .iter()
         .filter_map(|model| {
-            let route = providers.get(model.route_id.as_str())?;
+            let route = routes.get(model.route_id.as_str())?;
             Some(ProjectionRouteDiagnostic {
                 route_id: model.route_id.clone(),
                 route_label: route.label.clone(),
                 target_provider_id: model.target_provider_id.clone(),
-                target_provider_name: artifact
-                    .target_provider_names
-                    .get(&model.target_provider_id)
-                    .cloned()
-                    .unwrap_or_else(|| model.target_provider_id.clone()),
+                target_provider_name: model.target_provider_name.clone(),
                 visible_model: model.visible_model.clone(),
                 canonical_model: model.canonical_model.clone(),
                 upstream_model: model.upstream_model.clone(),
@@ -608,23 +1019,7 @@ fn projection_status(
                 },
             })
         })
-        .collect();
-    CodexRoutingProjectionStatus {
-        schema_version: 1,
-        router_provider_id: artifact.router_provider_id.clone(),
-        state,
-        dependency_fingerprint: artifact.dependency_fingerprint.clone(),
-        generated_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
-        warnings: artifact
-            .compiled
-            .warnings
-            .iter()
-            .map(|warning| warning.message.clone())
-            .collect(),
-        routes,
-        last_error_code: error_code.map(str::to_string),
-        last_error: error.map(str::to_string),
-    }
+        .collect()
 }
 
 fn auth_owner(source: CodexRouteAuthSource) -> &'static str {
@@ -736,7 +1131,7 @@ mod tests {
         ensure_projection_with_publisher_and_verifier(
             db,
             router_provider_id,
-            force,
+            ProjectionRefresh::for_ensure(force),
             publish,
             |artifact| {
                 Ok(ProjectionReadBack::verified(
@@ -744,6 +1139,80 @@ mod tests {
                 ))
             },
         )
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn activation_verification_recompiles_for_stale_inputs_or_live_drift() {
+        let _ = crate::reasoning_capabilities::catalog::global_library();
+        let compilation_count = super::super::compiler::router_compilation_count;
+        for cause in [
+            "provider",
+            "routing",
+            "orchestration",
+            "common config",
+            "missing revision",
+            "live drift",
+        ] {
+            let db = Database::memory().expect("memory db");
+            save_fixture(&db, "openai_responses");
+            db.set_current_provider("codex", "router")
+                .expect("activate router");
+            let mut written =
+                ActivationProjection::build(&db, "router").expect("compile initial projection");
+            assert!(
+                written.inputs.is_some(),
+                "activation fixture needs revisions"
+            );
+            match cause {
+                "provider" => db
+                    .save_provider("codex", &target("openai_chat"))
+                    .expect("edit target"),
+                "routing" => {
+                    written.inputs.as_mut().unwrap().1.revision =
+                        super::super::compile_inputs::RoutingInputsRevision::for_test(u64::MAX);
+                }
+                "orchestration" => db
+                    .save_orchestration_settings(&crate::orchestration::fixture())
+                    .expect("change orchestration"),
+                "common config" => db
+                    .set_config_snippet(
+                        "codex",
+                        Some("model_reasoning_effort = \"high\"".to_string()),
+                    )
+                    .expect("change Common Config"),
+                "missing revision" => written.inputs = None,
+                "live drift" => {}
+                _ => unreachable!(),
+            }
+            let compilations_before = compilation_count();
+            let readbacks = Cell::new(0);
+            let publications = Cell::new(0);
+            let status = ensure_projection_with_publisher_and_verifier(
+                &db,
+                "router",
+                ProjectionRefresh::VerifyActivation(Some(&written)),
+                |artifact| {
+                    publications.set(publications.get() + 1);
+                    Ok(ProjectionReadBack::verified(
+                        artifact.dependency_fingerprint.clone(),
+                    ))
+                },
+                |_| {
+                    readbacks.set(readbacks.get() + 1);
+                    Err("picker cache drift".into())
+                },
+            )
+            .expect("verify and repair activation");
+            assert_eq!(status.state, ProjectionState::Ready, "{cause}");
+            assert_eq!(compilation_count() - compilations_before, 1, "{cause}");
+            assert_eq!(publications.get(), 1, "{cause}");
+            assert_eq!(
+                readbacks.get(),
+                if cause == "live drift" { 2 } else { 1 },
+                "{cause}"
+            );
+        }
     }
 
     #[test]
@@ -920,7 +1389,7 @@ mod tests {
             let status = ensure_projection_with_publisher_and_verifier(
                 &db,
                 "router",
-                false,
+                ProjectionRefresh::ReuseReady,
                 |artifact| {
                     publications.set(publications.get() + 1);
                     Ok(ProjectionReadBack::verified(
@@ -955,6 +1424,62 @@ mod tests {
             );
         }
         assert_eq!(verifications.get(), 3);
+    }
+
+    #[test]
+    fn public_catalog_commit_shares_the_projection_publication_lock() {
+        commit_public_catalog_snapshot(assert_projection_publication_locked);
+
+        let db = Database::memory().expect("memory db");
+        save_fixture(&db, "openai_responses");
+        ensure_mocked_projection_with_publisher(&db, "router", true, |artifact| {
+            assert_projection_publication_locked();
+            Ok(ProjectionReadBack::verified(
+                artifact.dependency_fingerprint.clone(),
+            ))
+        })
+        .expect("publish and prove projection");
+    }
+
+    #[test]
+    fn projection_rejects_provider_revision_change_during_publish() {
+        let db = Database::memory().expect("memory db");
+        save_fixture(&db, "openai_responses");
+
+        let error = ensure_projection_with_publisher_and_verifier(
+            &db,
+            "router",
+            ProjectionRefresh::ForcePublish,
+            |artifact| {
+                // The publisher rereads provider classification from the DB.
+                // Changing a Provider here must invalidate the artifact before
+                // the old fingerprint can be recorded as Ready.
+                db.save_provider("codex", &target("openai_chat"))
+                    .expect("mutate Provider during publication");
+                Ok(ProjectionReadBack::verified(
+                    artifact.dependency_fingerprint.clone(),
+                ))
+            },
+            |artifact| {
+                Ok(ProjectionReadBack::verified(
+                    artifact.dependency_fingerprint.clone(),
+                ))
+            },
+        )
+        .expect_err("a concurrent Provider mutation must invalidate publication");
+
+        assert!(
+            error
+                .to_string()
+                .contains("Codex providers changed during MultiRouter projection"),
+            "unexpected revision conflict: {error}"
+        );
+        assert!(
+            read_projection_status(&db, "router")
+                .expect("read projection status")
+                .is_none(),
+            "stale publication must not persist a Ready receipt"
+        );
     }
 
     #[test]
@@ -1039,6 +1564,23 @@ mod tests {
             vec!["qwen-a", "qwen-b"]
         );
         assert!(models.iter().all(|model| model.get("sortIndex").is_none()));
+
+        router.settings_config["codexRouting"]["modelOrder"] = json!(["qwen-b", "qwen-a"]);
+        db.save_provider("codex", &router)
+            .expect("save Router order");
+        let workspace = get_codex_multirouter_model_catalog(&db, &router.id)
+            .expect("read saved workspace catalog");
+        let current = build_projection_artifact(&db, &router.id).expect("live projection artifact");
+        assert_eq!(
+            workspace.model_catalog,
+            current.projection_settings["modelCatalog"]
+        );
+        assert_eq!(
+            workspace.routes,
+            projection_route_diagnostics(&current.compiled)
+        );
+        assert_eq!(workspace.routes[0].visible_model, "qwen-b");
+        assert_eq!(workspace.source_model_order, ["qwen-a", "qwen-b"]);
     }
 
     #[test]
@@ -1254,6 +1796,124 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
+    fn projection_retry_reuses_provider_inputs_for_ready_and_drift_repair() {
+        use crate::codex_config::{
+            codex_catalog_publication_count, codex_projection_input_work_counts,
+            get_codex_model_catalog_path, get_codex_models_cache_path,
+            write_codex_live_config_atomic,
+        };
+
+        let _home = crate::config::TestHomeGuard::new();
+        let db = Database::memory().expect("memory db");
+        save_fixture(&db, "openai_responses");
+        db.set_current_provider("codex", "router")
+            .expect("activate router");
+        write_codex_live_config_atomic(Some(
+            r#"model_provider = "codex_model_router_v2"
+
+[model_providers.codex_model_router_v2]
+base_url = "http://127.0.0.1:15721/v1"
+wire_api = "responses"
+"#,
+        ))
+        .expect("seed live config");
+        crate::config::write_json_file(
+            &get_codex_models_cache_path(),
+            &json!({
+                "fetched_at": "2026-06-01T00:00:00.000000000Z",
+                "etag": "official-cache",
+                "client_version": "0.140.0",
+                "models": [],
+            }),
+        )
+        .expect("seed models cache");
+
+        let initial = ensure_codex_multirouter_projection(&db, "router", true)
+            .expect("publish initial projection");
+        assert_eq!(initial.state, ProjectionState::Ready);
+
+        let retry = |expected_publications| {
+            let provider_reads = Database::codex_provider_list_read_count();
+            let (classifications, reasoning_derivations) = codex_projection_input_work_counts();
+            let publications = codex_catalog_publication_count();
+            let status = ensure_codex_multirouter_projection(&db, "router", false)
+                .expect("verify current or repair drifted projection");
+            assert_eq!(status.state, ProjectionState::Ready);
+            assert_eq!(
+                status.dependency_fingerprint,
+                initial.dependency_fingerprint
+            );
+            assert_eq!(
+                Database::codex_provider_list_read_count() - provider_reads,
+                1
+            );
+            let (after_classifications, after_reasoning_derivations) =
+                codex_projection_input_work_counts();
+            assert_eq!(after_classifications - classifications, 1);
+            assert_eq!(after_reasoning_derivations - reasoning_derivations, 1);
+            assert_eq!(
+                codex_catalog_publication_count() - publications,
+                expected_publications
+            );
+        };
+        retry(0);
+        std::fs::remove_file(get_codex_model_catalog_path()).expect("simulate catalog deletion");
+        retry(1);
+        assert!(get_codex_model_catalog_path().is_file());
+    }
+
+    #[test]
+    fn official_catalog_refresh_rejects_a_router_deactivated_before_projection() {
+        let db = Database::memory().expect("memory db");
+        db.save_provider("codex", &target("openai_chat"))
+            .expect("save target");
+        let first = Provider {
+            id: "official-refresh-original-router".into(),
+            ..router()
+        };
+        let replacement = Provider {
+            id: "official-refresh-replacement-router".into(),
+            ..router()
+        };
+        db.save_provider("codex", &first)
+            .expect("save first router");
+        db.save_provider("codex", &replacement)
+            .expect("save replacement router");
+        db.set_current_provider("codex", &first.id)
+            .expect("activate first router");
+        let selected_id = super::super::active_codex_router_id(&db)
+            .expect("resolve active router")
+            .expect("first router is active");
+        assert_eq!(selected_id, first.id);
+
+        db.set_current_provider("codex", &replacement.id)
+            .expect("activate replacement router");
+
+        let publications = crate::codex_config::codex_catalog_publication_count();
+        let provider_reads = Database::codex_provider_list_read_count();
+        let error = ensure_projection_after_official_catalog_refresh(
+            &db,
+            &selected_id,
+            crate::codex_config::OfficialCatalogRefreshScope::ActiveRouter,
+        )
+        .expect_err("refresh must reject a Router deactivated after selection");
+
+        assert!(error
+            .to_string()
+            .contains("codex_multirouter_projection_not_active"));
+        assert!(matches!(error, AppError::Conflict(_)));
+        assert_eq!(
+            crate::codex_config::codex_catalog_publication_count(),
+            publications
+        );
+        assert_eq!(Database::codex_provider_list_read_count(), provider_reads);
+        assert!(read_projection_status(&db, &selected_id)
+            .expect("read stored projection status")
+            .is_none());
+    }
+
+    #[test]
     fn concurrent_projection_rebuilds_publish_in_database_order() {
         let db = Arc::new(Database::memory().expect("memory db"));
         save_fixture(&db, "openai_chat");
@@ -1272,7 +1932,6 @@ mod tests {
                     artifact.dependency_fingerprint.clone(),
                 ))
             })
-            .expect("first projection")
         });
 
         let first_fingerprint = first_entered_rx.recv().expect("first publisher entered");
@@ -1296,18 +1955,23 @@ mod tests {
             .recv_timeout(Duration::from_millis(150))
             .ok();
         release_first_tx.send(()).expect("release first publisher");
-        let first_status = first.join().expect("join first publisher");
+        let first_error = first
+            .join()
+            .expect("join first publisher")
+            .expect_err("the stale first projection must be rejected");
         let second_status = second.join().expect("join second publisher");
 
         assert!(
             second_published_before_first_released.is_none(),
             "a newer projection must wait until the older publisher has completed"
         );
-        assert_eq!(first_status.dependency_fingerprint, first_fingerprint);
-        assert_ne!(
-            second_status.dependency_fingerprint,
-            first_status.dependency_fingerprint
+        assert!(
+            first_error
+                .to_string()
+                .contains("Codex providers changed during MultiRouter projection"),
+            "unexpected stale projection error: {first_error}"
         );
+        assert_ne!(second_status.dependency_fingerprint, first_fingerprint);
         assert_eq!(
             read_projection_status(&db, "router")
                 .expect("read projection status")
@@ -1370,6 +2034,46 @@ mod tests {
         assert_eq!(models[0]["baseInstructions"], "Use Qwen tools.");
         assert_eq!(models[0]["codexUltra"]["providerEffort"], "high");
         assert_eq!(models[0]["codexUltra"]["providerEffortSource"], "user");
+    }
+
+    #[test]
+    fn projected_aliases_preserve_legacy_input_modalities() {
+        let db = Database::memory().expect("memory db");
+        let mut router = router();
+        router.settings_config["codexRouting"]["routes"][0]["aliases"] = json!({
+            "nested-text-alias": "nested-model",
+            "legacy-detail-alias": "legacy-detail-model",
+            "legacy-vision-alias": "legacy-vision-model"
+        });
+        db.save_provider("codex", &router).expect("save router");
+
+        let mut target = target("openai_chat");
+        target.settings_config["modelCatalog"]["models"] = json!([
+            {
+                "model": "nested-model",
+                "inputModalities": ["text", "image"],
+                "capabilities": {"textOnly": true, "supportsImage": true}
+            },
+            {"model": "legacy-detail-model", "supports_image_detail_original": false},
+            {"model": "legacy-vision-model", "supportsImageDetailOriginal": true}
+        ]);
+        db.save_provider("codex", &target).expect("save target");
+
+        let artifact = build_projection_artifact(&db, "router").expect("projection artifact");
+        let models = artifact.projection_settings["modelCatalog"]["models"]
+            .as_array()
+            .expect("projected models");
+        for (alias, modalities) in [
+            ("nested-text-alias", json!(["text"])),
+            ("legacy-detail-alias", json!(["text"])),
+            ("legacy-vision-alias", json!(["text", "image"])),
+        ] {
+            let model = models
+                .iter()
+                .find(|model| model["model"] == alias)
+                .expect("published alias");
+            assert_eq!(model["inputModalities"], modalities, "{alias}");
+        }
     }
 
     #[test]

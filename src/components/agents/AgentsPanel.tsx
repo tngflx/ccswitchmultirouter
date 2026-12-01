@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   Bot,
@@ -14,7 +15,11 @@ import {
 import { toast } from "sonner";
 
 import { orchestrationApi, providersApi } from "@/lib/api";
-import { queryClient } from "@/lib/query";
+import {
+  captureOrchestrationQueries,
+  orchestrationProjectionQuery,
+  orchestrationSettingsQuery,
+} from "@/lib/query/orchestration";
 import {
   createOrchestrationDraft,
   firstOrchestrationModelRef as firstModelRef,
@@ -23,7 +28,6 @@ import {
   validateOrchestrationDraft,
   type OrchestrationProviderChoice as ProviderChoice,
 } from "@/lib/orchestrationProfiles";
-import type { CodexRoutingProjectionStatus } from "@/lib/api/providers";
 import { useTranslation } from "react-i18next";
 import type {
   OrchestrationModelRef,
@@ -87,6 +91,7 @@ function formatRunTime(timestamp: number): string {
 
 export function AgentsPanel({ onOpenChange }: AgentsPanelProps) {
   const { t } = useTranslation();
+  const queryClient = useQueryClient();
   const [draft, setDraft] = useState<OrchestrationSettings>(EMPTY_SETTINGS);
   const [runs, setRuns] = useState<OrchestrationRun[]>([]);
   const [providers, setProviders] = useState<
@@ -96,9 +101,17 @@ export function AgentsPanel({ onOpenChange }: AgentsPanelProps) {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
-  const [projection, setProjection] =
-    useState<CodexRoutingProjectionStatus | null>(null);
+  const {
+    data: projection,
+    isError: projectionFailed,
+    refetch: refetchProjection,
+  } = useQuery({ ...orchestrationProjectionQuery, refetchOnMount: false });
   const [publicationError, setPublicationError] = useState<string | null>(null);
+  const canConfirmPublication =
+    projection?.state === "ready" && !projectionFailed;
+  const publicationPending =
+    projection?.state === "pending" ||
+    (publicationError && !canConfirmPublication);
   const [savedSnapshot, setSavedSnapshot] = useState("");
   const dirty = JSON.stringify(draft) !== savedSnapshot;
 
@@ -116,17 +129,17 @@ export function AgentsPanel({ onOpenChange }: AgentsPanelProps) {
     try {
       const [settings, recentRuns, claudeProviders, codexProviders, status] =
         await Promise.all([
-          orchestrationApi.getSettings(),
+          queryClient.fetchQuery(orchestrationSettingsQuery),
           orchestrationApi.listRuns(),
           providersApi.getAll("claude"),
           providersApi.getAll("codex"),
-          providersApi.inspectActiveCodexMultiRouterProjection(),
+          refetchProjection({ cancelRefetch: false }),
         ]);
+      if (status.isError) throw status.error;
       setDraft(settings);
       setSavedSnapshot(JSON.stringify(settings));
       setRuns(recentRuns);
       setProviders({ claude: claudeProviders, codex: codexProviders });
-      setProjection(status);
       setPublicationError(null);
       setSelectedProfileId(
         settings.activeProfileId ?? settings.profiles[0]?.id ?? "",
@@ -137,11 +150,15 @@ export function AgentsPanel({ onOpenChange }: AgentsPanelProps) {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [queryClient, refetchProjection]);
 
   useEffect(() => {
     void reload();
   }, [reload]);
+
+  useEffect(() => {
+    if (canConfirmPublication && !saving) setPublicationError(null);
+  }, [canConfirmPublication, saving]);
 
   const selectedProfile = draft.profiles.find(
     (profile) => profile.id === selectedProfileId,
@@ -215,16 +232,14 @@ export function AgentsPanel({ onOpenChange }: AgentsPanelProps) {
       return;
     }
     setSaving(true);
+    const queries = captureOrchestrationQueries(queryClient);
     try {
       const result = await orchestrationApi.saveSettings(draft);
       const saved = result.settings;
       setDraft(saved);
       setSavedSnapshot(JSON.stringify(saved));
-      setProjection(result.codexProjection);
       setPublicationError(result.publicationError);
-      await queryClient.invalidateQueries({
-        queryKey: ["orchestration"],
-      });
+      await queries.applySave(result);
       setSelectedProfileId((selected) =>
         saved.profiles.some((profile) => profile.id === selected)
           ? selected
@@ -239,6 +254,32 @@ export function AgentsPanel({ onOpenChange }: AgentsPanelProps) {
         toast.success(t("orchestration.saved"));
       }
     } catch (cause) {
+      toast.error(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const retryPublication = async () => {
+    setSaving(true);
+    const queries = captureOrchestrationQueries(queryClient);
+    try {
+      const status = await providersApi.retryCodexMultiRouterProjection();
+      setPublicationError(null);
+      await queries.applyActiveProjection(status);
+      if (status?.state === "ready") {
+        toast.success(t("orchestration.publicationReady"));
+      } else {
+        toast.warning(
+          t(
+            status
+              ? "orchestration.publicationPending"
+              : "orchestration.routerRequired",
+          ),
+        );
+      }
+    } catch (cause) {
+      await queries.invalidateActiveProjection();
       toast.error(cause instanceof Error ? cause.message : String(cause));
     } finally {
       setSaving(false);
@@ -353,7 +394,7 @@ export function AgentsPanel({ onOpenChange }: AgentsPanelProps) {
             <span>
               {dirty
                 ? t("orchestration.unsaved")
-                : publicationError || projection?.state === "pending"
+                : publicationPending
                   ? t("orchestration.publicationPending")
                   : !draft.enabled
                     ? t("orchestration.disabled")
@@ -361,12 +402,12 @@ export function AgentsPanel({ onOpenChange }: AgentsPanelProps) {
                       ? t("orchestration.publicationReady")
                       : t("orchestration.routerRequired")}
             </span>
-            {(publicationError || projection?.state === "pending") && (
+            {publicationPending && (
               <Button
                 variant="outline"
                 size="sm"
-                disabled={saving || !!validationMessage}
-                onClick={() => void save()}
+                disabled={saving}
+                onClick={() => void retryPublication()}
               >
                 <RefreshCw className="h-4 w-4" />
                 {t("orchestration.retryPublication")}

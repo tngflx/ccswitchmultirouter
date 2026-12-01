@@ -1,5 +1,10 @@
 import { Suspense, type ComponentType } from "react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  matchQuery,
+  QueryClient,
+  QueryClientProvider,
+  type QueryKey,
+} from "@tanstack/react-query";
 import {
   act,
   cleanup,
@@ -20,6 +25,8 @@ import {
 } from "vitest";
 import { http, HttpResponse } from "msw";
 import { providersApi } from "@/lib/api/providers";
+import { orchestrationProjectionQuery } from "@/lib/query/orchestration";
+import { codexMultiRouterProjectionQueryKey } from "@/lib/query/queries";
 import {
   resetProviderState,
   setCurrentProviderId,
@@ -103,18 +110,26 @@ vi.mock("@/components/providers/ProviderList", () => ({
 }));
 
 vi.mock("@/components/providers/AddProviderDialog", () => ({
-  AddProviderDialog: ({ open, onOpenChange, onSubmit, appId }: any) =>
+  AddProviderDialog: ({
+    open,
+    onOpenChange,
+    onCodexProviderSaved,
+    onSubmit,
+    appId,
+  }: any) =>
     open ? (
       <div data-testid="add-provider-dialog">
         <button
-          onClick={() =>
-            onSubmit({
+          onClick={async () => {
+            const savedProvider = await onSubmit({
               name: `New ${appId} Provider`,
               settingsConfig: {},
               category: "custom",
               sortIndex: 99,
-            })
-          }
+            });
+            if (appId === "codex") onCodexProviderSaved?.(savedProvider.id);
+            onOpenChange(false);
+          }}
         >
           confirm-add
         </button>
@@ -449,6 +464,11 @@ describe("App integration with MSW", () => {
   it.each([
     { navigation: "staying in Codex", switchDuring: null },
     {
+      navigation: "staying in Codex when deletion fails",
+      switchDuring: null,
+      deleteFails: true,
+    },
+    {
       navigation: "switching to Claude during the current lookup",
       switchDuring: "lookup",
     },
@@ -456,9 +476,15 @@ describe("App integration with MSW", () => {
       navigation: "switching to Claude during the fallback switch",
       switchDuring: "fallback",
     },
+    {
+      navigation:
+        "switching to Claude during the fallback switch when deletion fails",
+      switchDuring: "fallback",
+      deleteFails: true,
+    },
   ])(
     "waits for the current provider before deleting an active MultiRouter when $navigation",
-    async ({ switchDuring }) => {
+    async ({ switchDuring, deleteFails }) => {
       setProviders("codex", {
         "codex-router": {
           id: "codex-router",
@@ -498,12 +524,33 @@ describe("App integration with MSW", () => {
           return performSwitch(providerId, appId);
         });
       const deleteProvider = vi.spyOn(providersApi, "delete");
+      if (deleteFails) {
+        deleteProvider.mockRejectedValueOnce(
+          new Error("Router deletion rejected"),
+        );
+      }
+      const readProviders = vi.spyOn(providersApi, "getAll");
       try {
         const { default: App } = await import("@/App");
-        renderApp(App);
+        const { client } = renderApp(App);
         fireEvent.click(screen.getByText("switch-codex"));
 
         fireEvent.click(await screen.findByText("delete codex-router"));
+        readProviders.mockClear();
+        const projectionKey = orchestrationProjectionQuery.queryKey;
+        const routerProjectionKey =
+          codexMultiRouterProjectionQueryKey("codex-router");
+        const previousProjection = {
+          schemaVersion: 2,
+          routerProviderId: "codex-router",
+          state: "ready" as const,
+          dependencyFingerprint: "codex-router-before-delete",
+          generatedAt: "2026-01-01T00:00:00Z",
+          warnings: [],
+          routes: [],
+        };
+        client.setQueryData(projectionKey, previousProjection);
+        client.setQueryData(routerProjectionKey, previousProjection);
         expect(screen.getByTestId("current-provider")).toBeEmptyDOMElement();
         await act(async () => {
           fireEvent.click(await screen.findByText("confirm-delete"));
@@ -531,6 +578,7 @@ describe("App integration with MSW", () => {
           expect(deleteProvider).not.toHaveBeenCalled();
         }
 
+        current.mockClear();
         await act(async () => finishFallback());
         await waitFor(() => {
           expect(deleteProvider).toHaveBeenCalledWith("codex-router", "codex");
@@ -538,12 +586,55 @@ describe("App integration with MSW", () => {
         expect(switchProvider.mock.invocationCallOrder[0]).toBeLessThan(
           deleteProvider.mock.invocationCallOrder[0],
         );
+
+        if (switchDuring) {
+          await waitFor(() => {
+            if (deleteFails) {
+              expect(toastErrorMock).toHaveBeenCalled();
+              expect(
+                client.getQueryState(["providers", "codex"])?.isInvalidated,
+              ).toBe(true);
+            } else {
+              expect(screen.queryByTestId("confirm-dialog")).toBeNull();
+            }
+          });
+          fireEvent.click(screen.getByText("switch-codex"));
+        }
+
+        await waitFor(() => {
+          expect(screen.getByTestId("current-provider")).toHaveTextContent(
+            "codex-openai",
+          );
+          expect(client.getQueryData(projectionKey)).toBeUndefined();
+          expect(client.getQueryData(routerProjectionKey)).toBeUndefined();
+          if (deleteFails) {
+            expect(toastErrorMock).toHaveBeenCalled();
+            expect(screen.getByText("delete codex-router")).toBeInTheDocument();
+            expect(screen.getByTestId("confirm-dialog")).toBeInTheDocument();
+          } else {
+            expect(screen.queryByText("delete codex-router")).toBeNull();
+            expect(screen.queryByTestId("confirm-dialog")).toBeNull();
+          }
+        });
+        const deleteOrder = deleteProvider.mock.invocationCallOrder[0];
+        const codexInventoryReadOrder =
+          readProviders.mock.invocationCallOrder.filter(
+            (_, index) => readProviders.mock.calls[index][0] === "codex",
+          );
+        const codexSelectionReadOrder = current.mock.invocationCallOrder.filter(
+          (_, index) => current.mock.calls[index][0] === "codex",
+        );
+        expect(codexInventoryReadOrder).toHaveLength(1);
+        expect(codexInventoryReadOrder[0]).toBeGreaterThan(deleteOrder);
+        expect(codexSelectionReadOrder).toHaveLength(1);
+        expect(codexSelectionReadOrder[0]).toBeGreaterThan(deleteOrder);
       } finally {
         finishCurrent("codex-router");
         finishFallback();
         current.mockRestore();
         switchProvider.mockRestore();
         deleteProvider.mockRestore();
+        readProviders.mockRestore();
       }
     },
     15_000,
@@ -945,6 +1036,53 @@ describe("App integration with MSW", () => {
     });
   }, 30_000);
 
+  it("reads Pi provider inventory and current provider once after a tray switch", async () => {
+    const before = { id: "before", name: "Before", settingsConfig: {} };
+    const after = { id: "after", name: "After", settingsConfig: {} };
+    setProviders("pi", { before });
+    setCurrentProviderId("pi", before.id);
+
+    const { default: App } = await import("@/App");
+    const { client } = renderApp(App);
+    fireEvent.click(screen.getByText("switch-pi"));
+    await waitFor(() => {
+      expect(screen.getByTestId("current-provider")).toHaveTextContent(
+        before.id,
+      );
+      expect(screen.getByTestId("provider-list")).toHaveTextContent(
+        before.name,
+      );
+      expect(client.isFetching({ queryKey: ["providers", "pi"] })).toBe(0);
+    });
+
+    const getAll = vi.spyOn(providersApi, "getAll");
+    const getCurrent = vi.spyOn(providersApi, "getCurrent");
+    try {
+      setProviders("pi", { before, after });
+      setCurrentProviderId("pi", after.id);
+      act(() => {
+        emitTauriEvent("provider-switched", {
+          appType: "pi",
+          providerId: after.id,
+        });
+      });
+
+      await waitFor(() => {
+        expect(screen.getByTestId("current-provider")).toHaveTextContent(
+          after.id,
+        );
+        expect(screen.getByTestId("provider-list")).toHaveTextContent(
+          after.name,
+        );
+      });
+      expect(getAll.mock.calls).toEqual([["pi"]]);
+      expect(getCurrent.mock.calls).toEqual([["pi"]]);
+    } finally {
+      getAll.mockRestore();
+      getCurrent.mockRestore();
+    }
+  }, 30_000);
+
   it("invalidates Pi provider state even when native removal fails", async () => {
     setProviders("pi", {
       deepseek: {
@@ -976,11 +1114,21 @@ describe("App integration with MSW", () => {
     fireEvent.click(screen.getByText("remove-from-config"));
     fireEvent.click(await screen.findByText("confirm-delete"));
 
-    await waitFor(() =>
-      expect(invalidateSpy).toHaveBeenCalledWith({
-        queryKey: ["pi", "currentState"],
-      }),
-    );
+    await waitFor(() => {
+      const currentStateQuery = client
+        .getQueryCache()
+        .build(client, {
+          queryKey: ["pi", "currentState"] as QueryKey,
+        });
+      expect(
+        invalidateSpy.mock.calls.some(([filters]) => {
+          if (filters?.predicate?.(currentStateQuery)) return true;
+          return filters?.queryKey
+            ? matchQuery({ queryKey: filters.queryKey }, currentStateQuery)
+            : false;
+        }),
+      ).toBe(true);
+    });
     expect(toastErrorMock).toHaveBeenCalled();
   }, 30_000);
 
@@ -1070,7 +1218,7 @@ describe("App integration with MSW", () => {
     await waitFor(() =>
       expect(
         screen.getByTestId("codex-usage-limit-resume-button"),
-      ).toHaveTextContent("No sessions ready"),
+      ).toHaveTextContent("No main chats ready"),
     );
     expect(
       screen.getByTestId("codex-usage-limit-resume-button"),
@@ -1127,14 +1275,25 @@ describe("App integration with MSW", () => {
         ),
       );
 
+      refetchSpy.mockClear();
       fireEvent.click(screen.getByText("switch"));
 
       expect(
         await screen.findByTestId("codex-router-workspace"),
       ).toBeInTheDocument();
-      expect(refetchSpy).toHaveBeenCalledWith(
-        expect.objectContaining({ queryKey: ["proxyStatus"] }),
+      const refreshedKeys = refetchSpy.mock.calls.map(
+        ([filters]) => filters?.queryKey,
       );
+      for (const expectedKey of [
+        ["providers", "codex"],
+        ["proxyStatus"],
+        ["proxyTakeoverStatus"],
+        ["usage"],
+      ]) {
+        expect(
+          refreshedKeys.filter((key) => key?.[0] === expectedKey[0]),
+        ).toEqual([expectedKey]);
+      }
     } finally {
       releaseRefresh();
     }
@@ -1344,9 +1503,9 @@ describe("App integration with MSW", () => {
     }
   });
 
-  it("returns a provider created from the wizard to the same draft by its new id", async () => {
+  it("returns a committed source to the wizard with one provider read and skips reads on cancel", async () => {
     const { default: App } = await import("@/App");
-    renderApp(App);
+    const { client } = renderApp(App);
 
     fireEvent.click(screen.getByText("switch-codex"));
     await waitFor(() =>
@@ -1356,30 +1515,43 @@ describe("App integration with MSW", () => {
     );
     fireEvent.click(screen.getByText("open-multirouter-entry"));
     fireEvent.click(await screen.findByText("Create new configuration"));
-    fireEvent.click(await screen.findByText("add-provider"));
-    expect(screen.getByTestId("add-provider-dialog")).toBeInTheDocument();
-
-    setProviders("codex", {
-      "wizard-new-source": {
-        id: "wizard-new-source",
-        name: "Wizard New Source",
-        settingsConfig: {
-          baseUrl: "https://example.invalid/v1",
-          modelCatalog: { models: [{ model: "wizard-model" }] },
-        },
-        category: "custom",
-        sortIndex: 0,
-        createdAt: Date.now(),
-      },
-    });
-    fireEvent.click(screen.getByText("close-add"));
-
+    const addFromWizard = await screen.findByText("add-provider");
     await waitFor(() =>
+      expect(client.isFetching({ queryKey: ["providers", "codex"] })).toBe(0),
+    );
+
+    const getAll = vi.spyOn(providersApi, "getAll");
+    try {
+      fireEvent.click(addFromWizard);
+      expect(screen.getByTestId("add-provider-dialog")).toBeInTheDocument();
+      fireEvent.click(screen.getByText("close-add"));
+      expect(getAll).not.toHaveBeenCalled();
       expect(screen.getByTestId("codex-multirouter-wizard")).toHaveAttribute(
         "data-new-provider-ids",
-        "wizard-new-source",
-      ),
-    );
+        "",
+      );
+
+      fireEvent.click(addFromWizard);
+      fireEvent.click(screen.getByText("confirm-add"));
+      await waitFor(() =>
+        expect(screen.queryByTestId("add-provider-dialog")).toBeNull(),
+      );
+      const inventory = client.getQueryData<{
+        providers: Record<string, { name: string }>;
+      }>(["providers", "codex"]);
+      const savedId = Object.entries(inventory?.providers ?? {}).find(
+        ([, provider]) => provider.name === "New codex Provider",
+      )?.[0];
+      expect(savedId).toEqual(expect.any(String));
+      expect(screen.getByTestId("codex-multirouter-wizard")).toHaveAttribute(
+        "data-new-provider-ids",
+        savedId,
+      );
+      expect(getAll).toHaveBeenCalledTimes(1);
+      expect(getAll).toHaveBeenCalledWith("codex");
+    } finally {
+      getAll.mockRestore();
+    }
   }, 30_000);
 
   it("keeps the current wizard draft mounted while editing and saving a provider", async () => {
@@ -1619,7 +1791,7 @@ describe("App integration with MSW", () => {
     expect(header).toHaveStyle({ height: "104px" });
   }, 15_000);
 
-  it("resumes eligible Codex sessions from the Codex recovery row with proxy and Stream Retry off", async () => {
+  it("sends Continue to verified Codex main chats with proxy and Stream Retry off", async () => {
     setSettings({ enableLocalProxy: false, streamRetryMode: "off" });
     let eligibility = { count: 2, complete: false };
     const resumeRequests: unknown[] = [];
@@ -1633,9 +1805,10 @@ describe("App integration with MSW", () => {
           resumeRequests.push(await request.json());
           eligibility = { count: 0, complete: true };
           return HttpResponse.json({
+            candidateCount: 3,
             submitted: 2,
             deferred: 0,
-            skipped: 0,
+            skipped: 1,
             uncertain: 0,
           });
         },
@@ -1650,8 +1823,11 @@ describe("App integration with MSW", () => {
     ).toBeInTheDocument();
     const resumeButton = screen.getByTestId("codex-usage-limit-resume-button");
     await waitFor(() =>
-      expect(resumeButton).toHaveTextContent("Send continue to 2 sessions"),
+      expect(resumeButton).toHaveAccessibleName("Send Continue"),
     );
+    expect(
+      screen.getByTestId("codex-usage-limit-resume-status-text"),
+    ).toHaveTextContent("2 verified main chats found · scan incomplete");
     expect(resumeButton).toBeEnabled();
     expect(document.querySelector("header")).toHaveStyle({ height: "104px" });
     expect(screen.getByTestId("codex-usage-limit-resume-row")).toHaveStyle({
@@ -1667,10 +1843,16 @@ describe("App integration with MSW", () => {
     fireEvent.click(resumeButton);
 
     await waitFor(() =>
-      expect(resumeButton).toHaveTextContent("No sessions ready"),
+      expect(resumeButton).toHaveTextContent("No main chats ready"),
     );
     expect(resumeButton).toBeDisabled();
     expect(resumeRequests).toEqual([{}]);
+    fireEvent.click(screen.getByTestId("codex-usage-limit-details-button"));
+    expect(
+      await screen.findByText(
+        "Continue sent to 2 of 3 main chats. Skipped 1, deferred 0, unconfirmed 0.",
+      ),
+    ).toBeVisible();
   });
 
   it("opens the persistent Codex status and repair entry when no drift dialog exists", async () => {

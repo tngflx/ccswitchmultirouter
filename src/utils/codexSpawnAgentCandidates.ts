@@ -1,5 +1,10 @@
 import type { CodexCatalogModel, Provider } from "@/types";
 import { readCodexCatalogSettings } from "@/lib/codexCatalogSchema";
+import {
+  buildCodexModelReferenceIndex,
+  canonicalizeCodexModelReferences,
+  type CodexModelReferenceIndex,
+} from "@/lib/codexConfigSanitizer";
 
 export type { CodexCatalogModel } from "@/types";
 
@@ -22,12 +27,17 @@ export const CODEX_SPAWN_AGENT_PRIORITY_MODELS = [
   "deepseek-v4-pro",
 ];
 
-// 从当前 catalog 模型里提取稳定模型 ID，供 spawn_agent 候选兜底和校验复用。
-function catalogModelIds(models: CodexCatalogModel[]): string[] {
-  return models
-    .filter((model) => model.enabled !== false)
-    .map((model) => model.model?.trim())
-    .filter((model): model is string => Boolean(model));
+function prioritizeSpawnAgentModels(
+  selectedModels: unknown[],
+  catalogModels: CodexCatalogModel[],
+  index: CodexModelReferenceIndex,
+  limit: number,
+): string[] {
+  return canonicalizeCodexModelReferences(
+    [...selectedModels, ...catalogModels.map(({ model }) => model)],
+    index,
+    limit,
+  );
 }
 
 // 规整 spawn_agent 候选顺序：先保留已配置且仍存在的模型，再用 catalog 顺序补满前五个。
@@ -36,41 +46,25 @@ export function normalizeCodexSpawnAgentModels(
   catalogModels: CodexCatalogModel[],
   limit = CODEX_SPAWN_AGENT_VISIBLE_MODEL_LIMIT,
 ): string[] {
-  const availableModels = catalogModelIds(catalogModels);
-  const available = new Set(availableModels);
-  const seen = new Set<string>();
-  const normalized: string[] = [];
-
-  for (const item of selectedModels) {
-    const model = item.trim();
-    if (!model || seen.has(model) || !available.has(model)) continue;
-    seen.add(model);
-    normalized.push(model);
-    if (normalized.length >= limit) return normalized;
-  }
-
-  for (const model of availableModels) {
-    if (seen.has(model)) continue;
-    seen.add(model);
-    normalized.push(model);
-    if (normalized.length >= limit) break;
-  }
-
-  return normalized;
+  return prioritizeSpawnAgentModels(
+    selectedModels,
+    catalogModels,
+    buildCodexModelReferenceIndex(catalogModels),
+    limit,
+  );
 }
 
-// 读取 MultiRouter provider 私有配置中的模型目录和 spawn_agent 候选顺序。
-export function readCodexModelCatalog(
+function readCandidateCatalog(
   provider: Pick<Provider, "settingsConfig"> | null,
+  includedOnly: boolean,
 ): CodexModelCatalog {
   const catalog = readCodexCatalogSettings(provider?.settingsConfig);
-  if (!catalog || typeof catalog !== "object") {
+  if (!catalog) {
     return { models: [], spawnAgentModels: [] };
   }
 
-  const catalogObject = catalog as Record<string, unknown>;
-  const rawModels: unknown[] = Array.isArray(catalogObject.models)
-    ? catalogObject.models
+  const rawModels: unknown[] = Array.isArray(catalog.models)
+    ? catalog.models
     : [];
   const models = rawModels
     .filter(
@@ -78,33 +72,36 @@ export function readCodexModelCatalog(
         !!item && typeof item === "object",
     )
     .filter((item) => typeof item.model === "string" && item.model.trim());
-  const rawSpawnAgentModels: unknown[] = Array.isArray(
-    catalogObject.spawnAgentModels,
-  )
-    ? catalogObject.spawnAgentModels
-    : Array.isArray(catalogObject.spawn_agent_models)
-      ? catalogObject.spawn_agent_models
+  const rawSpawnAgentModels: unknown[] = Array.isArray(catalog.spawnAgentModels)
+    ? catalog.spawnAgentModels
+    : Array.isArray(catalog.spawn_agent_models)
+      ? catalog.spawn_agent_models
       : [];
-  const spawnAgentModels = rawSpawnAgentModels
-    .filter((item: unknown): item is string => typeof item === "string")
-    .map((item) => item.trim())
-    .filter(Boolean);
-
+  const index = buildCodexModelReferenceIndex(models);
   return {
-    models,
-    spawnAgentModels: normalizeCodexSpawnAgentModels(spawnAgentModels, models),
+    models: includedOnly
+      ? models.filter(({ model }) => index.resolve(model))
+      : models,
+    spawnAgentModels: prioritizeSpawnAgentModels(
+      rawSpawnAgentModels,
+      models,
+      index,
+      CODEX_SPAWN_AGENT_VISIBLE_MODEL_LIMIT,
+    ),
   };
 }
 
-// Preserve the full inventory for editors; model pickers only consume this view.
+// Editors retain the full inventory, including ambiguous or excluded rows.
+export function readCodexModelCatalog(
+  provider: Pick<Provider, "settingsConfig"> | null,
+): CodexModelCatalog {
+  return readCandidateCatalog(provider, false);
+}
+
 export function readIncludedCodexModelCatalog(
   provider: Pick<Provider, "settingsConfig"> | null,
 ): CodexModelCatalog {
-  const catalog = readCodexModelCatalog(provider);
-  return {
-    ...catalog,
-    models: catalog.models.filter((model) => model.enabled !== false),
-  };
+  return readCandidateCatalog(provider, true);
 }
 
 // 展示模型名称时优先使用 catalog 的 displayName，保留 slug 方便用户复制。
@@ -120,19 +117,11 @@ export function normalizeSpawnAgentCandidateSelection(
   catalogModels: CodexCatalogModel[],
   limit = CODEX_SPAWN_AGENT_VISIBLE_MODEL_LIMIT,
 ): string[] {
-  const available = new Set(catalogModelIds(catalogModels));
-  const seen = new Set<string>();
-  const normalized: string[] = [];
-
-  for (const item of selectedModels) {
-    const model = item.trim();
-    if (!model || seen.has(model) || !available.has(model)) continue;
-    seen.add(model);
-    normalized.push(model);
-    if (normalized.length >= limit) break;
-  }
-
-  return normalized;
+  return canonicalizeCodexModelReferences(
+    selectedModels,
+    buildCodexModelReferenceIndex(catalogModels),
+    limit,
+  );
 }
 
 // 拖动排序后的新顺序，同样保持在五个可见候选窗口内。
@@ -161,18 +150,21 @@ export function validateSpawnAgentCandidates(
   priorityModels: string[] = [],
   limit = CODEX_SPAWN_AGENT_VISIBLE_MODEL_LIMIT,
 ): SpawnAgentCandidateValidation {
-  const catalogModels = new Set(catalogModelIds(catalog.models));
+  const index = buildCodexModelReferenceIndex(catalog.models);
   const visible = visibleModels.slice(0, limit).filter(Boolean);
-  const visibleSet = new Set(visible);
+  const visibleSet = new Set(canonicalizeCodexModelReferences(visible, index));
+  const selected = canonicalizeCodexModelReferences(
+    catalog.spawnAgentModels,
+    index,
+  );
 
   return {
     visibleModels: visible,
-    missingSelectedModels: catalog.spawnAgentModels.filter(
-      (model) => catalogModels.has(model) && !visibleSet.has(model),
-    ),
-    missingPriorityModels: priorityModels.filter(
-      (model) => catalogModels.has(model) && !visibleSet.has(model),
-    ),
+    missingSelectedModels: selected.filter((model) => !visibleSet.has(model)),
+    missingPriorityModels: canonicalizeCodexModelReferences(
+      priorityModels,
+      index,
+    ).filter((model) => !visibleSet.has(model)),
     tooManySelected: catalog.spawnAgentModels.length > limit,
   };
 }

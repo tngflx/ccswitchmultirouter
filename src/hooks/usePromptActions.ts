@@ -10,10 +10,7 @@ export function usePromptActions(appId: AppId) {
   const [prompts, setPrompts] = useState<Record<string, Prompt>>({});
   const [promptsAppId, setPromptsAppId] = useState<AppId | null>(null);
   const [loading, setLoading] = useState(false);
-  const [currentFileContent, setCurrentFileContent] = useState<string | null>(
-    null,
-  );
-  const [currentFileAppId, setCurrentFileAppId] = useState<AppId | null>(null);
+  const [hasExternalPrompt, setHasExternalPrompt] = useState(false);
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const reloadGenerationRef = useRef(0);
   const currentAppIdRef = useRef(appId);
@@ -21,8 +18,6 @@ export function usePromptActions(appId: AppId) {
   currentAppIdRef.current = appId;
 
   const visiblePrompts = promptsAppId === appId ? prompts : EMPTY_PROMPTS;
-  const visibleCurrentFileContent =
-    currentFileAppId === appId ? currentFileContent : null;
 
   const updatePromptsForApp = useCallback(
     (
@@ -59,22 +54,16 @@ export function usePromptActions(appId: AppId) {
 
     setLoading(true);
     try {
-      const data = await promptsApi.getPrompts(requestAppId);
+      const snapshot =
+        requestAppId === "pi"
+          ? await promptsApi.getPiGlobalPromptSnapshot()
+          : {
+              prompts: await promptsApi.getPrompts(requestAppId),
+              hasExternalPrompt: false,
+            };
       if (!isCurrentRequest()) return false;
-      updatePromptsForApp(requestAppId, () => data);
-
-      // 同时加载当前文件内容
-      try {
-        const content = await promptsApi.getCurrentFileContent(requestAppId);
-        if (!isCurrentRequest()) return false;
-        setCurrentFileContent(content);
-        setCurrentFileAppId(requestAppId);
-      } catch (error) {
-        if (isCurrentRequest()) {
-          setCurrentFileContent(null);
-          setCurrentFileAppId(requestAppId);
-        }
-      }
+      updatePromptsForApp(requestAppId, () => snapshot.prompts);
+      setHasExternalPrompt(snapshot.hasExternalPrompt);
       return true;
     } catch (error) {
       if (isCurrentRequest()) {
@@ -232,7 +221,8 @@ export function usePromptActions(appId: AppId) {
   return {
     prompts: visiblePrompts,
     loading,
-    currentFileContent: visibleCurrentFileContent,
+    hasExternalPrompt:
+      appId === "pi" && promptsAppId === appId && hasExternalPrompt,
     togglingId,
     reload,
     savePrompt,

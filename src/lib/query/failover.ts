@@ -4,21 +4,24 @@ import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
 import { extractErrorMessage } from "@/utils/errorUtils";
 import { proxyKeys } from "@/lib/query/proxy";
+import { refreshCodexProviderWriteViews } from "@/lib/query/orchestration";
+import type { ProviderHealth } from "@/types/proxy";
+
+const providerHealthKey = (appType: string) =>
+  ["providerHealth", appType] as const;
+
+const healthByProvider = (health: ProviderHealth[]) =>
+  new Map(health.map((row) => [row.provider_id, row]));
 
 // ========== 熔断器 Hooks ==========
 
-/**
- * 获取供应商健康状态
- */
-export function useProviderHealth(
-  providerId: string,
-  appType: string,
-  enabled = true,
-) {
+/** Read one snapshot for the visible provider group. */
+export function useProviderHealth(appType: string, enabled = true) {
   return useQuery({
-    queryKey: ["providerHealth", providerId, appType],
-    queryFn: () => failoverApi.getProviderHealth(providerId, appType),
-    enabled: enabled && !!providerId && !!appType,
+    queryKey: providerHealthKey(appType),
+    queryFn: () => failoverApi.getProviderHealth(appType),
+    select: healthByProvider,
+    enabled: enabled && !!appType,
     refetchInterval: 5000, // 每 5 秒刷新一次
     retry: false,
   });
@@ -41,15 +44,19 @@ export function useResetCircuitBreaker() {
       providerId: string;
       appType: string;
     }) => failoverApi.resetCircuitBreaker(providerId, appType),
-    onSuccess: (_, variables) => {
+    onSuccess: async (_, variables) => {
       // 刷新健康状态
       queryClient.invalidateQueries({
-        queryKey: ["providerHealth", variables.providerId, variables.appType],
+        queryKey: providerHealthKey(variables.appType),
       });
       // 刷新供应商列表（因为可能发生了自动恢复切换）
-      queryClient.invalidateQueries({
-        queryKey: ["providers", variables.appType],
-      });
+      if (variables.appType === "codex") {
+        await refreshCodexProviderWriteViews(queryClient);
+      } else {
+        await queryClient.invalidateQueries({
+          queryKey: ["providers", variables.appType],
+        });
+      }
       // 刷新代理状态（更新 active_targets）
       queryClient.invalidateQueries({
         queryKey: proxyKeys.status,
@@ -136,16 +143,20 @@ export function useAddToFailoverQueue() {
       appType: string;
       providerId: string;
     }) => failoverApi.addToFailoverQueue(appType, providerId),
-    onSuccess: (_, variables) => {
+    onSuccess: async (_, variables) => {
       queryClient.invalidateQueries({
         queryKey: ["failoverQueue", variables.appType],
       });
       queryClient.invalidateQueries({
         queryKey: ["availableProvidersForFailover", variables.appType],
       });
-      queryClient.invalidateQueries({
-        queryKey: ["providers", variables.appType],
-      });
+      if (variables.appType === "codex") {
+        await refreshCodexProviderWriteViews(queryClient);
+      } else {
+        await queryClient.invalidateQueries({
+          queryKey: ["providers", variables.appType],
+        });
+      }
     },
   });
 }
@@ -166,19 +177,23 @@ export function useRemoveFromFailoverQueue() {
       appType: string;
       providerId: string;
     }) => failoverApi.removeFromFailoverQueue(appType, providerId),
-    onSuccess: (_, variables) => {
+    onSuccess: async (_, variables) => {
       queryClient.invalidateQueries({
         queryKey: ["failoverQueue", variables.appType],
       });
       queryClient.invalidateQueries({
         queryKey: ["availableProvidersForFailover", variables.appType],
       });
-      queryClient.invalidateQueries({
-        queryKey: ["providers", variables.appType],
-      });
+      if (variables.appType === "codex") {
+        await refreshCodexProviderWriteViews(queryClient);
+      } else {
+        await queryClient.invalidateQueries({
+          queryKey: ["providers", variables.appType],
+        });
+      }
       // 清除该供应商的健康状态缓存（退出队列后不再需要健康监控）
       queryClient.invalidateQueries({
-        queryKey: ["providerHealth", variables.providerId, variables.appType],
+        queryKey: providerHealthKey(variables.appType),
       });
       // 清除该供应商的熔断器统计缓存
       queryClient.invalidateQueries({
@@ -278,26 +293,34 @@ export function useSetAutoFailoverEnabled() {
       );
     },
 
-    // 无论成功失败，都重新获取
-    onSettled: (_, __, variables) => {
+    onSettled: async (_, error, { appType, enabled }) => {
       queryClient.invalidateQueries({
-        queryKey: ["autoFailoverEnabled", variables.appType],
+        queryKey: ["autoFailoverEnabled", appType],
       });
-      // 启用/关闭故障转移可能触发：
-      // - 立即切到队列 P1（当前供应商变化）
-      // - 队列为空时自动把当前供应商加入队列（队列内容变化）
+      if (!enabled) return;
+
+      // Enabling can seed the queue and switch to its first provider.
       queryClient.invalidateQueries({
-        queryKey: ["failoverQueue", variables.appType],
-      });
-      queryClient.invalidateQueries({
-        queryKey: ["availableProvidersForFailover", variables.appType],
+        queryKey: ["failoverQueue", appType],
       });
       queryClient.invalidateQueries({
-        queryKey: ["providers", variables.appType],
+        queryKey: ["availableProvidersForFailover", appType],
       });
       queryClient.invalidateQueries({
         queryKey: proxyKeys.status,
       });
+
+      // The provider-switched event refreshes the list after success. A failed
+      // enable can still leave a provider switch or queue update to reconcile.
+      if (error) {
+        if (appType === "codex") {
+          await refreshCodexProviderWriteViews(queryClient);
+        } else {
+          await queryClient.invalidateQueries({
+            queryKey: ["providers", appType],
+          });
+        }
+      }
     },
   });
 }

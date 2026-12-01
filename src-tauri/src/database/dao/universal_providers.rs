@@ -5,17 +5,16 @@
 use crate::database::{lock_conn, to_json_string, Database};
 use crate::error::AppError;
 use crate::provider::UniversalProvider;
-use rusqlite::{params, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::collections::HashMap;
 
 /// 统一供应商的 Settings Key
 const UNIVERSAL_PROVIDERS_KEY: &str = "universal_providers";
 
-pub(crate) fn save_universal_provider_in_transaction(
-    tx: &Transaction<'_>,
-    provider: &UniversalProvider,
-) -> Result<(), AppError> {
-    let current = tx
+fn read_universal_providers(
+    conn: &Connection,
+) -> Result<HashMap<String, UniversalProvider>, AppError> {
+    let current = conn
         .query_row(
             "SELECT value FROM settings WHERE key = ?1",
             params![UNIVERSAL_PROVIDERS_KEY],
@@ -23,18 +22,43 @@ pub(crate) fn save_universal_provider_in_transaction(
         )
         .optional()
         .map_err(|error| AppError::Database(error.to_string()))?;
-    let mut providers = match current {
-        Some(json) => serde_json::from_str::<HashMap<String, UniversalProvider>>(&json)
-            .map_err(|error| AppError::Database(format!("解析统一供应商数据失败: {error}")))?,
-        None => HashMap::new(),
-    };
-    providers.insert(provider.id.clone(), provider.clone());
-    let json = to_json_string(&providers)?;
-    tx.execute(
+    match current {
+        Some(json) => serde_json::from_str(&json)
+            .map_err(|error| AppError::Database(format!("解析统一供应商数据失败: {error}"))),
+        None => Ok(HashMap::new()),
+    }
+}
+
+fn write_universal_providers(
+    conn: &Connection,
+    providers: &HashMap<String, UniversalProvider>,
+) -> Result<(), AppError> {
+    let json = to_json_string(providers)?;
+    conn.execute(
         "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
         params![UNIVERSAL_PROVIDERS_KEY, json],
     )
     .map_err(|error| AppError::Database(error.to_string()))?;
+    Ok(())
+}
+
+pub(crate) fn save_universal_provider_in_transaction(
+    tx: &Transaction<'_>,
+    provider: &UniversalProvider,
+) -> Result<(), AppError> {
+    let mut providers = read_universal_providers(tx)?;
+    providers.insert(provider.id.clone(), provider.clone());
+    write_universal_providers(tx, &providers)
+}
+
+pub(crate) fn delete_universal_provider_in_transaction(
+    tx: &Transaction<'_>,
+    id: &str,
+) -> Result<(), AppError> {
+    let mut providers = read_universal_providers(tx)?;
+    if providers.remove(id).is_some() {
+        write_universal_providers(tx, &providers)?;
+    }
     Ok(())
 }
 
@@ -44,20 +68,7 @@ impl Database {
         &self,
     ) -> Result<HashMap<String, UniversalProvider>, AppError> {
         let conn = lock_conn!(self.conn);
-
-        let mut stmt = conn
-            .prepare("SELECT value FROM settings WHERE key = ?")
-            .map_err(|e| AppError::Database(e.to_string()))?;
-
-        let result: Option<String> = stmt
-            .query_row([UNIVERSAL_PROVIDERS_KEY], |row| row.get(0))
-            .ok();
-
-        match result {
-            Some(json) => serde_json::from_str(&json)
-                .map_err(|e| AppError::Database(format!("解析统一供应商数据失败: {e}"))),
-            None => Ok(HashMap::new()),
-        }
+        read_universal_providers(&conn)
     }
 
     /// 获取单个统一供应商
@@ -68,35 +79,10 @@ impl Database {
 
     /// 保存统一供应商（添加或更新）
     pub fn save_universal_provider(&self, provider: &UniversalProvider) -> Result<(), AppError> {
-        let mut providers = self.get_all_universal_providers()?;
-        providers.insert(provider.id.clone(), provider.clone());
-        self.save_all_universal_providers(&providers)
-    }
-
-    /// 删除统一供应商
-    pub fn delete_universal_provider(&self, id: &str) -> Result<bool, AppError> {
-        let mut providers = self.get_all_universal_providers()?;
-        let existed = providers.remove(id).is_some();
-        if existed {
-            self.save_all_universal_providers(&providers)?;
-        }
-        Ok(existed)
-    }
-
-    /// 保存所有统一供应商（内部方法）
-    fn save_all_universal_providers(
-        &self,
-        providers: &HashMap<String, UniversalProvider>,
-    ) -> Result<(), AppError> {
-        let conn = lock_conn!(self.conn);
-        let json = to_json_string(providers)?;
-
-        conn.execute(
-            "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
-            [UNIVERSAL_PROVIDERS_KEY, &json],
-        )
-        .map_err(|e| AppError::Database(e.to_string()))?;
-
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        save_universal_provider_in_transaction(&tx, provider)?;
+        tx.commit()?;
         Ok(())
     }
 }

@@ -218,6 +218,25 @@ describe("Codex form discovery request ownership", () => {
     expect(fetchModelsForConfig).toHaveBeenCalledTimes(1);
   });
 
+  it("uses the canonical provider ID to show official discovery without generic Sync models", () => {
+    render(
+      <CodexFormFields
+        {...formProps({
+          providerId: "codex-official",
+          category: "custom",
+          isCanonicalOfficial: false,
+          officialManagedOAuth: false,
+        })}
+      />,
+    );
+
+    expect(view.readiness).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "codexConfig.officialCatalogFetch" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Sync models" })).toBeNull();
+  });
+
   it("rejects a stale sync callback after provider identity changes", () => {
     vi.mocked(fetchModelsForConfig).mockResolvedValue([]);
     const props = formProps();
@@ -957,25 +976,32 @@ describe("Codex OAuth discovery identity", () => {
   it.each([
     ["account", { officialAccountId: "account-b" }],
     ["OAuth mode", { officialManagedOAuth: false }],
-    ["official-provider status", { isCanonicalOfficial: false }],
+    [
+      "official-provider status",
+      { isCanonicalOfficial: false, providerId: "provider-a" },
+    ],
   ] as Array<[string, Partial<FormProps>]>)(
     "rejects an official OAuth response after changing its %s",
     async (_label, changed) => {
       const pending = deferred<FetchedModel[]>();
       vi.mocked(fetchCodexOauthModels).mockReturnValue(pending.promise);
       const props = formProps({
+        providerId: "codex-official",
         isCanonicalOfficial: true,
         officialManagedOAuth: true,
         officialAccountId: "account-a",
       });
       const { rerender } = render(<CodexFormFields {...props} />);
-      act(() => readiness().onSyncModels());
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: "codexConfig.officialCatalogFetch",
+        }),
+      );
       expect(fetchCodexOauthModels).toHaveBeenCalledWith("account-a");
       rerender(<CodexFormFields {...props} {...changed} />);
 
       await act(async () => pending.resolve(response));
       expect(props.onCatalogModelsChange).not.toHaveBeenCalled();
-      expect(catalogModelIds()).toEqual(["wire-old"]);
       expect(toast.success).not.toHaveBeenCalled();
     },
   );
@@ -986,11 +1012,16 @@ describe("Codex OAuth discovery identity", () => {
       pending.promise,
     );
     const props = formProps({
+      providerId: "codex-official",
       isCanonicalOfficial: true,
       officialManagedOAuth: false,
     });
     const { rerender } = render(<CodexFormFields {...props} />);
-    act(() => readiness().onSyncModels());
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "codexConfig.officialCatalogFetch",
+      }),
+    );
     expect(fetchCodexOfficialFallbackModels).toHaveBeenCalledTimes(1);
     rerender(
       <CodexFormFields
@@ -1002,7 +1033,6 @@ describe("Codex OAuth discovery identity", () => {
 
     await act(async () => pending.resolve(response));
     expect(props.onCatalogModelsChange).not.toHaveBeenCalled();
-    expect(catalogModelIds()).toEqual(["wire-old"]);
     expect(toast.success).not.toHaveBeenCalled();
   });
 });

@@ -15,11 +15,11 @@ use crate::services::webdav::{
 };
 use crate::settings::{update_webdav_sync_status, WebDavSyncSettings, WebDavSyncStatus};
 
-pub(crate) use super::sync_protocol::run_with_sync_lock;
 use super::sync_protocol::{
-    apply_snapshot, build_local_snapshot, effective_db_compat_version, localized,
-    persist_sync_success_best_effort, sha256_hex, validate_artifact_size_limit,
-    validate_manifest_compat, verify_artifact, ArtifactMeta, RemoteLayout, SyncManifest,
+    apply_remote_snapshot, effective_db_compat_version, localized, manifest_revision,
+    persist_sync_success_best_effort, publish_local_snapshot, sha256_hex, upload_destination,
+    validate_artifact_size_limit, validate_manifest_compat, verify_artifact,
+    verify_manifest_revision, ArtifactMeta, LocalSnapshot, RemoteLayout, SyncManifest,
     DB_COMPAT_VERSION, MAX_MANIFEST_BYTES, MAX_SYNC_ARTIFACT_BYTES, PROTOCOL_VERSION,
     REMOTE_DB_SQL, REMOTE_MANIFEST, REMOTE_PRESET_TABLE, REMOTE_SKILLS_ZIP,
 };
@@ -54,12 +54,48 @@ pub async fn upload(
     db: &crate::database::Database,
     settings: &mut WebDavSyncSettings,
 ) -> Result<Value, AppError> {
+    upload_snapshot(db, settings, false).await?;
+    Ok(serde_json::json!({ "status": "uploaded" }))
+}
+
+pub(crate) async fn upload_automatically(
+    db: &crate::database::Database,
+    settings: &mut WebDavSyncSettings,
+) -> Result<bool, AppError> {
+    upload_snapshot(db, settings, true).await
+}
+
+async fn upload_snapshot(
+    db: &crate::database::Database,
+    settings: &mut WebDavSyncSettings,
+    automatic: bool,
+) -> Result<bool, AppError> {
     settings.validate()?;
+    let include_keys = settings.include_keys_on_upload;
+    let destination = upload_destination(
+        include_keys,
+        &[
+            "webdav",
+            &settings.base_url,
+            &settings.remote_root,
+            &settings.profile,
+            &settings.username,
+            &settings.password,
+        ],
+    );
+    publish_local_snapshot(db, destination, include_keys, automatic, |snapshot| {
+        upload_artifacts(settings, snapshot)
+    })
+    .await
+}
+
+async fn upload_artifacts(
+    settings: &mut WebDavSyncSettings,
+    snapshot: LocalSnapshot,
+) -> Result<(), AppError> {
     let auth = auth_for(settings);
     let dir_segs = remote_dir_segments(settings, RemoteLayout::Current);
     ensure_remote_directories(&settings.base_url, &dir_segs, &auth).await?;
-
-    let snapshot = build_local_snapshot(db, settings.include_keys_on_upload)?;
 
     // Upload order: artifacts first, manifest last (best-effort consistency)
     let db_url = remote_file_url(settings, RemoteLayout::Current, REMOTE_DB_SQL)?;
@@ -69,28 +105,13 @@ pub async fn upload(
     put_bytes(&skills_url, &auth, snapshot.skills_zip, "application/zip").await?;
 
     // 预设表是可选 artifact：本地存在才上传（manifest 已登记其 hash/size）。
-    if let Some(preset_bytes) = &snapshot.preset_table {
+    if let Some(preset_bytes) = snapshot.preset_table {
         let preset_url = remote_file_url(settings, RemoteLayout::Current, REMOTE_PRESET_TABLE)?;
-        put_bytes(&preset_url, &auth, preset_bytes.clone(), "application/json").await?;
+        put_bytes(&preset_url, &auth, preset_bytes, "application/json").await?;
     }
 
     let manifest_url = remote_file_url(settings, RemoteLayout::Current, REMOTE_MANIFEST)?;
-    put_bytes(
-        &manifest_url,
-        &auth,
-        snapshot.manifest_bytes,
-        "application/json",
-    )
-    .await?;
-
-    // Fetch etag (best-effort, don't fail the upload)
-    let etag = match head_etag(&manifest_url, &auth).await {
-        Ok(e) => e,
-        Err(e) => {
-            log::debug!("[WebDAV] Failed to fetch ETag after upload: {e}");
-            None
-        }
-    };
+    let etag = upload_manifest(&manifest_url, &auth, snapshot.manifest_bytes).await?;
 
     let _persisted = persist_sync_success_best_effort(
         settings,
@@ -98,14 +119,34 @@ pub async fn upload(
         etag,
         persist_sync_success,
     );
-    Ok(serde_json::json!({ "status": "uploaded" }))
+    Ok(())
+}
+
+async fn upload_manifest(
+    url: &str,
+    auth: &WebDavAuth,
+    bytes: Vec<u8>,
+) -> Result<Option<String>, AppError> {
+    if let Some(etag) = put_bytes(url, auth, bytes, "application/json").await? {
+        return Ok(Some(etag));
+    }
+
+    // Some servers omit the ETag on PUT. Keep the fallback best-effort.
+    match head_etag(url, auth).await {
+        Ok(etag) => Ok(etag),
+        Err(error) => {
+            log::debug!("[WebDAV] Failed to fetch ETag after upload: {error}");
+            Ok(None)
+        }
+    }
 }
 
 /// Download remote snapshot and apply to local database + skills.
-pub async fn download(
-    db: &crate::database::Database,
+pub(crate) async fn download(
+    state: &crate::store::AppState,
     settings: &mut WebDavSyncSettings,
-) -> Result<Value, AppError> {
+    expected_revision: &str,
+) -> Result<(Value, Result<(), AppError>), AppError> {
     settings.validate()?;
     let auth = auth_for(settings);
     let snapshot = find_remote_snapshot(settings, &auth)
@@ -118,6 +159,8 @@ pub async fn download(
             )
         })?;
 
+    let manifest_hash = sha256_hex(&snapshot.manifest_bytes);
+    verify_manifest_revision(expected_revision, snapshot.layout, &manifest_hash)?;
     validate_manifest_compat(&snapshot.manifest, snapshot.layout)?;
 
     // Download and verify artifacts
@@ -159,20 +202,24 @@ pub async fn download(
     };
 
     // Apply snapshot
-    apply_snapshot(db, &db_sql, &skills_zip, preset_table.as_deref())?;
+    let (preset_table_restored, sync_result) =
+        apply_remote_snapshot(state, db_sql, skills_zip, preset_table).await?;
 
-    let manifest_hash = sha256_hex(&snapshot.manifest_bytes);
     let _persisted = persist_sync_success_best_effort(
         settings,
         manifest_hash,
         snapshot.manifest_etag,
         persist_sync_success,
     );
-    Ok(serde_json::json!({
-        "status": "downloaded",
-        "sourceLayout": snapshot.layout.as_str(),
-        "sourcePath": remote_dir_display(settings, snapshot.layout),
-    }))
+    Ok((
+        serde_json::json!({
+            "status": "downloaded",
+            "sourceLayout": snapshot.layout.as_str(),
+            "sourcePath": remote_dir_display(settings, snapshot.layout),
+            "presetTableRestored": preset_table_restored,
+        }),
+        sync_result,
+    ))
 }
 
 /// Fetch remote manifest info without downloading artifacts.
@@ -189,6 +236,7 @@ pub async fn fetch_remote_info(settings: &WebDavSyncSettings) -> Result<Option<V
         "deviceName": snapshot.manifest.device_name,
         "createdAt": snapshot.manifest.created_at,
         "snapshotId": snapshot.manifest.snapshot_id,
+        "manifestRevision": manifest_revision(snapshot.layout, &sha256_hex(&snapshot.manifest_bytes)),
         "version": snapshot.manifest.version,
         "protocolVersion": snapshot.manifest.version,
         "dbCompatVersion": db_compat_version,
@@ -323,8 +371,97 @@ fn auth_for(settings: &WebDavSyncSettings) -> WebDavAuth {
 // ─── Tests ───────────────────────────────────────────────────
 
 #[cfg(test)]
+pub(super) mod manifest_upload_test_support {
+    use crate::error::AppError;
+    use axum::http::{header::ETAG, HeaderMap, HeaderValue, Method, StatusCode};
+    use std::future::Future;
+    use std::sync::{Arc, Mutex};
+
+    pub(crate) async fn assert_manifest_upload<F, Fut>(upload: F)
+    where
+        F: Fn(String) -> Fut,
+        Fut: Future<Output = Result<Option<String>, AppError>>,
+    {
+        for (put_status, put_etag, head_status, expected, expected_methods) in [
+            (
+                StatusCode::CREATED,
+                Some("W/\"from-put\""),
+                StatusCode::METHOD_NOT_ALLOWED,
+                Some("W/\"from-put\""),
+                &[Method::PUT][..],
+            ),
+            (
+                StatusCode::OK,
+                None,
+                StatusCode::OK,
+                Some("\"from-head\""),
+                &[Method::PUT, Method::HEAD][..],
+            ),
+            (
+                StatusCode::NO_CONTENT,
+                Some(""),
+                StatusCode::METHOD_NOT_ALLOWED,
+                None,
+                &[Method::PUT, Method::HEAD][..],
+            ),
+            (
+                StatusCode::FORBIDDEN,
+                Some("\"rejected-put\""),
+                StatusCode::OK,
+                None,
+                &[Method::PUT][..],
+            ),
+        ] {
+            let methods = Arc::new(Mutex::new(Vec::new()));
+            let requests = Arc::clone(&methods);
+            let app = axum::Router::new().fallback(move |method: Method| {
+                let requests = Arc::clone(&requests);
+                async move {
+                    requests.lock().unwrap().push(method.clone());
+                    let (status, etag) = match method {
+                        Method::PUT => (put_status, put_etag),
+                        Method::HEAD => (head_status, Some("\"from-head\"")),
+                        _ => (StatusCode::METHOD_NOT_ALLOWED, None),
+                    };
+                    let mut headers = HeaderMap::new();
+                    if let Some(etag) = etag {
+                        headers.insert(ETAG, HeaderValue::from_static(etag));
+                    }
+                    (status, headers)
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+            let result =
+                tokio::time::timeout(std::time::Duration::from_secs(5), upload(endpoint)).await;
+            server.abort();
+            let _ = server.await;
+
+            let result = result.expect("manifest request must complete on loopback");
+            if put_status.is_success() {
+                assert_eq!(result.unwrap().as_deref(), expected);
+            } else {
+                assert!(result.is_err(), "a rejected PUT must fail the upload");
+            }
+            assert_eq!(methods.lock().unwrap().as_slice(), expected_methods);
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn upload_manifest_reuses_put_etag_or_falls_back_to_head() {
+        manifest_upload_test_support::assert_manifest_upload(|endpoint| async move {
+            let url = format!("{endpoint}/{REMOTE_MANIFEST}");
+            upload_manifest(&url, &None, b"{}".to_vec()).await
+        })
+        .await;
+    }
 
     /// Opt-in transport regression that exercises upload + download against a
     /// disposable local WebDAV server. `CC_SWITCH_TEST_HOME` must point at an
@@ -370,10 +507,15 @@ mod tests {
 
         std::fs::write(&bundle_path, b"locally-corrupted-preset-table")
             .expect("corrupt only the isolated local preset table");
-        download(&db, &mut settings)
+        let state = crate::store::AppState::new(std::sync::Arc::new(db));
+        let revision = info["manifestRevision"]
+            .as_str()
+            .expect("manifest revision");
+        let (payload, _sync_result) = download(&state, &mut settings, revision)
             .await
             .expect("download snapshot and restore preset table artifact");
 
+        assert_eq!(payload["presetTableRestored"].as_bool(), Some(true));
         assert_eq!(
             std::fs::read(&bundle_path).expect("read restored preset table"),
             expected_bundle

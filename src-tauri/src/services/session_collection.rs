@@ -7,10 +7,27 @@ use crate::database::Database;
 use crate::error::AppError;
 use crate::services::session_usage::{self, SessionSyncResult};
 use chrono::Utc;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub const SESSION_COLLECTION_INTERVAL_SECS: u64 = 60;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SessionCollectionScope {
+    #[default]
+    All,
+    Codex,
+}
+
+impl SessionCollectionScope {
+    fn collect(self, db: &Database) -> SessionSyncResult {
+        match self {
+            Self::All => session_usage::sync_all_unlocked(db),
+            Self::Codex => session_usage::sync_codex_unlocked(db),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -121,6 +138,7 @@ pub fn get_session_collection_status() -> SessionCollectionStatus {
 /// status changes, so a queued manual run cannot incorrectly hide an active run.
 pub async fn run_session_collection(
     db: Arc<Database>,
+    scope: SessionCollectionScope,
     backfill: bool,
     schedule_next: bool,
 ) -> Result<SessionSyncResult, AppError> {
@@ -132,7 +150,7 @@ pub async fn run_session_collection(
                 log::warn!("Usage cost startup backfill failed: {error}");
             }
         }
-        session_usage::sync_all_unlocked(&db)
+        scope.collect(&db)
     });
     match task.await {
         Ok(result) => {
@@ -140,6 +158,7 @@ pub async fn run_session_collection(
             let next_run_at = schedule_next
                 .then_some(Some(completed_at + SESSION_COLLECTION_INTERVAL_SECS as i64));
             publish_status(|status| status.mark_completed(&result, completed_at, next_run_at));
+            session_usage::notify_sync_result(&result);
             Ok(result)
         }
         Err(error) => {
@@ -157,7 +176,10 @@ pub fn start_periodic_session_collection(db: Arc<Database>) {
     tauri::async_runtime::spawn(async move {
         let mut backfill = true;
         loop {
-            if let Err(error) = run_session_collection(db.clone(), backfill, true).await {
+            if let Err(error) =
+                run_session_collection(db.clone(), SessionCollectionScope::All, backfill, true)
+                    .await
+            {
                 log::warn!("Session usage sync worker failed: {error}");
             }
             backfill = false;
@@ -172,6 +194,35 @@ pub fn start_periodic_session_collection(db: Arc<Database>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn codex_collection_skips_unrelated_session_files() {
+        let _home = crate::config::TestHomeGuard::new();
+        let codex = crate::codex_config::get_codex_config_dir().join("sessions");
+        let claude = crate::config::get_claude_config_dir()
+            .join("projects")
+            .join("test-project");
+        std::fs::create_dir_all(&codex).unwrap();
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::write(codex.join("rollout-fixture.jsonl"), "{}\n").unwrap();
+        for index in 0..8 {
+            std::fs::write(claude.join(format!("session-{index}.jsonl")), "{}\n").unwrap();
+        }
+        let db = Arc::new(Database::memory().unwrap());
+
+        let result =
+            run_session_collection(db.clone(), SessionCollectionScope::Codex, false, false)
+                .await
+                .unwrap();
+        assert!(result.errors.is_empty());
+        assert_eq!(result.files_scanned, 1);
+        let result = run_session_collection(db, SessionCollectionScope::All, false, false)
+            .await
+            .unwrap();
+        assert!(result.errors.is_empty());
+        assert_eq!(result.files_scanned, 9);
+    }
 
     #[test]
     fn successful_empty_collection_records_completion_and_success() {

@@ -136,7 +136,9 @@ export function flattenModels(data: ModelsDevResponse): ModelsDevEntry[] {
   return entries;
 }
 
-export async function fetchModelsDevPricing(): Promise<ModelsDevResponse> {
+let modelsDevFetchInFlight: Promise<ModelsDevResponse> | null = null;
+
+async function performModelsDevPricingFetch(): Promise<ModelsDevResponse> {
   const controller = new AbortController();
   const timeout = window.setTimeout(
     () => controller.abort(),
@@ -153,6 +155,24 @@ export async function fetchModelsDevPricing(): Promise<ModelsDevResponse> {
   } finally {
     window.clearTimeout(timeout);
   }
+}
+
+/** Share one active catalog download across the picker and auto-sync consumers. */
+export function fetchModelsDevPricing(): Promise<ModelsDevResponse> {
+  const active = modelsDevFetchInFlight;
+  if (active) return active;
+
+  const promise = performModelsDevPricingFetch();
+  modelsDevFetchInFlight = promise;
+  void promise.then(
+    () => {
+      if (modelsDevFetchInFlight === promise) modelsDevFetchInFlight = null;
+    },
+    () => {
+      if (modelsDevFetchInFlight === promise) modelsDevFetchInFlight = null;
+    },
+  );
+  return promise;
 }
 
 const COMMON_MODEL_LIMIT_PER_FAMILY = 6;

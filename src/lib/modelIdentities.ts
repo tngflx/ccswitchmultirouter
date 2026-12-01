@@ -50,12 +50,22 @@ function addIdentity(values: string[], value: unknown): void {
   if (normalized && !values.includes(normalized)) values.push(normalized);
 }
 
-/** Return all stable identities advertised by a fetched model or catalog row. */
-export function modelIdentityValues(item: ModelIdentityShape): string[] {
-  const values: string[] = [];
+function addAliasIdentities(values: string[], aliases: unknown): void {
+  if (Array.isArray(aliases)) {
+    for (const alias of aliases) addIdentity(values, alias);
+  } else if (aliases && typeof aliases === "object") {
+    for (const [alias, target] of Object.entries(aliases)) {
+      addIdentity(values, alias);
+      addIdentity(values, target);
+    }
+  }
+}
+
+function addModelMetadataIdentities(
+  values: string[],
+  item: ModelIdentityShape,
+): void {
   for (const value of [
-    item.model,
-    item.id,
     item.upstreamModel,
     item.upstream_model,
     item.canonicalSlug,
@@ -64,17 +74,27 @@ export function modelIdentityValues(item: ModelIdentityShape): string[] {
   ]) {
     addIdentity(values, value);
   }
+  addAliasIdentities(values, item.aliases);
+}
 
-  if (Array.isArray(item.aliases)) {
-    for (const alias of item.aliases) addIdentity(values, alias);
-  } else if (item.aliases && typeof item.aliases === "object") {
-    for (const [alias, target] of Object.entries(item.aliases)) {
-      addIdentity(values, alias);
-      addIdentity(values, target);
-    }
-  }
-
+/** Return all stable identities advertised by a fetched model or catalog row. */
+export function modelIdentityValues(item: ModelIdentityShape): string[] {
+  const values: string[] = [];
+  addIdentity(values, item.model);
+  addIdentity(values, item.id);
+  addModelMetadataIdentities(values, item);
   if (values.length === 0) addIdentity(values, item.name);
+  return values;
+}
+
+/** Fallback references supported by the runtime catalog lookup. */
+export function codexCatalogFallbackIdentityValues(
+  item: ModelIdentityShape & { alias?: unknown },
+): string[] {
+  const values: string[] = [];
+  addModelMetadataIdentities(values, item);
+  addIdentity(values, item.name);
+  addAliasIdentities(values, item.alias);
   return values;
 }
 

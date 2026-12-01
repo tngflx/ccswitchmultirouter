@@ -11,6 +11,8 @@ const LEGACY_STORAGE_KEY = "cc-switch:common-config-snippet";
 const DEFAULT_COMMON_CONFIG_SNIPPET = `{
   "includeCoAuthoredBy": false
 }`;
+const COMMON_CONFIG_SAVE_DELAY_MS = 400;
+let claudeCommonConfigWrites = Promise.resolve();
 
 interface UseCommonConfigSnippetProps {
   settingsConfig: string;
@@ -42,8 +44,63 @@ export function useCommonConfigSnippet({
     DEFAULT_COMMON_CONFIG_SNIPPET,
   );
   const [commonConfigError, setCommonConfigError] = useState("");
+  const [saveError, setSaveError] = useState<string>();
   const [isLoading, setIsLoading] = useState(true);
   const [isExtracting, setIsExtracting] = useState(false);
+  const draftSnippet = useRef(DEFAULT_COMMON_CONFIG_SNIPPET);
+  const validSnippet = useRef(DEFAULT_COMMON_CONFIG_SNIPPET);
+  const savedSnippet = useRef<string>();
+  const pendingSnippet = useRef<string>();
+  const saveTimer = useRef<ReturnType<typeof setTimeout>>();
+  const saveInFlight = useRef<Promise<void>>();
+
+  const flushCommonConfigSave = useCallback((): Promise<void> => {
+    clearTimeout(saveTimer.current);
+    if (saveInFlight.current) return saveInFlight.current;
+    if (pendingSnippet.current === undefined) return Promise.resolve();
+
+    const save = claudeCommonConfigWrites
+      .then(async () => {
+        while (pendingSnippet.current !== undefined) {
+          const snippet = pendingSnippet.current;
+          pendingSnippet.current = undefined;
+          if (snippet === savedSnippet.current) continue;
+
+          try {
+            await configApi.setCommonConfigSnippet("claude", snippet);
+            savedSnippet.current = snippet;
+            setSaveError(undefined);
+          } catch (error) {
+            // SQLite may have accepted the snippet before its projection failed.
+            savedSnippet.current = undefined;
+            if (pendingSnippet.current === undefined) {
+              pendingSnippet.current = snippet;
+              setSaveError(String(error));
+              throw error;
+            }
+          }
+        }
+      })
+      .finally(() => {
+        saveInFlight.current = undefined;
+      });
+    saveInFlight.current = save;
+    claudeCommonConfigWrites = save.catch(() => undefined);
+    return save;
+  }, []);
+
+  useEffect(
+    () => () => {
+      void flushCommonConfigSave().catch(() => undefined);
+    },
+    [flushCommonConfigSave],
+  );
+
+  const updateSnippet = useCallback((snippet: string) => {
+    draftSnippet.current = snippet;
+    validSnippet.current = snippet;
+    setCommonConfigSnippetState(snippet);
+  }, []);
 
   // 用于跟踪是否正在通过通用配置更新
   const isUpdatingFromCommonConfig = useRef(false);
@@ -66,16 +123,19 @@ export function useCommonConfigSnippet({
       return;
     }
     let mounted = true;
+    const startingDraft = draftSnippet.current;
 
     const loadSnippet = async () => {
       try {
-        // 使用统一 API 加载
+        await claudeCommonConfigWrites;
+        if (!mounted) return;
         const snippet = await configApi.getCommonConfigSnippet("claude");
+        if (!mounted) return;
+        savedSnippet.current = snippet ?? undefined;
+        if (draftSnippet.current !== startingDraft) return;
 
         if (snippet && snippet.trim()) {
-          if (mounted) {
-            setCommonConfigSnippetState(snippet);
-          }
+          updateSnippet(snippet);
         } else {
           // 如果 config.json 中没有，尝试从 localStorage 迁移
           if (typeof window !== "undefined") {
@@ -83,10 +143,10 @@ export function useCommonConfigSnippet({
               const legacySnippet =
                 window.localStorage.getItem(LEGACY_STORAGE_KEY);
               if (legacySnippet && legacySnippet.trim()) {
-                // 迁移到 config.json
-                await configApi.setCommonConfigSnippet("claude", legacySnippet);
-                if (mounted) {
-                  setCommonConfigSnippetState(legacySnippet);
+                pendingSnippet.current = legacySnippet;
+                await flushCommonConfigSave();
+                if (mounted && draftSnippet.current === startingDraft) {
+                  updateSnippet(legacySnippet);
                 }
                 // 清理 localStorage
                 window.localStorage.removeItem(LEGACY_STORAGE_KEY);
@@ -113,7 +173,7 @@ export function useCommonConfigSnippet({
     return () => {
       mounted = false;
     };
-  }, [enabled]);
+  }, [enabled, flushCommonConfigSave, updateSnippet]);
 
   // 初始化时检查通用配置片段（编辑模式）
   useEffect(() => {
@@ -230,57 +290,34 @@ export function useCommonConfigSnippet({
   // 处理通用配置片段变化
   const handleCommonConfigSnippetChange = useCallback(
     (value: string) => {
-      const previousSnippet = commonConfigSnippet;
+      if (value === draftSnippet.current) return;
+      const previousSnippet = validSnippet.current;
+      draftSnippet.current = value;
       setCommonConfigSnippetState(value);
 
-      if (!value.trim()) {
-        setCommonConfigError("");
-        // 保存到 config.json（清空）
-        configApi
-          .setCommonConfigSnippet("claude", "")
-          .catch((error: unknown) => {
-            console.error("保存通用配置失败:", error);
-            setCommonConfigError(
-              t("claudeConfig.saveFailed", { error: String(error) }),
-            );
-          });
-
-        if (useCommonConfig) {
-          const { updatedConfig } = updateCommonConfigSnippet(
-            settingsConfig,
-            previousSnippet,
-            false,
-          );
-          onConfigChange(updatedConfig);
-          setUseCommonConfig(false);
-        }
-        return;
-      }
-
-      // 验证JSON格式
-      const validationError = validateJsonConfig(
-        value,
-        t("configValidation.commonSnippet", {
-          defaultValue: "Common configuration snippet",
-        }),
-      );
+      const snippet = value.trim() ? value : "";
+      const validationError = snippet
+        ? validateJsonConfig(
+            snippet,
+            t("configValidation.commonSnippet", {
+              defaultValue: "Common configuration snippet",
+            }),
+          )
+        : null;
       if (validationError) {
         setCommonConfigError(validationError);
-      } else {
-        setCommonConfigError("");
-        // 保存到 config.json
-        configApi
-          .setCommonConfigSnippet("claude", value)
-          .catch((error: unknown) => {
-            console.error("保存通用配置失败:", error);
-            setCommonConfigError(
-              t("claudeConfig.saveFailed", { error: String(error) }),
-            );
-          });
+        return;
       }
+      setCommonConfigError("");
+      validSnippet.current = snippet;
+      pendingSnippet.current = snippet;
+      clearTimeout(saveTimer.current);
+      saveTimer.current = setTimeout(() => {
+        void flushCommonConfigSave().catch(() => undefined);
+      }, COMMON_CONFIG_SAVE_DELAY_MS);
 
       // 若当前启用通用配置且格式正确，需要替换为最新片段
-      if (useCommonConfig && !validationError) {
+      if (useCommonConfig) {
         const removeResult = updateCommonConfigSnippet(
           settingsConfig,
           previousSnippet,
@@ -290,11 +327,9 @@ export function useCommonConfigSnippet({
           setCommonConfigError(removeResult.error);
           return;
         }
-        const addResult = updateCommonConfigSnippet(
-          removeResult.updatedConfig,
-          value,
-          true,
-        );
+        const addResult = snippet
+          ? updateCommonConfigSnippet(removeResult.updatedConfig, snippet, true)
+          : removeResult;
 
         if (addResult.error) {
           setCommonConfigError(addResult.error);
@@ -304,13 +339,14 @@ export function useCommonConfigSnippet({
         // 标记正在通过通用配置更新，避免触发状态检查
         isUpdatingFromCommonConfig.current = true;
         onConfigChange(addResult.updatedConfig);
+        if (!snippet) setUseCommonConfig(false);
         // 在下一个事件循环中重置标记
         setTimeout(() => {
           isUpdatingFromCommonConfig.current = false;
         }, 0);
       }
     },
-    [commonConfigSnippet, settingsConfig, useCommonConfig, onConfigChange, t],
+    [flushCommonConfigSave, settingsConfig, useCommonConfig, onConfigChange, t],
   );
 
   // 当配置变化时检查是否包含通用配置（但避免在通过通用配置更新时检查）
@@ -321,7 +357,7 @@ export function useCommonConfigSnippet({
     }
     const hasCommon = hasCommonConfigSnippet(
       settingsConfig,
-      commonConfigSnippet,
+      validSnippet.current,
     );
     setUseCommonConfig(hasCommon);
   }, [enabled, settingsConfig, commonConfigSnippet, isLoading]);
@@ -330,11 +366,13 @@ export function useCommonConfigSnippet({
   const handleExtract = useCallback(async () => {
     setIsExtracting(true);
     setCommonConfigError("");
+    const startingDraft = draftSnippet.current;
 
     try {
       const extracted = await configApi.extractCommonConfigSnippet("claude", {
         settingsConfig,
       });
+      if (draftSnippet.current !== startingDraft) return;
 
       if (!extracted || extracted === "{}") {
         setCommonConfigError(t("claudeConfig.extractNoCommonConfig"));
@@ -353,11 +391,8 @@ export function useCommonConfigSnippet({
         return;
       }
 
-      // 更新片段状态
-      setCommonConfigSnippetState(extracted);
-
-      // 保存到后端
-      await configApi.setCommonConfigSnippet("claude", extracted);
+      handleCommonConfigSnippetChange(extracted);
+      await flushCommonConfigSave();
     } catch (error) {
       console.error("提取通用配置失败:", error);
       setCommonConfigError(
@@ -366,16 +401,24 @@ export function useCommonConfigSnippet({
     } finally {
       setIsExtracting(false);
     }
-  }, [settingsConfig, t]);
+  }, [
+    flushCommonConfigSave,
+    handleCommonConfigSnippetChange,
+    settingsConfig,
+    t,
+  ]);
 
   return {
     useCommonConfig,
     commonConfigSnippet,
-    commonConfigError,
+    commonConfigError:
+      commonConfigError ||
+      (saveError ? t("claudeConfig.saveFailed", { error: saveError }) : ""),
     isLoading,
     isExtracting,
     handleCommonConfigToggle,
     handleCommonConfigSnippetChange,
+    flushCommonConfigSave,
     handleExtract,
   };
 }

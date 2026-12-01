@@ -8,6 +8,11 @@ import type {
 } from "@/types";
 import type { AppId } from "./types";
 
+interface McpBulkToggleResult {
+  succeeded: string[];
+  failed: Array<{ item: string; error: string }>;
+}
+
 export const mcpApi = {
   async getStatus(): Promise<McpStatus> {
     return await invoke("get_claude_mcp_status");
@@ -118,6 +123,14 @@ export const mcpApi = {
     enabled: boolean,
   ): Promise<void> {
     return await invoke("toggle_mcp_app", { serverId, app, enabled });
+  },
+
+  async bulkToggleApp(
+    serverIds: string[],
+    app: AppId,
+    enabled: boolean,
+  ): Promise<McpBulkToggleResult> {
+    return await invoke("bulk_toggle_mcp_app", { serverIds, app, enabled });
   },
 
   /**

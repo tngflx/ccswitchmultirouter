@@ -159,32 +159,66 @@ fn rotated_router_log_path(path: &Path, index: usize) -> PathBuf {
     PathBuf::from(format!("{}.{}", path.display(), index))
 }
 
+/// Credential markers that identify one whitespace-delimited log value as a
+/// secret when they introduce it: `token=…`, `api_key:…`, `token-…`, or a bare
+/// marker such as a lone `token` word. Substrings inside diagnostic codes
+/// (`codex_input_token_limit`, `output_tokens=123`) are not markers; masking
+/// them hid whole `structural_findings` values from the router log.
+const SENSITIVE_VALUE_MARKERS: [&str; 8] = [
+    "token",
+    "api_key",
+    "api-key",
+    "apikey",
+    "x-api-key",
+    "secret",
+    "password",
+    "authorization",
+];
+
+fn value_introduces_secret(lower: &str) -> bool {
+    lower.starts_with("sk-")
+        || SENSITIVE_VALUE_MARKERS.iter().any(|marker| {
+            lower
+                .strip_prefix(marker)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['=', ':', '-', '.', '/']))
+        })
+}
+
+/// Whether this lowercased value marks the next value as the credential
+/// itself: an HTTP `Bearer` scheme or a sensitive `key:` / `key=`.
+fn value_introduces_next_secret(lower: &str) -> bool {
+    lower == "bearer"
+        || lower
+            .strip_suffix([':', '='])
+            .is_some_and(|key| SENSITIVE_VALUE_MARKERS.contains(&key))
+}
+
 /// 将日志字段清洗成单行安全文本。
 ///
 /// 明显的 API key/token 会被遮盖，空白字符会折叠为下划线，避免异常值污染
-/// 下一行日志。
+/// 下一行日志。标记只按"引出凭据"的位置匹配（`token=…`、`api_key:…`、
+/// `token-…`、独立的 `token`，或紧跟在 `Bearer` / 敏感 `key:` 之后的值）；
+/// `codex_input_token_limit`、`output_tokens=123` 这类诊断代码里的子串不是
+/// 凭据，必须原样保留。
 fn sanitize_value(value: &str) -> String {
     // `split_whitespace` already treats CR, LF, and tabs as separators. Build
     // the final value directly so diagnostic logging does not allocate a
     // normalized copy, one owned String per token, and a second joined copy.
     let mut sanitized = String::with_capacity(value.len());
     let mut needs_separator = false;
+    let mut previous_introduces_secret = false;
     for part in value.split_whitespace() {
         if needs_separator {
             sanitized.push('_');
         }
         needs_separator = true;
         let lower = part.to_ascii_lowercase();
-        if lower.starts_with("sk-")
-            || lower.contains("bearer ")
-            || lower.contains("api_key")
-            || lower.contains("apikey")
-            || lower.contains("token")
-        {
+        if previous_introduces_secret || value_introduces_secret(&lower) {
             sanitized.push_str("<redacted>");
         } else {
             sanitized.push_str(part);
         }
+        previous_introduces_secret = value_introduces_next_secret(&lower);
     }
     sanitized
 }
@@ -297,6 +331,35 @@ mod tests {
             fs::read_to_string(rotated_router_log_path(&path, 3)).unwrap(),
             "backup-2"
         );
+    }
+
+    #[test]
+    fn sanitize_value_keeps_diagnostic_codes_that_only_mention_tokens() {
+        let findings = "responses_unverified_extension:info:1,codex_input_token_limit:error:1";
+        assert_eq!(sanitize_value(findings), findings);
+        assert_eq!(
+            sanitize_value("output_tokens=1234 cached_input_tokens=0 token_count:5"),
+            "output_tokens=1234_cached_input_tokens=0_token_count:5"
+        );
+        assert_eq!(
+            sanitize_value("upstream_reasoning_effort=max request_bytes=111398"),
+            "upstream_reasoning_effort=max_request_bytes=111398"
+        );
+    }
+
+    #[test]
+    fn sanitize_value_still_masks_credential_values_and_their_introducers() {
+        assert_eq!(sanitize_value("token=abc123"), "<redacted>");
+        assert_eq!(sanitize_value("api-key: abc123"), "<redacted>_<redacted>");
+        assert_eq!(sanitize_value("token-abc123"), "<redacted>");
+        assert_eq!(sanitize_value("apikey.abc123"), "<redacted>");
+        assert_eq!(sanitize_value("sk-abc123"), "<redacted>");
+        assert_eq!(sanitize_value("x-api-key: abc123"), "<redacted>_<redacted>");
+        assert_eq!(
+            sanitize_value("authorization: Bearer abc123"),
+            "<redacted>_<redacted>_<redacted>"
+        );
+        assert_eq!(sanitize_value("password: hunter2"), "<redacted>_<redacted>");
     }
 
     #[test]

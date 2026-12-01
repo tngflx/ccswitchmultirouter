@@ -33,7 +33,6 @@ import {
   RefreshCw,
 } from "lucide-react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { confirmDialog } from "@/lib/dialog";
 import type { Provider, VisibleApps } from "@/types";
 import type { EnvConflict } from "@/types/env";
 import {
@@ -56,7 +55,15 @@ import {
 } from "@/lib/api";
 import { checkAllEnvConflicts, checkEnvConflicts } from "@/lib/api/env";
 import { useProviderActions } from "@/hooks/useProviderActions";
+import {
+  reconcileCodexProjectionCaches,
+  refreshCodexProviderSelectionAfterSwitch,
+  refreshCodexProviderWriteViews,
+  watchCodexProjectionProvider,
+} from "@/lib/query/orchestration";
 import { usageKeys } from "@/lib/query/usage";
+import type { ProfileAppliedEvent } from "@/lib/api/profiles";
+import { refreshProfileAppliedEvent } from "@/lib/query/profiles";
 import { openclawKeys, useOpenClawHealth } from "@/hooks/useOpenClaw";
 import { hermesKeys, useOpenHermesWebUI } from "@/hooks/useHermes";
 import { hermesApi } from "@/lib/api/hermes";
@@ -234,6 +241,7 @@ function App() {
   useAdaptiveUiZoom();
   const { t } = useTranslation();
   const queryClient = useQueryClient();
+  useEffect(() => watchCodexProjectionProvider(queryClient), [queryClient]);
   const shownRecoveryOutcomeIds = useRef(new Set<string>());
   const [pendingRecoveryOutcomeIds, setPendingRecoveryOutcomeIds] = useState(
     () => new Set<string>(),
@@ -403,7 +411,10 @@ function App() {
     useState(false);
   const [newlyCreatedCodexProviderIds, setNewlyCreatedCodexProviderIds] =
     useState<string[]>([]);
-  const codexProviderIdsBeforeWizardAddRef = useRef<Set<string> | null>(null);
+  const wizardProviderAddRef = useRef<{
+    existingIds: Set<string>;
+    savedIds: Set<string>;
+  } | null>(null);
   const [openCodexHistoryRepair, setOpenCodexHistoryRepair] = useState(false);
   const [codexMultiRouterWizardMode, setCodexMultiRouterWizardMode] = useState<
     "create" | "edit"
@@ -720,14 +731,18 @@ function App() {
       try {
         const off = await providersApi.onSwitched(
           (event: ProviderSwitchEvent) => {
-            const refreshes: Promise<unknown>[] = [];
-            if (event.appType === activeApp) {
-              refreshes.push(refetchProviderReads());
-            }
             if (event.appType === "pi") {
-              refreshes.push(invalidatePiProviderCaches(queryClient));
+              void invalidatePiProviderCaches(queryClient).catch(
+                () => undefined,
+              );
+            } else if (event.appType === "codex") {
+              void refreshCodexProviderSelectionAfterSwitch(
+                queryClient,
+                event.providerId,
+              ).catch(() => undefined);
+            } else if (event.appType === activeApp) {
+              void refetchProviderReads().catch(() => undefined);
             }
-            void Promise.allSettled(refreshes);
           },
         );
         if (!active) {
@@ -749,6 +764,7 @@ function App() {
 
   useTauriEvent("universal-provider-synced", async () => {
     await queryClient.invalidateQueries({ queryKey: ["providers"] });
+    await reconcileCodexProjectionCaches(queryClient);
     try {
       await providersApi.updateTrayMenu();
     } catch (error) {
@@ -756,20 +772,9 @@ function App() {
     }
   });
 
-  // 应用项目后刷新相关缓存（providers 由既有 provider-switched 监听承接；
-  // proxy 状态由后端直接改 DB，不走 mutation，必须显式刷新）
-  useTauriEvent("profile-applied", async () => {
-    await queryClient.invalidateQueries({ queryKey: ["profiles"] });
-    await queryClient.invalidateQueries({ queryKey: ["mcp", "all"] });
-    await queryClient.invalidateQueries({ queryKey: ["skills"] });
-    await queryClient.invalidateQueries({
-      queryKey: proxyKeys.takeoverStatus,
-    });
-    await queryClient.invalidateQueries({ queryKey: proxyKeys.status });
-    await queryClient.invalidateQueries({
-      queryKey: ["providers", "claude-desktop"],
-    });
-  });
+  useTauriEvent<ProfileAppliedEvent>("profile-applied", (event) =>
+    refreshProfileAppliedEvent(queryClient, event),
+  );
 
   useTauriEvent<SyncStatusUpdatedPayload | null | undefined>(
     "webdav-sync-status-updated",
@@ -1112,22 +1117,17 @@ function App() {
    */
   const switchAwayFromCurrentCodexRouterBeforeDelete = async (
     provider: Provider,
-  ) => {
-    if (activeApp !== "codex" || !isRoutingPlan(provider)) return true;
+  ): Promise<"ready" | "switched" | "blocked"> => {
+    if (activeApp !== "codex" || !isRoutingPlan(provider)) return "ready";
     let currentId = currentProviderId;
     if (currentId === undefined || currentProviderError) {
-      try {
-        currentId = await queryClient.fetchQuery({
-          ...currentProviderQueryOptions(activeApp),
-          staleTime: 0,
-        });
-      } catch (error) {
-        toast.error(extractErrorMessage(error));
-        return false;
-      }
+      currentId = await queryClient.fetchQuery({
+        ...currentProviderQueryOptions(activeApp),
+        staleTime: 0,
+      });
     }
-    if (currentId === undefined) return false;
-    if (provider.id !== currentId) return true;
+    if (currentId === undefined) return "blocked";
+    if (provider.id !== currentId) return "ready";
 
     const fallbackProvider = Object.values(providers)
       .filter((candidate) => candidate.id !== provider.id)
@@ -1145,13 +1145,12 @@ function App() {
     }
 
     await providersApi.switch(fallbackProvider.id, "codex");
-    await queryClient.invalidateQueries({ queryKey: ["providers", "codex"] });
     await queryClient.invalidateQueries({ queryKey: ["proxyStatus"] });
     toast.info(
       `Switched to ${fallbackProvider.name}; deleting the current MultiRouter.`,
       { closeButton: true },
     );
-    return true;
+    return "switched";
   };
 
   const handleConfirmAction = async () => {
@@ -1202,10 +1201,25 @@ function App() {
         { closeButton: true },
       );
     } else {
-      if (!(await switchAwayFromCurrentCodexRouterBeforeDelete(provider))) {
+      let fallback;
+      try {
+        fallback = await switchAwayFromCurrentCodexRouterBeforeDelete(provider);
+      } catch (error) {
+        toast.error(extractErrorMessage(error));
         return;
       }
-      await deleteProvider(provider.id);
+      if (fallback === "blocked") return;
+
+      try {
+        await deleteProvider(provider.id);
+      } catch {
+        if (fallback === "switched") {
+          // A successful delete refreshes both inventory and current selection.
+          // On failure, read them back because the fallback switch committed.
+          await refreshCodexProviderWriteViews(queryClient);
+        }
+        return;
+      }
     }
     setConfirmAction(null);
   };
@@ -1356,27 +1370,6 @@ function App() {
     }
   };
 
-  const handleImportSuccess = async () => {
-    try {
-      await queryClient.invalidateQueries({
-        queryKey: ["providers"],
-        refetchType: "all",
-      });
-      await queryClient.refetchQueries({
-        queryKey: ["providers"],
-        type: "all",
-      });
-    } catch (error) {
-      console.error("[App] Failed to refresh providers after import", error);
-      await refetchProviderReads();
-    }
-    try {
-      await providersApi.updateTrayMenu();
-    } catch (error) {
-      console.error("[App] Failed to refresh tray menu", error);
-    }
-  };
-
   // MultiRouter provider 只能在专用工作台里编辑，避免落入通用 Provider 表单后走到旧 route 编辑器。
   const openCodexRouterWorkspace = (
     provider?: Provider | null,
@@ -1456,30 +1449,11 @@ function App() {
       return;
     }
     openCodexRouterWorkspace(provider, "status");
-    void Promise.allSettled([
-      queryClient.invalidateQueries({ queryKey: ["proxyStatus"] }),
-      queryClient.invalidateQueries({ queryKey: ["proxyTakeoverStatus"] }),
-      queryClient.invalidateQueries({ queryKey: ["providers", "codex"] }),
-      queryClient.invalidateQueries({ queryKey: usageKeys.all }),
-      queryClient.refetchQueries({ queryKey: ["proxyStatus"], type: "active" }),
-      queryClient.refetchQueries({
-        queryKey: ["proxyTakeoverStatus"],
-        type: "active",
-      }),
-      queryClient.refetchQueries({
-        queryKey: ["providers", "codex"],
-        type: "active",
-      }),
-      queryClient.refetchQueries({ queryKey: usageKeys.all, type: "active" }),
-    ]).then((results) => {
-      const failed = results.find((result) => result.status === "rejected");
-      if (failed?.status === "rejected") {
-        console.error(
-          "[App] Failed to refresh Codex MultiRouter state",
-          failed.reason,
-        );
-      }
-    });
+    void queryClient
+      .invalidateQueries({ queryKey: usageKeys.all })
+      .catch((error) => {
+        console.error("[App] Failed to refresh Codex MultiRouter usage", error);
+      });
   };
 
   // Provider 列表也是启用入口。schema v1 必须先进入带 preview/token/revision
@@ -1495,31 +1469,6 @@ function App() {
       return handleEnableCodexMultiRouterPlan(provider);
     }
     return switchProvider(provider);
-  };
-
-  // 历史修复写入完成后，先提示重启 Codex，再征求点赞并用默认浏览器打开 CCSwitchMulti 仓库。
-  const handleCodexHistoryRepairCompleted = async () => {
-    toast.success(
-      "History repair completed. Fully restart Codex before continuing.",
-      {
-        closeButton: true,
-        duration: 10000,
-      },
-    );
-    const shouldOpenHome = await confirmDialog(
-      [
-        "History repair completed. Fully restart Codex so the sidebar and model state reload.",
-        "",
-        "If this CCSwitchMulti MultiRouter configuration helped, please star the GitHub repository.",
-        "Click “Confirm” to open the CCSwitchMulti GitHub repository in your default browser.",
-      ].join("\n"),
-      { title: "History repair completed", kind: "info" },
-    );
-    if (shouldOpenHome) {
-      await settingsApi.openExternal(
-        "https://github.com/tngflx/ccswitchmultirouter",
-      );
-    }
   };
 
   const notifyWindowControlError = (error: unknown) => {
@@ -1573,7 +1522,6 @@ function App() {
             <SettingsPage
               open={true}
               onOpenChange={() => setCurrentView("providers")}
-              onImportSuccess={handleImportSuccess}
               defaultTab={settingsDefaultTab}
               navigationRevision={settingsNavigationRevision}
             />
@@ -1696,11 +1644,6 @@ function App() {
               }
               onInitialCodexHistoryRepairConsumed={() =>
                 setOpenCodexHistoryRepair(false)
-              }
-              onCodexHistoryRepairCompleted={
-                sharedFeatureApp === "codex"
-                  ? handleCodexHistoryRepairCompleted
-                  : undefined
               }
             />
           );
@@ -2556,32 +2499,18 @@ function App() {
         open={isAddOpen}
         onOpenChange={(nextOpen) => {
           setIsAddOpen(nextOpen);
-          if (
-            nextOpen ||
-            !isCodexMultiRouterWizardOpen ||
-            !codexProviderIdsBeforeWizardAddRef.current
-          ) {
-            return;
+          if (nextOpen) return;
+          const wizardAdd = wizardProviderAddRef.current;
+          wizardProviderAddRef.current = null;
+          if (isCodexMultiRouterWizardOpen && wizardAdd?.savedIds.size) {
+            setNewlyCreatedCodexProviderIds([...wizardAdd.savedIds]);
           }
-          const beforeIds = codexProviderIdsBeforeWizardAddRef.current;
-          codexProviderIdsBeforeWizardAddRef.current = null;
-          void (async () => {
-            try {
-              const nextProviders = await providersApi.getAll("codex");
-              const createdIds = Object.keys(nextProviders).filter(
-                (providerId) => !beforeIds.has(providerId),
-              );
-              setNewlyCreatedCodexProviderIds(createdIds);
-              await queryClient.invalidateQueries({
-                queryKey: ["providers", "codex"],
-              });
-            } catch (error) {
-              toast.error(
-                `Failed to refresh after adding the model source: ${extractErrorMessage(error)}`,
-                { closeButton: true },
-              );
-            }
-          })();
+        }}
+        onCodexProviderSaved={(providerId) => {
+          const wizardAdd = wizardProviderAddRef.current;
+          if (wizardAdd && !wizardAdd.existingIds.has(providerId)) {
+            wizardAdd.savedIds.add(providerId);
+          }
         }}
         appId={activeApp}
         panelZIndexClassName={
@@ -2756,9 +2685,12 @@ function App() {
           onOpenChange={setIsCodexMultiRouterWizardOpen}
           onCreateProvider={() => {
             setActiveApp("codex");
-            codexProviderIdsBeforeWizardAddRef.current = new Set(
-              codexWizardProviders.map((provider) => provider.id),
-            );
+            wizardProviderAddRef.current = {
+              existingIds: new Set(
+                codexWizardProviders.map((provider) => provider.id),
+              ),
+              savedIds: new Set(),
+            };
             setIsAddOpen(true);
           }}
           onOpenProviderConfig={(provider) => {

@@ -83,10 +83,14 @@ describe("CodexPluginHealthPanel", () => {
     );
   });
 
-  it("repairs a personal plugin and refreshes the report", async () => {
+  it("updates the repaired registration without repeating diagnostics", async () => {
     const repaired = report.repairablePlugins[0];
+    const other = { ...repaired, id: "other-plugin", name: "Other plugin" };
     vi.mocked(settingsApi.inspectCodexPluginHealth)
-      .mockResolvedValueOnce(report)
+      .mockResolvedValueOnce({
+        ...report,
+        repairablePlugins: [repaired, other],
+      })
       .mockResolvedValueOnce({ ...report, repairablePlugins: [] });
     vi.mocked(settingsApi.repairCodexPluginRegistration).mockResolvedValue(
       repaired,
@@ -95,19 +99,30 @@ describe("CodexPluginHealthPanel", () => {
     const user = userEvent.setup();
     render(<CodexPluginHealthPanel />);
 
-    await user.click(
-      await screen.findByRole("button", {
-        name: "settings.codexPluginHealth.repair",
-      }),
-    );
+    const [repair] = await screen.findAllByRole("button", {
+      name: "settings.codexPluginHealth.repair",
+    });
+    await user.click(repair);
 
-    await waitFor(() =>
-      expect(settingsApi.repairCodexPluginRegistration).toHaveBeenCalledWith(
-        "example-plugin",
-      ),
+    expect(settingsApi.repairCodexPluginRegistration).toHaveBeenCalledWith(
+      "example-plugin",
     );
     await waitFor(() =>
-      expect(settingsApi.inspectCodexPluginHealth).toHaveBeenCalledTimes(2),
+      expect(screen.queryByText(repaired.name)).not.toBeInTheDocument(),
+    );
+    expect(settingsApi.inspectCodexPluginHealth).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(other.name)).toBeInTheDocument();
+    expect(screen.getByText("Google Chrome")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "settings.codexPluginHealth.problems.browserExtensionMissing",
+      ),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "common.refresh" }));
+    expect(settingsApi.inspectCodexPluginHealth).toHaveBeenCalledTimes(2);
+    await waitFor(() =>
+      expect(screen.queryByText(other.name)).not.toBeInTheDocument(),
     );
   });
 });

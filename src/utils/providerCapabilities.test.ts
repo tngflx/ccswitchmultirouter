@@ -1,7 +1,10 @@
 import { describe, it, expect } from "vitest";
 import type { Provider } from "@/types";
 import type { AppId } from "@/lib/api";
-import { providerNeedsRouting } from "@/utils/providerCapabilities";
+import {
+  isCanonicalCodexOfficialProvider,
+  providerNeedsRouting,
+} from "@/utils/providerCapabilities";
 
 function mkProvider(overrides: Partial<Provider> = {}): Provider {
   return { id: "p1", name: "Test", settingsConfig: {}, ...overrides };
@@ -247,6 +250,20 @@ describe("providerNeedsRouting", () => {
           ),
         ).toBe(true);
       },
+    );
+  });
+});
+
+describe("isCanonicalCodexOfficialProvider", () => {
+  it("uses the stable Codex provider ID even when legacy category metadata is stale", () => {
+    expect(isCanonicalCodexOfficialProvider("codex", " codex-official ")).toBe(
+      true,
+    );
+    expect(
+      isCanonicalCodexOfficialProvider("codex", "codex-official-backup"),
+    ).toBe(false);
+    expect(isCanonicalCodexOfficialProvider("claude", "codex-official")).toBe(
+      false,
     );
   });
 });

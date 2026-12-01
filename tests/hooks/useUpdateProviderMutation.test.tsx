@@ -68,6 +68,25 @@ function createWrapper() {
   return { wrapper, invalidateSpy };
 }
 
+function expectGroupedCodexProviderRefresh(
+  calls: ReadonlyArray<ReadonlyArray<unknown>>,
+) {
+  const filters = calls[0]?.[0] as
+    | {
+        queryKey?: readonly unknown[];
+        predicate?: (query: { queryKey: readonly unknown[] }) => boolean;
+      }
+    | undefined;
+
+  expect(filters?.queryKey).toBeUndefined();
+  expect(filters?.predicate?.({ queryKey: ["providers", "codex"] })).toBe(
+    true,
+  );
+  expect(
+    filters?.predicate?.({ queryKey: ["codex-provider-adaptation-summaries"] }),
+  ).toBe(true);
+}
+
 function createProvider(overrides: Partial<Provider> = {}): Provider {
   return {
     id: "provider-1",
@@ -104,8 +123,9 @@ describe("useUpdateProviderMutation", () => {
     });
 
     expect(apiMocks.update).toHaveBeenCalledWith(provider, "codex", undefined);
+    expectGroupedCodexProviderRefresh(invalidateSpy.mock.calls);
     expect(invalidateSpy).toHaveBeenCalledWith({
-      queryKey: ["providers", "codex"],
+      queryKey: ["orchestration", "projection"],
     });
     expect(invalidateSpy).toHaveBeenCalledWith({
       queryKey: usageKeys.script("provider-b", "codex"),
@@ -146,9 +166,7 @@ describe("useUpdateProviderMutation", () => {
       await update;
     });
 
-    expect(invalidateSpy).toHaveBeenCalledWith({
-      queryKey: ["providers", "codex"],
-    });
+    expectGroupedCodexProviderRefresh(invalidateSpy.mock.calls);
     expect(invalidateSpy).toHaveBeenCalledWith({
       queryKey: usageKeys.script(provider.id, "codex"),
     });

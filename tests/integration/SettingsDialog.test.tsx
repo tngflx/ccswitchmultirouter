@@ -1,5 +1,9 @@
 import React, { Suspense } from "react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  QueryClient,
+  QueryClientProvider,
+  QueryObserver,
+} from "@tanstack/react-query";
 import { render, screen, waitFor, fireEvent } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { http, HttpResponse } from "msw";
@@ -16,11 +20,13 @@ import { server } from "../msw/server";
 
 const toastSuccessMock = vi.fn();
 const toastErrorMock = vi.fn();
+const toastWarningMock = vi.fn();
 
 vi.mock("sonner", () => ({
   toast: {
     success: (...args: unknown[]) => toastSuccessMock(...args),
     error: (...args: unknown[]) => toastErrorMock(...args),
+    warning: (...args: unknown[]) => toastWarningMock(...args),
   },
 }));
 
@@ -127,19 +133,21 @@ const renderDialog = (
   props?: Partial<React.ComponentProps<typeof SettingsPage>>,
 ) => {
   const client = new QueryClient();
-  return render(
+  const view = render(
     <QueryClientProvider client={client}>
       <Suspense fallback={<div data-testid="loading">loading</div>}>
         <SettingsPage open onOpenChange={() => {}} {...props} />
       </Suspense>
     </QueryClientProvider>,
   );
+  return { ...view, client };
 };
 
 beforeEach(() => {
   resetProviderState();
   toastSuccessMock.mockReset();
   toastErrorMock.mockReset();
+  toastWarningMock.mockReset();
 });
 
 afterEach(() => {
@@ -161,30 +169,99 @@ describe("SettingsPage integration", () => {
     expect((appInput as HTMLInputElement).value).toBe("/home/mock/.cc-switch");
   });
 
-  it("imports configuration and triggers success callback", async () => {
-    const onImportSuccess = vi.fn();
-    renderDialog({ onImportSuccess });
+  it.each([
+    { status: "success", warning: undefined },
+    {
+      status: "partial-success",
+      warning: "Unable to update live configuration",
+    },
+  ])(
+    "refreshes views once after a $status SQL import",
+    async ({ status, warning }) => {
+      const filePath = "/mock/import-settings.json";
+      const importConfig = vi.fn();
+      const syncCurrentProvidersLive = vi.fn();
+      server.use(
+        http.post(
+          "http://tauri.local/import_config_from_file",
+          async ({ request }) => {
+            importConfig(await request.json());
+            setSettings({ language: "en" });
+            return HttpResponse.json({
+              success: true,
+              backupId: "backup-123",
+              warning,
+            });
+          },
+        ),
+        http.post("http://tauri.local/sync_current_providers_live", () => {
+          syncCurrentProvidersLive();
+          return HttpResponse.json({ success: true });
+        }),
+      );
+      const { client } = renderDialog();
+      const inactiveProviderKey = ["providers", "claude"];
+      const fetchInactiveProviders = vi.fn(async () => []);
+      await client.fetchQuery({
+        queryKey: inactiveProviderKey,
+        queryFn: fetchInactiveProviders,
+      });
+      const activeKeys = [
+        ["providers", "codex", "current"],
+        ["orchestration", "projection"],
+        ["db-backups"],
+      ];
+      const observedViews = activeKeys.map((queryKey) => {
+        const fetchView = vi.fn(async () => "restored");
+        const observer = new QueryObserver(client, {
+          queryKey,
+          queryFn: fetchView,
+          initialData: "before-import",
+          staleTime: Infinity,
+        });
+        return { fetchView, unsubscribe: observer.subscribe(() => {}) };
+      });
 
-    await waitFor(() =>
-      expect(screen.getByText("language:zh")).toBeInTheDocument(),
-    );
+      await waitFor(() =>
+        expect(screen.getByText("language:zh")).toBeInTheDocument(),
+      );
 
-    fireEvent.click(screen.getByText("settings.tabAdvanced"));
-    fireEvent.click(screen.getByText("settings.advanced.data.title"));
-    fireEvent.click(screen.getByText("settings.selectConfigFile"));
-    await waitFor(() =>
-      expect(screen.getByTestId("selected-file").textContent).toContain(
-        "/mock/import-settings.json",
-      ),
-    );
+      fireEvent.click(screen.getByText("settings.tabAdvanced"));
+      fireEvent.click(screen.getByText("settings.advanced.data.title"));
+      fireEvent.click(screen.getByText("settings.selectConfigFile"));
+      await waitFor(() =>
+        expect(screen.getByTestId("selected-file")).toHaveTextContent(filePath),
+      );
 
-    fireEvent.click(screen.getByText("settings.import"));
-    await waitFor(() => expect(toastSuccessMock).toHaveBeenCalled());
-    await waitFor(() => expect(onImportSuccess).toHaveBeenCalled(), {
-      timeout: 4000,
-    });
-    expect(getSettings().language).toBe("en");
-  });
+      fireEvent.click(screen.getByText("settings.import"));
+      await waitFor(() =>
+        expect(screen.getByTestId("import-status").textContent).toBe(status),
+      );
+      expect(importConfig).toHaveBeenCalledOnce();
+      expect(importConfig).toHaveBeenCalledWith({ filePath });
+      expect(syncCurrentProvidersLive).not.toHaveBeenCalled();
+      expect(getSettings().language).toBe("en");
+      expect(client.getQueryData<Settings>(["settings"])?.language).toBe("en");
+      for (const [index, { fetchView, unsubscribe }] of observedViews.entries()) {
+        unsubscribe();
+        expect(fetchView).toHaveBeenCalledOnce();
+        expect(client.getQueryData(activeKeys[index])).toBe("restored");
+      }
+      expect(fetchInactiveProviders).toHaveBeenCalledOnce();
+      expect(client.getQueryState(inactiveProviderKey)?.isInvalidated).toBe(true);
+      if (warning) {
+        expect(screen.getByText(warning)).toBeInTheDocument();
+        expect(toastWarningMock).toHaveBeenCalledOnce();
+        expect(toastWarningMock).toHaveBeenCalledWith(warning, {
+          closeButton: true,
+        });
+        expect(toastSuccessMock).not.toHaveBeenCalled();
+      } else {
+        expect(toastSuccessMock).toHaveBeenCalledOnce();
+        expect(toastWarningMock).not.toHaveBeenCalled();
+      }
+    },
+  );
 
   it("saves settings and handles restart prompt", async () => {
     renderDialog();

@@ -18,6 +18,7 @@ export function useUsageEventBridge() {
   const queryClient = useQueryClient();
 
   useEffect(() => {
+    const collectionStatusKey = usageKeys.sessionCollectionStatus();
     let unlisten: UnlistenFn | undefined;
     let collectionUnlisten: UnlistenFn | undefined;
     let disposed = false;
@@ -45,9 +46,11 @@ export function useUsageEventBridge() {
     register(
       listen("usage-log-recorded", () => {
         if (disposed) return;
-        // invalidate 整个 usage 命名空间：summary / trends / providerStats /
-        // modelStats / logs 全部跟着重拉
-        queryClient.invalidateQueries({ queryKey: usageKeys.all });
+        // The collection lifecycle event owns collection status.
+        queryClient.invalidateQueries({
+          queryKey: usageKeys.all,
+          predicate: ({ queryKey }) => queryKey[1] !== collectionStatusKey[1],
+        });
       }),
       (off) => {
         unlisten = off;
@@ -69,11 +72,15 @@ export function useUsageEventBridge() {
           // Event payload is a notification, not a second source of truth.
           // Re-read the lightweight DB snapshot and already-cached stats only.
           queryClient.invalidateQueries({
-            queryKey: usageKeys.sessionCollectionStatus(),
+            queryKey: collectionStatusKey,
           });
-          queryClient.invalidateQueries({
-            queryKey: [...usageKeys.all, "codex-subagent-stats"],
-          });
+          // A completed pass can update session metadata without adding any
+          // usage rows. For imports, the usage event already refreshes stats.
+          if (payload.phase !== "running" && payload.imported === 0) {
+            queryClient.invalidateQueries({
+              queryKey: [...usageKeys.all, "codex-subagent-stats"],
+            });
+          }
         },
       ),
       (offCollection) => {

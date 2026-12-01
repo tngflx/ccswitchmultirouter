@@ -118,6 +118,7 @@ export function useSettings(): UseSettingsResult {
   const saveMutation = useSaveSettingsMutation();
   const queryClient = useQueryClient();
   const saveQueue = useRef<Promise<unknown>>(Promise.resolve());
+  const lastSavedAppConfigDir = useRef<{ path: string | undefined }>();
 
   // 1️⃣ 表单状态管理
   const {
@@ -337,11 +338,18 @@ export function useSettings(): UseSettingsResult {
           );
         }
 
-        // 更新托盘菜单
-        try {
-          await providersApi.updateTrayMenu();
-        } catch (error) {
-          console.warn("[useSettings] Failed to refresh tray menu", error);
+        const outcome = typeof saveOutcome === "object" ? saveOutcome : null;
+        if (
+          outcome?.opencodeConfigChanged ??
+          payload.opencodeConfigDir !==
+            sanitizeDir(persistedSettings.opencodeConfigDir)
+        ) {
+          await queryClient.invalidateQueries({
+            queryKey: ["opencode", "runtime-models"],
+          });
+        }
+        if (outcome?.codexHistoryError) {
+          throw new Error(outcome.codexHistoryError);
         }
 
         return {
@@ -390,7 +398,7 @@ export function useSettings(): UseSettingsResult {
         const persistedSettings =
           queryClient.getQueryData<Settings>(["settings"]) ?? data;
         const sanitizedAppDir = sanitizeDir(appConfigDir);
-        const previousAppDir = initialAppConfigDir;
+        const initialAppDir = sanitizeDir(initialAppConfigDir);
         const previousClaudeDir = sanitizeDir(
           persistedSettings?.claudeConfigDir,
         );
@@ -414,7 +422,13 @@ export function useSettings(): UseSettingsResult {
 
         const saveOutcome = await saveMutation.mutateAsync(payload);
 
-        await settingsApi.setAppConfigDirOverride(sanitizedAppDir ?? null);
+        const persistedAppDir = lastSavedAppConfigDir.current
+          ? lastSavedAppConfigDir.current.path
+          : initialAppDir;
+        if (sanitizedAppDir !== persistedAppDir) {
+          await settingsApi.setAppConfigDirOverride(sanitizedAppDir ?? null);
+          lastSavedAppConfigDir.current = { path: sanitizedAppDir };
+        }
 
         // 只在开机自启状态真正改变时调用系统 API
         if (
@@ -477,12 +491,6 @@ export function useSettings(): UseSettingsResult {
           );
         }
 
-        try {
-          await providersApi.updateTrayMenu();
-        } catch (error) {
-          console.warn("[useSettings] Failed to refresh tray menu", error);
-        }
-
         // 如果 Claude/Codex/Gemini/OpenCode/OpenClaw 的目录覆盖发生变化，则立即将"当前使用的供应商"写回对应应用的 live 配置
         // 如果插件同步已经执行过 syncCurrentProvidersLiveSafe，则跳过避免重复
         const claudeDirChanged = payload.claudeConfigDir !== previousClaudeDir;
@@ -511,10 +519,19 @@ export function useSettings(): UseSettingsResult {
           }
         }
 
-        const appDirChanged = sanitizedAppDir !== (previousAppDir ?? undefined);
+        const outcome = typeof saveOutcome === "object" ? saveOutcome : null;
+        if (outcome?.opencodeConfigChanged ?? opencodeDirChanged) {
+          await queryClient.invalidateQueries({
+            queryKey: ["opencode", "runtime-models"],
+          });
+        }
+
+        const appDirChanged = sanitizedAppDir !== initialAppDir;
         setRequiresRestart(appDirChanged);
 
-        if (!options?.silent) {
+        if (outcome?.codexHistoryError) {
+          toast.error(outcome.codexHistoryError);
+        } else if (!options?.silent) {
           toast.success(
             t("notifications.settingsSaved", {
               defaultValue: "设置已保存",

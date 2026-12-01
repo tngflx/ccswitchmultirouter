@@ -15,10 +15,12 @@ import {
 
 interface UniversalProviderPanelProps {
   context?: "default" | "codex-router-source";
+  onCodexProviderSaved?: (providerId: string) => void;
 }
 
 export function UniversalProviderPanel({
   context = "default",
+  onCodexProviderSaved,
 }: UniversalProviderPanelProps) {
   const { t } = useTranslation();
   const isCodexRouterSourceContext = context === "codex-router-source";
@@ -34,6 +36,7 @@ export function UniversalProviderPanel({
     id: string;
     name: string;
   }>({ open: false, id: "", name: "" });
+  const [isDeleting, setIsDeleting] = useState(false);
   const [syncConfirm, setSyncConfirm] = useState<{
     open: boolean;
     id: string;
@@ -61,7 +64,10 @@ export function UniversalProviderPanel({
     persistUniversalProviderSet,
     retryProjection,
     dialogs: providerSetDialogs,
-  } = useUniversalProviderSetSave({ onCommitted: loadProviders });
+  } = useUniversalProviderSetSave({
+    onCommitted: loadProviders,
+    onCodexProviderSaved,
+  });
 
   useEffect(() => {
     loadProviders();
@@ -89,7 +95,7 @@ export function UniversalProviderPanel({
       toast.warning(
         t("providerSet.universalProjectionPending", {
           defaultValue:
-            "The universal provider was saved, but the current Codex configuration needs refreshing. Other apps are unaffected.",
+            "The universal provider was saved, but one or more connected apps could not be synced.",
         }),
         hasRetryTarget
           ? {
@@ -162,14 +168,20 @@ export function UniversalProviderPanel({
 
   // 删除供应商
   const handleDelete = useCallback(async () => {
-    if (!deleteConfirm.id) return;
+    const { id } = deleteConfirm;
+    if (!id || isDeleting) return;
 
+    setIsDeleting(true);
     try {
-      await universalProvidersApi.delete(deleteConfirm.id);
+      await universalProvidersApi.delete(id);
+      setProviders((current) => {
+        const remaining = { ...current };
+        delete remaining[id];
+        return remaining;
+      });
       toast.success(
         t("universalProvider.deleted", { defaultValue: "统一供应商已删除" }),
       );
-      loadProviders();
     } catch (error) {
       console.error("Failed to delete universal provider:", error);
       toast.error(
@@ -178,9 +190,10 @@ export function UniversalProviderPanel({
         }),
       );
     } finally {
+      setIsDeleting(false);
       setDeleteConfirm({ open: false, id: "", name: "" });
     }
-  }, [deleteConfirm.id, loadProviders, t]);
+  }, [deleteConfirm, isDeleting, t]);
 
   // 同步供应商
   const handleSync = useCallback(async () => {
@@ -370,6 +383,7 @@ export function UniversalProviderPanel({
           name: deleteConfirm.name,
         })}
         confirmText={t("common.delete", { defaultValue: "删除" })}
+        pending={isDeleting}
         onConfirm={handleDelete}
         onCancel={() => setDeleteConfirm({ open: false, id: "", name: "" })}
       />

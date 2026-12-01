@@ -81,6 +81,11 @@ export interface ModelsDevSyncState {
   configPath: string;
 }
 
+export interface LocalModelPricingReload {
+  pricing: ModelPricing[];
+  syncState: ModelsDevSyncState;
+}
+
 export interface UsageSummary {
   totalRequests: number;
   totalCost: string;

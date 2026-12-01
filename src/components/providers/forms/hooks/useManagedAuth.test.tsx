@@ -14,6 +14,8 @@ const mocks = vi.hoisted(() => ({
   authStartLogin: vi.fn(),
   authPollForAccount: vi.fn(),
   authCancelLogin: vi.fn(),
+  authRemoveAccount: vi.fn(),
+  authSetDefaultAccount: vi.fn(),
   openExternal: vi.fn(),
   copyText: vi.fn(),
 }));
@@ -24,6 +26,8 @@ vi.mock("@/lib/api", () => ({
     authStartLogin: mocks.authStartLogin,
     authPollForAccount: mocks.authPollForAccount,
     authCancelLogin: mocks.authCancelLogin,
+    authRemoveAccount: mocks.authRemoveAccount,
+    authSetDefaultAccount: mocks.authSetDefaultAccount,
   },
   settingsApi: { openExternal: mocks.openExternal },
 }));
@@ -96,6 +100,7 @@ const legacyReauthStatus: ManagedAuthStatus = {
 
 beforeEach(() => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
+  mocks.authGetStatus.mockClear();
   mocks.authGetStatus.mockResolvedValue(loggedOutStatus);
   mocks.authStartLogin.mockResolvedValue(deviceCode);
   mocks.authPollForAccount.mockResolvedValue(null);
@@ -110,7 +115,6 @@ afterEach(() => {
 
 describe("useManagedAuth device flow", () => {
   it("only loads status for a Codex OAuth consumer when enabled", async () => {
-    mocks.authGetStatus.mockClear();
     const queryClient = new QueryClient();
     const wrapper = ({ children }: React.PropsWithChildren) =>
       React.createElement(
@@ -181,6 +185,7 @@ describe("useManagedAuth device flow", () => {
     await waitFor(() => expect(result.current.pollingState).toBe("idle"));
     expect(result.current.error).toBeNull();
     expect(result.current.hasAnyAccount).toBe(true);
+    expect(mocks.authGetStatus).toHaveBeenCalledTimes(2);
   });
 
   it("upstream_codex_login_cancel notifies the backend for an active Codex flow", async () => {
@@ -233,7 +238,42 @@ describe("useManagedAuth device flow", () => {
 
     act(() => result.current.reauthAccount("legacy-local-id"));
 
+    await waitFor(() =>
+      expect(queryClient.getQueryState(quotaKey)?.isInvalidated).toBe(true),
+    );
     await waitFor(() => expect(result.current.pollingState).toBe("idle"));
-    expect(queryClient.getQueryState(quotaKey)?.isInvalidated).toBe(true);
+    expect(mocks.authGetStatus).toHaveBeenCalledTimes(2);
   });
+
+  it.each([
+    {
+      action: "removeAccount",
+      pending: "isRemovingAccount",
+      mutation: mocks.authRemoveAccount,
+    },
+    {
+      action: "setDefaultAccount",
+      pending: "isSettingDefaultAccount",
+      mutation: mocks.authSetDefaultAccount,
+    },
+  ] as const)(
+    "loads account status once after $action",
+    async ({ action, pending, mutation }) => {
+      mocks.authGetStatus.mockResolvedValueOnce(loggedInStatus);
+      mutation.mockResolvedValueOnce(true);
+      const { result } = renderManagedAuth();
+      await waitFor(() =>
+        expect(result.current.authStatus).toEqual(loggedInStatus),
+      );
+
+      act(() => result.current[action]("account-1"));
+
+      await waitFor(() =>
+        expect(result.current.authStatus).toEqual(loggedOutStatus),
+      );
+      await waitFor(() => expect(result.current[pending]).toBe(false));
+      expect(mutation).toHaveBeenCalledWith("codex_oauth", "account-1");
+      expect(mocks.authGetStatus).toHaveBeenCalledTimes(2);
+    },
+  );
 });

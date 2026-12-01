@@ -142,6 +142,11 @@ describe("official provider context discovery", () => {
       codexUltra: { enabled: true, providerEffort: "max" },
     };
     const view = renderOfficial([row]);
+    expect(
+      screen.getByText(
+        /Refreshes this unsaved provider draft from the selected official account or public directory/i,
+      ),
+    ).toBeInTheDocument();
     const checkbox = screen.getByRole("checkbox", {
       name: "Enable Visible alias",
     });
@@ -185,7 +190,7 @@ describe("official provider context discovery", () => {
     });
     expect(selectDiscovered).toBeDisabled();
     fireEvent.click(
-      screen.getByRole("button", { name: "Discover official models" }),
+      screen.getByRole("button", { name: "Refresh draft catalog" }),
     );
     await waitFor(() => expect(selectDiscovered).toBeEnabled());
     const retainedAlias = view
@@ -220,7 +225,7 @@ describe("official provider context discovery", () => {
     });
     expect(selectDiscovered).toBeDisabled();
     fireEvent.click(
-      screen.getByRole("button", { name: "Discover official models" }),
+      screen.getByRole("button", { name: "Refresh draft catalog" }),
     );
     expect(selectDiscovered).toBeDisabled();
     view.changeSource({ accountId: "account-b" });
@@ -233,7 +238,7 @@ describe("official provider context discovery", () => {
   it("waits for a resolved managed account instead of discovering an implicit backend default", () => {
     renderOfficial([{ model: "retained" }], { accountId: null });
     expect(
-      screen.getByRole("button", { name: "Discover official models" }),
+      screen.getByRole("button", { name: "Refresh draft catalog" }),
     ).toBeDisabled();
     expect(fetchCodexOauthModels).not.toHaveBeenCalled();
     expect(fetchCodexOfficialFallbackModels).not.toHaveBeenCalled();
@@ -255,7 +260,10 @@ describe("official provider context discovery", () => {
     const view = renderOfficial([
       { model: "retained", contextWindow: "64000" },
     ]);
-    const discover = () => screen.getByRole("button", { name: /Discover/ });
+    const discover = () =>
+      screen.getByRole("button", {
+        name: /^(Refresh draft catalog|Refreshing draft\.\.\.)$/,
+      });
     fireEvent.click(discover());
     await waitFor(() =>
       expect(
@@ -324,7 +332,7 @@ describe("official provider context discovery", () => {
       screen.getByRole("heading", { name: "Official model context windows" }),
     ).toBeInTheDocument();
     fireEvent.click(
-      screen.getByRole("button", { name: "Discover official models" }),
+      screen.getByRole("button", { name: "Refresh draft catalog" }),
     );
     await waitFor(() =>
       expect(fetchCodexOauthModels).toHaveBeenCalledWith("account-a"),
@@ -435,7 +443,7 @@ describe("official provider context discovery", () => {
     ]);
     const view = renderOfficial(catalog);
     fireEvent.click(
-      screen.getByRole("button", { name: "Discover official models" }),
+      screen.getByRole("button", { name: "Refresh draft catalog" }),
     );
     await waitFor(() =>
       expect(view.latest()[0].reasoning).toEqual(discoveredReasoning),
@@ -462,7 +470,7 @@ describe("official provider context discovery", () => {
       "custom-label",
       "local-only",
     ]);
-    expect(view.latest()[1]).toMatchObject(catalog[1]);
+    expect(view.latest()[1]).toMatchObject({ ...catalog[1], enabled: false });
     expect(screen.getByLabelText("custom-label Context window")).toHaveValue(
       "128000",
     );
@@ -473,6 +481,50 @@ describe("official provider context discovery", () => {
       ),
     ).toHaveValue("900000");
     expect(JSON.stringify(catalog)).toBe(snapshot);
+  });
+
+  it("disables missing models on a complete account refresh and keeps discovered bindings and exclusions", async () => {
+    vi.mocked(fetchCodexOauthModels).mockResolvedValue([
+      { id: "shared-public-id", ownedBy: "openai" },
+      { id: "excluded-wire", ownedBy: "openai" },
+      { id: "new-model", ownedBy: "openai" },
+    ]);
+    const view = renderOfficial([
+      {
+        model: "shared-public-id",
+        upstreamModel: "removed-wire",
+        displayName: "My alias",
+        enabled: true,
+      },
+      {
+        model: "current-alias",
+        upstreamModel: "shared-public-id",
+        enabled: true,
+      },
+      { model: "removed-unbound", enabled: true },
+      { model: "excluded-wire", enabled: false },
+    ]);
+    fireEvent.click(
+      screen.getByRole("button", { name: "Refresh draft catalog" }),
+    );
+    await waitFor(() =>
+      expect(view.latest()).toMatchObject([
+        {
+          model: "shared-public-id",
+          upstreamModel: "removed-wire",
+          displayName: "My alias",
+          enabled: false,
+        },
+        {
+          model: "current-alias",
+          upstreamModel: "shared-public-id",
+          enabled: true,
+        },
+        { model: "removed-unbound", enabled: false },
+        { model: "excluded-wire", enabled: false },
+        { model: "new-model", enabled: true },
+      ]),
+    );
   });
 
   it("hydrates new official capabilities while keeping user reasoning and the last usable discovery after a later failure", async () => {
@@ -545,7 +597,7 @@ describe("official provider context discovery", () => {
       },
     ]);
     const discover = () =>
-      screen.getByRole("button", { name: "Discover official models" });
+      screen.getByRole("button", { name: "Refresh draft catalog" });
     fireEvent.click(discover());
     await waitFor(() =>
       expect(
@@ -582,7 +634,7 @@ describe("official provider context discovery", () => {
     expect(fetchCodexOfficialFallbackModels).not.toHaveBeenCalled();
   });
 
-  it("uses an explicit public catalog for native or pooled authentication", async () => {
+  it("uses the public catalog for native or pooled authentication without disabling missing rows", async () => {
     vi.mocked(fetchCodexOfficialFallbackModels).mockResolvedValue([
       {
         id: "public-model",
@@ -591,16 +643,24 @@ describe("official provider context discovery", () => {
         maxContextWindow: 1050000,
       },
     ]);
-    const view = renderOfficial([], { managed: false });
+    const view = renderOfficial(
+      [{ model: "retained", upstreamModel: "retained-wire", enabled: true }],
+      { managed: false },
+    );
     expect(
       screen.getByText(
         "Public official model catalog (not account authorization)",
       ),
     ).toBeInTheDocument();
     fireEvent.click(
-      screen.getByRole("button", { name: "Discover official models" }),
+      screen.getByRole("button", { name: "Refresh draft catalog" }),
     );
-    await waitFor(() => expect(view.latest()).toHaveLength(1));
+    await waitFor(() =>
+      expect(view.latest()).toMatchObject([
+        { model: "retained", upstreamModel: "retained-wire", enabled: true },
+        { model: "public-model" },
+      ]),
+    );
     expect(fetchCodexOfficialFallbackModels).toHaveBeenCalledOnce();
     expect(fetchCodexOauthModels).not.toHaveBeenCalled();
     const row = within(screen.getByRole("group", { name: "public-model" }));
@@ -611,6 +671,22 @@ describe("official provider context discovery", () => {
     expect(row.queryByRole("option", { name: "1,000,000" })).toBeNull();
   });
 
+  it("retains the draft when account discovery returns no usable models", async () => {
+    vi.mocked(fetchCodexOauthModels).mockResolvedValue([]);
+    const view = renderOfficial([
+      { model: "retained", upstreamModel: "retained-wire", enabled: true },
+    ]);
+    const refresh = screen.getByRole("button", {
+      name: "Refresh draft catalog",
+    });
+    fireEvent.click(refresh);
+    await waitFor(() => expect(refresh).toBeEnabled());
+    expect(view.latest()).toMatchObject([
+      { model: "retained", upstreamModel: "retained-wire", enabled: true },
+    ]);
+    expect(fetchCodexOfficialFallbackModels).not.toHaveBeenCalled();
+  });
+
   it("preserves the catalog on account discovery failure without silently using the public source", async () => {
     vi.mocked(fetchCodexOauthModels).mockRejectedValue(
       new Error("account unavailable"),
@@ -619,11 +695,11 @@ describe("official provider context discovery", () => {
       { model: "retained", contextWindow: "128000", enabled: false },
     ]);
     fireEvent.click(
-      screen.getByRole("button", { name: "Discover official models" }),
+      screen.getByRole("button", { name: "Refresh draft catalog" }),
     );
     await waitFor(() =>
       expect(
-        screen.getByRole("button", { name: "Discover official models" }),
+        screen.getByRole("button", { name: "Refresh draft catalog" }),
       ).toBeEnabled(),
     );
     expect(view.latest()).toEqual([
@@ -644,7 +720,7 @@ describe("official provider context discovery", () => {
     ]);
     const view = renderOfficial([{ model: "retained" }]);
     fireEvent.click(
-      screen.getByRole("button", { name: "Discover official models" }),
+      screen.getByRole("button", { name: "Refresh draft catalog" }),
     );
     view.changeSource({ managed: false });
     await act(async () =>
@@ -654,7 +730,7 @@ describe("official provider context discovery", () => {
     );
     expect(view.latest().map((row) => row.model)).toEqual(["retained"]);
     fireEvent.click(
-      screen.getByRole("button", { name: "Discover official models" }),
+      screen.getByRole("button", { name: "Refresh draft catalog" }),
     );
     await waitFor(() =>
       expect(fetchCodexOfficialFallbackModels).toHaveBeenCalledOnce(),

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Provider } from "@/types";
+import type { CodexModelReasoningCapability, Provider } from "@/types";
 import {
   buildCodexMultiRouterWizardPlan,
   buildWizardRoutesFromSources,
@@ -559,6 +559,82 @@ describe("buildCodexMultiRouterWizardPlan subagent version", () => {
       { model: "deepseek-v4-flash" },
       { model: "deepseek-v4-pro" },
     ]);
+  });
+
+  it("preserves account reasoning on matching rows during a public fallback", () => {
+    const reasoning: CodexModelReasoningCapability = {
+      supportedEfforts: ["high", "max"],
+      defaultEffort: "max",
+      disableAllowed: false,
+      upstream: { format: "string", parameter: "reasoning_effort" },
+      source: "provider",
+    };
+    const source: Provider = {
+      ...deepseekSource,
+      settingsConfig: {
+        modelCatalog: {
+          models: [
+            { model: "account-only" },
+            { model: "shared-model", reasoning },
+          ],
+        },
+      },
+    };
+
+    const refreshed = mergeFetchedModelsIntoWizardProvider(
+      source,
+      [
+        {
+          id: "shared-model",
+          ownedBy: null,
+          reasoning: {
+            ...reasoning,
+            supportedEfforts: ["high"],
+            defaultEffort: "high",
+          },
+        },
+        { id: "public-only", ownedBy: null },
+      ],
+      { completeRemoteCatalog: false },
+    );
+
+    expect(refreshed.settingsConfig.modelCatalog.models).toEqual([
+      { model: "account-only" },
+      { model: "shared-model", reasoning },
+      expect.objectContaining({ model: "public-only", enabled: false }),
+    ]);
+  });
+
+  it("reconciles Sub-Agent candidate aliases and excludes ambiguous public IDs after refresh", () => {
+    const source: Provider = {
+      ...deepseekSource,
+      settingsConfig: {
+        modelCatalog: {
+          models: [
+            { model: "selected-model", aliases: ["previous-name"] },
+            { model: "ambiguous-model" },
+            { model: "AMBIGUOUS-MODEL", enabled: false },
+          ],
+          spawn_agent_models: [
+            "PREVIOUS-NAME",
+            "Selected-Model",
+            "ambiguous-model",
+          ],
+        },
+      },
+    };
+
+    const refreshed = mergeFetchedModelsIntoWizardProvider(source, [
+      { id: "selected-model", ownedBy: null },
+      { id: "ambiguous-model", ownedBy: null },
+    ]);
+
+    expect(refreshed.settingsConfig.modelCatalog.spawnAgentModels).toEqual([
+      "selected-model",
+    ]);
+    expect(refreshed.settingsConfig.modelCatalog).not.toHaveProperty(
+      "spawn_agent_models",
+    );
   });
 
   it("writes only the canonical catalog while preserving fetched provider metadata", () => {

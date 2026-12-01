@@ -5,6 +5,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { I18nextProvider } from "react-i18next";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -44,9 +45,9 @@ const remoteOff: OwnerRemoteStatus = {
 async function mount(
   defaultTab = "general",
   language: "en" | "zh" | "zh-TW" | "ja" = "en",
+  client = createTestQueryClient(),
 ) {
   setSettings({ language });
-  const client = createTestQueryClient();
   const i18n = await createLocalizedTestI18n(language);
   const content = (tab: string, revision: number) => (
     <I18nextProvider i18n={i18n}>
@@ -122,26 +123,37 @@ beforeEach(() => {
 
 describe("Settings connections and recovery", () => {
   it("makes the existing controls discoverable without mounting hidden runtime panels in General", async () => {
-    await mount();
-    const shortcut = await screen.findByRole("button", {
+    const client = createTestQueryClient();
+    // Exercise navigation from the loaded General page without timing startup IPC.
+    client.setQueryDefaults(["settings"], { staleTime: Infinity });
+    client.setQueryData(["settings"], getSettings());
+    await mount("general", "en", client);
+    const tabs = within(screen.getByRole("tablist"));
+    const general = within(screen.getByRole("tabpanel", { name: "General" }));
+    const shortcut = general.getByRole("button", {
       name: /Remote connection & crash recovery/,
     });
-    expect(screen.getAllByRole("tab")).toHaveLength(7);
+    expect(tabs.getAllByRole("tab")).toHaveLength(7);
     expect(
-      screen.queryByRole("switch", {
+      general.queryByRole("switch", {
         name: "Auto-recover from crashes (watchdog)",
       }),
     ).not.toBeInTheDocument();
     expect(ownerRemoteApi.getStatus).not.toHaveBeenCalled();
     expect(watchdogApi.getStatus).not.toHaveBeenCalled();
 
-    fireEvent.click(shortcut);
+    await act(async () => {
+      fireEvent.click(shortcut);
+    });
 
+    const connections = within(
+      screen.getByRole("tabpanel", { name: "Connections & recovery" }),
+    );
     expect(
-      await screen.findByRole("heading", { name: "Connections & recovery" }),
+      connections.getByRole("heading", { name: "Connections & recovery" }),
     ).toBeInTheDocument();
     expect(
-      await screen.findByRole("switch", {
+      connections.getByRole("switch", {
         name: "Remote connection (owner access)",
       }),
     ).toBeInTheDocument();
@@ -151,20 +163,22 @@ describe("Settings connections and recovery", () => {
       }),
     ).toHaveLength(1);
     expect(
-      screen.getByRole("tab", { name: "Connections & recovery" }),
+      tabs.getByRole("tab", { name: "Connections & recovery" }),
     ).toHaveAttribute("aria-selected", "true");
-    expect(await screen.findByText("Dev supervisor")).toBeInTheDocument();
+    expect(connections.getByText("Dev supervisor")).toBeInTheDocument();
     expect(
-      screen.getByText("Diagnostics").closest("details"),
+      connections.getByText("Diagnostics").closest("details"),
     ).not.toHaveAttribute("open");
     expect(
-      screen.queryByRole("button", { name: "Enable automatic monitoring" }),
+      connections.queryByRole("button", {
+        name: "Enable automatic monitoring",
+      }),
     ).not.toBeInTheDocument();
     fireEvent.click(
-      screen.getByRole("button", { name: /Codex egress environment/ }),
+      connections.getByRole("button", { name: /Codex egress environment/ }),
     );
     expect(
-      await screen.findByRole("button", {
+      connections.getByRole("button", {
         name: "Enable automatic monitoring",
       }),
     ).toBeInTheDocument();

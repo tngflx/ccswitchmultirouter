@@ -17,6 +17,7 @@ import {
   FileClock,
   FileText,
   FolderOpen,
+  GitBranch,
   X,
   CheckSquare,
   ListTree,
@@ -62,6 +63,7 @@ import { isMac } from "@/lib/platform";
 import { ProviderIcon } from "@/components/ProviderIcon";
 import { CodexHistoryRepairPanel } from "./CodexHistoryRepairPanel";
 import { CodexSessionBackupDialog } from "./CodexSessionBackupDialog";
+import { RepositoryPushDialog } from "./RepositoryPushDialog";
 import { SessionItem } from "./SessionItem";
 import { SessionMessageItem } from "./SessionMessageItem";
 import { SessionTocDialog, SessionTocSidebar } from "./SessionToc";
@@ -930,6 +932,20 @@ export function SessionManagerPage({
                 </span>
               </div>
             )}
+          <div className="flex shrink-0 items-center justify-between gap-3 rounded-lg border bg-muted/30 px-3 py-2">
+            <div className="flex min-w-0 items-center gap-2">
+              <GitBranch className="size-4 shrink-0 text-muted-foreground" />
+              <div className="min-w-0">
+                <p className="truncate text-sm font-medium">
+                  {t("sessionManager.repositoryPush.ribbonTitle")}
+                </p>
+                <p className="hidden truncate text-xs text-muted-foreground sm:block">
+                  {t("sessionManager.repositoryPush.ribbonDescription")}
+                </p>
+              </div>
+            </div>
+            <RepositoryPushDialog disabled={isDeleting} />
+          </div>
           {/* 主内容区域 - 左右分栏 */}
           <div className="flex-1 overflow-hidden grid gap-4 md:grid-cols-[320px_1fr]">
             {/* 左侧会话List */}

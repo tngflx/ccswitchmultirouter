@@ -1,5 +1,6 @@
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { backupsApi } from "@/lib/api";
+import { refreshQueriesAfterDatabaseReplacement } from "@/lib/query/orchestration";
 
 export function useBackupManager() {
   const queryClient = useQueryClient();
@@ -20,12 +21,7 @@ export function useBackupManager() {
 
   const restoreMutation = useMutation({
     mutationFn: (filename: string) => backupsApi.restoreDbBackup(filename),
-    onSuccess: async () => {
-      // Invalidate all queries to refresh data from restored database
-      await queryClient.invalidateQueries();
-      // Refetch backup list
-      await refetch();
-    },
+    onSuccess: () => refreshQueriesAfterDatabaseReplacement(queryClient),
   });
 
   const renameMutation = useMutation({

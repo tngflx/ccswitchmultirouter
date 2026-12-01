@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { CodexCatalogModel, CodexRoutingConfig } from "@/types";
+import { normalizeCodexCatalogSettings } from "./codexCatalogSchema";
 import {
   buildCodexModelReferenceIndex,
   resolveCodexRouteModelReference,
@@ -84,6 +85,108 @@ describe("catalog public identity ownership", () => {
   );
 
   it.each([false, true])(
+    "ranks a persisted secondary id ahead of alias and wire metadata (reverse=%s)",
+    (reverse) => {
+      const rows = [
+        { model: "picker", id: "compatibility-id", aliases: ["inherited"] },
+        { model: "sibling", upstreamModel: "compatibility-id" },
+      ];
+      const settings = normalizeCodexCatalogSettings({
+        model_catalog: { models: reverse ? rows.reverse() : rows },
+      });
+      const models = (settings.modelCatalog as { models: CodexCatalogModel[] })
+        .models;
+      const index = buildCodexModelReferenceIndex(models);
+
+      expect(index.resolve(" COMPATIBILITY-ID ")).toBe("picker");
+      expect(index.resolve("sibling")).toBe("sibling");
+    },
+  );
+
+  it.each([false, true])(
+    "rejects a public model and secondary id collision, including an excluded owner (reverse=%s)",
+    (reverse) => {
+      const rows = [
+        { model: "picker", aliases: ["legacy-picker"] },
+        { model: "disabled", id: "PICKER", enabled: false },
+        { model: "unrelated" },
+      ];
+      const index = buildCodexModelReferenceIndex(
+        reverse ? rows.reverse() : rows,
+      );
+
+      expect(index.resolve("picker")).toBeUndefined();
+      expect(index.resolve("legacy-picker")).toBeUndefined();
+      expect(
+        resolveCodexRouteModelReference("picker", index, {
+          picker: "unrelated",
+        }),
+      ).toBeUndefined();
+      expect(index.resolve("unrelated")).toBe("unrelated");
+    },
+  );
+
+  it("resolves a generated row's own distinct id and omits its inherited alias", () => {
+    const rows = [
+      {
+        model: "picker--ccg-a",
+        id: "credential-picker",
+        aliases: ["legacy-picker"],
+      },
+      { model: "other", id: "OTHER" },
+    ];
+    const index = buildCodexModelReferenceIndex(rows);
+
+    expect(index.resolve("credential-picker")).toBe("picker--ccg-a");
+    expect(index.resolve("legacy-picker")).toBeUndefined();
+    expect(index.resolve("other")).toBe("other");
+  });
+
+  it("resolves saved model names and both legacy alias shapes alongside modern aliases", () => {
+    const settings = normalizeCodexCatalogSettings({
+      modelCatalog: {
+        models: [
+          {
+            model: "picker",
+            name: "Picker name",
+            alias: { "old-picker": "old-target" },
+            aliases: ["new-picker"],
+          },
+          { model: "sibling", alias: ["old-sibling"] },
+        ],
+      },
+    });
+    const models = (settings.modelCatalog as { models: CodexCatalogModel[] })
+      .models;
+    const index = buildCodexModelReferenceIndex(models);
+
+    for (const reference of [
+      "PICKER NAME",
+      "old-picker",
+      "old-target",
+      "new-picker",
+    ]) {
+      expect(index.resolve(reference)).toBe("picker");
+    }
+    expect(index.resolve("old-sibling")).toBe("sibling");
+  });
+
+  it("reserves ambiguous fallback names and preserves exact ownership", () => {
+    const rows = [
+      { model: "public", name: "shared" },
+      { model: "excluded", enabled: false, alias: ["public", "SHARED"] },
+    ];
+    const index = buildCodexModelReferenceIndex(rows);
+
+    expect(index.resolve("public")).toBe("public");
+    expect(index.resolve("shared")).toBeUndefined();
+    expect(index.hasIdentity("shared")).toBe(true);
+    expect(index.lookup("shared")).toBeNull();
+    expect(index.lookup("excluded")).toBe("excluded");
+    expect(index.lookup("missing")).toBeUndefined();
+  });
+
+  it.each([false, true])(
     "keeps ambiguous inventory wire identities closed even through route aliases (reverse=%s)",
     (reverse) => {
       const models: CodexCatalogModel[] = [
@@ -112,6 +215,20 @@ describe("catalog public identity ownership", () => {
 });
 
 describe("route alias public ownership", () => {
+  it("distinguishes ambiguous selected wire owners from unavailable owners", () => {
+    const index = buildCodexModelReferenceIndex([
+      { model: "first", upstreamModel: "wire" },
+      { model: "second", upstreamModel: "wire" },
+      { model: "disabled", upstreamModel: "wire", enabled: false },
+    ]);
+    expect(index.lookupAlias("alias", "wire")).toBeNull();
+    expect(index.lookupAlias("alias", "wire", new Set(["second"]))).toBe(
+      "second",
+    );
+    expect(index.lookupAlias("alias", "disabled")).toBeUndefined();
+    expect(index.resolveAlias("alias", "wire")).toBeUndefined();
+  });
+
   it.each(
     ["disabled", "ambiguous"].flatMap((state) =>
       [false, true].map((reverse) => ({ state, reverse })),

@@ -1,7 +1,7 @@
 //! 项目 Profile 管理命令
 
 use serde::Serialize;
-use tauri::{Emitter, Manager, State};
+use tauri::{Emitter, State};
 
 use crate::database::Profile;
 use crate::services::profile::{ProfilePayload, ProfileScope, ProfileService};
@@ -55,37 +55,22 @@ pub struct ProfilesResponse {
     pub current_ids: CurrentProfileIds,
 }
 
-/// Profile 应用完成后的统一收尾：发事件 + 重建托盘菜单
-///
-/// 只对项目所属分组内的应用发 provider-switched。UI 与托盘两个入口必须
-/// 共用此函数，保证事件 payload 形状一致（前端 App.tsx 的
-/// provider-switched 监听依赖该形状）。
-pub fn emit_profile_apply_events(
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ProfileApplySource {
+    Command,
+    Tray,
+}
+
+pub(crate) fn emit_profile_applied(
     app: &tauri::AppHandle,
-    state: &AppState,
-    profile_id: &str,
+    profile_id: Option<&str>,
     scope: ProfileScope,
+    source: ProfileApplySource,
 ) {
-    for app_type in scope.apps().iter() {
-        let app_str = app_type.as_str();
-        let (proxy_enabled, auto_failover_enabled) = state.db.get_proxy_flags_sync(app_str);
-        let provider_id = crate::settings::get_effective_current_provider(&state.db, app_type)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        let event_data = serde_json::json!({
-            "appType": app_str,
-            "proxyEnabled": proxy_enabled,
-            "autoFailoverEnabled": auto_failover_enabled,
-            "providerId": provider_id,
-        });
-        if let Err(e) = app.emit("provider-switched", event_data) {
-            log::error!("发射 provider-switched 事件失败: {e}");
-        }
-    }
     if let Err(e) = app.emit(
         "profile-applied",
-        serde_json::json!({ "profileId": profile_id, "scope": scope.as_str() }),
+        serde_json::json!({ "profileId": profile_id, "scope": scope.as_str(), "source": source }),
     ) {
         log::error!("发射 profile-applied 事件失败: {e}");
     }
@@ -162,51 +147,61 @@ pub fn update_profile(
 }
 
 #[tauri::command]
-pub fn delete_profile(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    ProfileService::delete(&state, &id).map_err(|e| e.to_string())
+pub async fn delete_profile(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    super::run_app_state_blocking(&app, move |state| {
+        ProfileService::delete(state, &id).map_err(|e| e.to_string())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn clear_current_profile(state: State<'_, AppState>, scope: String) -> Result<(), String> {
+pub async fn clear_current_profile(app: tauri::AppHandle, scope: String) -> Result<(), String> {
     let scope = ProfileScope::parse(&scope).map_err(|e| e.to_string())?;
-    state
-        .db
-        .set_current_profile_id(scope.as_str(), None)
-        .map_err(|e| e.to_string())
+    super::run_app_state_blocking(&app, move |state| {
+        ProfileService::clear_current(state, scope).map_err(|e| e.to_string())
+    })
+    .await
 }
 
 /// 应用项目快照（只作用于发起页所属分组内的应用）。
 ///
-/// 注意：必须保持同步命令（跑在 Tauri 线程池）——`ProviderService::switch`
-/// 内部使用 block_on 获取切换锁，放进 async 命令会在运行时线程上 panic。
+/// The synchronous profile service switches the provider on a blocking worker.
 #[tauri::command]
-pub fn apply_profile(
+pub async fn apply_profile(
     app: tauri::AppHandle,
-    state: State<'_, AppState>,
     id: String,
     scope: String,
 ) -> Result<Vec<String>, String> {
     let scope = ProfileScope::parse(&scope).map_err(|e| e.to_string())?;
-    let (warnings, should_stop_proxy) =
-        ProfileService::apply(&state, &id, scope).map_err(|e| e.to_string())?;
+    apply_profile_and_publish(&app, id, scope, ProfileApplySource::Command).await
+}
 
-    if should_stop_proxy {
-        // sync 命令线程没有 Tokio runtime，无法直接 await stop()；
-        // 把停止服务放到 Tauri async runtime，停止后再补发事件刷新 UI。
-        let app_handle = app.clone();
-        let profile_id = id.clone();
-        let proxy_service = state.proxy_service.clone();
-        tauri::async_runtime::spawn(async move {
-            if let Err(e) = proxy_service.stop().await {
-                log::warn!("切换项目后停止代理服务失败: {e}");
-            }
-            if let Some(app_state) = app_handle.try_state::<AppState>() {
-                emit_profile_apply_events(&app_handle, app_state.inner(), &profile_id, scope);
-            }
-        });
-    } else {
-        emit_profile_apply_events(&app, &state, &id, scope);
+pub(crate) async fn apply_profile_and_publish(
+    app: &tauri::AppHandle,
+    id: String,
+    scope: ProfileScope,
+    source: ProfileApplySource,
+) -> Result<Vec<String>, String> {
+    let profile_id = id.clone();
+    let (warnings, proxy_service) = super::run_app_state_blocking(app, move |state| {
+        let warnings =
+            ProfileService::apply(state, &profile_id, scope).map_err(|e| e.to_string())?;
+        Ok((warnings, state.proxy_service.clone()))
+    })
+    .await?;
+
+    if let Err(e) = proxy_service.stop_if_no_takeover().await {
+        log::warn!("切换项目后停止代理服务失败: {e}");
     }
 
+    let app = app.clone();
+    if let Err(error) = super::run_command_blocking(move || {
+        emit_profile_applied(&app, Some(&id), scope, source);
+        Ok(())
+    })
+    .await
+    {
+        log::error!("Failed to publish applied profile: {error}");
+    }
     Ok(warnings)
 }

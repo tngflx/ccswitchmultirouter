@@ -1,10 +1,22 @@
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  act,
+  render,
+  screen,
+  fireEvent,
+  waitFor,
+} from "@testing-library/react";
+import {
+  focusManager,
+  QueryClient,
+  QueryClientProvider,
+} from "@tanstack/react-query";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import type { ReactElement } from "react";
 import { http, HttpResponse } from "msw";
 import type { Provider } from "@/types";
 import { ProviderList } from "@/components/providers/ProviderList";
+import { failoverApi } from "@/lib/api/failover";
+import type { FailoverQueueItem } from "@/types/proxy";
 import { server } from "../msw/server";
 
 const TAURI_ENDPOINT = "http://tauri.local";
@@ -14,6 +26,10 @@ const useSortableMock = vi.fn();
 const providerCardRenderSpy = vi.fn();
 const adaptationApiMocks = vi.hoisted(() => ({
   listCodexProviderAdaptationSummaries: vi.fn(),
+}));
+const failoverState = vi.hoisted(() => ({
+  enabled: false,
+  queue: [] as FailoverQueueItem[],
 }));
 
 vi.mock("@/lib/api/protocol-compatibility", () => ({
@@ -101,9 +117,10 @@ vi.mock("@/hooks/useStreamCheck", () => ({
   }),
 }));
 
-vi.mock("@/lib/query/failover", () => ({
-  useAutoFailoverEnabled: () => ({ data: false }),
-  useFailoverQueue: () => ({ data: [] }),
+vi.mock("@/lib/query/failover", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/query/failover")>()),
+  useAutoFailoverEnabled: () => ({ data: failoverState.enabled }),
+  useFailoverQueue: () => ({ data: failoverState.queue }),
   useAddToFailoverQueue: () => ({ mutate: vi.fn() }),
   useRemoveFromFailoverQueue: () => ({ mutate: vi.fn() }),
   useReorderFailoverQueue: () => ({ mutate: vi.fn() }),
@@ -133,6 +150,8 @@ function renderWithQueryClient(ui: ReactElement) {
 }
 
 beforeEach(() => {
+  failoverState.enabled = false;
+  failoverState.queue = [];
   useDragSortMock.mockReset();
   useSortableMock.mockReset();
   providerCardRenderSpy.mockClear();
@@ -157,6 +176,90 @@ beforeEach(() => {
 });
 
 describe("ProviderList Component", () => {
+  it.each([2, 24])(
+    "polls health once per interval for %i queued providers",
+    async (count) => {
+      vi.useFakeTimers();
+      const rows = Array.from({ length: count }, (_, index) =>
+        createProvider({ id: `provider-${index}` }),
+      );
+      const providers = Object.fromEntries(rows.map((row) => [row.id, row]));
+      failoverState.enabled = true;
+      failoverState.queue = rows.map((row, index) => ({
+        providerId: row.id,
+        providerName: row.name,
+        sortIndex: index,
+      }));
+      useDragSortMock.mockReturnValue({
+        sortedProviders: rows,
+        sensors: [],
+        handleDragEnd: vi.fn(),
+      });
+      const failure = {
+        provider_id: rows[0].id,
+        is_healthy: false,
+        consecutive_failures: 5,
+      };
+      const getHealth = vi
+        .spyOn(failoverApi, "getProviderHealth")
+        .mockResolvedValue([failure]);
+      const isFocused = vi
+        .spyOn(focusManager, "isFocused")
+        .mockReturnValue(true);
+      const queryClient = new QueryClient();
+      const list = (isProxyRunning: boolean) => (
+        <QueryClientProvider client={queryClient}>
+          <ProviderList
+            appId="claude"
+            providers={providers}
+            currentProviderId={rows[0].id}
+            onSwitch={vi.fn()}
+            onEdit={vi.fn()}
+            onDelete={vi.fn()}
+            onDuplicate={vi.fn()}
+            onOpenWebsite={vi.fn()}
+            isProxyRunning={isProxyRunning}
+            isProxyTakeover
+          />
+        </QueryClientProvider>
+      );
+      const { rerender, unmount } = render(list(true));
+      const advance = (ms: number) =>
+        act(async () => {
+          await vi.advanceTimersByTimeAsync(ms);
+        });
+      try {
+        await advance(20);
+        expect(getHealth).toHaveBeenCalledOnce();
+        expect(getHealth).toHaveBeenCalledWith("claude");
+        expect(providerCardRenderSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            provider: rows[0],
+            failoverHealth: failure,
+          }),
+        );
+        expect(providerCardRenderSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            provider: rows[1],
+            failoverHealth: null,
+          }),
+        );
+        await advance(10_000);
+        expect(getHealth).toHaveBeenCalledTimes(3);
+
+        rerender(list(false));
+        await advance(10_000);
+        expect(getHealth).toHaveBeenCalledTimes(3);
+      } finally {
+        unmount();
+        queryClient.clear();
+        getHealth.mockRestore();
+        isFocused.mockRestore();
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it("should render skeleton placeholders when loading", () => {
     const { container } = renderWithQueryClient(
       <ProviderList

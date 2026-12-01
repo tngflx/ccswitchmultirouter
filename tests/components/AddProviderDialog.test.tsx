@@ -9,7 +9,13 @@ const universalApiMocks = vi.hoisted(() => ({
   saveAndSync: vi.fn(),
 }));
 const queryClientMocks = vi.hoisted(() => ({
+  cancelQueries: vi.fn(),
   invalidateQueries: vi.fn(),
+  getQueryData: vi.fn(),
+  getQueryState: vi.fn(),
+  getQueryCache: vi.fn(),
+  resetQueries: vi.fn(),
+  setQueryData: vi.fn(),
 }));
 const universalProtocolMocks = vi.hoisted(() => ({
   preflightCodex: vi.fn(),
@@ -32,7 +38,13 @@ vi.mock("@tanstack/react-query", async (importOriginal) => {
   return {
     ...actual,
     useQueryClient: () => ({
+      cancelQueries: queryClientMocks.cancelQueries,
       invalidateQueries: queryClientMocks.invalidateQueries,
+      getQueryData: queryClientMocks.getQueryData,
+      getQueryState: queryClientMocks.getQueryState,
+      getQueryCache: queryClientMocks.getQueryCache,
+      resetQueries: queryClientMocks.resetQueries,
+      setQueryData: queryClientMocks.setQueryData,
     }),
   };
 });
@@ -136,6 +148,14 @@ vi.mock("@/components/providers/forms/ProviderForm", () => ({
 describe("AddProviderDialog", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    queryClientMocks.cancelQueries.mockResolvedValue(undefined);
+    queryClientMocks.getQueryData.mockReturnValue(undefined);
+    queryClientMocks.getQueryState.mockReturnValue(undefined);
+    queryClientMocks.getQueryCache.mockReturnValue({
+      findAll: () => [],
+      subscribe: () => () => undefined,
+    });
+    queryClientMocks.resetQueries.mockResolvedValue(undefined);
     providerFormProbe.providerId = undefined;
     mockFormValues = {
       name: "Test Provider",
@@ -177,6 +197,13 @@ describe("AddProviderDialog", () => {
         responsesModels: ["model-a"],
         chatModels: [],
         plan: { kind: "single", transport: "open_ai_responses" },
+      },
+      snapshot: {
+        logicalProvider: {
+          id: "committed-codex-source",
+          name: "Mixed Codex Relay",
+          settingsConfig: {},
+        },
       },
       projections: [],
       status: "committed",
@@ -294,6 +321,7 @@ describe("AddProviderDialog", () => {
     const user = userEvent.setup();
     const handleSubmit = vi.fn().mockResolvedValue(undefined);
     const handleOpenChange = vi.fn();
+    const handleCodexProviderSaved = vi.fn();
     mockFormValues = {
       name: "Mixed Codex Relay",
       websiteUrl: "https://relay.example",
@@ -312,6 +340,7 @@ describe("AddProviderDialog", () => {
       <AddProviderDialog
         open
         onOpenChange={handleOpenChange}
+        onCodexProviderSaved={handleCodexProviderSaved}
         appId="codex"
         onSubmit={handleSubmit}
       />,
@@ -338,6 +367,10 @@ describe("AddProviderDialog", () => {
     expect(universalProtocolMocks.preflightCodex).not.toHaveBeenCalled();
     expect(handleSubmit).not.toHaveBeenCalled();
     expect(handleOpenChange).toHaveBeenCalledWith(false);
+    expect(handleCodexProviderSaved).toHaveBeenCalledTimes(1);
+    expect(handleCodexProviderSaved).toHaveBeenCalledWith(
+      "committed-codex-source",
+    );
   });
 
   it("普通 Codex 新增没有 receipt 时按当前协议保存为未验证且不触发深度测试", async () => {

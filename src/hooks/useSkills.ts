@@ -3,6 +3,7 @@ import {
   useQuery,
   useQueryClient,
   keepPreviousData,
+  type QueryClient,
 } from "@tanstack/react-query";
 import {
   skillsApi,
@@ -325,6 +326,25 @@ export function useCheckSkillUpdates() {
   });
 }
 
+function applyUpdatedSkills(
+  queryClient: QueryClient,
+  updatedSkills: InstalledSkill[],
+) {
+  if (updatedSkills.length === 0) return;
+
+  const updatedById = new Map(updatedSkills.map((skill) => [skill.id, skill]));
+  queryClient.setQueryData<InstalledSkill[]>(
+    ["skills", "installed"],
+    (oldData) =>
+      oldData?.map((skill) => updatedById.get(skill.id) ?? skill) ??
+      updatedSkills,
+  );
+  queryClient.setQueryData<SkillUpdateInfo[]>(
+    ["skills", "updates"],
+    (oldData) => oldData?.filter((update) => !updatedById.has(update.id)),
+  );
+}
+
 /**
  * 更新单个 Skill
  */
@@ -332,26 +352,21 @@ export function useUpdateSkill() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => skillsApi.updateSkill(id),
-    onSuccess: (updatedSkill) => {
-      queryClient.setQueryData<InstalledSkill[]>(
-        ["skills", "installed"],
-        (oldData) => {
-          if (!oldData) return [updatedSkill];
-          return oldData.map((s) =>
-            s.id === updatedSkill.id ? updatedSkill : s,
-          );
-        },
-      );
-      queryClient.setQueryData<SkillUpdateInfo[]>(
-        ["skills", "updates"],
-        (oldData) => {
-          if (!oldData) return oldData;
-          return oldData.filter((u) => u.id !== updatedSkill.id);
-        },
-      );
-    },
+    onSuccess: (updatedSkill) =>
+      applyUpdatedSkills(queryClient, [updatedSkill]),
     // Updating creates an uninstall-style backup before replacing SSOT files;
     // refresh even when replacement or persistence fails later.
+    onSettled: () =>
+      queryClient.invalidateQueries({ queryKey: ["skills", "backups"] }),
+  });
+}
+
+export function useUpdateSkills() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (ids: string[]) => skillsApi.updateSkills(ids),
+    onSuccess: ({ updated }) => applyUpdatedSkills(queryClient, updated),
+    // A failed replacement can still create a backup.
     onSettled: () =>
       queryClient.invalidateQueries({ queryKey: ["skills", "backups"] }),
   });

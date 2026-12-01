@@ -119,16 +119,13 @@ const createImportExportMock = (overrides: Partial<ImportExportMock> = {}) => {
 
 let settingsMock = createSettingsMock();
 let importExportMock = createImportExportMock();
-const useImportExportSpy = vi.fn();
-let lastUseImportExportOptions: Record<string, unknown> | undefined;
 
 vi.mock("@/hooks/useSettings", () => ({
   useSettings: () => settingsMock,
 }));
 
 vi.mock("@/hooks/useImportExport", () => ({
-  useImportExport: (options?: Record<string, unknown>) =>
-    useImportExportSpy(options),
+  useImportExport: () => importExportMock,
 }));
 
 vi.mock("@/lib/api", () => ({
@@ -261,14 +258,6 @@ describe("SettingsPage Component", () => {
     tMock.mockImplementation((key: string) => key);
     settingsMock = createSettingsMock();
     importExportMock = createImportExportMock();
-    useImportExportSpy.mockReset();
-    useImportExportSpy.mockImplementation(
-      (options?: Record<string, unknown>) => {
-        lastUseImportExportOptions = options;
-        return importExportMock;
-      },
-    );
-    lastUseImportExportOptions = undefined;
     toastSuccessMock.mockReset();
     toastErrorMock.mockReset();
     settingsApi = (await import("@/lib/api")).settingsApi;
@@ -365,22 +354,6 @@ describe("SettingsPage Component", () => {
     fireEvent.click(screen.getByText("settings.tabAdvanced"));
 
     expect(scrollContainer!.scrollTop).toBe(0);
-  });
-
-  it("should pass onImportSuccess callback to useImportExport hook", async () => {
-    const onImportSuccess = vi.fn();
-
-    renderSettingsPage({ onImportSuccess });
-
-    expect(useImportExportSpy).toHaveBeenCalledWith(
-      expect.objectContaining({ onImportSuccess }),
-    );
-    expect(lastUseImportExportOptions?.onImportSuccess).toBe(onImportSuccess);
-
-    if (typeof lastUseImportExportOptions?.onImportSuccess === "function") {
-      await lastUseImportExportOptions.onImportSuccess();
-    }
-    expect(onImportSuccess).toHaveBeenCalledTimes(1);
   });
 
   it("should call saveSettings and close dialog when clicking save", async () => {

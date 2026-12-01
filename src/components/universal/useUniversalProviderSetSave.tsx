@@ -24,6 +24,7 @@ import {
   ProtocolLabCancelled,
   useProtocolLabWorkflow,
 } from "@/lib/protocol-lab/useProtocolLabWorkflow";
+import { reconcileCodexProjectionCaches } from "@/lib/query/orchestration";
 import type { UniversalProvider } from "@/types";
 import { prepareUnverifiedUniversalProvider } from "@/lib/protocol-lab/unverified-save";
 
@@ -35,51 +36,57 @@ export function isUniversalProviderSetCancelled(error: unknown): boolean {
 
 interface UseUniversalProviderSetSaveOptions {
   onCommitted?: () => void | Promise<void>;
+  onCodexProviderSaved?: (providerId: string) => void;
 }
 
 export function useUniversalProviderSetSave({
   onCommitted,
+  onCodexProviderSaved,
 }: UseUniversalProviderSetSaveOptions = {}) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const adapter = useMemo(() => createUniversalCodexProtocolLabAdapter(), []);
   const workflow = useProtocolLabWorkflow(adapter);
 
-  const refreshProviderViews = useCallback(async () => {
-    const refreshes = await Promise.allSettled([
-      queryClient.invalidateQueries({ queryKey: ["providers"] }),
-      queryClient.invalidateQueries({
-        queryKey: ["codex-provider-adaptation-summaries"],
-      }),
-      Promise.resolve(onCommitted?.()),
-    ]);
-    if (refreshes.some((refresh) => refresh.status === "rejected")) {
-      console.warn(
-        "Universal Provider Set committed, but one or more views failed to refresh",
-        refreshes,
-      );
-      toast.warning(
-        t("providerSet.viewsRefreshFailed", {
-          defaultValue:
-            "The model source was saved, but some pages could not refresh. Reopen those pages to restore them.",
+  const refreshProviderViews = useCallback(
+    async (projections: UniversalProviderSetCommitOutcome["projections"]) => {
+      const refreshes = await Promise.allSettled([
+        queryClient.invalidateQueries({ queryKey: ["providers"] }),
+        queryClient.invalidateQueries({
+          queryKey: ["codex-provider-adaptation-summaries"],
         }),
-      );
-    }
-    try {
-      await providersApi.updateTrayMenu();
-    } catch (error) {
-      console.warn(
-        "Failed to refresh tray menu after Universal Provider Set commit",
-        error,
-      );
-      toast.warning(
-        t("providerSet.trayRefreshFailed", {
-          defaultValue:
-            "The model source was saved, but the tray menu could not refresh. Reopen the app to restore it.",
-        }),
-      );
-    }
-  }, [onCommitted, queryClient, t]);
+        Promise.resolve(onCommitted?.()),
+      ]);
+      if (refreshes.some((refresh) => refresh.status === "rejected")) {
+        console.warn(
+          "Universal Provider Set committed, but one or more views failed to refresh",
+          refreshes,
+        );
+        toast.warning(
+          t("providerSet.viewsRefreshFailed", {
+            defaultValue:
+              "The model source was saved, but some pages could not refresh. Reopen those pages to restore them.",
+          }),
+        );
+      }
+      await reconcileCodexProjectionCaches(queryClient, projections);
+      try {
+        await providersApi.updateTrayMenu();
+      } catch (error) {
+        console.warn(
+          "Failed to refresh tray menu after Universal Provider Set commit",
+          error,
+        );
+        toast.warning(
+          t("providerSet.trayRefreshFailed", {
+            defaultValue:
+              "The model source was saved, but the tray menu could not refresh. Reopen the app to restore it.",
+          }),
+        );
+      }
+    },
+    [onCommitted, queryClient, t],
+  );
 
   const persistUniversalProviderSet = useCallback(
     async (
@@ -93,10 +100,12 @@ export function useUniversalProviderSetSave({
         ? prepareUnverifiedUniversalProvider(provider)
         : provider;
       const outcome = await workflow.save(draft);
-      await refreshProviderViews();
+      await refreshProviderViews(outcome.projections);
+      const codexProviderId = outcome.codexSnapshot?.logicalProvider.id;
+      if (codexProviderId) onCodexProviderSaved?.(codexProviderId);
       return outcome;
     },
-    [adapter, refreshProviderViews, workflow],
+    [adapter, onCodexProviderSaved, refreshProviderViews, workflow],
   );
 
   const retryProjection = useCallback(
@@ -116,13 +125,13 @@ export function useUniversalProviderSetSave({
           providersApi.retryCodexMultiRouterProjection(providerId),
         ),
       );
-      await refreshProviderViews();
+      await reconcileCodexProjectionCaches(queryClient, projections);
       if (projections.some((projection) => projection.state !== "ready")) {
         throw new Error("codex_provider_set_live_projection_failed");
       }
       return projections;
     },
-    [refreshProviderViews],
+    [queryClient],
   );
 
   const handleBack = useCallback(() => {

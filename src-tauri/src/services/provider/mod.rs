@@ -16,6 +16,7 @@ use std::future::Future;
 use crate::app_config::AppType;
 use crate::codex_multirouter::catalog::provider_catalog_models;
 use crate::codex_multirouter::mutation::CodexProviderMutationOutcome;
+use crate::codex_multirouter::projection::{ActivationProjection, CodexRoutingProjectionStatus};
 use crate::database::{
     validate_cost_multiplier, validate_pricing_source, ProviderSetDatabaseMutation,
     ProviderSetDatabaseTransaction,
@@ -37,16 +38,17 @@ pub use live::{
 };
 
 // Internal re-exports (pub(crate))
+#[cfg(test)]
+pub(crate) use live::build_codex_live_config_for_provider;
 pub(crate) use live::sanitize_claude_settings_for_live;
 pub(crate) use live::{
-    build_codex_live_config_for_provider, build_effective_settings_with_common_config,
-    codex_common_reasoning_effort, normalize_provider_common_config_for_storage,
+    build_effective_settings_with_common_config, codex_common_reasoning_effort,
+    normalize_provider_common_config_for_storage, prepare_codex_live_config_for_provider,
     provider_exists_in_live_config, strip_common_config_from_live_settings,
     sync_codex_router_provider, sync_current_provider_for_app_to_live,
     sync_live_for_provider_respecting_takeover, write_codex_config_only_with_common_config,
-    write_live_with_common_config, LiveSyncOutcome,
+    write_live_with_common_config, LiveSyncOutcome, PreparedCodexProviderConfig,
 };
-
 // Internal re-exports
 use live::{
     remove_hermes_provider_from_live, remove_openclaw_provider_from_live,
@@ -244,6 +246,25 @@ pub struct CodexSubagentPolicyPatch {
 }
 
 pub struct ProviderService;
+
+enum SwitchProjection {
+    Unchanged,
+    Verify(Option<Box<ActivationProjection>>),
+}
+
+struct ProviderUpdateOutcome {
+    updated: bool,
+    projection_status: Option<CodexRoutingProjectionStatus>,
+}
+
+impl From<bool> for ProviderUpdateOutcome {
+    fn from(updated: bool) -> Self {
+        Self {
+            updated,
+            projection_status: None,
+        }
+    }
+}
 
 /// Fail before switching or taking over a Codex provider whose explicit OAuth
 /// account was deleted. Never silently substitute another account.
@@ -678,6 +699,177 @@ mod tests {
                  wire_api = \"chat\"\n"
             )
         })
+    }
+
+    const DIRECT_CODEX_ROUTER_CONFIG: &str = r#"model_provider = "codex_model_router_v2"
+
+[model_providers.codex_model_router_v2]
+base_url = "https://router.example.test/v1"
+wire_api = "responses"
+"#;
+
+    #[test]
+    #[serial]
+    fn official_auth_edits_reproject_active_v2_takeover_once() {
+        use crate::codex_config::{
+            codex_catalog_publication_count, get_codex_auth_path, read_codex_config_text,
+            write_codex_live_atomic, CC_SWITCH_CODEX_MODEL_PROVIDER_ID,
+            CC_SWITCH_CODEX_ROUTER_MODEL_PROVIDER_ID,
+        };
+        use crate::codex_multirouter::projection::{
+            ensure_codex_multirouter_projection, inspect_codex_multirouter_projection,
+            read_projection_status, ProjectionState,
+        };
+        use crate::provider::{CodexOfficialAuthConfig, CodexOfficialAuthMode};
+
+        with_test_home(|state, _| {
+            let mut official = Provider::with_id(
+                crate::database::CODEX_OFFICIAL_PROVIDER_ID.into(),
+                "OpenAI Official".into(),
+                json!({
+                    "auth": {},
+                    "config": "model = \"gpt-5.5\"\n",
+                    "modelCatalog": {"models": [{"model": "gpt-5.5"}]}
+                }),
+                None,
+            );
+            official.category = Some("official".into());
+            official.meta = Some(ProviderMeta {
+                codex_official_auth: Some(CodexOfficialAuthConfig {
+                    mode: CodexOfficialAuthMode::DesktopCurrentLogin,
+                    account_id: None,
+                }),
+                ..Default::default()
+            });
+            let router = Provider::with_id(
+                "official-router".into(),
+                "Official Router".into(),
+                json!({
+                    "auth": {},
+                    "config": "",
+                    "codexRouting": {
+                        "schemaVersion": 2,
+                        "enabled": true,
+                        "routes": [{
+                            "id": "official",
+                            "enabled": true,
+                            "targetProviderId": official.id,
+                            "modelSelection": {"mode": "all"},
+                            "authPolicy": {"source": "provider_config"}
+                        }]
+                    }
+                }),
+                None,
+            );
+            state.db.save_provider("codex", &official).unwrap();
+            state.db.save_provider("codex", &router).unwrap();
+            state.db.set_current_provider("codex", &router.id).unwrap();
+            crate::settings::set_current_provider(&AppType::Codex, Some(&router.id)).unwrap();
+
+            let router_table = CC_SWITCH_CODEX_ROUTER_MODEL_PROVIDER_ID;
+            let local_url = "http://127.0.0.1:15721/v1";
+            let config = format!(
+                r#"model_provider = "{router_table}"
+model = "gpt-5.5"
+openai_base_url = "{local_url}"
+
+[features]
+user_preference = true
+
+[model_providers.{router_table}]
+name = "Official Router"
+base_url = "{local_url}"
+wire_api = "responses"
+request_max_retries = 1
+requires_openai_auth = true
+http_headers = {{ "x-cc-switch-proxy-mode" = "router" }}
+"#
+            );
+            let auth = json!({"auth_mode": "chatgpt", "tokens": {"access_token": "fixture"}});
+            write_codex_live_atomic(&auth, Some(&config)).unwrap();
+            let original_auth = fs::read(get_codex_auth_path()).unwrap();
+            let initial =
+                ensure_codex_multirouter_projection(&state.db, &router.id, false).unwrap();
+            assert_eq!(initial.state, ProjectionState::Ready);
+
+            for (mode, account_id, is_native, discovered_model) in [
+                (
+                    CodexOfficialAuthMode::ManagedOauth,
+                    Some("fixture-account".into()),
+                    false,
+                    "gpt-5.4-mini",
+                ),
+                (
+                    CodexOfficialAuthMode::DesktopCurrentLogin,
+                    None,
+                    true,
+                    "gpt-5.3-codex",
+                ),
+            ] {
+                official.meta.as_mut().unwrap().codex_official_auth =
+                    Some(CodexOfficialAuthConfig { mode, account_id });
+                official.settings_config["modelCatalog"]["models"] =
+                    json!([{"model": "gpt-5.5"}, {"model": discovered_model}]);
+                let before = codex_catalog_publication_count();
+                assert!(
+                    ProviderService::update(state, AppType::Codex, None, official.clone()).unwrap()
+                );
+                assert_eq!(codex_catalog_publication_count() - before, 1);
+                assert_eq!(fs::read(get_codex_auth_path()).unwrap(), original_auth);
+
+                let status = read_projection_status(&state.db, &router.id)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(status.state, ProjectionState::Ready);
+                let live = read_codex_config_text()
+                    .unwrap()
+                    .parse::<toml::Value>()
+                    .unwrap();
+                assert_eq!(live["openai_base_url"].as_str(), Some(local_url));
+                assert_eq!(live["features"]["user_preference"].as_bool(), Some(true));
+                for table in [router_table, CC_SWITCH_CODEX_MODEL_PROVIDER_ID] {
+                    let provider = &live["model_providers"][table];
+                    let mode = provider
+                        .get("http_headers")
+                        .and_then(|headers| headers.get("x-cc-switch-proxy-mode"))
+                        .and_then(toml::Value::as_str);
+                    let bearer = provider
+                        .get("experimental_bearer_token")
+                        .and_then(toml::Value::as_str);
+                    assert_eq!(mode, is_native.then_some("router"));
+                    assert_eq!(bearer, (!is_native).then_some("PROXY_MANAGED"));
+                    assert_eq!(provider["base_url"].as_str(), Some(local_url));
+                    assert_eq!(provider["requires_openai_auth"].as_bool(), Some(true));
+                    assert_eq!(provider["request_max_retries"].as_integer(), Some(1));
+                }
+            }
+
+            let mut live = read_codex_config_text()
+                .unwrap()
+                .parse::<toml_edit::DocumentMut>()
+                .unwrap();
+            live["model_providers"][CC_SWITCH_CODEX_MODEL_PROVIDER_ID]["requires_openai_auth"] =
+                toml_edit::value(false);
+            fs::write(
+                crate::codex_config::get_codex_config_path(),
+                live.to_string(),
+            )
+            .unwrap();
+            let drifted = inspect_codex_multirouter_projection(&state.db, &router.id).unwrap();
+            assert_eq!(drifted.state, ProjectionState::Pending);
+            let before = codex_catalog_publication_count();
+            let repaired =
+                ensure_codex_multirouter_projection(&state.db, &router.id, false).unwrap();
+            assert_eq!(repaired.state, ProjectionState::Ready);
+            assert_eq!(codex_catalog_publication_count() - before, 1);
+            assert_eq!(fs::read(get_codex_auth_path()).unwrap(), original_auth);
+            assert_eq!(
+                inspect_codex_multirouter_projection(&state.db, &router.id)
+                    .unwrap()
+                    .state,
+                ProjectionState::Ready,
+            );
+        });
     }
 
     #[test]
@@ -1457,6 +1649,56 @@ mod tests {
 
     #[test]
     #[serial]
+    fn subagent_policy_save_waits_for_the_active_codex_switch_before_writing() {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        with_test_home(|state, _| {
+            let router = subagent_policy_router_fixture(state);
+            thread::scope(|scope| {
+                let switch_guard = ProviderService::lock_codex_provider_switch(state);
+                let (start, started) = mpsc::sync_channel(0);
+                let (finish, finished) = mpsc::channel();
+                let router_id = &router.id;
+                scope.spawn(move || {
+                    start.send(()).expect("start Sub-Agent save");
+                    let result = ProviderService::update_codex_subagent_policy(
+                        state,
+                        router_id,
+                        CodexSubagentPolicyPatch {
+                            spawn_agent_models: None,
+                            subagent_version: Some(CodexSubagentPolicyVersion::V1),
+                            subagent_reasoning_effort: None,
+                        },
+                    );
+                    let _ = finish.send(result);
+                });
+
+                started
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("save worker started");
+                let early_result = finished.recv_timeout(Duration::from_millis(250));
+                let stored_during_switch = state.db.get_provider_by_id(router_id, "codex");
+                drop(switch_guard);
+
+                assert!(matches!(early_result, Err(mpsc::RecvTimeoutError::Timeout)));
+                assert_eq!(
+                    stored_during_switch.unwrap().unwrap().settings_config,
+                    router.settings_config
+                );
+                let saved = finished
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("save completed after switch")
+                    .expect("save Sub-Agent policy");
+                assert_eq!(
+                    saved.provider.settings_config["codexRouting"]["subagentVersion"],
+                    "v1"
+                );
+            });
+        });
+    }
+
+    #[test]
+    #[serial]
     fn with_test_home_isolates_cached_current_provider_from_recreated_fixture_ids() {
         let outer_home = crate::config::TestHomeGuard::new();
         let outer_environment_home = env::var_os("HOME");
@@ -1947,6 +2189,8 @@ mod tests {
             state.db.set_current_provider("codex", &router.id).unwrap();
             crate::settings::set_current_provider(&AppType::Codex, Some(&router.id)).unwrap();
 
+            crate::codex_config::write_codex_live_config_atomic(Some(DIRECT_CODEX_ROUTER_CONFIG))
+                .expect("seed the already-active Router facade");
             let result = ProviderService::update_codex_subagent_policy(
                 state,
                 &router.id,
@@ -1956,7 +2200,7 @@ mod tests {
                     spawn_agent_models: Some(vec!["pro".to_string()]),
                 },
             )
-            .expect("uninitialized current router can still project legacy roles");
+            .expect("current router can project legacy roles before initializing its V2 document");
             assert_eq!(
                 result.projection.status,
                 CodexSubagentV2ProjectionStatus::Applied
@@ -2373,6 +2617,108 @@ command = "example-mcp"
                 .expect("read rolled back provider")
                 .expect("provider exists");
             assert_eq!(stored.settings_config, provider.settings_config);
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn force_repair_switch_rolls_back_native_catalog_after_finalization_fails() {
+        use crate::codex_config::{
+            get_codex_agents_dir, get_codex_auth_path, get_codex_config_dir, get_codex_config_path,
+            get_codex_model_catalog_path, get_codex_models_cache_path, read_codex_config_text,
+            read_codex_model_catalog_snapshot,
+        };
+
+        with_test_home(|state, _| {
+            let make_provider = |id: &str, model: &str| {
+                let mut provider = Provider::with_id(
+                    id.to_string(),
+                    id.to_string(),
+                    json!({
+                        "auth": {},
+                        "config": format!(
+                            "model_provider = \"{id}\"\nmodel = \"{model}\"\n\
+                             [model_providers.{id}]\nname = \"{id}\"\n\
+                             base_url = \"https://example.test/v1\"\nwire_api = \"responses\"\n"
+                        ),
+                        "modelCatalog": { "models": [{ "model": model }] }
+                    }),
+                    None,
+                );
+                provider.meta = Some(ProviderMeta {
+                    api_format: Some("openai_responses".to_string()),
+                    ..Default::default()
+                });
+                state.db.save_provider("codex", &provider).unwrap();
+                provider
+            };
+            let previous = make_provider("previous", "previous-model");
+            let target = make_provider("target", "target-model");
+            ProviderService::switch(state, AppType::Codex, &previous.id)
+                .expect("publish the previous provider");
+
+            let profile = crate::database::Profile {
+                id: "workspace".to_string(),
+                name: "Workspace".to_string(),
+                payload: json!({"providers": {"codex": previous.id}}).to_string(),
+                sort_order: None,
+                created_at: Some(1),
+                updated_at: Some(1),
+            };
+            state.db.save_profile(&profile).unwrap();
+            state
+                .db
+                .set_current_profile_id("codex", Some(&profile.id))
+                .unwrap();
+
+            let original_live = read_codex_config_text().expect("read previous live config");
+            let original_catalog = read_codex_model_catalog_snapshot(&original_live)
+                .expect("verify previous publication")
+                .expect("read previous catalog");
+            assert_eq!(original_catalog["models"][0]["slug"], "previous-model");
+            let agents_dir = get_codex_agents_dir();
+            let previous_role = agents_dir.join("previous-model.toml");
+            let target_role = agents_dir.join("target-model.toml");
+            assert!(previous_role.is_file());
+            assert!(!target_role.exists());
+            let paths = [
+                get_codex_config_path(),
+                get_codex_auth_path(),
+                get_codex_model_catalog_path(),
+                get_codex_models_cache_path(),
+                get_codex_config_dir().join("models_cache.cc-switch-backup.json"),
+                crate::codex_config_consistency::managed_activation_receipt_path(),
+                previous_role.clone(),
+                target_role.clone(),
+            ];
+            let read_files = || paths.each_ref().map(|path| std::fs::read(path).ok());
+            let before = read_files();
+
+            let error = ProviderService::force_repair_and_switch_codex_provider_with_finalize(
+                state,
+                &target.id,
+                |_| {
+                    let live = read_codex_config_text().expect("read target live config");
+                    let catalog = read_codex_model_catalog_snapshot(&live)
+                        .expect("verify target publication")
+                        .expect("read target catalog");
+                    assert_eq!(catalog["models"][0]["slug"], "target-model");
+                    assert!(target_role.is_file());
+                    assert!(!previous_role.exists());
+                    Err(AppError::Config("fixture finalization failure".into()))
+                },
+            )
+            .expect_err("force repair must report the late failure");
+
+            assert!(error.to_string().contains("fixture finalization failure"));
+            assert_eq!(read_files(), before);
+            assert_eq!(
+                ProviderService::current(state, AppType::Codex).unwrap(),
+                previous.id
+            );
+            let active_profile = state.db.get_profile(&profile.id).unwrap().unwrap();
+            assert_eq!(active_profile.payload, profile.payload);
+            assert_eq!(active_profile.updated_at, profile.updated_at);
         });
     }
 
@@ -4169,7 +4515,7 @@ command = "legacy-cmd"
         crate::settings::reload_settings().expect("reload settings");
 
         let db = Arc::new(Database::memory().expect("init db"));
-        let state = AppState::new(db.clone());
+        let state = Arc::new(AppState::new(db.clone()));
         let mut proxy_config = db.get_proxy_config().await.expect("get proxy config");
         proxy_config.listen_port = 0;
         db.update_proxy_config(proxy_config)
@@ -4244,8 +4590,27 @@ wire_api = "responses"
         db.set_current_profile_id("codex", Some(profile_id))
             .expect("activate profile");
 
+        let observed_state = Arc::downgrade(&state);
+        let (snapshot_written, write_observed) = std::sync::mpsc::channel();
+        db.conn.lock().unwrap().update_hook(Some(
+            move |_: rusqlite::hooks::Action, _: &str, table: &str, _: i64| {
+                if table == "profiles" {
+                    let state = observed_state.upgrade().expect("observe live test state");
+                    snapshot_written
+                        .send(block_on_tauri_runtime(
+                            state.proxy_service.is_switch_in_progress_for_app("codex"),
+                        ))
+                        .expect("record lock state during profile snapshot write");
+                }
+            },
+        ));
         ProviderService::switch(&state, AppType::Codex, "deepseek")
             .expect("switch to DeepSeek through local proxy");
+        assert_eq!(write_observed.try_recv(), Ok(true));
+        db.conn
+            .lock()
+            .unwrap()
+            .update_hook(None::<fn(rusqlite::hooks::Action, &str, &str, i64)>);
 
         let live_config = std::fs::read_to_string(crate::codex_config::get_codex_config_path())
             .expect("read Codex live config");
@@ -4467,6 +4832,9 @@ wire_api = "responses"
     #[tokio::test]
     #[serial]
     async fn switching_codex_router_provider_auto_enables_dedicated_local_takeover() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         let _home = TempHome::new();
         crate::settings::reload_settings().expect("reload settings");
         let cache_path = crate::codex_config::get_codex_config_dir().join("models_cache.json");
@@ -4630,8 +4998,52 @@ openai_base_url = "http://127.0.0.1:15721/v1"
             "target Provider catalog is the compiler SSOT before activation"
         );
 
+        let profile_reads = Arc::new(AtomicUsize::new(0));
+        let observed_reads = profile_reads.clone();
+        db.conn
+            .lock()
+            .unwrap()
+            .authorizer(Some(move |context: AuthContext<'_>| {
+                if matches!(
+                    context.action,
+                    AuthAction::Read {
+                        table_name: "profiles",
+                        column_name: "payload",
+                    }
+                ) {
+                    observed_reads.fetch_add(1, Ordering::Relaxed);
+                }
+                Authorization::Allow
+            }));
+        let publication_count = crate::codex_config::codex_catalog_publication_count;
+        let compilation_count = crate::codex_multirouter::compiler::router_compilation_count;
+        let publications_before_cold_switch = publication_count();
+        let compilations_before_cold_switch = compilation_count();
         let switch_result = ProviderService::switch(&state, AppType::Codex, "codex-openai-router")
             .expect("switch router through local proxy takeover");
+        assert_eq!(
+            compilation_count() - compilations_before_cold_switch,
+            1,
+            "cold activation should verify the projection it wrote without compiling twice"
+        );
+        assert_eq!(
+            profile_reads.load(Ordering::Relaxed),
+            1,
+            "cold activation should read the active profile snapshot once"
+        );
+        assert_eq!(
+            publication_count() - publications_before_cold_switch,
+            1,
+            "cold activation should publish the live catalog once"
+        );
+        let assert_projection_ready = || {
+            use crate::codex_multirouter::projection::{read_projection_status, ProjectionState};
+            let status = read_projection_status(&db, &router.id)
+                .expect("read projection status")
+                .expect("recorded projection status");
+            assert_eq!(status.state, ProjectionState::Ready);
+        };
+        assert_projection_ready();
         assert_eq!(
             db.get_provider_by_id("openai", "codex")
                 .expect("read target after switch")
@@ -4784,6 +5196,63 @@ openai_base_url = "http://127.0.0.1:15721/v1"
                 .enabled,
             "switching a Codex MultiRouter provider should enable Codex takeover"
         );
+
+        let mut profile = db
+            .get_profile("active-workspace")
+            .expect("load active profile")
+            .expect("active profile exists");
+        let valid_payload = std::mem::replace(&mut profile.payload, "{".to_string());
+        db.save_profile(&profile).expect("seed malformed profile");
+        profile_reads.store(0, Ordering::Relaxed);
+        let publications_before_hot_switch = publication_count();
+        let compilations_before_hot_switch = compilation_count();
+        let hot_switch = ProviderService::switch(&state, AppType::Codex, &router.id)
+            .expect("switch router while takeover is active");
+        assert_eq!(
+            compilation_count() - compilations_before_hot_switch,
+            1,
+            "hot activation should verify the written projection without recompiling"
+        );
+        assert_eq!(
+            profile_reads.load(Ordering::Relaxed),
+            1,
+            "hot activation should read a malformed profile snapshot once"
+        );
+        assert_eq!(
+            hot_switch.warnings,
+            ["profile_provider_snapshot_sync_failed"]
+        );
+        assert_eq!(
+            publication_count() - publications_before_hot_switch,
+            1,
+            "hot activation should publish the live catalog once"
+        );
+        assert_projection_ready();
+        profile.payload = valid_payload;
+        db.save_profile(&profile).expect("restore active profile");
+        db.conn
+            .lock()
+            .unwrap()
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+
+        std::fs::remove_file(&cache_path).expect("remove picker cache before read-back");
+        let publications_before_repair = publication_count();
+        let warnings = ProviderService::verify_codex_multirouter_projection_after_activation(
+            &state, &router.id, None,
+        )
+        .expect("repair incomplete projection after activation");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            publication_count() - publications_before_repair,
+            1,
+            "a missing picker cache should trigger one repair publication"
+        );
+        let repaired_cache: Value =
+            serde_json::from_slice(&std::fs::read(&cache_path).expect("recreate picker cache"))
+                .expect("parse the repaired picker cache");
+        assert_eq!(repaired_cache["client_version"], cache["client_version"]);
+        assert_eq!(repaired_cache["models"], cache["models"]);
+        assert_projection_ready();
 
         let seed_stale_three_model_picker = || {
             // 模拟用户现场：DB/current provider 已经有完整 MultiRouter 目录，
@@ -6340,10 +6809,7 @@ requires_openai_auth = true
         });
     }
 
-    #[test]
-    fn deleting_universal_provider_cascades_its_generated_codex_route_dependencies() {
-        let db = Arc::new(Database::memory().expect("memory db"));
-        let state = AppState::new(db.clone());
+    fn save_universal_delete_fixture(db: &Database) {
         let mut universal = UniversalProvider::new(
             "shared".to_string(),
             "Shared".to_string(),
@@ -6351,7 +6817,9 @@ requires_openai_auth = true
             "https://example.com".to_string(),
             "secret".to_string(),
         );
+        universal.apps.claude = true;
         universal.apps.codex = true;
+        universal.apps.gemini = true;
         universal.models = UniversalProviderModels {
             codex: Some(CodexModelConfig {
                 model: Some("shared-model".to_string()),
@@ -6361,6 +6829,10 @@ requires_openai_auth = true
         };
         db.save_universal_provider(&universal)
             .expect("save universal provider");
+        db.save_provider("claude", &universal.to_claude_provider().unwrap())
+            .expect("save generated Claude child");
+        db.save_provider("gemini", &universal.to_gemini_provider().unwrap())
+            .expect("save generated Gemini child");
 
         let mut generated = universal
             .to_codex_provider()
@@ -6396,18 +6868,241 @@ requires_openai_auth = true
         db.save_provider("codex", &official).expect("save official");
         db.set_current_provider("codex", "codex-official")
             .expect("set non-router current provider");
+    }
 
-        ProviderService::delete_universal(&state, "shared").expect("delete universal provider");
-
-        let saved_router = db
-            .get_provider_by_id("router", "codex")
-            .expect("read router")
-            .expect("router remains");
+    fn assert_universal_delete_children(db: &Database, present: bool) {
         assert_eq!(
-            saved_router.settings_config["codexRouting"]["routes"],
-            json!([]),
-            "generated Codex Provider deletion must not leave a dangling V2 route"
+            db.get_universal_provider("shared").unwrap().is_some(),
+            present
         );
+        for app in ["claude", "codex", "gemini"] {
+            assert_eq!(
+                db.get_provider_by_id(&format!("universal-{app}-shared"), app)
+                    .unwrap()
+                    .is_some(),
+                present,
+                "generated {app} child"
+            );
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn deleting_universal_provider_cascades_its_generated_codex_route_dependencies() {
+        with_test_home(|state, _| {
+            let db = state.db.as_ref();
+            save_universal_delete_fixture(db);
+            let mut other = db.get_universal_provider("shared").unwrap().unwrap();
+            other.id = "unrelated".to_string();
+            db.save_universal_provider(&other).unwrap();
+
+            ProviderService::delete_universal(state, "shared").expect("delete universal provider");
+
+            assert_universal_delete_children(db, false);
+            assert!(db.get_universal_provider("unrelated").unwrap().is_some());
+            let saved_router = db.get_provider_by_id("router", "codex").unwrap().unwrap();
+            assert_eq!(
+                saved_router.settings_config["codexRouting"]["routes"],
+                json!([])
+            );
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn deleting_universal_provider_with_an_active_child_preserves_the_whole_set() {
+        with_test_home(|state, _| {
+            let db = state.db.as_ref();
+            save_universal_delete_fixture(db);
+            for app in [AppType::Codex, AppType::Claude, AppType::Gemini] {
+                let app_id = app.as_str();
+                let child_id = format!("universal-{app_id}-shared");
+                db.set_current_provider(app_id, &child_id).unwrap();
+
+                assert!(ProviderService::delete_universal(state, "shared").is_err());
+
+                assert_universal_delete_children(db, true);
+                db.save_provider(
+                    app_id,
+                    &Provider::with_id(
+                        "replacement".to_string(),
+                        "Replacement".to_string(),
+                        json!({}),
+                        None,
+                    ),
+                )
+                .unwrap();
+                db.set_current_provider(app_id, "replacement").unwrap();
+            }
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn deleting_universal_provider_rolls_back_children_and_routes_if_definition_write_fails() {
+        with_test_home(|state, _| {
+            let db = state.db.as_ref();
+            save_universal_delete_fixture(db);
+            db.conn
+                .lock()
+                .unwrap()
+                .execute_batch(
+                    "CREATE TRIGGER fail_universal_definition_write
+                 BEFORE INSERT ON settings
+                 WHEN NEW.key = 'universal_providers'
+                 BEGIN
+                   SELECT RAISE(ABORT, 'injected Universal definition write failure');
+                 END;",
+                )
+                .unwrap();
+
+            let error = ProviderService::delete_universal(state, "shared").unwrap_err();
+
+            assert!(error
+                .to_string()
+                .contains("injected Universal definition write failure"));
+            assert_universal_delete_children(db, true);
+            let router = db.get_provider_by_id("router", "codex").unwrap().unwrap();
+            assert_eq!(
+                router.settings_config["codexRouting"]["routes"][0]["targetProviderId"],
+                json!("universal-codex-shared")
+            );
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn universal_child_switch_reads_the_provider_after_acquiring_the_switch_lock() {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        with_test_home(|state, _| {
+            save_universal_delete_fixture(state.db.as_ref());
+            let child_id = "universal-claude-shared";
+
+            thread::scope(|scope| {
+                let switch_guard =
+                    block_on_tauri_runtime(state.proxy_service.lock_switch_for_app("claude"));
+                let (switch_started, started) = mpsc::sync_channel(0);
+                let (switch_finished, finished) = mpsc::channel();
+                scope.spawn(move || {
+                    switch_started.send(()).expect("notify switch start");
+                    switch_finished
+                        .send(ProviderService::switch(state, AppType::Claude, child_id))
+                        .expect("report switch result");
+                });
+
+                started
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("join switch start");
+                let before_delete = finished.recv_timeout(Duration::from_millis(250));
+                state.db.delete_provider("claude", child_id).unwrap();
+                drop(switch_guard);
+
+                assert!(matches!(
+                    before_delete,
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ));
+                let error = finished
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("switch completed after deletion")
+                    .expect_err("switch cannot use a deleted child");
+                assert!(error
+                    .to_string()
+                    .contains("供应商 universal-claude-shared 不存在"));
+            });
+
+            assert_ne!(
+                crate::settings::get_current_provider(&AppType::Claude).as_deref(),
+                Some(child_id)
+            );
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn universal_codex_disable_checks_current_provider_after_waiting_for_switch() {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        with_test_home(|state, _| {
+            let app = AppType::Codex.as_str();
+            let mut universal = UniversalProvider::new(
+                "shared".into(),
+                "Shared".into(),
+                "custom".into(),
+                "https://example.invalid/v1".into(),
+                "test-key".into(),
+            );
+            universal.apps.codex = true;
+            universal.models.codex = Some(CodexModelConfig {
+                model: Some("shared-model".into()),
+                reasoning_effort: None,
+            });
+            let child = universal.to_codex_provider().expect("generate Codex child");
+            state
+                .db
+                .save_provider(app, &child)
+                .expect("save Codex child");
+            state
+                .db
+                .save_universal_provider(&universal)
+                .expect("save Universal definition");
+            universal.apps.codex = false;
+
+            thread::scope(|scope| {
+                let switch_guard =
+                    block_on_tauri_runtime(state.proxy_service.lock_switch_for_app(app));
+                let (disable_started, started) = mpsc::sync_channel(0);
+                let (disable_finished, finished) = mpsc::channel();
+                scope.spawn(move || {
+                    disable_started.send(()).expect("notify disable start");
+                    disable_finished
+                        .send(
+                            ProviderService::save_and_sync_universal_to_apps_with_codex_profiles(
+                                state,
+                                universal,
+                                None,
+                                &[],
+                            ),
+                        )
+                        .expect("report disable result");
+                });
+
+                started
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("join disable start");
+                let before_switch = finished.recv_timeout(Duration::from_millis(250));
+                let selection = state.db.set_current_provider(app, &child.id);
+                drop(switch_guard);
+
+                assert!(matches!(
+                    before_switch,
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ));
+                selection.expect("select the child while the switch lock is held");
+                let error = finished
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("disable completed after the switch")
+                    .expect_err("the selected Codex child must remain enabled");
+                assert!(error
+                    .to_string()
+                    .contains("无法禁用当前正在使用的 Codex 子供应商"));
+            });
+
+            assert!(state
+                .db
+                .get_provider_by_id(&child.id, app)
+                .unwrap()
+                .is_some());
+            assert!(
+                state
+                    .db
+                    .get_universal_provider("shared")
+                    .unwrap()
+                    .unwrap()
+                    .apps
+                    .codex
+            );
+        });
     }
 
     #[test]
@@ -6749,6 +7444,8 @@ requires_openai_auth = true
             };
 
             let current = || db.get_provider_by_id(&router.id, "codex").unwrap().unwrap();
+            crate::codex_config::write_codex_live_config_atomic(Some(DIRECT_CODEX_ROUTER_CONFIG))
+                .expect("seed the device's active Router facade");
             let expected = current();
             let mut reordered = expected.clone();
             reordered.settings_config["codexRouting"]["modelOrder"] = json!(["model-b", "model-a"]);
@@ -6764,8 +7461,14 @@ requires_openai_auth = true
                 json!(["model-a", "model-b"])
             );
 
-            ProviderService::update_codex_router_if_unchanged(state, reordered, &expected)
-                .expect("save the order using the current router snapshot");
+            let projection =
+                ProviderService::update_codex_router_if_unchanged(state, reordered, &expected)
+                    .expect("save the order using the current router snapshot")
+                    .expect("return the projection after the profile repair");
+            assert_eq!(
+                projection.state,
+                crate::codex_multirouter::projection::ProjectionState::Ready,
+            );
             assert_eq!(profile_provider(), json!(router.id));
             assert_eq!(
                 current().settings_config["codexRouting"]["modelOrder"],
@@ -6795,8 +7498,14 @@ requires_openai_auth = true
             let committed = current();
             let mut restored = committed.clone();
             restored.settings_config["codexRouting"]["modelOrder"] = json!(["model-a", "model-b"]);
-            ProviderService::update_codex_router_if_unchanged(state, restored, &committed)
-                .expect("save a new order with the Router already owning the live projection");
+            let projection =
+                ProviderService::update_codex_router_if_unchanged(state, restored, &committed)
+                    .expect("save a new order with the Router already owning the live projection")
+                    .expect("return the projection from mutation finalization");
+            assert_eq!(
+                projection.state,
+                crate::codex_multirouter::projection::ProjectionState::Ready,
+            );
             let writes: u32 = db
                 .conn
                 .lock()
@@ -6809,6 +7518,29 @@ requires_openai_auth = true
                 writes, 1,
                 "a verified projection must be published only once"
             );
+
+            crate::settings::set_current_provider(&AppType::Codex, None).unwrap();
+            db.set_current_provider("codex", "").unwrap();
+            assert_eq!(
+                crate::settings::get_effective_current_provider(db, &AppType::Codex).unwrap(),
+                None
+            );
+            assert_eq!(
+                crate::codex_multirouter::active_codex_router_id(db).unwrap(),
+                Some(router.id.clone())
+            );
+            let committed = current();
+            let mut reordered = committed.clone();
+            reordered.settings_config["codexRouting"]["modelOrder"] = json!(["model-b", "model-a"]);
+            let projection =
+                ProviderService::update_codex_router_if_unchanged(state, reordered, &committed)
+                    .expect("save an order for the workspace profile's active Router")
+                    .expect("return the workspace profile's projection");
+            assert_eq!(
+                projection.state,
+                crate::codex_multirouter::projection::ProjectionState::Ready,
+            );
+            assert_eq!(projection.router_provider_id, router.id);
         });
     }
 
@@ -6955,6 +7687,7 @@ requires_openai_auth = true
     }
 
     #[test]
+    #[serial]
     fn partial_manual_overrides_do_not_erase_automatic_models_real_probe_authority() {
         use crate::protocol_compatibility::{
             compile_provider_probe_candidate_for_model, ProbeReadiness,
@@ -6962,6 +7695,7 @@ requires_openai_auth = true
         };
         use crate::provider::{CodexProtocolMode, CodexProtocolOverride};
 
+        let _home = crate::config::TestHomeGuard::new();
         for universal in [false, true] {
             for readiness in [ProbeReadiness::Verified, ProbeReadiness::Partial] {
                 let db = Arc::new(Database::memory().unwrap());
@@ -7023,13 +7757,15 @@ requires_openai_auth = true
                 );
                 db.save_protocol_compatibility_result(&record).unwrap();
                 let result = if universal {
+                    let _commit_guard = state.lock_codex_provider_set_commit();
+                    let _switch_guard = ProviderService::lock_codex_provider_switch(&state);
                     ProviderService::save_and_sync_universal_to_apps_with_codex_protocol_state_and_publisher(
                         &state,
                         definition,
                         Some(provider.clone()),
                         &[],
                         &[],
-                        |artifact| {
+                        |artifact, _| {
                             Ok(crate::codex_multirouter::projection::ProjectionReadBack::verified(
                                 artifact.dependency_fingerprint.clone(),
                             ))
@@ -7417,6 +8153,55 @@ requires_openai_auth = true
     }
 
     #[test]
+    #[serial]
+    fn codex_delete_checks_current_provider_after_waiting_for_switch() {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        with_test_home(|state, _| {
+            let app = AppType::Codex.as_str();
+            let id = "delete-after-switch";
+            let provider = Provider::with_id(id.into(), "Relay".into(), json!({}), None);
+            state
+                .db
+                .save_provider(app, &provider)
+                .expect("save provider");
+
+            thread::scope(|scope| {
+                let switch_guard =
+                    block_on_tauri_runtime(state.proxy_service.lock_switch_for_app(app));
+                let (delete_started, started) = mpsc::sync_channel(0);
+                let (delete_finished, finished) = mpsc::channel();
+                scope.spawn(move || {
+                    delete_started.send(()).expect("notify delete start");
+                    delete_finished
+                        .send(ProviderService::delete(state, AppType::Codex, id))
+                        .expect("report delete result");
+                });
+
+                started
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("join delete start");
+                let before_switch = finished.recv_timeout(Duration::from_millis(250));
+                let selection = state.db.set_current_provider(app, id);
+                drop(switch_guard);
+
+                assert!(matches!(
+                    before_switch,
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ));
+                selection.expect("switch selected the provider");
+                let error = finished
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("delete completed after the switch")
+                    .expect_err("cannot delete the provider selected by the switch");
+                assert!(error.to_string().contains("无法删除当前正在使用的供应商"));
+            });
+
+            assert!(state.db.get_provider_by_id(id, app).unwrap().is_some());
+        });
+    }
+
+    #[test]
     fn deleting_a_generated_provider_set_leaf_is_rejected_before_database_mutation() {
         let db = Arc::new(Database::memory().expect("memory db"));
         let state = AppState::new(db.clone());
@@ -7672,7 +8457,7 @@ requires_openai_auth = true
 
     #[test]
     #[serial]
-    fn codex_v2_router_common_config_sync_updates_live_toml() {
+    fn codex_v2_router_common_config_sync_publishes_one_compiled_projection() {
         let _home = TempHome::new();
         crate::settings::reload_settings().expect("reload settings");
         let db = Arc::new(Database::memory().expect("init db"));
@@ -7720,13 +8505,25 @@ requires_openai_auth = true
         )
         .expect("save common config");
 
-        crate::codex_config::write_codex_live_config_atomic(Some(
-            "model_reasoning_effort = \"high\"\n",
-        ))
+        let live_auth = json!({"auth_mode": "chatgpt"});
+        crate::codex_config::write_codex_live_atomic(
+            &live_auth,
+            Some(&format!(
+                "model_reasoning_effort = \"high\"\n{DIRECT_CODEX_ROUTER_CONFIG}\n[features]\nuser_preference = true\n"
+            )),
+        )
         .expect("seed stale live config");
 
+        let route_auth_resolution_count =
+            crate::codex_multirouter::compiler::route_auth_resolution_count;
+        let resolutions_before = route_auth_resolution_count();
         ProviderService::sync_current_provider_for_app(&state, AppType::Codex)
             .expect("sync router");
+        assert_eq!(
+            route_auth_resolution_count() - resolutions_before,
+            1,
+            "sync must compile the route once for the published projection"
+        );
 
         let live = crate::codex_config::read_codex_config_text().expect("read live config");
         let parsed = live.parse::<toml::Value>().expect("parse live config");
@@ -7736,6 +8533,27 @@ requires_openai_auth = true
                 .and_then(toml::Value::as_str),
             Some("medium"),
             "V2 Router sync must publish the latest Common Config into live TOML"
+        );
+        assert_eq!(parsed["features"]["user_preference"].as_bool(), Some(true));
+        assert_eq!(
+            parsed["model_provider"].as_str(),
+            Some("codex_model_router_v2")
+        );
+        assert_eq!(
+            parsed["model_providers"]["codex_model_router_v2"]["base_url"].as_str(),
+            Some("https://router.example.test/v1")
+        );
+        let saved_auth: Value =
+            serde_json::from_slice(&fs::read(crate::codex_config::get_codex_auth_path()).unwrap())
+                .expect("read live authentication");
+        assert_eq!(saved_auth, live_auth);
+        let projection =
+            crate::codex_multirouter::projection::read_projection_status(&db, "router")
+                .expect("read publication status")
+                .expect("recorded publication");
+        assert_eq!(
+            projection.state,
+            crate::codex_multirouter::projection::ProjectionState::Ready
         );
     }
 
@@ -7784,6 +8602,8 @@ requires_openai_auth = true
             Some("model_reasoning_effort = \"high\"\n".to_string()),
         )
         .expect("save Common Config matching the old Router value");
+        crate::codex_config::write_codex_live_config_atomic(Some(DIRECT_CODEX_ROUTER_CONFIG))
+            .expect("seed the active Router facade");
         let owned = crate::codex_multirouter::projection::build_projection_artifact(&db, "router")
             .expect("derive explicit Common Config ownership");
         assert_eq!(
@@ -7876,6 +8696,8 @@ requires_openai_auth = true
             Some("model_reasoning_effort = \"medium\"\n".to_string()),
         )
         .expect("save Common Config fallback");
+        crate::codex_config::write_codex_live_config_atomic(Some(DIRECT_CODEX_ROUTER_CONFIG))
+            .expect("seed the active Router facade");
         for (requested, expected) in [("high", "high"), ("max", "medium")] {
             router.settings_config["codexRouting"]["defaultReasoningEffort"] = json!(requested);
             db.save_provider("codex", &router)
@@ -8631,6 +9453,7 @@ impl ProviderService {
             protocol_observations,
             expected_provider,
         )
+        .map(|outcome| outcome.updated)
     }
 
     pub(crate) fn update_with_prepared_protocol_state_if_unchanged(
@@ -8659,6 +9482,7 @@ impl ProviderService {
             protocol_observations,
             expected_provider,
         )
+        .map(|outcome| outcome.updated)
     }
 
     fn update_with_validated_precondition(
@@ -8669,7 +9493,7 @@ impl ProviderService {
         protocol_profiles: &[ProtocolCompatibilityRecord],
         protocol_observations: &[ProtocolCompatibilityRecord],
         expected_provider: Option<&Provider>,
-    ) -> Result<bool, AppError> {
+    ) -> Result<ProviderUpdateOutcome, AppError> {
         let provider = Self::prepare_provider_for_mutation(state, &app_type, provider)?;
         Self::update_with_prepared_validated_precondition(
             state,
@@ -8690,14 +9514,14 @@ impl ProviderService {
         protocol_profiles: &[ProtocolCompatibilityRecord],
         protocol_observations: &[ProtocolCompatibilityRecord],
         expected_provider: Option<&Provider>,
-    ) -> Result<bool, AppError> {
+    ) -> Result<ProviderUpdateOutcome, AppError> {
         if app_type == AppType::Pi {
             if !protocol_profiles.is_empty() || !protocol_observations.is_empty() {
                 return Err(AppError::InvalidInput(
                     "Pi providers do not accept Codex protocol evidence".to_string(),
                 ));
             }
-            return pi::update(state, original_id, provider);
+            return pi::update(state, original_id, provider).map(Into::into);
         }
         let original_id = original_id.unwrap_or(provider.id.as_str()).to_string();
         let existing_provider = state
@@ -8787,7 +9611,7 @@ impl ProviderService {
                 crate::settings::set_current_provider(&app_type, Some(provider.id.as_str()))?;
             }
 
-            return Ok(true);
+            return Ok(true.into());
         }
 
         // Additive mode apps (OpenCode, OpenClaw): only sync to live when the provider
@@ -8825,7 +9649,7 @@ impl ProviderService {
                     }
                     return Err(err);
                 }
-                return Ok(true);
+                return Ok(true.into());
             }
             let live_config_managed = Self::check_live_config_exists(
                 &app_type,
@@ -8843,10 +9667,10 @@ impl ProviderService {
             state.db.save_provider(app_type.as_str(), &provider)?;
 
             if !live_config_managed {
-                return Ok(true);
+                return Ok(true.into());
             }
             write_live_with_common_config(state.db.as_ref(), &app_type, &provider)?;
-            return Ok(true);
+            return Ok(true.into());
         }
 
         // Resolve current ownership before the domain mutation. A stale active-project
@@ -8896,6 +9720,24 @@ impl ProviderService {
         }
 
         if codex_official_auth_changed {
+            if let Some(pending) = mutation.projections.iter().find(|projection| {
+                projection.state == crate::codex_multirouter::projection::ProjectionState::Pending
+            }) {
+                let owner = crate::codex_multirouter::active_codex_router_id(&state.db)?;
+                if owner.as_deref() == Some(pending.router_provider_id.as_str())
+                    && state
+                        .proxy_service
+                        .detect_takeover_in_live_config_for_app(&app_type)
+                {
+                    return Err(AppError::Message(format!(
+                        "OpenAI Official 认证已保存，但当前 Codex 认证门面更新失败: {}",
+                        pending
+                            .last_error_code
+                            .as_deref()
+                            .unwrap_or("projection_pending")
+                    )));
+                }
+            }
             state
                 .proxy_service
                 .reproject_current_codex_auth_facade_for_provider_change()
@@ -8906,24 +9748,28 @@ impl ProviderService {
                 })?;
         }
 
-        if is_current && Self::is_codex_schema_v2_router(&app_type, &provider) {
-            // Guarded Router edits need a fallback only when finalization did
-            // not handle this Router, e.g. after repairing profile ownership.
-            // A pending result is reported by Status and retried on request.
-            let force = expected_provider.is_none()
-                || crate::codex_multirouter::provider_set::is_codex_provider_set_facade(&provider);
-            if !force
-                && mutation
-                    .projections
-                    .iter()
-                    .any(|projection| projection.router_provider_id == provider.id)
+        if Self::is_codex_schema_v2_router(&app_type, &provider) {
+            // Finalization uses the shared projection owner, which can come
+            // from the active profile even without a device or SQLite pick.
+            if let Some(status) = mutation
+                .projections
+                .into_iter()
+                .find(|projection| projection.router_provider_id == provider.id)
             {
-                return Ok(true);
+                return Ok(ProviderUpdateOutcome {
+                    updated: true,
+                    projection_status: Some(status),
+                });
             }
+            if !is_current {
+                return Ok(true.into());
+            }
+            // The Router can need publication after a post-commit repair of
+            // the workspace profile.
             let status = crate::codex_multirouter::projection::ensure_codex_multirouter_projection(
                 state.db.as_ref(),
                 &provider.id,
-                force,
+                false,
             )?;
             if status.state == crate::codex_multirouter::projection::ProjectionState::Pending {
                 log::warn!(
@@ -8935,10 +9781,13 @@ impl ProviderService {
                         .unwrap_or("projection_pending")
                 );
             }
-            return Ok(true);
+            return Ok(ProviderUpdateOutcome {
+                updated: true,
+                projection_status: Some(status),
+            });
         }
 
-        if is_current && !Self::is_codex_schema_v2_router(&app_type, &provider) {
+        if is_current {
             let outcome = sync_live_for_provider_respecting_takeover(state, &app_type, &provider)?;
             if outcome == LiveSyncOutcome::WroteLive {
                 // 重写 live 后只重投影本应用的 MCP：全量 sync_all_enabled 会把
@@ -8954,7 +9803,7 @@ impl ProviderService {
             }
         }
 
-        Ok(true)
+        Ok(true.into())
     }
 
     pub(crate) fn validate_background_provider_refresh(
@@ -9001,7 +9850,7 @@ impl ProviderService {
         state: &AppState,
         provider: Provider,
         expected_provider: &Provider,
-    ) -> Result<bool, AppError> {
+    ) -> Result<Option<CodexRoutingProjectionStatus>, AppError> {
         let is_user_router = |candidate: &Provider| {
             Self::is_codex_schema_v2_router(&AppType::Codex, candidate)
                 && !crate::codex_multirouter::provider_set::is_codex_provider_set_facade(candidate)
@@ -9025,6 +9874,7 @@ impl ProviderService {
             &[],
             Some(expected_provider),
         )
+        .map(|outcome| outcome.projection_status)
     }
 
     pub(crate) fn prepare_provider_for_mutation(
@@ -9546,10 +10396,41 @@ impl ProviderService {
         ),
         AppError,
     > {
-        let merged_profiles = crate::commands::merge_saved_provider_protocol_records(
+        Self::merge_saved_codex_protocol_state_with_graph(
             state,
             provider,
             protocol_profiles,
+            protocol_observations,
+            None,
+            now,
+        )
+    }
+
+    pub(crate) fn merge_saved_codex_protocol_state_with_graph(
+        state: &AppState,
+        provider: &Provider,
+        protocol_profiles: &[ProtocolCompatibilityRecord],
+        protocol_observations: &[ProtocolCompatibilityRecord],
+        providers: Option<&HashMap<String, Provider>>,
+        now: i64,
+    ) -> Result<
+        (
+            Vec<ProtocolCompatibilityRecord>,
+            Vec<ProtocolCompatibilityRecord>,
+        ),
+        AppError,
+    > {
+        let saved =
+            crate::commands::read_saved_provider_protocol_evidence(state, provider, providers, now)
+                .map_err(AppError::InvalidInput)?;
+        let merged_profiles = crate::commands::merge_provider_protocol_records(
+            state,
+            provider,
+            protocol_profiles,
+            saved
+                .as_ref()
+                .map(|evidence| evidence.records.as_slice())
+                .unwrap_or_default(),
             now,
         )
         .map_err(AppError::InvalidInput)?;
@@ -9600,19 +10481,10 @@ impl ProviderService {
                 missing_pairs.push(record);
             }
         }
-        if !missing_pairs.is_empty() {
-            if let Some(saved) = crate::commands::collect_saved_provider_protocol_evidence(
-                state,
-                provider.clone(),
-                now,
-            )
-            .map_err(AppError::InvalidInput)?
-            {
-                for record in missing_pairs {
-                    // Same-second probes may share targets but not aggregate results.
-                    if !saved.records.contains(record) {
-                        continue;
-                    }
+        if let Some(saved) = saved {
+            for record in missing_pairs {
+                // Same-second probes may share targets but not aggregate results.
+                if saved.records.contains(record) {
                     if let Some(pair) = matching_pair(record, &saved.observations) {
                         merged_observations.extend(pair);
                     }
@@ -9894,7 +10766,7 @@ impl ProviderService {
         Ok(outcome)
     }
 
-    fn is_codex_schema_v2_router(app_type: &AppType, provider: &Provider) -> bool {
+    pub(crate) fn is_codex_schema_v2_router(app_type: &AppType, provider: &Provider) -> bool {
         if *app_type != AppType::Codex {
             return false;
         }
@@ -9945,31 +10817,17 @@ impl ProviderService {
         ))
     }
 
-    fn refresh_codex_multirouter_projection_after_activation(
+    fn verify_codex_multirouter_projection_after_activation(
         state: &AppState,
-        app_type: &AppType,
-        provider: &Provider,
+        provider_id: &str,
+        written_projection: Option<&ActivationProjection>,
     ) -> Result<Vec<String>, AppError> {
-        if !Self::is_codex_schema_v2_router(app_type, provider) {
-            return Ok(Vec::new());
-        }
-        if let Err(error) =
-            Self::sync_active_profile_provider_snapshot(state, app_type, &provider.id)
-        {
-            log::warn!(
-                "Codex Router 已切换，但当前项目 Provider 快照同步失败，无法发布新的共享投影，error_kind={}",
-                app_error_diagnostic_kind(&error)
-            );
-            return Ok(vec![
-                "profile_provider_snapshot_sync_failed".to_string(),
-                "codex_multirouter_projection_pending".to_string(),
-            ]);
-        }
-        let status = crate::codex_multirouter::projection::ensure_codex_multirouter_projection(
-            state.db.as_ref(),
-            &provider.id,
-            true,
-        )?;
+        let status =
+            crate::codex_multirouter::projection::verify_activated_codex_multirouter_projection(
+                state.db.as_ref(),
+                provider_id,
+                written_projection,
+            )?;
         if status.state == crate::codex_multirouter::projection::ProjectionState::Pending {
             return Ok(vec!["codex_multirouter_projection_pending".to_string()]);
         }
@@ -9987,6 +10845,7 @@ impl ProviderService {
         ProfileService::update_current_provider_snapshot(state, scope, provider_id)
     }
 
+    // Called with the Provider Set commit and Codex switch locks held.
     fn finish_codex_subagent_v2_mutation(
         state: &AppState,
         provider_id: &str,
@@ -10001,7 +10860,7 @@ impl ProviderService {
         let current = crate::settings::get_effective_current_provider(&state.db, &AppType::Codex);
         let projection = match current {
             Ok(Some(current_id)) if current_id == provider_id => {
-                match Self::sync_current_provider_for_app(state, AppType::Codex) {
+                match Self::sync_current_codex_provider_after_switch_lock(state) {
                     Ok(()) => CodexSubagentV2ProjectionOutcome {
                         status: CodexSubagentV2ProjectionStatus::Applied,
                         warning: None,
@@ -10098,6 +10957,8 @@ impl ProviderService {
                 "Invalid Sub-Agent candidate selection".to_string(),
             ));
         }
+        let _commit_guard = state.lock_codex_provider_set_commit();
+        let _switch_guard = Self::lock_codex_provider_switch(state);
         let candidate = state.db.update_codex_subagent_policy(provider_id, move |provider, providers| {
             Self::ensure_codex_provider_is_user_operable(&AppType::Codex, provider)?;
             let routing = provider.settings_config.get_mut("codexRouting")
@@ -10148,6 +11009,8 @@ impl ProviderService {
         provider_id: &str,
         subagent_v2: Value,
     ) -> Result<CodexSubagentV2MutationResult, AppError> {
+        let _commit_guard = state.lock_codex_provider_set_commit();
+        let _switch_guard = Self::lock_codex_provider_switch(state);
         Self::ensure_codex_provider_id_is_user_operable(state, &AppType::Codex, provider_id)?;
         let effective_catalog = Self::codex_subagent_effective_catalog(state, provider_id)?;
         let provider_context =
@@ -10181,6 +11044,8 @@ impl ProviderService {
         state: &AppState,
         provider_id: &str,
     ) -> Result<CodexSubagentV2MutationResult, AppError> {
+        let _commit_guard = state.lock_codex_provider_set_commit();
+        let _switch_guard = Self::lock_codex_provider_switch(state);
         Self::ensure_codex_provider_id_is_user_operable(state, &AppType::Codex, provider_id)?;
         let effective_catalog = Self::codex_subagent_effective_catalog(state, provider_id)?;
         let provider_context =
@@ -10215,6 +11080,8 @@ impl ProviderService {
         action: crate::codex_config::CodexSubagentV2ReconcileAction,
         subagent_v2: Option<Value>,
     ) -> Result<CodexSubagentV2MutationResult, AppError> {
+        let _commit_guard = state.lock_codex_provider_set_commit();
+        let _switch_guard = Self::lock_codex_provider_switch(state);
         Self::ensure_codex_provider_id_is_user_operable(state, &AppType::Codex, provider_id)?;
         if subagent_v2.is_none() {
             return Err(AppError::InvalidInput(
@@ -10259,6 +11126,14 @@ impl ProviderService {
         app_type: AppType,
         id: &str,
     ) -> Result<crate::codex_multirouter::mutation::CodexProviderDeleteOutcome, AppError> {
+        if app_type == AppType::Codex {
+            // Provider Set commits can change the dependent Router rows before
+            // taking the switch lock for their live projection.
+            let _commit_guard = state.lock_codex_provider_set_commit();
+            let _switch_guard =
+                block_on_tauri_runtime(state.proxy_service.lock_switch_for_app(app_type.as_str()));
+            return Self::delete_codex_after_switch_lock(state, id);
+        }
         if app_type == AppType::Pi {
             pi::delete(state, id)?;
             return Ok(Self::empty_provider_delete_outcome(id));
@@ -10311,10 +11186,17 @@ impl ProviderService {
             return Ok(Self::empty_provider_delete_outcome(id));
         }
 
-        Self::ensure_codex_provider_id_is_user_operable(state, &app_type, id)?;
+        Self::ensure_provider_is_not_current(state, &app_type, id)?;
+        state.db.delete_provider(app_type.as_str(), id)?;
+        Ok(Self::empty_provider_delete_outcome(id))
+    }
 
-        // For other apps: Check both local settings and database
-        let local_current = crate::settings::get_current_provider(&app_type);
+    fn ensure_provider_is_not_current(
+        state: &AppState,
+        app_type: &AppType,
+        id: &str,
+    ) -> Result<(), AppError> {
+        let local_current = crate::settings::get_current_provider(app_type);
         let db_current = state.db.get_current_provider(app_type.as_str())?;
 
         if local_current.as_deref() == Some(id) || db_current.as_deref() == Some(id) {
@@ -10323,10 +11205,16 @@ impl ProviderService {
             ));
         }
 
-        if app_type != AppType::Codex {
-            state.db.delete_provider(app_type.as_str(), id)?;
-            return Ok(Self::empty_provider_delete_outcome(id));
-        }
+        Ok(())
+    }
+
+    /// Delete a Codex provider while the caller owns the Provider Set commit and Codex switch locks.
+    fn delete_codex_after_switch_lock(
+        state: &AppState,
+        id: &str,
+    ) -> Result<crate::codex_multirouter::mutation::CodexProviderDeleteOutcome, AppError> {
+        Self::ensure_codex_provider_id_is_user_operable(state, &AppType::Codex, id)?;
+        Self::ensure_provider_is_not_current(state, &AppType::Codex, id)?;
 
         let current_provider_id =
             crate::settings::get_effective_current_provider(state.db.as_ref(), &AppType::Codex)?;
@@ -10335,7 +11223,7 @@ impl ProviderService {
             id,
             current_provider_id.as_deref(),
             || {
-                Self::switch(
+                Self::switch_locked(
                     state,
                     AppType::Codex,
                     crate::database::CODEX_OFFICIAL_PROVIDER_ID,
@@ -10444,7 +11332,7 @@ impl ProviderService {
     ///    d. Write target provider config to live files
     ///    e. Sync MCP configuration
     pub fn switch(state: &AppState, app_type: AppType, id: &str) -> Result<SwitchResult, AppError> {
-        Self::switch_impl(state, app_type, id, true)
+        Self::switch_impl(state, app_type, id, true, None)
     }
 
     /// Switch a provider while the caller already owns the app switch lock.
@@ -10453,7 +11341,16 @@ impl ProviderService {
         app_type: AppType,
         id: &str,
     ) -> Result<SwitchResult, AppError> {
-        Self::switch_impl(state, app_type, id, false)
+        Self::switch_impl(state, app_type, id, false, None)
+    }
+
+    /// Switch inside a Codex profile apply that already owns the app switch lock.
+    pub(crate) fn switch_for_codex_profile_locked(
+        state: &AppState,
+        id: &str,
+        deferred_mcp: Option<&mut bool>,
+    ) -> Result<SwitchResult, AppError> {
+        Self::switch_impl(state, AppType::Codex, id, false, deferred_mcp)
     }
 
     fn switch_impl(
@@ -10461,38 +11358,70 @@ impl ProviderService {
         app_type: AppType,
         id: &str,
         acquire_switch_lock: bool,
+        deferred_mcp: Option<&mut bool>,
     ) -> Result<SwitchResult, AppError> {
         if app_type == AppType::Pi {
             pi::enable(state, id)?;
             return Ok(SwitchResult::default());
         }
-        let mut result = Self::switch_inner(state, app_type.clone(), id, acquire_switch_lock)?;
+        // Codex profile apply, clear, and delete use the same lock. Keep it
+        // through the snapshot write so it updates the profile selected by
+        // this switch, even when another workspace is waiting to apply.
+        let _codex_switch_guard = (acquire_switch_lock && app_type == AppType::Codex)
+            .then(|| block_on_tauri_runtime(state.proxy_service.lock_switch_for_app("codex")));
+        let (mut result, projection) = Self::switch_inner(
+            state,
+            app_type.clone(),
+            id,
+            acquire_switch_lock,
+            deferred_mcp,
+        )?;
+        Self::sync_switched_profile_snapshot(state, &app_type, id, &mut result);
+        Self::check_switch_projection(state, id, projection, &mut result)?;
 
+        Ok(result)
+    }
+
+    fn sync_switched_profile_snapshot(
+        state: &AppState,
+        app_type: &AppType,
+        id: &str,
+        result: &mut SwitchResult,
+    ) {
         // The device-level provider and active project snapshot are two views
         // of the same successful switch. Keep them aligned only after every
         // live/proxy mutation has succeeded. This synchronization is
         // best-effort because the switch has already happened; reporting an
         // error here would tell the UI that a successful switch failed.
-        if let Some(scope) = ProfileScope::for_app(&app_type) {
-            if let Err(error) = Self::sync_active_profile_provider_snapshot(state, &app_type, id) {
+        if let Some(scope) = ProfileScope::for_app(app_type) {
+            if let Err(error) = Self::sync_active_profile_provider_snapshot(state, app_type, id) {
                 log::warn!(
                     "切换供应商成功，但同步当前项目 Provider 快照失败，scope={} error_kind={}",
                     scope.as_str(),
                     app_error_diagnostic_kind(&error)
                 );
-                if !result
+                result
                     .warnings
-                    .iter()
-                    .any(|warning| warning == "profile_provider_snapshot_sync_failed")
-                {
-                    result
-                        .warnings
-                        .push("profile_provider_snapshot_sync_failed".to_string());
-                }
+                    .push("profile_provider_snapshot_sync_failed".to_string());
             }
         }
+    }
 
-        Ok(result)
+    fn check_switch_projection(
+        state: &AppState,
+        id: &str,
+        projection: SwitchProjection,
+        result: &mut SwitchResult,
+    ) -> Result<(), AppError> {
+        if let SwitchProjection::Verify(written_projection) = projection {
+            let projection_warnings = Self::verify_codex_multirouter_projection_after_activation(
+                state,
+                id,
+                written_projection.as_deref(),
+            )?;
+            result.warnings.extend(projection_warnings);
+        }
+        Ok(())
     }
 
     fn switch_inner(
@@ -10500,7 +11429,23 @@ impl ProviderService {
         app_type: AppType,
         id: &str,
         acquire_switch_lock: bool,
-    ) -> Result<SwitchResult, AppError> {
+        deferred_mcp: Option<&mut bool>,
+    ) -> Result<(SwitchResult, SwitchProjection), AppError> {
+        // Switches, takeover toggles, and Universal deletion share these locks.
+        // Load the target after acquiring the lock so a queued switch cannot
+        // revive a deleted child or act on stale takeover state.
+        let _switch_guard = if acquire_switch_lock
+            && matches!(
+                app_type,
+                AppType::Claude | AppType::Gemini | AppType::GrokBuild
+            ) {
+            Some(block_on_tauri_runtime(
+                state.proxy_service.lock_switch_for_app(app_type.as_str()),
+            ))
+        } else {
+            None
+        };
+
         // Check if provider exists
         let providers = state.db.get_all_providers(app_type.as_str())?;
         let _provider = providers
@@ -10511,35 +11456,22 @@ impl ProviderService {
 
         // OMO providers are switched through their own exclusive path.
         if matches!(app_type, AppType::OpenCode) && _provider.category.as_deref() == Some("omo") {
-            return Self::switch_normal(state, app_type, id, &providers);
+            return Self::switch_normal(state, app_type, id, &providers, None)
+                .map(|result| (result, SwitchProjection::Unchanged));
         }
 
         // OMO Slim providers are switched through their own exclusive path.
         if matches!(app_type, AppType::OpenCode)
             && _provider.category.as_deref() == Some("omo-slim")
         {
-            return Self::switch_normal(state, app_type, id, &providers);
+            return Self::switch_normal(state, app_type, id, &providers, None)
+                .map(|result| (result, SwitchProjection::Unchanged));
         }
 
         if matches!(app_type, AppType::ClaudeDesktop) {
-            return Self::switch_normal(state, app_type, id, &providers);
+            return Self::switch_normal(state, app_type, id, &providers, None)
+                .map(|result| (result, SwitchProjection::Unchanged));
         }
-
-        // Provider switches and takeover toggles both mutate live config and the
-        // restore backup. Serialize them per app, then decide from the locked
-        // current state so a just-started takeover cannot be overwritten by a
-        // normal live write.
-        let _switch_guard = if acquire_switch_lock
-            && matches!(
-                app_type,
-                AppType::Claude | AppType::Codex | AppType::Gemini | AppType::GrokBuild
-            ) {
-            Some(block_on_tauri_runtime(
-                state.proxy_service.lock_switch_for_app(app_type.as_str()),
-            ))
-        } else {
-            None
-        };
 
         // Account removal leaves provider bindings intact so users can choose a
         // replacement explicitly. Reject a stale fixed-account target before
@@ -10590,8 +11522,12 @@ impl ProviderService {
             } else {
                 write_live_with_common_config(state.db.as_ref(), &app_type, _provider)?;
             }
-            McpService::sync_all_enabled(state)?;
-            return Ok(SwitchResult::default());
+            if let Some(deferred) = deferred_mcp {
+                *deferred = true;
+            } else {
+                McpService::sync_all_enabled(state)?;
+            }
+            return Ok((SwitchResult::default(), SwitchProjection::Unchanged));
         }
 
         if matches!(app_type, AppType::Codex)
@@ -10602,18 +11538,19 @@ impl ProviderService {
                 "Codex provider '{}' 需要 Chat 转换或多模型路由，自动启用 Codex 接管并通过本地代理处理",
                 id
             );
-            block_on_tauri_runtime(
+            let written_projection = block_on_tauri_runtime(
                 state
                     .proxy_service
                     .takeover_app_and_switch_provider_after_switch_lock(&app_type, id),
             )
             .map_err(|e| AppError::Message(format!("启用 Codex 本地代理接管失败: {e}")))?;
 
-            return Ok(SwitchResult {
-                warnings: Self::refresh_codex_multirouter_projection_after_activation(
-                    state, &app_type, _provider,
-                )?,
-            });
+            let projection = if Self::is_codex_schema_v2_router(&app_type, _provider) {
+                SwitchProjection::Verify(written_projection.map(Box::new))
+            } else {
+                SwitchProjection::Unchanged
+            };
+            return Ok((SwitchResult::default(), projection));
         }
 
         if should_hot_switch {
@@ -10626,44 +11563,75 @@ impl ProviderService {
                 id
             );
 
-            block_on_tauri_runtime(
+            let written_projection = block_on_tauri_runtime(
                 state
                     .proxy_service
-                    .hot_switch_provider_inner(app_type.as_str(), id),
+                    .hot_switch_provider_capturing_activation(app_type.as_str(), id),
             )
             .map_err(|e| AppError::Message(format!("热切换失败: {e}")))?;
 
             // The proxy server will route requests to the new provider via is_current.
             // MCP sync is intentionally skipped while Live config is owned by takeover.
-            return Ok(SwitchResult {
-                warnings: Self::refresh_codex_multirouter_projection_after_activation(
-                    state, &app_type, _provider,
-                )?,
-            });
+            let projection = if Self::is_codex_schema_v2_router(&app_type, _provider) {
+                SwitchProjection::Verify(written_projection.map(Box::new))
+            } else {
+                SwitchProjection::Unchanged
+            };
+            return Ok((SwitchResult::default(), projection));
         }
 
         // Normal mode: full switch with Live config write
-        Self::switch_normal(state, app_type, id, &providers)
+        Self::switch_normal(state, app_type, id, &providers, deferred_mcp)
+            .map(|result| (result, SwitchProjection::Unchanged))
     }
 
     /// Back up, narrowly repair, and retry one failed Codex provider switch.
     ///
     /// This is deliberately separate from normal switching: users must explicitly choose the
-    /// recovery action. The original Provider row and exact Live TOML bytes are restored if any
-    /// later projection or switch step fails.
+    /// recovery action. Restore the original Provider and live publication if the switch fails.
     pub fn force_repair_and_switch_codex_provider(
         state: &AppState,
         provider_id: &str,
     ) -> Result<CodexForceRepairOutcome, AppError> {
+        Self::force_repair_and_switch_codex_provider_with_finalize(
+            state,
+            provider_id,
+            |repaired_live| {
+                crate::codex_config::reconcile_codex_live_config_atomic(|current_live| {
+                    let restored =
+                        crate::codex_config::restore_codex_user_owned_tables_after_force_switch(
+                            repaired_live,
+                            current_live,
+                        )?;
+                    let final_repair =
+                        crate::codex_config::repair_codex_live_config_text_for_force_switch(
+                            &restored,
+                        )?;
+                    Ok(final_repair.config_text)
+                })
+                .map(|_| ())
+            },
+        )
+    }
+
+    fn force_repair_and_switch_codex_provider_with_finalize(
+        state: &AppState,
+        provider_id: &str,
+        finalize: impl FnOnce(&str) -> Result<(), AppError>,
+    ) -> Result<CodexForceRepairOutcome, AppError> {
+        let _commit_guard = state.lock_codex_provider_set_commit();
+        let _switch_guard =
+            block_on_tauri_runtime(state.proxy_service.lock_switch_for_app("codex"));
         let original_provider = state
             .db
             .get_provider_by_id(provider_id, AppType::Codex.as_str())?
             .ok_or_else(|| AppError::Message(format!("Codex 供应商 {provider_id} 不存在")))?;
         Self::ensure_codex_provider_is_user_operable(&AppType::Codex, &original_provider)?;
         let original_current_provider = Self::current(state, AppType::Codex)?;
-        let original_live = crate::codex_config::read_codex_config_text()?;
-        let live_repair =
-            crate::codex_config::repair_codex_live_config_text_for_force_switch(&original_live)?;
+        let mut original_live = crate::codex_config::capture_codex_live_publication_snapshot()?;
+        let live_repair = crate::codex_config::repair_codex_live_config_text_for_force_switch(
+            original_live.config_text(),
+        )?;
 
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -10679,12 +11647,16 @@ impl ProviderService {
             ));
         std::fs::create_dir_all(&backup_directory)
             .map_err(|error| AppError::io(&backup_directory, error))?;
-        crate::config::write_text_file(&backup_directory.join("config.toml"), &original_live)?;
+        crate::config::write_text_file(
+            &backup_directory.join("config.toml"),
+            original_live.config_text(),
+        )?;
         let provider_backup = serde_json::to_string_pretty(&original_provider)
             .map_err(|error| AppError::Message(format!("序列化 Codex 供应商备份失败: {error}")))?;
         crate::config::write_text_file(&backup_directory.join("provider.json"), &provider_backup)?;
 
-        let restore_original_state = || -> Result<(), AppError> {
+        let restore_original_state = |original_live: &crate::codex_config::CodexLivePublicationSnapshot| -> Result<(), AppError> {
+            let restore_live_result = original_live.restore();
             state
                 .db
                 .save_provider(AppType::Codex.as_str(), &original_provider)?;
@@ -10697,10 +11669,7 @@ impl ProviderService {
                 (!original_current_provider.is_empty())
                     .then_some(original_current_provider.as_str()),
             )?;
-            crate::config::write_text_file(
-                &crate::codex_config::get_codex_config_path(),
-                &original_live,
-            )
+            restore_live_result
         };
 
         let mut repaired_provider = original_provider.clone();
@@ -10724,7 +11693,7 @@ impl ProviderService {
         if let Err(error) =
             crate::codex_config::write_codex_live_config_atomic(Some(&live_repair.config_text))
         {
-            return match restore_original_state() {
+            return match restore_original_state(&original_live) {
                 Ok(()) => Err(error),
                 Err(restore_error) => Err(AppError::Message(format!(
                     "强制覆盖写入前迁移失败: {error}; 自动回滚也失败: {restore_error}; 备份位于 {}",
@@ -10733,10 +11702,18 @@ impl ProviderService {
             };
         }
 
-        let switch_result = match Self::switch(state, AppType::Codex, provider_id) {
+        let switch = original_live.record_role_changes(|| {
+            Self::switch_inner(state, AppType::Codex, provider_id, false, None).and_then(
+                |(mut result, projection)| {
+                    Self::check_switch_projection(state, provider_id, projection, &mut result)?;
+                    Ok(result)
+                },
+            )
+        });
+        let mut switch_result = match switch {
             Ok(result) => result,
             Err(error) => {
-                if let Err(restore_error) = restore_original_state() {
+                if let Err(restore_error) = restore_original_state(&original_live) {
                     return Err(AppError::Message(format!(
                         "强制覆盖失败: {error}; 自动回滚也失败: {restore_error}; 备份位于 {}",
                         backup_directory.display()
@@ -10749,19 +11726,8 @@ impl ProviderService {
             }
         };
 
-        let finalize = || -> Result<(), AppError> {
-            let final_live = crate::codex_config::read_and_validate_codex_config_text()?;
-            let final_live =
-                crate::codex_config::restore_codex_user_owned_tables_after_force_switch(
-                    &live_repair.config_text,
-                    &final_live,
-                )?;
-            let final_repair =
-                crate::codex_config::repair_codex_live_config_text_for_force_switch(&final_live)?;
-            crate::codex_config::write_codex_live_config_atomic(Some(&final_repair.config_text))
-        };
-        if let Err(error) = finalize() {
-            return match restore_original_state() {
+        if let Err(error) = finalize(&live_repair.config_text) {
+            return match restore_original_state(&original_live) {
                 Ok(()) => Err(AppError::Message(format!(
                     "强制覆盖最终校验失败，已恢复原配置: {error}; 备份位于 {}",
                     backup_directory.display()
@@ -10773,6 +11739,12 @@ impl ProviderService {
             };
         }
 
+        Self::sync_switched_profile_snapshot(
+            state,
+            &AppType::Codex,
+            provider_id,
+            &mut switch_result,
+        );
         let mut warnings = live_repair.warnings;
         warnings.extend(reasoning_repair.warnings);
         warnings.extend(switch_result.warnings);
@@ -10791,6 +11763,7 @@ impl ProviderService {
         app_type: AppType,
         id: &str,
         providers: &indexmap::IndexMap<String, Provider>,
+        deferred_mcp: Option<&mut bool>,
     ) -> Result<SwitchResult, AppError> {
         let provider = providers
             .get(id)
@@ -10961,7 +11934,9 @@ impl ProviderService {
         // 走到这里 DB is_current 与 live 都已落盘，切换事实上已成功；
         // 投影失败上抛会让前端报"切换失败"制造分裂假象，故降级为警告
         // （MCP 投影可自愈：下次切换 / 任一 MCP 启停都会重新投影）。
-        if let Err(err) = McpService::sync_enabled_for_app(state, &app_type) {
+        if let Some(deferred) = deferred_mcp {
+            *deferred = true;
+        } else if let Err(err) = McpService::sync_enabled_for_app(state, &app_type) {
             log::warn!("切换供应商后重投影 {app_type:?} MCP 失败（将在下次同步时自愈）: {err}");
         }
 
@@ -10973,9 +11948,35 @@ impl ProviderService {
         sync_current_to_live(state)
     }
 
+    pub(crate) fn sync_current_codex_to_live_after_switch_lock(
+        state: &AppState,
+    ) -> Result<(), AppError> {
+        live::sync_current_codex_to_live_after_switch_lock(state)
+    }
+
+    pub(crate) fn sync_current_to_live_after_codex_projection(
+        state: &AppState,
+    ) -> Result<(), AppError> {
+        live::sync_current_to_live_after_codex_projection(state)
+    }
+
     pub fn sync_current_provider_for_app(
         state: &AppState,
         app_type: AppType,
+    ) -> Result<(), AppError> {
+        Self::sync_current_provider_for_app_with_switch_scope(state, app_type, false)
+    }
+
+    pub(crate) fn sync_current_codex_provider_after_switch_lock(
+        state: &AppState,
+    ) -> Result<(), AppError> {
+        Self::sync_current_provider_for_app_with_switch_scope(state, AppType::Codex, true)
+    }
+
+    fn sync_current_provider_for_app_with_switch_scope(
+        state: &AppState,
+        app_type: AppType,
+        switch_locked: bool,
     ) -> Result<(), AppError> {
         if app_type.is_additive_mode() {
             return sync_current_provider_for_app_to_live(state, &app_type);
@@ -10994,11 +11995,20 @@ impl ProviderService {
         Self::sync_active_profile_provider_snapshot(state, &app_type, &provider.id)?;
 
         if Self::is_codex_schema_v2_router(&app_type, provider) {
-            sync_codex_router_provider(state, provider)?;
-            return Ok(());
+            if switch_locked {
+                let config = live::effective_codex_router_config_for_live_sync_after_switch_lock(
+                    state, provider,
+                )?;
+                return live::publish_codex_router_provider(state, provider, config.as_deref());
+            }
+            return sync_codex_router_provider(state, provider);
         }
 
-        let outcome = sync_live_for_provider_respecting_takeover(state, &app_type, provider)?;
+        let outcome = if switch_locked {
+            live::sync_live_for_provider_after_switch_lock(state, &app_type, provider)
+        } else {
+            sync_live_for_provider_respecting_takeover(state, &app_type, provider)
+        }?;
         if outcome == LiveSyncOutcome::BackupOnly {
             return Ok(());
         }
@@ -12401,6 +13411,7 @@ impl ProviderService {
         state: &AppState,
         provider: UniversalProvider,
     ) -> Result<bool, AppError> {
+        let _commit_guard = state.lock_codex_provider_set_commit();
         // 保存统一供应商
         state.db.save_universal_provider(&provider)?;
 
@@ -12409,36 +13420,104 @@ impl ProviderService {
 
     /// 删除统一供应商
     pub fn delete_universal(state: &AppState, id: &str) -> Result<bool, AppError> {
-        // 获取统一供应商（用于删除生成的子供应商）
-        let provider = state.db.get_universal_provider(id)?;
-
-        // 删除生成的子供应商
-        if let Some(p) = provider {
-            if p.apps.claude {
-                let claude_id = format!("universal-claude-{id}");
-                let _ = state.db.delete_provider("claude", &claude_id);
+        let _commit_guard = state.lock_codex_provider_set_commit();
+        let Some(provider) = state.db.get_universal_provider(id)? else {
+            return Ok(true);
+        };
+        // Match the proxy's takeover lock order when acquiring multiple app locks.
+        let children = [
+            (AppType::Claude, provider.apps.claude),
+            (AppType::Codex, provider.apps.codex),
+            (AppType::Gemini, provider.apps.gemini),
+        ];
+        let _switch_guards: Vec<_> = children
+            .iter()
+            .filter(|(_, enabled)| *enabled)
+            .map(|(app, _)| {
+                block_on_tauri_runtime(state.proxy_service.lock_switch_for_app(app.as_str()))
+            })
+            .collect();
+        let codex_id = format!("universal-codex-{id}");
+        let codex_child = if provider.apps.codex {
+            state
+                .db
+                .get_provider_by_id(&codex_id, AppType::Codex.as_str())?
+        } else {
+            None
+        };
+        let codex_deletion = if let Some(codex_child) = codex_child {
+            Self::ensure_codex_provider_is_user_operable(&AppType::Codex, &codex_child)?;
+            Self::ensure_provider_is_not_current(state, &AppType::Codex, &codex_id)?;
+            let current = crate::settings::get_effective_current_provider(
+                state.db.as_ref(),
+                &AppType::Codex,
+            )?;
+            Some(
+                crate::codex_multirouter::mutation::prepare_codex_provider_deletion(
+                    state.db.as_ref(),
+                    &codex_id,
+                    current.as_deref(),
+                )?,
+            )
+        } else {
+            None
+        };
+        let mut transaction = codex_deletion
+            .as_ref()
+            .map(|prepared| prepared.database_transaction())
+            .unwrap_or_default();
+        for (app, enabled) in children {
+            if !enabled || app == AppType::Codex {
+                continue;
             }
-            if p.apps.codex {
-                let codex_id = format!("universal-codex-{id}");
-                if state
-                    .db
-                    .get_provider_by_id(&codex_id, AppType::Codex.as_str())?
-                    .is_some()
-                {
-                    Self::delete(state, AppType::Codex, &codex_id)?;
-                }
-            }
-            if p.apps.gemini {
-                let gemini_id = format!("universal-gemini-{id}");
-                let _ = state.db.delete_provider("gemini", &gemini_id);
+            let provider_id = format!("universal-{}-{id}", app.as_str());
+            Self::ensure_provider_is_not_current(state, &app, &provider_id)?;
+            transaction.mutations.push(ProviderSetDatabaseMutation {
+                app_type: app.as_str().to_string(),
+                provider_id,
+                provider: None,
+            });
+        }
+        // A generated Codex leaf can be current even when the facade is inactive.
+        for item in transaction
+            .mutations
+            .iter()
+            .filter(|item| item.app_type == AppType::Codex.as_str() && item.provider.is_none())
+        {
+            if item.provider_id != codex_id {
+                Self::ensure_provider_is_not_current(state, &AppType::Codex, &item.provider_id)?;
             }
         }
+        state.db.delete_universal_provider_set(id, transaction)?;
 
-        // Delete the universal definition only after every generated child has been handled.
-        // In particular, Codex deletion may need to cascade MultiRouter routes or reject deleting
-        // a currently active Provider; either outcome must leave the universal definition intact.
-        state.db.delete_universal_provider(id)?;
-
+        if let Some(prepared) = codex_deletion {
+            if prepared.must_restore_official() {
+                if let Err(error) = Self::switch_locked(
+                    state,
+                    AppType::Codex,
+                    crate::database::CODEX_OFFICIAL_PROVIDER_ID,
+                )
+                .and_then(|_| crate::codex_config::force_codex_builtin_openai_live_provider())
+                {
+                    log::warn!("Universal Provider deleted with Codex official projection pending retry: {error}");
+                }
+            }
+            if let Err(error) = crate::codex_multirouter::mutation::finalize_codex_provider_deletion(
+                state.db.as_ref(),
+                prepared,
+                |artifact| {
+                    crate::codex_config::publish_codex_multirouter_projection_for_database(
+                        state.db.as_ref(),
+                        artifact,
+                    )
+                    .map_err(|error| error.to_string())
+                },
+            ) {
+                log::warn!(
+                    "Universal Provider deleted with a failed Codex Router projection: {error}"
+                );
+            }
+        }
         Ok(true)
     }
 
@@ -12463,32 +13542,50 @@ impl ProviderService {
         state: &AppState,
         provider: &UniversalProvider,
     ) -> Result<Option<Provider>, AppError> {
+        Self::derive_universal_codex_provider(state, provider, None)
+    }
+
+    pub(crate) fn derive_universal_codex_provider(
+        state: &AppState,
+        provider: &UniversalProvider,
+        snapshot: Option<&crate::database::CodexProviderSetSnapshot>,
+    ) -> Result<Option<Provider>, AppError> {
         let Some(mut codex_provider) = provider.to_codex_provider() else {
             return Ok(None);
         };
-        if let Some(existing) = state
-            .db
-            .get_provider_by_id(&codex_provider.id, AppType::Codex.as_str())?
-        {
-            let logical_existing = if existing
+        let saved_child;
+        let existing = match snapshot {
+            Some(snapshot) => snapshot.providers.get(&codex_provider.id),
+            None => {
+                saved_child = state
+                    .db
+                    .get_provider_by_id(&codex_provider.id, AppType::Codex.as_str())?;
+                saved_child.as_ref()
+            }
+        };
+        if let Some(existing) = existing {
+            let mut merged = if existing
                 .settings_config
                 .pointer("/codexProtocolSet/role")
                 .and_then(Value::as_str)
                 == Some("facade")
             {
-                let providers = state
-                    .db
-                    .get_all_providers(AppType::Codex.as_str())?
-                    .into_iter()
-                    .collect::<HashMap<_, _>>();
+                let owned_snapshot;
+                let providers = match snapshot {
+                    Some(snapshot) => &snapshot.providers,
+                    None => {
+                        owned_snapshot = state.db.read_codex_provider_set_snapshot()?;
+                        &owned_snapshot.providers
+                    }
+                };
                 crate::codex_multirouter::provider_set::restore_logical_codex_provider(
-                    &existing, &providers,
+                    existing, providers,
                 )
                 .map_err(|error| AppError::InvalidInput(error.to_string()))?
+                .settings_config
             } else {
-                existing
+                existing.settings_config.clone()
             };
-            let mut merged = logical_existing.settings_config;
             Self::merge_json(&mut merged, &codex_provider.settings_config);
             codex_provider.settings_config = merged;
         }
@@ -12560,10 +13657,12 @@ impl ProviderService {
         protocol_profiles: &[ProtocolCompatibilityRecord],
         protocol_observations: &[ProtocolCompatibilityRecord],
     ) -> Result<bool, AppError> {
+        let _commit_guard = state.lock_codex_provider_set_commit();
         let provider = state
             .db
             .get_universal_provider(id)?
             .ok_or_else(|| AppError::Message(format!("统一供应商 {id} 不存在")))?;
+        let _switch_guard = Self::lock_codex_provider_switch(state);
 
         Self::sync_universal_definition_to_apps_with_codex_profiles_and_publisher(
             state,
@@ -12572,10 +13671,11 @@ impl ProviderService {
             prepared_codex_provider,
             protocol_profiles,
             protocol_observations,
-            |artifact| {
-                crate::codex_config::publish_codex_multirouter_projection_for_database(
+            |artifact, provider_config| {
+                crate::codex_config::publish_codex_multirouter_projection_with_provider_config(
                     state.db.as_ref(),
                     artifact,
+                    provider_config,
                 )
                 .map_err(|error| error.to_string())
             },
@@ -12605,16 +13705,19 @@ impl ProviderService {
         protocol_profiles: &[ProtocolCompatibilityRecord],
         protocol_observations: &[ProtocolCompatibilityRecord],
     ) -> Result<bool, AppError> {
+        let _commit_guard = state.lock_codex_provider_set_commit();
+        let _switch_guard = Self::lock_codex_provider_switch(state);
         Self::save_and_sync_universal_to_apps_with_codex_protocol_state_and_publisher(
             state,
             provider,
             prepared_codex_provider,
             protocol_profiles,
             protocol_observations,
-            |artifact| {
-                crate::codex_config::publish_codex_multirouter_projection_for_database(
+            |artifact, provider_config| {
+                crate::codex_config::publish_codex_multirouter_projection_with_provider_config(
                     state.db.as_ref(),
                     artifact,
+                    provider_config,
                 )
                 .map_err(|error| error.to_string())
             },
@@ -12622,6 +13725,17 @@ impl ProviderService {
         .and_then(Self::legacy_universal_sync_result)
     }
 
+    /// Keep the active Codex provider stable through an update and its live publication.
+    /// Acquire the Provider Set commit lock first when both locks are needed.
+    pub(crate) fn lock_codex_provider_switch(state: &AppState) -> tokio::sync::OwnedMutexGuard<()> {
+        block_on_tauri_runtime(
+            state
+                .proxy_service
+                .lock_switch_for_app(AppType::Codex.as_str()),
+        )
+    }
+
+    /// The caller owns the Provider Set commit and Codex switch locks.
     pub(crate) fn save_and_sync_universal_to_apps_with_codex_protocol_state_and_publisher<F>(
         state: &AppState,
         provider: UniversalProvider,
@@ -12633,6 +13747,7 @@ impl ProviderService {
     where
         F: FnMut(
             &crate::codex_multirouter::projection::CodexRoutingProjectionArtifact,
+            Option<&str>,
         )
             -> Result<crate::codex_multirouter::projection::ProjectionReadBack, String>,
     {
@@ -12654,11 +13769,167 @@ impl ProviderService {
         prepared_codex_provider: Option<Provider>,
         protocol_profiles: &[ProtocolCompatibilityRecord],
         protocol_observations: &[ProtocolCompatibilityRecord],
+        publish: F,
+    ) -> Result<UniversalProviderSyncOutcome, AppError>
+    where
+        F: FnMut(
+            &crate::codex_multirouter::projection::CodexRoutingProjectionArtifact,
+            Option<&str>,
+        )
+            -> Result<crate::codex_multirouter::projection::ProjectionReadBack, String>,
+    {
+        let snapshot = provider
+            .apps
+            .codex
+            .then(|| state.db.read_codex_provider_set_snapshot())
+            .transpose()?;
+        // Plan the complete Codex Provider Set before the transaction starts. The same planner
+        // owns ordinary Provider saves, so Universal cannot silently fall back to a mixed
+        // request-time transport or save only one side of a split.
+        let mut committed_codex_observations = protocol_observations.to_vec();
+        let prepared_codex_set_commit = if let Some(snapshot) = snapshot.as_ref() {
+            let codex_provider = match prepared_codex_provider {
+                Some(codex_provider) => {
+                    let expected_id = format!("universal-codex-{}", provider.id);
+                    if codex_provider.id != expected_id {
+                        return Err(AppError::Message(format!(
+                            "统一供应商 Codex 子项不匹配：期望 {expected_id}，实际 {}",
+                            codex_provider.id
+                        )));
+                    }
+                    codex_provider
+                }
+                None => Self::derive_universal_codex_provider(state, &provider, Some(snapshot))?
+                    .ok_or_else(|| AppError::Message("统一供应商 Codex 子项缺失".to_string()))?,
+            };
+            let codex_provider =
+                Self::prepare_provider_for_mutation(state, &AppType::Codex, codex_provider)?;
+            if protocol_profiles
+                .iter()
+                .any(|profile| profile.target.provider_id != codex_provider.id)
+            {
+                return Err(AppError::InvalidInput(
+                    "Universal Codex protocol profile does not belong to the generated Provider"
+                        .to_string(),
+                ));
+            }
+            if protocol_observations
+                .iter()
+                .any(|observation| observation.target.provider_id != codex_provider.id)
+            {
+                return Err(AppError::InvalidInput(
+                    "Universal Codex protocol observation does not belong to the generated Provider"
+                        .to_string(),
+                ));
+            }
+            let now = chrono::Utc::now().timestamp();
+            let merged_protocol_state = if !codex_provider.uses_manual_codex_protocol()
+                || codex_provider.has_codex_protocol_overrides()
+            {
+                let (profiles, observations) = Self::merge_saved_codex_protocol_state_with_graph(
+                    state,
+                    &codex_provider,
+                    protocol_profiles,
+                    protocol_observations,
+                    Some(&snapshot.providers),
+                    now,
+                )?;
+                committed_codex_observations = observations;
+                Some(profiles)
+            } else {
+                None
+            };
+            let protocol_profiles = merged_protocol_state
+                .as_deref()
+                .unwrap_or(protocol_profiles);
+            let prepared = if codex_provider.uses_manual_codex_protocol()
+                && codex_provider.has_codex_protocol_overrides()
+            {
+                crate::codex_multirouter::provider_set::plan_codex_provider_set(
+                    &codex_provider,
+                    protocol_profiles,
+                    &snapshot.providers,
+                    now,
+                )
+            } else if codex_provider.uses_manual_codex_protocol() {
+                let api_format = codex_provider
+                    .meta
+                    .as_ref()
+                    .and_then(|meta| meta.api_format.as_deref())
+                    .or_else(|| {
+                        codex_provider
+                            .settings_config
+                            .get("apiFormat")
+                            .and_then(Value::as_str)
+                    });
+                let transport = match api_format {
+                    Some("openai_chat") => crate::protocol_compatibility::TransportKind::OpenAiChat,
+                    Some("openai_responses") => {
+                        crate::protocol_compatibility::TransportKind::OpenAiResponses
+                    }
+                    _ => {
+                        return Err(AppError::InvalidInput(
+                            "codex_provider_set_manual_intent_required".to_string(),
+                        ))
+                    }
+                };
+                crate::codex_multirouter::provider_set::plan_manual_codex_provider_set(
+                    &codex_provider,
+                    transport,
+                    &snapshot.providers,
+                    now,
+                )
+            } else {
+                crate::codex_multirouter::provider_set::plan_codex_provider_set(
+                    &codex_provider,
+                    protocol_profiles,
+                    &snapshot.providers,
+                    now,
+                )
+            }
+            .map_err(|error| AppError::InvalidInput(error.to_string()))?;
+            let mut commit =
+                crate::codex_multirouter::mutation::prepare_codex_provider_set_commit_from_snapshot(
+                    snapshot, prepared,
+                )?;
+            commit.transaction.observations = committed_codex_observations;
+            Some((snapshot, commit))
+        } else {
+            if prepared_codex_provider.is_some()
+                || !protocol_profiles.is_empty()
+                || !protocol_observations.is_empty()
+            {
+                return Err(AppError::Message(
+                    "统一供应商未启用 Codex，不能应用协议探测结果".to_string(),
+                ));
+            }
+            None
+        };
+
+        Self::sync_prepared_universal_definition_to_apps_with_publisher(
+            state,
+            provider,
+            persist_definition,
+            prepared_codex_set_commit,
+            publish,
+        )
+    }
+
+    /// The caller owns the Provider Set commit and Codex switch locks.
+    pub(crate) fn sync_prepared_universal_definition_to_apps_with_publisher<F>(
+        state: &AppState,
+        provider: UniversalProvider,
+        persist_definition: bool,
+        prepared_codex_set_commit: Option<(
+            &crate::database::CodexProviderSetSnapshot,
+            crate::codex_multirouter::mutation::PreparedCodexProviderSetCommit,
+        )>,
         mut publish: F,
     ) -> Result<UniversalProviderSyncOutcome, AppError>
     where
         F: FnMut(
             &crate::codex_multirouter::projection::CodexRoutingProjectionArtifact,
+            Option<&str>,
         )
             -> Result<crate::codex_multirouter::projection::ProjectionReadBack, String>,
     {
@@ -12667,7 +13938,10 @@ impl ProviderService {
         let claude_id = format!("universal-claude-{id}");
         let codex_id = format!("universal-codex-{id}");
         let gemini_id = format!("universal-gemini-{id}");
-        let codex_current_before = state.db.get_current_provider(AppType::Codex.as_str())?;
+        let codex_current_before = match prepared_codex_set_commit.as_ref() {
+            Some((snapshot, _)) => snapshot.current_provider.clone(),
+            None => state.db.get_current_provider(AppType::Codex.as_str())?,
+        };
 
         let prepared_claude_provider = if let Some(mut claude_provider) =
             provider.to_claude_provider()
@@ -12703,135 +13977,6 @@ impl ProviderService {
             None
         };
 
-        // Plan the complete Codex Provider Set before the transaction starts. The same planner
-        // owns ordinary Provider saves, so Universal cannot silently fall back to a mixed
-        // request-time transport or save only one side of a split.
-        let mut committed_codex_observations = protocol_observations.to_vec();
-        let prepared_codex_set_commit = if provider.apps.codex {
-            let codex_provider = match prepared_codex_provider {
-                Some(codex_provider) => {
-                    let expected_id = format!("universal-codex-{id}");
-                    if codex_provider.id != expected_id {
-                        return Err(AppError::Message(format!(
-                            "统一供应商 Codex 子项不匹配：期望 {expected_id}，实际 {}",
-                            codex_provider.id
-                        )));
-                    }
-                    codex_provider
-                }
-                None => {
-                    Self::prepare_universal_codex_provider_from_definition(state, &provider)?
-                        .ok_or_else(|| AppError::Message("统一供应商 Codex 子项缺失".to_string()))?
-                }
-            };
-            let codex_provider =
-                Self::prepare_provider_for_mutation(state, &AppType::Codex, codex_provider)?;
-            if protocol_profiles
-                .iter()
-                .any(|profile| profile.target.provider_id != codex_provider.id)
-            {
-                return Err(AppError::InvalidInput(
-                    "Universal Codex protocol profile does not belong to the generated Provider"
-                        .to_string(),
-                ));
-            }
-            if protocol_observations
-                .iter()
-                .any(|observation| observation.target.provider_id != codex_provider.id)
-            {
-                return Err(AppError::InvalidInput(
-                    "Universal Codex protocol observation does not belong to the generated Provider"
-                        .to_string(),
-                ));
-            }
-            let existing = state
-                .db
-                .get_all_providers(AppType::Codex.as_str())?
-                .into_iter()
-                .collect::<HashMap<_, _>>();
-            let now = chrono::Utc::now().timestamp();
-            let merged_protocol_state = if !codex_provider.uses_manual_codex_protocol()
-                || codex_provider.has_codex_protocol_overrides()
-            {
-                let (profiles, observations) = Self::merge_saved_codex_protocol_state(
-                    state,
-                    &codex_provider,
-                    protocol_profiles,
-                    protocol_observations,
-                    now,
-                )?;
-                committed_codex_observations = observations;
-                Some(profiles)
-            } else {
-                None
-            };
-            let protocol_profiles = merged_protocol_state
-                .as_deref()
-                .unwrap_or(protocol_profiles);
-            let prepared = if codex_provider.uses_manual_codex_protocol()
-                && codex_provider.has_codex_protocol_overrides()
-            {
-                crate::codex_multirouter::provider_set::plan_codex_provider_set(
-                    &codex_provider,
-                    protocol_profiles,
-                    &existing,
-                    now,
-                )
-            } else if codex_provider.uses_manual_codex_protocol() {
-                let api_format = codex_provider
-                    .meta
-                    .as_ref()
-                    .and_then(|meta| meta.api_format.as_deref())
-                    .or_else(|| {
-                        codex_provider
-                            .settings_config
-                            .get("apiFormat")
-                            .and_then(Value::as_str)
-                    });
-                let transport = match api_format {
-                    Some("openai_chat") => crate::protocol_compatibility::TransportKind::OpenAiChat,
-                    Some("openai_responses") => {
-                        crate::protocol_compatibility::TransportKind::OpenAiResponses
-                    }
-                    _ => {
-                        return Err(AppError::InvalidInput(
-                            "codex_provider_set_manual_intent_required".to_string(),
-                        ))
-                    }
-                };
-                crate::codex_multirouter::provider_set::plan_manual_codex_provider_set(
-                    &codex_provider,
-                    transport,
-                    &existing,
-                    now,
-                )
-            } else {
-                crate::codex_multirouter::provider_set::plan_codex_provider_set(
-                    &codex_provider,
-                    protocol_profiles,
-                    &existing,
-                    now,
-                )
-            }
-            .map_err(|error| AppError::InvalidInput(error.to_string()))?;
-            Some(
-                crate::codex_multirouter::mutation::prepare_codex_provider_set_commit(
-                    state.db.as_ref(),
-                    prepared,
-                )?,
-            )
-        } else {
-            if prepared_codex_provider.is_some()
-                || !protocol_profiles.is_empty()
-                || !protocol_observations.is_empty()
-            {
-                return Err(AppError::Message(
-                    "统一供应商未启用 Codex，不能应用协议探测结果".to_string(),
-                ));
-            }
-            None
-        };
-
         let prepared_codex_deletion = if !provider.apps.codex
             && state
                 .db
@@ -12862,9 +14007,13 @@ impl ProviderService {
             None
         };
 
-        let (mut transaction, mut projection_router_ids) =
-            if let Some(prepared) = prepared_codex_set_commit {
-                (prepared.transaction, prepared.projection_router_ids)
+        let (mut transaction, mut projection_router_ids, snapshot) =
+            if let Some((snapshot, prepared)) = prepared_codex_set_commit {
+                (
+                    prepared.transaction,
+                    prepared.projection_router_ids,
+                    Some(snapshot),
+                )
             } else {
                 (
                     ProviderSetDatabaseTransaction {
@@ -12879,9 +14028,9 @@ impl ProviderService {
                         official_seed_current_after: None,
                     },
                     Vec::new(),
+                    None,
                 )
             };
-        transaction.observations = committed_codex_observations;
         if codex_current_before.is_none() {
             // Universal save/sync must not silently activate its generated Codex child. The
             // Provider Set planner normally activates the first ordinary Provider, but Universal
@@ -12931,7 +14080,7 @@ impl ProviderService {
         transaction.universal_provider = persist_definition.then_some(provider.clone());
         state
             .db
-            .apply_provider_set_database_transaction(transaction)?;
+            .apply_provider_set_database_transaction_with_snapshot(transaction, None, snapshot)?;
 
         let mut projections = Vec::new();
         let mut projection_failed = false;
@@ -12940,7 +14089,7 @@ impl ProviderService {
             .as_ref()
             .is_some_and(|prepared| prepared.must_restore_official())
         {
-            if let Err(error) = Self::switch(
+            if let Err(error) = Self::switch_locked(
                 state,
                 AppType::Codex,
                 crate::database::CODEX_OFFICIAL_PROVIDER_ID,
@@ -12954,11 +14103,44 @@ impl ProviderService {
             }
         }
 
+        let mut live_projection_failures = Vec::new();
+        let codex_router_sync = if provider.apps.codex {
+            Self::prepare_current_universal_codex_router_sync(state, &codex_id)
+        } else {
+            Ok(None)
+        };
+        let sync_codex_child = provider.apps.codex && matches!(&codex_router_sync, Ok(None));
+        let (active_router_id, provider_config) = match codex_router_sync {
+            Ok(Some((router_id, config))) => {
+                projection_router_ids.push(router_id.clone());
+                (Some(router_id), config)
+            }
+            Ok(None) => (None, None),
+            Err(error) => {
+                live_projection_failures.push(AppType::Codex.as_str().to_string());
+                log::warn!("Universal Provider committed; preparing the active Codex live projection failed: {error}");
+                (None, None)
+            }
+        };
+
         if !projection_router_ids.is_empty() {
+            let force_router_id = active_router_id
+                .as_deref()
+                .filter(|_| provider_config.is_some());
             match crate::codex_multirouter::mutation::finalize_codex_provider_set_projections_with_publisher(
                 state.db.as_ref(),
                 projection_router_ids,
-                |artifact| publish(artifact),
+                force_router_id,
+                |artifact| {
+                    let config = if force_router_id
+                        == Some(artifact.router_provider_id.as_str())
+                    {
+                        provider_config.as_deref()
+                    } else {
+                        None
+                    };
+                    publish(artifact, config)
+                },
             ) {
                 Ok(outcome) => {
                     for projection in &outcome.projections {
@@ -12991,7 +14173,7 @@ impl ProviderService {
             match crate::codex_multirouter::mutation::finalize_codex_provider_deletion(
                 state.db.as_ref(),
                 prepared,
-                |artifact| publish(artifact),
+                |artifact| publish(artifact, None),
             ) {
                 Ok(outcome) => {
                     for projection in &outcome.projections {
@@ -13020,7 +14202,6 @@ impl ProviderService {
             }
         }
 
-        let mut live_projection_failures = Vec::new();
         if provider.apps.claude {
             Self::project_universal_child_to_live(
                 state,
@@ -13029,7 +14210,7 @@ impl ProviderService {
                 &mut live_projection_failures,
             );
         }
-        if provider.apps.codex {
+        if sync_codex_child {
             Self::project_universal_child_to_live(
                 state,
                 AppType::Codex,
@@ -13063,6 +14244,69 @@ impl ProviderService {
         })
     }
 
+    fn prepare_current_universal_codex_router_sync(
+        state: &AppState,
+        codex_id: &str,
+    ) -> Result<Option<(String, Option<String>)>, AppError> {
+        let Some(provider) = Self::current_universal_codex_router(state, codex_id)? else {
+            return Ok(None);
+        };
+        Self::sync_active_profile_provider_snapshot(state, &AppType::Codex, &provider.id)?;
+        let config =
+            live::effective_codex_router_config_for_live_sync_after_switch_lock(state, &provider)?;
+        Ok(Some((provider.id, config)))
+    }
+
+    pub(crate) fn retry_codex_router_projection_after_switch_lock(
+        state: &AppState,
+        router_id: &str,
+    ) -> Result<CodexRoutingProjectionStatus, AppError> {
+        use crate::codex_multirouter::projection::ensure_codex_multirouter_projection_with_provider_config;
+
+        let mut config = None;
+        if let Some(universal_id) = router_id.strip_prefix("universal-codex-") {
+            if state
+                .db
+                .get_universal_provider(universal_id)?
+                .is_some_and(|provider| provider.apps.codex)
+            {
+                if let Some(provider) = Self::current_universal_codex_router(state, router_id)? {
+                    config = live::effective_codex_router_config_for_live_sync_after_switch_lock(
+                        state, &provider,
+                    )?;
+                }
+            }
+        }
+        ensure_codex_multirouter_projection_with_provider_config(
+            state.db.as_ref(),
+            router_id,
+            false,
+            config.as_deref(),
+        )
+    }
+
+    fn current_universal_codex_router(
+        state: &AppState,
+        codex_id: &str,
+    ) -> Result<Option<Provider>, AppError> {
+        if Self::user_operable_current_provider_id(state, &AppType::Codex)?.as_deref()
+            != Some(codex_id)
+        {
+            return Ok(None);
+        }
+        let Some(provider) = state
+            .db
+            .get_provider_by_id(codex_id, AppType::Codex.as_str())?
+        else {
+            return Ok(None);
+        };
+        if !Self::is_codex_schema_v2_router(&AppType::Codex, &provider) {
+            return Ok(None);
+        }
+
+        Ok(Some(provider))
+    }
+
     fn project_universal_child_to_live(
         state: &AppState,
         app_type: AppType,
@@ -13084,7 +14328,12 @@ impl ProviderService {
             return;
         }
 
-        if let Err(err) = Self::sync_current_provider_for_app(state, app_type.clone()) {
+        let switch_locked = app_type == AppType::Codex;
+        if let Err(err) = Self::sync_current_provider_for_app_with_switch_scope(
+            state,
+            app_type.clone(),
+            switch_locked,
+        ) {
             log::warn!(
                 "统一供应商同步后重写 {} live 配置失败: {err}",
                 app_type.as_str()

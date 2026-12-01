@@ -361,6 +361,81 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) fn update_app_proxy_settings(
+        &self,
+        config: &AppProxyConfig,
+    ) -> Result<(), AppError> {
+        self.ensure_proxy_config_row_exists(&config.app_type)?;
+        let conn = lock_conn!(self.conn);
+        conn.execute(
+            "UPDATE proxy_config SET
+                max_retries = ?2,
+                streaming_first_byte_timeout = ?3,
+                streaming_idle_timeout = ?4,
+                non_streaming_timeout = ?5,
+                circuit_failure_threshold = ?6,
+                circuit_success_threshold = ?7,
+                circuit_timeout_seconds = ?8,
+                circuit_error_rate_threshold = ?9,
+                circuit_min_requests = ?10,
+                updated_at = datetime('now')
+             WHERE app_type = ?1",
+            rusqlite::params![
+                config.app_type,
+                config.max_retries,
+                config.streaming_first_byte_timeout,
+                config.streaming_idle_timeout,
+                config.non_streaming_timeout,
+                config.circuit_failure_threshold,
+                config.circuit_success_threshold,
+                config.circuit_timeout_seconds,
+                config.circuit_error_rate_threshold,
+                config.circuit_min_requests,
+            ],
+        )
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Persist takeover without changing failover preferences or proxy settings.
+    pub(crate) fn set_proxy_takeover_enabled(
+        &self,
+        app_type: &str,
+        enabled: bool,
+    ) -> Result<(), AppError> {
+        if enabled {
+            self.ensure_proxy_config_row_exists(app_type)?;
+        }
+        let conn = lock_conn!(self.conn);
+        conn.execute(
+            "UPDATE proxy_config
+             SET enabled = ?2, updated_at = datetime('now')
+             WHERE app_type = ?1 AND enabled <> ?2",
+            rusqlite::params![app_type, enabled],
+        )
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Enabling failover requires takeover to remain active when the write commits.
+    pub(crate) fn set_auto_failover_enabled(
+        &self,
+        app_type: &str,
+        enabled: bool,
+    ) -> Result<bool, AppError> {
+        self.ensure_proxy_config_row_exists(app_type)?;
+        let conn = lock_conn!(self.conn);
+        let updated = conn
+            .execute(
+                "UPDATE proxy_config
+                 SET auto_failover_enabled = ?2, updated_at = datetime('now')
+                 WHERE app_type = ?1 AND (?2 = 0 OR enabled = 1)",
+                rusqlite::params![app_type, enabled],
+            )
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(updated != 0)
+    }
+
     /// 精确更新容量续跑开关，避免覆盖 UI 中尚未保存的其它代理表单字段。
     pub async fn set_capacity_retry_enabled(
         &self,
@@ -576,70 +651,23 @@ impl Database {
         Ok(count > 0)
     }
 
-    /// 同步版本：检查是否有任一 app 的 enabled = true
-    ///
-    /// 用于 `ProfileService::apply` 等 sync 路径判断是否需要停止代理服务。
-    pub fn is_live_takeover_active_sync(&self) -> bool {
-        let conn = match self.conn.lock() {
-            Ok(c) => c,
-            Err(_) => return false,
-        };
-        conn.query_row(
-            "SELECT COUNT(*) FROM proxy_config WHERE enabled = 1",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .unwrap_or(0)
-            > 0
-    }
-
     // ==================== Provider Health ====================
 
-    /// 获取Provider健康状态
-    pub async fn get_provider_health(
-        &self,
-        provider_id: &str,
-        app_type: &str,
-    ) -> Result<ProviderHealth, AppError> {
-        let result = {
-            let conn = lock_conn!(self.conn);
-
-            conn.query_row(
-                "SELECT provider_id, app_type, is_healthy, consecutive_failures,
-                        last_success_at, last_failure_at, last_error, updated_at
-                 FROM provider_health
-                 WHERE provider_id = ?1 AND app_type = ?2",
-                rusqlite::params![provider_id, app_type],
-                |row| {
-                    Ok(ProviderHealth {
-                        provider_id: row.get(0)?,
-                        app_type: row.get(1)?,
-                        is_healthy: row.get::<_, i64>(2)? != 0,
-                        consecutive_failures: row.get::<_, i64>(3)? as u32,
-                        last_success_at: row.get(4)?,
-                        last_failure_at: row.get(5)?,
-                        last_error: row.get(6)?,
-                        updated_at: row.get(7)?,
-                    })
-                },
-            )
-        };
-
-        match result {
-            Ok(health) => Ok(health),
-            // 缺少记录时视为健康（关闭后清空状态，再次打开时默认正常）
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(ProviderHealth {
-                provider_id: provider_id.to_string(),
-                app_type: app_type.to_string(),
-                is_healthy: true,
-                consecutive_failures: 0,
-                last_success_at: None,
-                last_failure_at: None,
-                last_error: None,
-                updated_at: chrono::Utc::now().to_rfc3339(),
-            }),
-            Err(e) => Err(AppError::Database(e.to_string())),
-        }
+    /// Read recorded health for an app. Providers without a row are operational.
+    pub fn get_provider_health(&self, app_type: &str) -> Result<Vec<ProviderHealth>, AppError> {
+        let conn = lock_conn!(self.conn);
+        let mut statement = conn.prepare(
+            "SELECT provider_id, is_healthy, consecutive_failures
+             FROM provider_health WHERE app_type = ?1 ORDER BY provider_id",
+        )?;
+        let rows = statement.query_map([app_type], |row| {
+            Ok(ProviderHealth {
+                provider_id: row.get(0)?,
+                is_healthy: row.get::<_, i64>(1)? != 0,
+                consecutive_failures: row.get::<_, i64>(2)? as u32,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
     /// 更新Provider健康状态
@@ -953,10 +981,8 @@ impl Database {
         }
     }
 
-    /// 同步设置应用的 proxy 启用状态和自动故障转移状态
-    ///
-    /// 用于托盘菜单点击等同步场景
-    pub fn set_proxy_flags_sync(
+    #[cfg(test)]
+    fn set_proxy_flags_sync(
         &self,
         app_type: &str,
         enabled: bool,
@@ -985,6 +1011,107 @@ impl Database {
 mod tests {
     use crate::database::Database;
     use crate::error::AppError;
+    use crate::provider::Provider;
+
+    #[tokio::test]
+    async fn provider_health_snapshot_contains_only_recorded_rows_for_the_app(
+    ) -> Result<(), AppError> {
+        let db = Database::memory()?;
+        for (app, id) in [
+            ("codex", "degraded"),
+            ("codex", "unrecorded"),
+            ("codex", "healthy"),
+            ("claude", "degraded"),
+        ] {
+            db.save_provider(
+                app,
+                &Provider::with_id(id.into(), id.into(), serde_json::json!({}), None),
+            )?;
+        }
+
+        db.update_provider_health_with_threshold(
+            "degraded",
+            "codex",
+            false,
+            Some("test failure".into()),
+            1,
+        )
+        .await?;
+        db.update_provider_health("healthy", "codex", true, None)
+            .await?;
+        db.update_provider_health("degraded", "claude", true, None)
+            .await?;
+
+        let rows = db.get_provider_health("codex")?;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].provider_id, "degraded");
+        assert_eq!(rows[0].consecutive_failures, 1);
+        assert!(!rows[0].is_healthy);
+        assert_eq!(rows[1].provider_id, "healthy");
+        assert_eq!(rows[1].consecutive_failures, 0);
+        assert!(rows[1].is_healthy);
+        assert!(db.get_provider_health("claude")?[0].is_healthy);
+
+        db.clear_provider_health_for_app("codex").await?;
+        assert!(db.get_provider_health("codex")?.is_empty());
+        assert_eq!(db.get_provider_health("claude")?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn app_proxy_settings_save_preserves_current_takeover_and_retry_flags(
+    ) -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let mut draft = db.get_proxy_config_for_app("codex").await?;
+        assert!(!draft.enabled);
+        assert!(!draft.auto_failover_enabled);
+        assert!(draft.capacity_retry_enabled);
+
+        db.set_proxy_flags_sync("codex", true, true)?;
+        db.set_capacity_retry_enabled("codex", false).await?;
+        draft.max_retries = 9;
+        draft.streaming_first_byte_timeout = 100;
+        draft.circuit_min_requests = 25;
+        db.update_app_proxy_settings(&draft)?;
+
+        let saved = db.get_proxy_config_for_app("codex").await?;
+        assert!(saved.enabled);
+        assert!(saved.auto_failover_enabled);
+        assert!(!saved.capacity_retry_enabled);
+        assert_eq!(saved.max_retries, 9);
+        assert_eq!(saved.streaming_first_byte_timeout, 100);
+        assert_eq!(saved.circuit_min_requests, 25);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failover_enable_requires_current_takeover_and_preserves_proxy_settings(
+    ) -> Result<(), AppError> {
+        let db = Database::memory()?;
+        db.set_proxy_flags_sync("codex", true, false)?;
+        let mut draft = db.get_proxy_config_for_app("codex").await?;
+        draft.max_retries = 9;
+        db.update_app_proxy_settings(&draft)?;
+        db.set_capacity_retry_enabled("codex", false).await?;
+
+        // A takeover that ended while the provider switch was in flight stays off.
+        db.set_proxy_flags_sync("codex", false, false)?;
+        assert!(!db.set_auto_failover_enabled("codex", true)?);
+        assert_eq!(db.try_get_proxy_flags_sync("codex")?, (false, false));
+
+        db.set_proxy_flags_sync("codex", true, false)?;
+        assert!(db.set_auto_failover_enabled("codex", true)?);
+        let saved = db.get_proxy_config_for_app("codex").await?;
+        assert!(saved.enabled);
+        assert!(saved.auto_failover_enabled);
+        assert!(!saved.capacity_retry_enabled);
+        assert_eq!(saved.max_retries, 9);
+
+        db.set_proxy_flags_sync("codex", false, true)?;
+        assert!(db.set_auto_failover_enabled("codex", false)?);
+        assert_eq!(db.try_get_proxy_flags_sync("codex")?, (false, false));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn codex_capacity_retry_defaults_on_and_precise_toggle_preserves_other_fields(

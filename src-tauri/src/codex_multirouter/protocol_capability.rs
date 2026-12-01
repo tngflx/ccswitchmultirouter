@@ -1,7 +1,7 @@
 use serde_json::Value;
 use url::Url;
 
-use super::catalog::provider_catalog_models;
+use super::catalog::{lookup_provider_catalog_model, provider_catalog_models, CatalogModelLookup};
 use crate::{
     protocol_compatibility::TransportKind,
     provider::Provider,
@@ -47,16 +47,15 @@ pub(crate) fn provider_api_transport_declaration_for_model(
     provider: &Provider,
     public_model: &str,
 ) -> ProviderApiTransportDeclaration {
-    let Some(models) = provider_catalog_models(provider) else {
+    if provider_catalog_models(provider).is_none() {
         return ProviderApiTransportDeclaration::Unavailable;
-    };
-    let Some(model) = models
-        .iter()
-        .find(|model| model_identity(model) == Some(public_model.trim()))
-    else {
-        return ProviderApiTransportDeclaration::Unavailable;
-    };
-    provider_api_transport_declaration(provider, model)
+    }
+    match lookup_provider_catalog_model(provider, public_model) {
+        CatalogModelLookup::Found(model) => provider_api_transport_declaration(provider, model),
+        CatalogModelLookup::Missing | CatalogModelLookup::Ambiguous => {
+            ProviderApiTransportDeclaration::Unavailable
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -318,6 +317,24 @@ mod tests {
         );
         provider.settings_config["modelCatalog"]["models"][0]["upstreamModel"] =
             json!("vendor/other-model");
+        assert_eq!(
+            provider_api_declared_transport(&provider, "visible-model"),
+            None
+        );
+    }
+
+    #[test]
+    fn duplicate_public_model_rows_are_not_certified_by_one_enabled_row() {
+        let mut provider = api_provider();
+        let first = provider.settings_config["modelCatalog"]["models"][0].clone();
+        let mut second = first.clone();
+        second["enabled"] = json!(false);
+        provider.settings_config["modelCatalog"]["models"] = json!([first, second]);
+
+        assert_eq!(
+            provider_api_transport_declaration_for_model(&provider, "visible-model"),
+            ProviderApiTransportDeclaration::Unavailable
+        );
         assert_eq!(
             provider_api_declared_transport(&provider, "visible-model"),
             None

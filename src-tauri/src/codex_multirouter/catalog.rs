@@ -304,7 +304,10 @@ struct CatalogIdentityIndex {
 
 impl<'a> CatalogModelIndex<'a> {
     pub(crate) fn new(settings: &'a Value) -> Self {
-        let rows = catalog_models(settings).unwrap_or_default();
+        Self::from_rows(catalog_models(settings).unwrap_or_default())
+    }
+
+    pub(crate) fn from_rows(rows: &'a [Value]) -> Self {
         Self {
             rows,
             index: Arc::new(CatalogIdentityIndex::new(rows)),
@@ -318,15 +321,15 @@ impl<'a> CatalogModelIndex<'a> {
                 index: Arc::clone(&catalog.index),
             };
         }
-        let rows = provider_catalog_models(provider).unwrap_or_default();
-        Self {
-            rows,
-            index: Arc::new(CatalogIdentityIndex::new(rows)),
-        }
+        Self::from_rows(provider_catalog_models(provider).unwrap_or_default())
     }
 
     pub(crate) fn lookup(&self, model: &str) -> CatalogModelLookup<'a> {
         self.index.lookup(self.rows, model)
+    }
+
+    pub(crate) fn models(&self) -> &'a [Value] {
+        self.rows
     }
 
     pub(crate) fn has_public_model(&self, model: &str) -> bool {

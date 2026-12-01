@@ -1,49 +1,6 @@
 use serde_json::{json, Value};
-use std::sync::Arc;
 
-use crate::database::Database;
 use crate::error::AppError;
-use crate::services::{model_pricing, PromptService, ProviderService, UsageCache};
-use crate::settings;
-use crate::store::AppState;
-
-pub(crate) fn run_post_import_sync(
-    db: Arc<Database>,
-    live_usage_cache: Arc<UsageCache>,
-) -> Result<(), AppError> {
-    let app_state = AppState::new(db);
-    let mut failures = Vec::new();
-
-    if let Err(error) = ProviderService::sync_current_to_live(&app_state) {
-        failures.push(format!("live configuration: {error}"));
-    }
-    if let Err(error) = PromptService::sync_all_to_live(&app_state) {
-        failures.push(format!("prompts: {error}"));
-    }
-    if let Err(error) = model_pricing::sync_local_model_pricing(&app_state.db) {
-        failures.push(format!("model pricing: {error}"));
-    }
-    if let Err(error) = settings::reload_settings() {
-        failures.push(format!("settings cache: {error}"));
-    }
-    match app_state.db.get_log_config() {
-        Ok(log_config) => log::set_max_level(log_config.to_level_filter()),
-        Err(error) => {
-            log::set_max_level(log::LevelFilter::Info);
-            failures.push(format!("runtime log level: {error}"));
-        }
-    }
-    live_usage_cache.invalidate_all();
-
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(AppError::Message(format!(
-            "部分导入后同步失败: {}",
-            failures.join("; ")
-        )))
-    }
-}
 
 fn post_sync_warning<E: std::fmt::Display>(err: E) -> String {
     AppError::localized(
@@ -88,6 +45,24 @@ pub(crate) fn success_payload_with_warning(backup_id: String, warning: Option<St
 mod tests {
     use super::{attach_warning, post_sync_warning_from_result};
     use serde_json::json;
+
+    #[test]
+    fn provider_sync_commands_reuse_managed_runtime_state() {
+        for (file, source) in [
+            ("sync_support.rs", include_str!("sync_support.rs")),
+            ("import_export.rs", include_str!("import_export.rs")),
+            ("webdav_sync.rs", include_str!("webdav_sync.rs")),
+            ("s3_sync.rs", include_str!("s3_sync.rs")),
+        ] {
+            let production = source
+                .split_once("\nmod tests {")
+                .map_or(source, |(production, _)| production);
+            assert!(
+                !production.contains("AppState::new"),
+                "{file} must share the managed proxy and switch locks during sync"
+            );
+        }
+    }
 
     #[test]
     fn post_sync_warning_from_result_returns_none_on_success() {

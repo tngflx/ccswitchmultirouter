@@ -151,6 +151,7 @@ import {
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { useSettingsQuery } from "@/lib/query";
 import { useProvidersQuery } from "@/lib/query/queries";
+import { refreshCodexProviderWriteViews } from "@/lib/query/orchestration";
 import {
   CLAUDE_DEFAULT_CONFIG,
   CODEX_DEFAULT_CONFIG,
@@ -177,6 +178,7 @@ import {
   buildCodexApiKeyGroupCatalog,
   normalizeCodexApiKeyGroupMode,
 } from "./codexApiKeyGroupRouting";
+import { isCanonicalCodexOfficialProvider } from "@/utils/providerCapabilities";
 import {
   buildCodexModelReferenceIndex,
   canonicalizeCodexModelReferences,
@@ -525,10 +527,10 @@ function ProviderFormFull({
   const showCommonConfigNotice =
     settingsData != null && settingsData.commonConfigConfirmed !== true;
   const isDarkMode = useDarkMode();
-  const isCanonicalCodexOfficial =
-    appId === "codex" &&
-    providerId === "codex-official" &&
-    initialData?.category === "official";
+  const isCanonicalCodexOfficial = isCanonicalCodexOfficialProvider(
+    appId,
+    providerId,
+  );
   const [codexOfficialAuth, setCodexOfficialAuth] = useState(() =>
     normalizeCodexOfficialAuth(initialData?.meta?.codexOfficialAuth),
   );
@@ -1186,6 +1188,7 @@ function ProviderFormFull({
     commonConfigError,
     handleCommonConfigToggle,
     handleCommonConfigSnippetChange,
+    flushCommonConfigSave,
     isExtracting: isClaudeExtracting,
     handleExtract: handleClaudeExtract,
   } = useCommonConfigSnippet({
@@ -1209,6 +1212,7 @@ function ProviderFormFull({
     initialEnabled:
       appId === "codex" ? initialData?.meta?.commonConfigEnabled : undefined,
     selectedPresetId: selectedPresetId ?? undefined,
+    enabled: appId === "codex",
   });
 
   const {
@@ -1295,6 +1299,7 @@ function ProviderFormFull({
     initialEnabled:
       appId === "gemini" ? initialData?.meta?.commonConfigEnabled : undefined,
     selectedPresetId: selectedPresetId ?? undefined,
+    enabled: appId === "gemini",
   });
 
   // ── Extracted hooks: OpenCode / OMO / OpenClaw ─────────────────────
@@ -1834,6 +1839,9 @@ function ProviderFormFull({
     overridesResult: LocalProxyRequestOverridesBuildResult,
   ) => {
     if (codexPresetBindingPendingRef.current) return;
+    if (appId === "claude") {
+      await flushCommonConfigSave();
+    }
     if (overridesResult.error) {
       toast.error(
         t("providerForm.localProxyRequestOverridesInvalid", {
@@ -1947,9 +1955,6 @@ function ProviderFormFull({
           normalizedApiKeyGroups,
           codexApiKeyGroupMode,
         );
-        const enabledProjectedCatalogModels = projectedCatalogModels.filter(
-          (item) => item.enabled !== false,
-        );
         const catalogIndex = buildCodexModelReferenceIndex(
           projectedCatalogModels,
         );
@@ -1990,25 +1995,22 @@ function ProviderFormFull({
           : codexRouting;
         // The default-model field writes the top-level `model` into the TOML
         // as the user types. Migrate aliases/renames and remove it when the
-        // catalog has no enabled model left, only when this form owns the
+        // catalog has no routable model left, only when this form owns the
         // local config. Official authentication saves retain native TOML.
         if (shouldPersistCodexLocalConfig && shouldPersistCodexCatalog) {
           const currentDefaultModel = extractCodexModelName(
             normalizedCodexConfig,
           )?.trim();
-          const resolvedDefaultModel =
-            catalogIndex.resolve(currentDefaultModel);
-          if (enabledProjectedCatalogModels.length > 0) {
-            const nextDefaultModel =
-              resolvedDefaultModel ?? enabledProjectedCatalogModels[0].model;
+          const nextDefaultModel =
+            catalogIndex.resolve(currentDefaultModel) ??
+            projectedCatalogModels.find(
+              ({ model }) => catalogIndex.resolve(model) === model,
+            )?.model ??
+            "";
+          if (nextDefaultModel || currentDefaultModel) {
             normalizedCodexConfig = setCodexModelNameInConfig(
               normalizedCodexConfig,
               nextDefaultModel,
-            );
-          } else if (currentDefaultModel) {
-            normalizedCodexConfig = setCodexModelNameInConfig(
-              normalizedCodexConfig,
-              "",
             );
           }
         }
@@ -2429,7 +2431,7 @@ function ProviderFormFull({
         ["codex-official-auth-ownership-migration"],
         migrationStatus,
       );
-      await queryClient.invalidateQueries({ queryKey: ["providers", "codex"] });
+      await refreshCodexProviderWriteViews(queryClient);
     }
   };
 
@@ -3577,6 +3579,7 @@ function ProviderFormFull({
                   onEditClick={() => setIsCommonConfigModalOpen(true)}
                   isModalOpen={isCommonConfigModalOpen}
                   onModalClose={() => setIsCommonConfigModalOpen(false)}
+                  onFlush={flushCommonConfigSave}
                   onExtract={handleClaudeExtract}
                   isExtracting={isClaudeExtracting}
                 />

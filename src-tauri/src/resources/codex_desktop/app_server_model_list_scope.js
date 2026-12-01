@@ -31,6 +31,15 @@ const currentManagedCatalogProvider = () => {
 };
 const isModelListMethod = (method) =>
   method === "list-models-for-host" || method === "model/list";
+const modelListParamsMatchProvider = (params, provider) =>
+  [
+    params?.modelProvider,
+    params?.model_provider,
+    params?.params?.modelProvider,
+    params?.params?.model_provider,
+  ]
+    .map(normalizedCatalogProvider)
+    .every((value) => !value || value === provider);
 const captureModelListScope = (
   method,
   params,
@@ -43,19 +52,10 @@ const captureModelListScope = (
   )
     return null;
   const provider = currentManagedCatalogProvider();
-  const providers = [
-    params?.modelProvider,
-    params?.model_provider,
-    params?.params?.modelProvider,
-    params?.params?.model_provider,
-  ]
-    .map(normalizedCatalogProvider)
-    .filter(Boolean);
   // Current Codex Desktop sends `model/list` without a provider field. The
   // local app-server client and active catalog already establish the scope;
   // rejecting this request leaves the picker with an unpatched response.
-  return provider &&
-    (!providers.length || providers.every((value) => value === provider))
+  return provider && modelListParamsMatchProvider(params, provider)
     ? {
         provider,
         hostId: "local",
@@ -63,8 +63,17 @@ const captureModelListScope = (
       }
     : null;
 };
-const isCurrentModelListScope = (scope, client, params) =>
-  Boolean(scope) &&
-  scope.provider === currentManagedCatalogProvider() &&
-  scope.providerEpoch === (state.catalogProviderEpoch || 0) &&
-  isLocalAppServerTarget(client || scope, params);
+const modelListProjectionForScope = (scope, client, params) => {
+  if (
+    !scope ||
+    scope.provider !== currentManagedCatalogProvider() ||
+    !isLocalAppServerTarget(client || scope, params) ||
+    !modelListParamsMatchProvider(params, scope.provider)
+  )
+    return null;
+  return {
+    modelList: true,
+    canonicalOnly: scope.providerEpoch !== (state.catalogProviderEpoch || 0),
+    seenArrays: new Set(),
+  };
+};

@@ -10,6 +10,25 @@ const toastErrorMock = vi.fn();
 const toastInfoMock = vi.fn();
 const toastWarningMock = vi.fn();
 
+function expectGroupedCodexProviderRefresh(
+  calls: ReadonlyArray<ReadonlyArray<unknown>>,
+) {
+  const filters = calls[0]?.[0] as
+    | {
+        queryKey?: readonly unknown[];
+        predicate?: (query: { queryKey: readonly unknown[] }) => boolean;
+      }
+    | undefined;
+
+  expect(filters?.queryKey).toBeUndefined();
+  expect(filters?.predicate?.({ queryKey: ["providers", "codex"] })).toBe(
+    true,
+  );
+  expect(
+    filters?.predicate?.({ queryKey: ["codex-provider-adaptation-summaries"] }),
+  ).toBe(true);
+}
+
 vi.mock("sonner", () => ({
   toast: {
     success: (...args: unknown[]) => toastSuccessMock(...args),
@@ -135,8 +154,9 @@ beforeEach(() => {
 });
 
 describe("useProviderActions", () => {
-  it("should trigger mutation when calling addProvider", async () => {
-    addProviderMutateAsync.mockResolvedValueOnce(undefined);
+  it("returns the saved provider when calling addProvider", async () => {
+    const savedProvider = createProvider();
+    addProviderMutateAsync.mockResolvedValueOnce(savedProvider);
     const { wrapper } = createWrapper();
     const providerInput = {
       name: "New Provider",
@@ -148,7 +168,9 @@ describe("useProviderActions", () => {
     });
 
     await act(async () => {
-      await result.current.addProvider(providerInput);
+      expect(await result.current.addProvider(providerInput)).toBe(
+        savedProvider,
+      );
     });
 
     expect(addProviderMutateAsync).toHaveBeenCalledTimes(1);
@@ -648,6 +670,37 @@ describe("useProviderActions", () => {
       queryKey: ["providers", "claude"],
     });
     expect(toastSuccessMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("refreshes Codex projection caches when saveUsageScript succeeds", async () => {
+    providersApiUpdateMock.mockResolvedValueOnce(true);
+    const { wrapper, queryClient } = createWrapper();
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+    const provider = createProvider();
+    const script: UsageScript = {
+      enabled: true,
+      language: "javascript",
+      code: "return { success: true };",
+    };
+
+    const { result } = renderHook(() => useProviderActions("codex"), {
+      wrapper,
+    });
+
+    await act(async () => {
+      await result.current.saveUsageScript(provider, script);
+    });
+
+    expectGroupedCodexProviderRefresh(invalidateSpy.mock.calls);
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ["orchestration", "projection"],
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ["usage", provider.id, "codex"],
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ["subscription", "quota", "codex"],
+    });
   });
 
   it("should show error toast when saveUsageScript fails with error message", async () => {

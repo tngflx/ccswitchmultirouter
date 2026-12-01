@@ -7,9 +7,9 @@
 use crate::app_config::{AppType, InstalledSkill, UnmanagedSkill};
 use crate::error::format_skill_error;
 use crate::services::skill::{
-    DiscoverableSkill, ImportSkillSelection, MigrationResult, Skill, SkillBackupEntry, SkillRepo,
-    SkillService, SkillStorageLocation, SkillUninstallResult, SkillUpdateInfo,
-    SkillsShSearchResult,
+    DiscoverableSkill, ImportSkillSelection, MigrationResult, Skill, SkillBackupEntry,
+    SkillBulkUpdateResult, SkillRepo, SkillService, SkillStorageLocation, SkillUninstallResult,
+    SkillUpdateInfo, SkillsShSearchResult,
 };
 use crate::store::AppState;
 use std::str::FromStr;
@@ -107,11 +107,15 @@ pub fn scan_unmanaged_skills(
 
 /// 从应用目录导入 Skills
 #[tauri::command]
-pub fn import_skills_from_apps(
+pub async fn import_skills_from_apps(
     imports: Vec<ImportSkillSelection>,
     app_state: State<'_, AppState>,
 ) -> Result<Vec<InstalledSkill>, String> {
-    SkillService::import_from_apps(&app_state.db, imports).map_err(|e| e.to_string())
+    let db = app_state.db.clone();
+    super::run_command_blocking(move || {
+        SkillService::import_from_apps(&db, imports).map_err(|e| e.to_string())
+    })
+    .await
 }
 
 // ========== 发现功能命令 ==========
@@ -158,6 +162,15 @@ pub async fn update_skill(
         .update_skill(&app_state.db, &id)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn update_skills(
+    ids: Vec<String>,
+    service: State<'_, SkillServiceState>,
+    app_state: State<'_, AppState>,
+) -> Result<SkillBulkUpdateResult, String> {
+    Ok(service.0.update_skills(&app_state.db, ids).await)
 }
 
 /// 迁移 Skill 存储位置

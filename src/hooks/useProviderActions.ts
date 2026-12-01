@@ -19,6 +19,7 @@ import {
   useSwitchProviderMutation,
 } from "@/lib/query";
 import { usageKeys } from "@/lib/query/usage";
+import { refreshCodexProviderWriteViews } from "@/lib/query/orchestration";
 import { extractErrorMessage } from "@/utils/errorUtils";
 import { openclawKeys } from "@/hooks/useOpenClaw";
 import {
@@ -91,7 +92,7 @@ export function useProviderActions(
       },
     ) => {
       const enhanced = injectCodingPlanUsageScript(activeApp, provider);
-      await addProviderMutation.mutateAsync({
+      const savedProvider = await addProviderMutation.mutateAsync({
         ...enhanced,
         appId: activeApp,
       });
@@ -141,6 +142,7 @@ export function useProviderActions(
           );
         }
       }
+      return savedProvider;
     },
     [addProviderMutation, activeApp, queryClient, t],
   );
@@ -418,9 +420,13 @@ export function useProviderActions(
         };
 
         await providersApi.update(updatedProvider, activeApp);
-        await queryClient.invalidateQueries({
-          queryKey: ["providers", activeApp],
-        });
+        if (activeApp === "codex") {
+          await refreshCodexProviderWriteViews(queryClient);
+        } else {
+          await queryClient.invalidateQueries({
+            queryKey: ["providers", activeApp],
+          });
+        }
         // 🔧 保存用量脚本后，也应该失效该 provider 的用量查询缓存
         // 这样主页列表会使用新配置重新查询，而不是使用测试时的缓存
         await queryClient.invalidateQueries({

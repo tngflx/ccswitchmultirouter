@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
   type Dispatch,
+  type ReactNode,
   type SetStateAction,
 } from "react";
 import {
@@ -96,19 +97,29 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { providersApi } from "@/lib/api";
+import {
+  codexMultiRouterProjectionQueryKey,
+  refreshProviderInventory,
+} from "@/lib/query/queries";
+import {
+  captureCodexProjectionQueries,
+  refreshCodexProviderInventoryViews,
+  refreshCodexProviderWriteViews,
+} from "@/lib/query/orchestration";
 import type {
+  CodexMultiRouterModelCatalog,
   CodexMultiRouterMigrationPreview,
+  CodexRoutingProjectionRouteDiagnostic,
   CodexRoutingProjectionStatus,
 } from "@/lib/api/providers";
 import type { CodexAccountPoolPolicy } from "@/lib/api/auth";
 import {
-  fetchCodexOfficialFallbackModels,
-  fetchCodexOauthModels,
   fetchModelsForConfig,
   refreshCodexOfficialModelCatalog,
   type CodexOfficialCatalogRefreshResult,
   type FetchedModel,
 } from "@/lib/api/model-fetch";
+import { discoverCodexOfficialModels } from "@/lib/codexOfficialModelDiscovery";
 import type { CodexGuardianStatus } from "@/types/proxy";
 import { ModelPickerGuardianStatus } from "@/components/codex/ModelPickerGuardianStatus";
 import { proxyApi } from "@/lib/api/proxy";
@@ -138,7 +149,6 @@ import {
 import {
   catalogModelLabel,
   CODEX_SPAWN_AGENT_PRIORITY_MODELS,
-  normalizeCodexSpawnAgentModels,
   normalizeSpawnAgentCandidateSelection,
   readCodexModelCatalog,
   readIncludedCodexModelCatalog,
@@ -668,8 +678,7 @@ type ProviderModelRefreshResult =
   | { status: "stale" }
   | { status: "empty"; message?: string }
   | {
-      status: "updated";
-      models: FetchedModel[];
+      status: "updated" | "unchanged";
       nextProvider: Provider;
       baselineProvider: Provider;
       usedCodexFallback?: boolean;
@@ -863,11 +872,12 @@ export function workspaceErrorMessage(error: unknown): string {
 /// 读取 provider 模型列表；官方 OAuth 不可用时回退到无需 OAuth 的可信官方目录。
 async function fetchProviderModelsWithFallback(
   fetchConfig: ProviderModelFetchConfig,
+  isCurrent: () => boolean,
 ): Promise<{
   models: FetchedModel[];
   usedCodexFallback: boolean;
   onlineErrorMessage?: string;
-}> {
+} | null> {
   if (!fetchConfig.useCodexOAuth) {
     return {
       models: await fetchModelsForConfig(
@@ -888,20 +898,20 @@ async function fetchProviderModelsWithFallback(
     };
   }
 
-  try {
-    return {
-      models: await fetchCodexOauthModels(fetchConfig.codexOAuthAccountId),
-      usedCodexFallback: false,
-    };
-  } catch (error) {
-    const onlineErrorMessage = workspaceErrorMessage(error);
-    const fallbackModels = await fetchCodexOfficialFallbackModels();
-    return {
-      models: fallbackModels,
-      usedCodexFallback: fallbackModels.length > 0,
-      onlineErrorMessage,
-    };
+  const discovery = await discoverCodexOfficialModels(
+    fetchConfig.codexOAuthAccountId,
+    isCurrent,
+  );
+  if (!discovery || !isCurrent()) return null;
+  if (discovery.source === "unavailable") throw discovery.fallbackError;
+  if (discovery.source === "oauth") {
+    return { models: discovery.models, usedCodexFallback: false };
   }
+  return {
+    models: discovery.models,
+    usedCodexFallback: true,
+    onlineErrorMessage: workspaceErrorMessage(discovery.onlineError),
+  };
 }
 
 /// 提取普通 Codex provider 的 /models 读取配置；官方 OAuth/缺少普通端点的 provider 不走这里。
@@ -1006,6 +1016,7 @@ function getProviderModelFetchConfig(
 export function providerWithFetchedModelCatalog(
   provider: Provider,
   fetchedModels: FetchedModel[],
+  { completeRemoteCatalog = true }: { completeRemoteCatalog?: boolean } = {},
 ): Provider {
   const currentCatalog = readCodexModelCatalog(provider);
   const fetchConfig = getProviderModelFetchConfig(provider);
@@ -1022,13 +1033,13 @@ export function providerWithFetchedModelCatalog(
       // route selection. New rows are disabled when a catalog already exists.
       appendNew: true,
       createRow: (seed) => seed as CodexCatalogModel,
-      existingMetadataMode: "refresh",
+      existingMetadataMode: completeRemoteCatalog ? "refresh" : "preserve",
       // A successful fetch is the source of truth for routing. Rows omitted
       // by it remain editable but are disabled so "follow all" cannot revive
       // removed upstream IDs.
-      removeMissingRemote: isCompleteCodexCatalogFetch(
-        provider.settingsConfig?.codexApiKeyGroups,
-      ),
+      removeMissingRemote:
+        completeRemoteCatalog &&
+        isCompleteCodexCatalogFetch(provider.settingsConfig?.codexApiKeyGroups),
       includeUnboundRemoteRows: true,
       markMissingRemoteDisabled: true,
       newRowEnabled: currentCatalog.models.length === 0,
@@ -1050,18 +1061,17 @@ function providerWithReconciledModelCatalog(
     any
   >;
   const index = buildCodexModelReferenceIndex(models);
-  const nextCatalog: Record<string, any> = {
-    ...catalog,
-    models,
-    spawnAgentModels: normalizeCodexSpawnAgentModels(
-      canonicalizeCodexModelReferences(
-        catalog.spawnAgentModels ?? catalog.spawn_agent_models,
-        index,
-        5,
-      ),
-      models,
-    ),
-  };
+  const nextCatalog: Record<string, any> = { ...catalog, models };
+  const configuredSpawnAgentModels = Array.isArray(catalog.spawnAgentModels)
+    ? catalog.spawnAgentModels
+    : catalog.spawn_agent_models;
+  if (Array.isArray(configuredSpawnAgentModels)) {
+    nextCatalog.spawnAgentModels = canonicalizeCodexModelReferences(
+      configuredSpawnAgentModels,
+      index,
+      5,
+    );
+  }
   delete nextCatalog.spawn_agent_models;
   const nextSettings: Record<string, any> = {
     ...settings,
@@ -2333,6 +2343,12 @@ export function buildModelCatalogForRoutes(
   const legacyModelById = isSchemaV2
     ? new Map<string, CodexCatalogModelDraft>()
     : buildExistingCatalogByModel(plan);
+  const displayNameStyle = routing?.modelDisplayStyle ?? "provider-model";
+  const invalidCatalog: CodexModelCatalogDraft = {
+    models: [],
+    spawnAgentModels: [],
+    displayNameStyle,
+  };
 
   const byModel = new Map<string, CodexCatalogModelDraft>();
   for (const route of routes) {
@@ -2352,8 +2368,24 @@ export function buildModelCatalogForRoutes(
       route.aliases ?? route.upstream?.modelMap ?? {},
     );
     const sourceIndex = buildCodexModelReferenceIndex(targetCatalogInventory);
-    const selectedSourceModels = isSchemaV2
-      ? selectedRouteSourceModels(route, sourceIndex)
+    const selectedReferences =
+      isSchemaV2 && route.modelSelection?.mode === "include"
+        ? route.modelSelection.models.map((model) => {
+            const owner = sourceIndex.lookup(model);
+            return owner === undefined
+              ? resolveCodexRouteModelReference(
+                  model,
+                  sourceIndex,
+                  route.aliases ?? route.upstream?.modelMap,
+                )
+              : owner;
+          })
+        : undefined;
+    // The v2 compiler rejects the entire plan when a selected identity is
+    // ambiguous. Looking only at enabled rows would miss excluded owners.
+    if (selectedReferences?.includes(null)) return invalidCatalog;
+    const selectedSourceModels = selectedReferences
+      ? new Set(selectedReferences.map(normalizedModelIdentity))
       : undefined;
     if (!isSchemaV2) {
       for (const [visible, upstream] of aliases) {
@@ -2376,63 +2408,62 @@ export function buildModelCatalogForRoutes(
       }
     }
     const selectedCatalogModels =
-      route.modelSelection?.mode === "all"
+      isSchemaV2 && route.modelSelection
         ? targetCatalogModels.filter(
-            (catalogModel) => catalogModel.enabled !== false,
+            (model) =>
+              !selectedSourceModels ||
+              selectedSourceModels.has(normalizedModelIdentity(model.model)),
           )
-        : targetCatalogModels.filter(
-            (catalogModel) =>
-              catalogModel.enabled !== false &&
-              (selectedSourceModels
-                ? selectedSourceModels.has(catalogModel.model)
-                : routeCanMatchVisibleCatalogModel(
-                    route,
-                    catalogModel,
-                    sourceIndex,
-                  )),
-          );
+        : route.modelSelection?.mode === "all"
+          ? targetCatalogModels
+          : targetCatalogModels.filter((catalogModel) =>
+              routeCanMatchVisibleCatalogModel(
+                route,
+                catalogModel,
+                sourceIndex,
+              ),
+            );
+    if (
+      isSchemaV2 &&
+      selectedCatalogModels.some(
+        (model) => sourceIndex.lookup(model.model) === null,
+      )
+    ) {
+      return invalidCatalog;
+    }
     // The v2 compiler replaces a selected row's visible name with its explicit
     // aliases. Resolve each alias to one source row before projecting it: a
     // generated key-group row may share an upstream wire ID with its siblings,
     // so a broad upstream match would clone the first group's credentials into
     // every visible alias. Upstream fallback is allowed only when unique.
-    const selectedCanonicalModels = new Set(
-      selectedCatalogModels.map((model) => model.model),
-    );
-    const selectedCatalogByCanonical = new Map(
-      selectedCatalogModels.map((model) => [model.model, model]),
-    );
-    const resolveAliasSourceModel = (
-      visible: string,
-      target: string,
-    ): CodexCatalogModelDraft | undefined => {
-      const canonical = sourceIndex.resolveAlias(
-        visible,
-        target,
-        selectedCanonicalModels,
+    const aliasesByCanonical = new Map<string, string[]>();
+    if (isSchemaV2) {
+      const selectedCanonicalModels = new Set(
+        selectedCatalogModels.map((model) => model.model),
       );
-      return canonical ? selectedCatalogByCanonical.get(canonical) : undefined;
-    };
-    const aliasSourceByVisible = new Map<string, CodexCatalogModelDraft>();
-    for (const [visible, target] of aliases) {
-      if (!visible.trim()) continue;
-      const source = resolveAliasSourceModel(visible, target);
-      if (source)
-        aliasSourceByVisible.set(normalizedModelIdentity(visible), source);
+      for (const [visible, target] of aliases) {
+        const name = visible.trim();
+        if (!name) continue;
+        const canonical = sourceIndex.lookupAlias(
+          name,
+          target,
+          selectedCanonicalModels,
+        );
+        if (canonical === null) return invalidCatalog;
+        if (!canonical) continue;
+        const names = aliasesByCanonical.get(canonical) ?? [];
+        names.push(name);
+        aliasesByCanonical.set(canonical, names);
+      }
     }
     const routableCatalogModels = isSchemaV2
       ? selectedCatalogModels.flatMap((model) => {
-          const upstream = catalogDraftUpstreamModel(model);
-          const visibleAliases = aliases.filter(
-            ([visible]) =>
-              aliasSourceByVisible.get(normalizedModelIdentity(visible)) ===
-              model,
-          );
-          return visibleAliases.length > 0
-            ? visibleAliases.map(([visible]) => ({
+          const visibleAliases = aliasesByCanonical.get(model.model);
+          return visibleAliases
+            ? visibleAliases.map((visible) => ({
                 ...model,
-                model: visible.trim(),
-                upstreamModel: upstream,
+                model: visible,
+                upstreamModel: catalogDraftUpstreamModel(model),
               }))
             : [model];
         })
@@ -2496,11 +2527,11 @@ export function buildModelCatalogForRoutes(
   return {
     models,
     spawnAgentModels,
-    displayNameStyle: routing?.modelDisplayStyle ?? "provider-model",
+    displayNameStyle,
   };
 }
 
-/// 工作台只读使用 compiler 等价投影，不把聚合 catalog 写回 Router Provider。
+/** Project legacy plans and unsaved edits for which there is no saved compiler result. */
 export function projectCodexModelCatalog(
   plan: Provider | null,
   providersById: Map<string, Provider>,
@@ -2526,6 +2557,7 @@ export function projectCodexModelCatalog(
 export function reconcileCodexRoutingPlanForSave(
   plan: Provider,
   providersById: Map<string, Provider>,
+  compiledModels?: CodexCatalogModel[],
 ): Provider {
   const routing = plan.settingsConfig?.codexRouting;
   if (routing?.schemaVersion !== 2) return plan;
@@ -2539,7 +2571,7 @@ export function reconcileCodexRoutingPlanForSave(
   const routeReconciledRouting = sanitizeCodexRoutingConfig(
     routing,
     buildCodexModelReferenceIndex(
-      projectCodexModelCatalog(plan, providersById).models,
+      compiledModels ?? projectCodexModelCatalog(plan, providersById).models,
     ),
     resolveRouteIndex,
     options,
@@ -2555,8 +2587,10 @@ export function reconcileCodexRoutingPlanForSave(
     },
   };
   // Pruned aliases or emptied selections can shrink the router's own catalog.
-  const catalog = projectCodexModelCatalog(reconciledPlan, providersById);
-  const index = buildCodexModelReferenceIndex(catalog.models);
+  const models =
+    compiledModels ??
+    projectCodexModelCatalog(reconciledPlan, providersById).models;
+  const index = buildCodexModelReferenceIndex(models);
   reconciledPlan.settingsConfig.codexRouting = sanitizeCodexRoutingConfig(
     reconciledPlan.settingsConfig.codexRouting,
     index,
@@ -2565,7 +2599,7 @@ export function reconcileCodexRoutingPlanForSave(
   );
   reconciledPlan.settingsConfig = withReconciledCodexDefaultModel(
     reconciledPlan.settingsConfig,
-    catalog.models,
+    models,
   );
   return reconciledPlan;
 }
@@ -3321,7 +3355,13 @@ export function CodexRouterWorkspacePage({
   const [selectedPlanId, setSelectedPlanId] = useState<string | null>(null);
   const [selectedRouteKey, setSelectedRouteKey] = useState<string | null>(null);
   const [testModel, setTestModel] = useState("");
-  const [testResult, setTestResult] = useState<string | null>(null);
+  const [testResult, setTestResult] = useState<{
+    plan: Provider | null;
+    providers: Map<string, Provider>;
+    catalog: CodexMultiRouterModelCatalog | null;
+    model: string;
+    message: string;
+  } | null>(null);
   const [isRoutePickerOpen, setIsRoutePickerOpen] = useState(false);
   const [isPlanSettingsOpen, setIsPlanSettingsOpen] = useState(false);
   const [routePickerMessage, setRoutePickerMessage] = useState<string | null>(
@@ -3358,6 +3398,7 @@ export function CodexRouterWorkspacePage({
   const modelRefreshActiveAttemptKeysRef = useRef<Record<string, string>>({});
   // 记录已超时的 attempt，避免后台迟到的 IPC 继续把 loading/error 覆盖成 success。
   const modelRefreshTimedOutAttemptKeysRef = useRef<Set<string>>(new Set());
+  const modelRefreshBatchRef = useRef({ pending: 0, saved: false });
   useTranslation();
   const queryClient = useQueryClient();
 
@@ -3484,6 +3525,13 @@ export function CodexRouterWorkspacePage({
     if (activeTab !== "routes") return;
     if (enabledModelSourceIdsForRefresh.size === 0) return;
 
+    const refreshBatch = modelRefreshBatchRef.current;
+    function reconcileProviderInventory() {
+      if (refreshBatch.pending !== 0 || !refreshBatch.saved) return;
+      refreshBatch.saved = false;
+      void refreshCodexProviderWriteViews(queryClient);
+    }
+
     for (const provider of modelSources.filter((source) =>
       enabledModelSourceIdsForRefresh.has(source.id),
     )) {
@@ -3520,14 +3568,18 @@ export function CodexRouterWorkspacePage({
         modelRefreshActiveAttemptKeysRef.current[provider.id] === attemptKey &&
         !modelRefreshTimedOutAttemptKeysRef.current.has(attemptKey);
 
+      refreshBatch.pending += 1;
       // 将模型目录读取、provider catalog 写回、受影响路由方案重建视为一个事务；
       // 任何阶段卡住都必须让刷新卡片落到终态，不能只保护最前面的网络请求。
       const refreshTask = (async (): Promise<ProviderModelRefreshResult> => {
-        const { models, usedCodexFallback, onlineErrorMessage } =
-          await fetchProviderModelsWithFallback(fetchConfig);
-        if (!isCurrentAttempt()) {
+        const fetched = await fetchProviderModelsWithFallback(
+          fetchConfig,
+          isCurrentAttempt,
+        );
+        if (!fetched || !isCurrentAttempt()) {
           return { status: "stale" };
         }
+        const { models, usedCodexFallback, onlineErrorMessage } = fetched;
         if (models.length === 0 && onlineErrorMessage) {
           return {
             status: "empty",
@@ -3550,7 +3602,18 @@ export function CodexRouterWorkspacePage({
         const nextProvider = providerWithFetchedModelCatalog(
           currentProvider,
           models,
+          { completeRemoteCatalog: !usedCodexFallback },
         );
+        const refreshResult = {
+          nextProvider,
+          baselineProvider: currentProvider,
+          usedCodexFallback,
+          onlineErrorMessage,
+        };
+        if (jsonValuesEqual(currentProvider, nextProvider)) {
+          return { status: "unchanged", ...refreshResult };
+        }
+
         setProviderModelRefreshStates((current) => ({
           ...current,
           [provider.id]: {
@@ -3570,24 +3633,21 @@ export function CodexRouterWorkspacePage({
           undefined,
           currentProvider,
         );
+        // The write can commit after the progress card has timed out or its
+        // route has been disabled. Reconcile that write with SQLite as well.
+        refreshBatch.saved = true;
+        reconcileProviderInventory();
         if (!isCurrentAttempt()) {
           return { status: "stale" };
         }
 
-        return {
-          status: "updated",
-          models,
-          nextProvider,
-          baselineProvider: currentProvider,
-          usedCodexFallback,
-          onlineErrorMessage,
-        };
+        return { status: "updated", ...refreshResult };
       })();
 
       withModelRefreshTimeout(refreshTask, MODEL_REFRESH_TIMEOUT_MS, () =>
         modelRefreshTimedOutAttemptKeysRef.current.add(attemptKey),
       )
-        .then(async (result) => {
+        .then((result) => {
           if (result.status === "stale") return;
           if (result.status === "empty") {
             setProviderModelRefreshStates((current) => ({
@@ -3611,7 +3671,7 @@ export function CodexRouterWorkspacePage({
             (!jsonValuesEqual(currentProvider, result.baselineProvider) &&
               !jsonValuesEqual(currentProvider, result.nextProvider))
           ) {
-            // A later canonical save already superseded this completed write.
+            // A later canonical save already superseded this refresh result.
             setProviderModelRefreshStates((current) => ({
               ...current,
               [provider.id]: {
@@ -3624,41 +3684,46 @@ export function CodexRouterWorkspacePage({
             }));
             return;
           }
-          setOptimisticModelSourcesById((current) => ({
-            ...current,
-            [result.nextProvider.id]: {
-              baseline: result.baselineProvider,
-              provider: result.nextProvider,
-            },
-          }));
-          queryClient.setQueryData(["providers", "codex"], (current: any) => ({
-            ...(current ?? { currentProviderId: "" }),
-            providers: {
-              ...Object.fromEntries(committedModelSourceProvidersRef.current),
-              ...(current?.providers ?? {}),
-              [result.nextProvider.id]: result.nextProvider,
-            },
-          }));
+          if (result.status === "updated") {
+            setOptimisticModelSourcesById((current) => ({
+              ...current,
+              [result.nextProvider.id]: {
+                baseline: result.baselineProvider,
+                provider: result.nextProvider,
+              },
+            }));
+            queryClient.setQueryData(
+              ["providers", "codex"],
+              (current: any) => ({
+                ...(current ?? { currentProviderId: "" }),
+                providers: {
+                  ...Object.fromEntries(
+                    committedModelSourceProvidersRef.current,
+                  ),
+                  ...(current?.providers ?? {}),
+                  [result.nextProvider.id]: result.nextProvider,
+                },
+              }),
+            );
+          }
+          const modelCount = readIncludedCodexModelCatalog(result.nextProvider)
+            .models.length;
+          const message =
+            result.status === "updated"
+              ? `Read and updated ${modelCount} models.`
+              : tr("codexRouterWorkspace.modelRefreshUnchanged", {
+                  defaultValue: "The saved model catalog is already current.",
+                });
           setProviderModelRefreshStates((current) => ({
             ...current,
             [provider.id]: {
               status: "success",
               message: result.usedCodexFallback
-                ? `OAuth online read failed; updated ${
-                    readIncludedCodexModelCatalog(result.nextProvider).models
-                      .length
-                  }  models. Online error:${result.onlineErrorMessage}`
-                : `Read and updated ${
-                    readIncludedCodexModelCatalog(result.nextProvider).models
-                      .length
-                  }  models.`,
-              modelCount: readIncludedCodexModelCatalog(result.nextProvider)
-                .models.length,
+                ? `OAuth online read failed. ${message} Online error: ${result.onlineErrorMessage}`
+                : message,
+              modelCount,
             },
           }));
-          await queryClient.invalidateQueries({
-            queryKey: ["providers", "codex"],
-          });
         })
         .catch((error) => {
           if (
@@ -3685,6 +3750,10 @@ export function CodexRouterWorkspacePage({
                   : `Model catalog read or write did not complete: ${workspaceErrorMessage(error)}`,
             },
           }));
+        })
+        .finally(() => {
+          refreshBatch.pending -= 1;
+          reconcileProviderInventory();
         });
     }
   }, [
@@ -3713,25 +3782,137 @@ export function CodexRouterWorkspacePage({
     routingPlans[0] ??
     null;
   const selectedRouting = selectedPlan ? readCodexRouting(selectedPlan) : null;
-  const needsProjectedCatalog =
-    activeTab === "model-order" ||
-    activeTab === "subagents" ||
-    activeTab === "test";
-  const selectedProjectedCatalog = useMemo(
+  const usesCompiledPreview = selectedRouting?.schemaVersion === 2;
+  const isCompiledPreviewDisabled =
+    usesCompiledPreview && selectedRouting.enabled === false;
+  const isCatalogTab = activeTab === "model-order" || activeTab === "subagents";
+  const needsLegacyCatalog =
+    !usesCompiledPreview && (isCatalogTab || activeTab === "test");
+  const legacyCatalog = useMemo(
     () =>
       projectCodexModelCatalog(
-        needsProjectedCatalog ? selectedPlan : null,
+        needsLegacyCatalog ? selectedPlan : null,
         providersById,
       ),
-    [needsProjectedCatalog, selectedPlan, providersById],
+    [needsLegacyCatalog, selectedPlan, providersById],
   );
-  const routeModels = useMemo(
+  const [previewAttempt, setPreviewAttempt] = useState(0);
+  const isSavingPreviewPlan = isSavingRoutes || isSavingPlanSettings;
+  const shouldLoadCatalog =
+    usesCompiledPreview &&
+    (isCatalogTab || (activeTab === "test" && !isCompiledPreviewDisabled)) &&
+    !isSavingPreviewPlan;
+  const catalogInput = useMemo(() => {
+    const plan = usesCompiledPreview ? selectedPlan : null;
+    const targets = (readCodexRouting(plan)?.routes ?? [])
+      .filter((route) => route.enabled !== false)
+      .map((route) => providersById.get(routeTargetProviderId(route) ?? ""));
+    return { plan, targets };
+  }, [usesCompiledPreview, selectedPlan, providersById]);
+  const [catalogSnapshot, setCatalogSnapshot] = useState({
+    input: catalogInput,
+    revision: 0,
+  });
+  if (catalogSnapshot.input !== catalogInput) {
+    // A provider inventory refresh may recreate equivalent objects. Keep the
+    // compiled read and any open editor draft until its actual inputs change.
+    setCatalogSnapshot({
+      input: catalogInput,
+      revision: jsonValuesEqual(catalogSnapshot.input, catalogInput)
+        ? catalogSnapshot.revision
+        : catalogSnapshot.revision + 1,
+    });
+  }
+  const catalogPlanId = selectedPlan?.id;
+  const previewRequest = useMemo(
+    () => ({
+      planId: catalogPlanId,
+      shouldLoad: shouldLoadCatalog,
+    }),
+    [
+      catalogPlanId,
+      catalogSnapshot.revision,
+      previewAttempt,
+      shouldLoadCatalog,
+    ],
+  );
+  const [previewResponse, setPreviewResponse] = useState<{
+    request: typeof previewRequest;
+    catalog: CodexMultiRouterModelCatalog | null;
+  } | null>(null);
+  useEffect(() => {
+    const { planId, shouldLoad } = previewRequest;
+    if (!shouldLoad || !planId) return;
+    let active = true;
+    const receive = (catalog: CodexMultiRouterModelCatalog | null) => {
+      if (!active) return;
+      setPreviewResponse({
+        request: previewRequest,
+        catalog: catalog?.routerProviderId === planId ? catalog : null,
+      });
+    };
+    void providersApi
+      .getCodexMultiRouterModelCatalog(planId)
+      .then(receive, () => receive(null));
+    return () => {
+      active = false;
+    };
+  }, [previewRequest]);
+  const currentPreviewResponse =
+    previewResponse?.request === previewRequest ? previewResponse : null;
+  const compiledCatalog = currentPreviewResponse?.catalog ?? null;
+  const compiledRoutes = useMemo(
     () =>
-      activeTab === "test"
-        ? selectedProjectedCatalog.models.map((model) => model.model)
-        : [],
-    [activeTab, selectedProjectedCatalog],
+      compiledCatalog
+        ? new Map(
+            compiledCatalog.routes.map((route) => [route.visibleModel, route]),
+          )
+        : undefined,
+    [compiledCatalog],
   );
+  const selectedCatalog = compiledCatalog?.modelCatalog ?? legacyCatalog;
+  const retryCatalog =
+    currentPreviewResponse && !compiledCatalog
+      ? () => setPreviewAttempt((attempt) => attempt + 1)
+      : undefined;
+  const catalogStatus = !currentPreviewResponse
+    ? "Loading saved routing plan…"
+    : !compiledCatalog
+      ? "Could not load the saved routing plan."
+      : null;
+  const catalogFeedback = usesCompiledPreview && catalogStatus && (
+    <div
+      className="flex items-center gap-2 rounded-lg border p-3 text-sm text-muted-foreground"
+      role={retryCatalog ? "alert" : "status"}
+    >
+      {catalogStatus}
+      {retryCatalog && (
+        <Button size="sm" variant="outline" onClick={retryCatalog}>
+          Retry
+        </Button>
+      )}
+    </div>
+  );
+  let previewStatus: string | null = null;
+  if (isSavingPreviewPlan) previewStatus = "Saving the routing plan…";
+  else if (isCompiledPreviewDisabled)
+    previewStatus = "This routing plan is disabled.";
+  else if (usesCompiledPreview) previewStatus = catalogStatus;
+  const routeModels =
+    activeTab !== "test"
+      ? []
+      : usesCompiledPreview
+        ? (compiledCatalog?.routes.map(({ visibleModel }) => visibleModel) ??
+          [])
+        : legacyCatalog.models.map(({ model }) => model);
+  const currentTestResult =
+    !previewStatus &&
+    testResult?.plan === selectedPlan &&
+    testResult.providers === providersById &&
+    testResult.catalog === compiledCatalog &&
+    testResult.model === testModel
+      ? testResult.message
+      : null;
   const selectedPlanRouteEntries = useMemo(
     () =>
       selectedPlan
@@ -3813,11 +3994,7 @@ export function CodexRouterWorkspacePage({
           [initializedPlan.id]: initializedPlan,
         },
       }));
-      await queryClient.invalidateQueries({ queryKey: ["providers", "codex"] });
-      await queryClient.refetchQueries({
-        queryKey: ["providers", "codex"],
-        type: "active",
-      });
+      await refreshCodexProviderWriteViews(queryClient);
       setRoutingPlanOverlay({ baseline: null, provider: initializedPlan });
       setSelectedPlanId(initializedPlan.id);
       setSelectedRouteKey(null);
@@ -3872,11 +4049,7 @@ export function CodexRouterWorkspacePage({
             }
           : current,
       );
-      await queryClient.invalidateQueries({ queryKey: ["providers", "codex"] });
-      await queryClient.refetchQueries({
-        queryKey: ["providers", "codex"],
-        type: "active",
-      });
+      await refreshCodexProviderWriteViews(queryClient);
       setRoutingPlanOverlay({
         baseline: providers.find((provider) => provider.id === plan.id) ?? null,
         provider: nextProvider,
@@ -3962,11 +4135,7 @@ export function CodexRouterWorkspacePage({
             }
           : current,
       );
-      await queryClient.invalidateQueries({ queryKey: ["providers", "codex"] });
-      await queryClient.refetchQueries({
-        queryKey: ["providers", "codex"],
-        type: "active",
-      });
+      await refreshCodexProviderWriteViews(queryClient);
       setSelectedRouteKey(
         normalizedRoutes[0]?.id ? `${plan.id}:${normalizedRoutes[0].id}` : null,
       );
@@ -4034,7 +4203,10 @@ export function CodexRouterWorkspacePage({
         migrationPreview.expectedRevision,
         migrationPreview.planToken,
       );
-      const refreshedProviders = await providersApi.getAll("codex");
+      const { providers: refreshedProviders } = await refreshProviderInventory(
+        queryClient,
+        "codex",
+      );
       const migratedPlan = refreshedProviders[migrationTargetPlan.id];
       if (
         !migratedPlan ||
@@ -4063,7 +4235,6 @@ export function CodexRouterWorkspacePage({
       } else if (action === "settings") {
         setIsPlanSettingsOpen(true);
       }
-      await queryClient.invalidateQueries({ queryKey: ["providers", "codex"] });
     } catch (error) {
       setMigrationError(workspaceErrorMessage(error));
     } finally {
@@ -4096,11 +4267,47 @@ export function CodexRouterWorkspacePage({
 
   /// 页面内测试只做规则匹配预览，不发真实上游请求，避免误触发计费或账号请求。
   function handlePreviewRoute() {
+    if (previewStatus) return;
     const model = testModel.trim();
+    const showResult = (message: string) =>
+      setTestResult({
+        plan: selectedPlan,
+        providers: providersById,
+        catalog: compiledCatalog,
+        model: testModel,
+        message,
+      });
     if (!model) {
-      setTestResult(
+      showResult(
         "Enter a model from a Codex request, such as gpt-5.4-mini or qwen3.6.",
       );
+      return;
+    }
+
+    const unmatchedMessage = `${model} cannot be routed: it did not match any enabled model rule in the current plan.`;
+    if (compiledCatalog) {
+      // The proxy's compiled route index uses ASCII case folding.
+      const foldAscii = (value: string) =>
+        value.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+      const requestedModel = foldAscii(model);
+      const matched = compiledCatalog.routes.find(
+        ({ visibleModel }) => foldAscii(visibleModel) === requestedModel,
+      );
+      if (!matched) {
+        showResult(unmatchedMessage);
+        return;
+      }
+      const { routeLabel, routeId, targetProviderId, targetProviderName } =
+        matched;
+      const name = routeSummaryDisplayName(
+        routeLabel,
+        routeId,
+        targetProviderName,
+      );
+      const endpoint = providersById.has(targetProviderId)
+        ? routeBaseUrl({ targetProviderId }, providersById)
+        : targetProviderName;
+      showResult(`${model} matches “${name}”; upstream: ${endpoint}.`);
       return;
     }
 
@@ -4144,13 +4351,11 @@ export function CodexRouterWorkspacePage({
 
     if (matched) {
       const result = `${model} matches “${routeDisplayName(matched.route, providersById)}”; upstream: ${routeBaseUrl(matched.route, providersById)}.`;
-      setTestResult(result);
+      showResult(result);
       return;
     }
 
-    setTestResult(
-      `${model} cannot be routed: it did not match any enabled model rule in the current plan.`,
-    );
+    showResult(unmatchedMessage);
   }
 
   return (
@@ -4297,7 +4502,10 @@ export function CodexRouterWorkspacePage({
           <TabsContent value="model-order" className="mt-3">
             <ModelOrderTab
               selectedPlan={selectedPlan}
-              catalog={selectedProjectedCatalog}
+              catalog={selectedCatalog}
+              catalogFeedback={catalogFeedback}
+              sourceModelOrder={compiledCatalog?.sourceModelOrder}
+              compiledRoutes={compiledRoutes}
               selectedRoutes={selectedPlanRouteEntries}
               providersById={providersById}
               onCreatePlan={handleCreatePlan}
@@ -4308,7 +4516,9 @@ export function CodexRouterWorkspacePage({
             <SubagentsTab
               selectedPlan={selectedPlan}
               selectedRoutes={selectedPlanRouteEntries}
-              catalog={selectedProjectedCatalog}
+              catalog={selectedCatalog}
+              catalogFeedback={catalogFeedback}
+              compiledRoutes={compiledRoutes}
               providersById={providersById}
               onCreatePlan={handleCreatePlan}
             />
@@ -4335,8 +4545,15 @@ export function CodexRouterWorkspacePage({
               selectedRouting={selectedRouting}
               routeModels={routeModels}
               testModel={testModel}
-              testResult={testResult}
+              testResult={currentTestResult}
+              previewStatus={previewStatus}
+              onRetryPreview={retryCatalog}
               onModelChange={setTestModel}
+              onModelSuggestion={(model) =>
+                setTestModel(
+                  usesCompiledPreview ? model : model.replace(/\*$/, ""),
+                )
+              }
               onPreviewRoute={handlePreviewRoute}
               onEditPlan={handleEditPlan}
             />
@@ -4842,12 +5059,16 @@ function SubagentsTab({
   selectedPlan,
   selectedRoutes,
   catalog,
+  catalogFeedback,
+  compiledRoutes,
   providersById,
   onCreatePlan,
 }: {
   selectedPlan: Provider | null;
   selectedRoutes: RouteEntry[];
   catalog: CodexModelCatalogDraft;
+  catalogFeedback: ReactNode;
+  compiledRoutes?: ReadonlyMap<string, CodexRoutingProjectionRouteDiagnostic>;
   providersById: Map<string, Provider>;
   onCreatePlan: () => void;
 }) {
@@ -4888,6 +5109,8 @@ function SubagentsTab({
         selectedPlan={selectedPlan}
         selectedRoutes={selectedRoutes}
         catalog={catalog}
+        catalogFeedback={catalogFeedback}
+        compiledRoutes={compiledRoutes}
         providersById={providersById}
       />
     </div>
@@ -5139,6 +5362,7 @@ function modelOrderReasoningQueryOptions(
   selectedPlan: Provider | null,
   selectedRoutes: RouteEntry[],
   providersById: Map<string, Provider>,
+  compiledRoutes?: ReadonlyMap<string, CodexRoutingProjectionRouteDiagnostic>,
 ) {
   let source: Provider | undefined;
   let sourceModelRow: CodexCatalogModel | undefined;
@@ -5146,7 +5370,19 @@ function modelOrderReasoningQueryOptions(
   const subagentVersion =
     readCodexRouting(selectedPlan)?.subagentVersion ?? "v2";
   if (model && selectedPlan) {
-    for (const { route } of selectedRoutes) {
+    const compiledRoute = compiledRoutes?.get(model.model);
+    if (compiledRoute) {
+      source = providersById.get(compiledRoute.targetProviderId);
+      sourceModelRow =
+        source &&
+        readCodexModelCatalog(source).models.find(
+          (entry) => entry.model === compiledRoute.canonicalModel,
+        );
+      resolutionModels = [
+        ...new Set([compiledRoute.canonicalModel, compiledRoute.upstreamModel]),
+      ];
+    }
+    for (const { route } of compiledRoutes ? [] : selectedRoutes) {
       if (route.enabled === false) continue;
       const provider = providersById.get(routeTargetProviderId(route) ?? "");
       if (!provider) continue;
@@ -5292,12 +5528,18 @@ function moveCodexOrderModel(
 export function ModelOrderTab({
   selectedPlan,
   catalog,
+  catalogFeedback,
+  sourceModelOrder,
+  compiledRoutes,
   selectedRoutes,
   providersById,
   onCreatePlan,
 }: {
   selectedPlan: Provider | null;
   catalog: CodexModelCatalogDraft;
+  catalogFeedback: ReactNode;
+  sourceModelOrder?: readonly string[];
+  compiledRoutes?: ReadonlyMap<string, CodexRoutingProjectionRouteDiagnostic>;
   selectedRoutes: RouteEntry[];
   providersById: Map<string, Provider>;
   onCreatePlan: () => void;
@@ -5403,18 +5645,31 @@ export function ModelOrderTab({
         )
       : [];
   }, [selectedPlan?.settingsConfig?.codexRouting?.modelOrder]);
-  const unorderedRouteModels = useMemo(
-    () =>
-      selectedPlan
-        ? buildModelCatalogForRoutes(
-            selectedPlan,
-            selectedRoutes.map(({ route }) => route),
-            providersById,
-            { ignorePersistedModelOrder: true },
-          ).models
-        : undefined,
-    [selectedPlan, selectedRoutes, providersById],
-  );
+  const unorderedRouteModels = useMemo(() => {
+    if (sourceModelOrder) {
+      const modelsById = new Map(
+        catalog.models.map((model) => [model.model, model]),
+      );
+      return sourceModelOrder.flatMap((id) => {
+        const model = modelsById.get(id);
+        return model ? [model] : [];
+      });
+    }
+    if (!selectedPlan || catalogFeedback) return undefined;
+    return buildModelCatalogForRoutes(
+      selectedPlan,
+      selectedRoutes.map(({ route }) => route),
+      providersById,
+      { ignorePersistedModelOrder: true },
+    ).models;
+  }, [
+    catalog.models,
+    catalogFeedback,
+    sourceModelOrder,
+    selectedPlan,
+    selectedRoutes,
+    providersById,
+  ]);
   const defaultModels = useMemo(
     () =>
       unorderedRouteModels
@@ -5424,6 +5679,7 @@ export function ModelOrderTab({
   );
   const providerNamesByModel = useMemo(() => {
     const names = new Map<string, string>();
+    if (compiledRoutes || catalogFeedback) return names;
     for (const { route } of selectedRoutes) {
       if (route.enabled === false) continue;
       const provider = providersById.get(routeTargetProviderId(route) ?? "");
@@ -5440,7 +5696,7 @@ export function ModelOrderTab({
       }
     }
     return names;
-  }, [selectedRoutes, providersById]);
+  }, [catalogFeedback, compiledRoutes, selectedRoutes, providersById]);
   const providerGroupReference = unorderedRouteModels ?? catalog.models;
   const orderedDraftModels = useMemo(
     () =>
@@ -5532,6 +5788,7 @@ export function ModelOrderTab({
       selectedPlan,
       selectedRoutes,
       providersById,
+      compiledRoutes,
     ),
   );
   const topReasoning = topReasoningQuery.data ?? UNKNOWN_MODEL_ORDER_REASONING;
@@ -5744,7 +6001,6 @@ export function ModelOrderTab({
               })}`
             : ""),
       );
-      void queryClient.invalidateQueries({ queryKey: usageKeys.all });
     } catch (recommendationError) {
       if (request !== recommendationRequest.current) return;
       setError(
@@ -5825,6 +6081,7 @@ export function ModelOrderTab({
           selectedPlan,
           selectedRoutes,
           providersById,
+          compiledRoutes,
         ),
       );
       if (!isCurrentOperation(token, generation)) return;
@@ -5852,7 +6109,8 @@ export function ModelOrderTab({
           : serializeCodexRoutingV2(readCodexRouting(selectedPlan) ?? {});
       if (persistOrder || effortDirty)
         delete routingBase.defaultReasoningEffort;
-      await providersApi.updateCodexRouterIfUnchanged(
+      const projectionQueries = captureCodexProjectionQueries(queryClient);
+      const projection = await providersApi.updateCodexRouterIfUnchanged(
         reconcileCodexRoutingPlanForSave(
           {
             ...selectedPlan,
@@ -5886,6 +6144,7 @@ export function ModelOrderTab({
             },
           },
           providersById,
+          compiledRoutes ? catalog.models : undefined,
         ),
         selectedPlan,
       );
@@ -5894,8 +6153,7 @@ export function ModelOrderTab({
         if (reset || pendingRank) setSortMode("custom");
         setPendingRank(null);
         setDraftModels(models);
-        // A provider refresh can supersede the projection check, but it
-        // cannot undo a completed database write.
+        // Keep feedback when the saved Router is reloaded from the inventory.
         savedOrderFeedbackRouter.current = selectedPlan.id;
         const notice = reset
           ? tr("codexRouterWorkspace.modelOrderDefaultsRestored", {
@@ -5909,54 +6167,40 @@ export function ModelOrderTab({
             });
         setMessage(notice);
         const toastId = toast.success(notice, { closeButton: true });
-        try {
-          const projection =
-            await providersApi.inspectCodexMultiRouterProjection(
-              selectedPlan.id,
-            );
-          if (!isCurrentOperation(token, generation)) return;
-          queryClient.setQueryData(
-            ["codexMultiRouterProjection", selectedPlan.id],
-            projection,
-          );
-          if (projection.state === "pending") {
-            const pending = tr("codexRouterWorkspace.modelOrderPending", {
-              defaultValue:
-                "Order saved, but live projection is still pending. Retry projection from Status.",
-            });
-            setMessage(pending);
-            toast.warning(pending, { id: toastId, closeButton: true });
-            return;
-          }
-          if (projection.state === "not_required") {
-            const inactive = tr("codexRouterWorkspace.modelOrderInactive", {
-              defaultValue:
-                "Order saved for this router. It will be projected when this router is activated.",
-            });
-            setMessage(inactive);
-            toast.success(inactive, { id: toastId, closeButton: true });
-            return;
-          }
-        } catch (projectionError) {
-          if (!isCurrentOperation(token, generation)) return;
-          const pending = tr(
-            "codexRouterWorkspace.modelOrderProjectionFailed",
-            {
-              defaultValue: "Order saved, but projection is pending: {{error}}",
-              error: workspaceErrorMessage(projectionError),
-            },
-          );
-          setMessage(null);
-          setError(pending);
+        if (projection?.state === "pending") {
+          const pending = tr("codexRouterWorkspace.modelOrderPending", {
+            defaultValue:
+              "Order saved. Use Force refresh official model catalog in Status to repair the pending live catalog.",
+          });
+          setMessage(pending);
           toast.warning(pending, { id: toastId, closeButton: true });
-          return;
+        } else if (
+          projection === null ||
+          projection?.state === "not_required"
+        ) {
+          const inactive = tr("codexRouterWorkspace.modelOrderInactive", {
+            defaultValue:
+              "Order saved for this router. It will be projected when this router is activated.",
+          });
+          setMessage(inactive);
+          toast.success(inactive, { id: toastId, closeButton: true });
         }
       } finally {
         // A completed write still needs refreshing after navigation, but it
         // must not publish its old draft or feedback into the current scope.
-        await queryClient.invalidateQueries({
-          queryKey: ["providers", "codex"],
-        });
+        await Promise.all([
+          refreshCodexProviderInventoryViews(queryClient),
+          projection === undefined
+            ? projectionQueries.invalidateActiveProjection(selectedPlan.id)
+            : projectionQueries.applyActiveProjection(
+                projection,
+                selectedPlan.id,
+                {
+                  publishActive:
+                    !!projection && projection.state !== "not_required",
+                },
+              ),
+        ]);
       }
     } catch (saveError) {
       if (!isCurrentOperation(token, generation)) return;
@@ -5995,24 +6239,32 @@ export function ModelOrderTab({
       if (!confirmed || !isCurrentOperation(token, generation)) return;
       let nextProvider: Provider | null = null;
       let expectedProvider: Provider | null = null;
+      const compiledRoute = compiledRoutes?.get(trimmed);
       for (const { route } of selectedRoutes) {
-        if (route.enabled === false) continue;
+        if (
+          route.enabled === false ||
+          (compiledRoutes && route.id !== compiledRoute?.routeId)
+        )
+          continue;
         const targetProviderId = routeTargetProviderId(route);
         if (!targetProviderId) continue;
         const aliases = route.aliases ?? route.upstream?.modelMap ?? {};
-        const canonicalModel = aliases[trimmed] ?? trimmed;
+        const canonicalModel =
+          compiledRoute?.canonicalModel ?? aliases[trimmed] ?? trimmed;
         const source = providersById.get(targetProviderId);
         if (!source) continue;
         const sourceModels = readCodexModelCatalog(source).models;
-        const sourceIndex = sourceModels.findIndex(
-          (model) =>
-            normalizedModelIdentity(model.model) ===
-              normalizedModelIdentity(canonicalModel) ||
-            normalizedModelIdentity(catalogDraftUpstreamModel(model)) ===
-              normalizedModelIdentity(canonicalModel),
+        const sourceIndex = sourceModels.findIndex((model) =>
+          compiledRoute
+            ? model.model === canonicalModel
+            : normalizedModelIdentity(model.model) ===
+                normalizedModelIdentity(canonicalModel) ||
+              normalizedModelIdentity(catalogDraftUpstreamModel(model)) ===
+                normalizedModelIdentity(canonicalModel),
         );
         if (sourceIndex < 0) continue;
         if (
+          !compiledRoute &&
           route.modelSelection?.mode === "include" &&
           !modelSelectionMatchesCatalogModel(
             route.modelSelection.models,
@@ -6058,9 +6310,7 @@ export function ModelOrderTab({
           }),
         );
       } finally {
-        await queryClient.invalidateQueries({
-          queryKey: ["providers", "codex"],
-        });
+        await refreshCodexProviderWriteViews(queryClient);
       }
     } catch (saveError) {
       if (!isCurrentOperation(token, generation)) return;
@@ -6114,9 +6364,7 @@ export function ModelOrderTab({
           }),
         );
       } finally {
-        await queryClient.invalidateQueries({
-          queryKey: ["providers", "codex"],
-        });
+        await refreshCodexProviderWriteViews(queryClient);
       }
     } catch (saveError) {
       if (!isCurrentOperation(token, generation)) return;
@@ -6149,6 +6397,8 @@ export function ModelOrderTab({
       />
     );
   }
+
+  if (catalogFeedback) return catalogFeedback;
 
   if (catalog.models.length === 0 && hiddenCatalogModels.length === 0) {
     return (
@@ -8146,11 +8396,15 @@ function SpawnAgentCandidatesPanel({
   selectedPlan,
   selectedRoutes,
   catalog,
+  catalogFeedback,
+  compiledRoutes,
   providersById,
 }: {
   selectedPlan: Provider | null;
   selectedRoutes: RouteEntry[];
   catalog: CodexModelCatalogDraft;
+  catalogFeedback: ReactNode;
+  compiledRoutes?: ReadonlyMap<string, CodexRoutingProjectionRouteDiagnostic>;
   providersById: Map<string, Provider>;
 }) {
   const { t } = useTranslation();
@@ -8323,12 +8577,22 @@ function SpawnAgentCandidatesPanel({
         : selectedCatalog.models.slice(0, spawnAgentVisibleLimit);
   const routedCatalogModelIds = useMemo(
     () =>
-      collectRoutedCatalogModels(
-        selectedRoutes,
-        selectedCatalog.models,
-        providersById,
-      ),
-    [providersById, selectedRoutes, selectedCatalog.models],
+      compiledRoutes
+        ? selectedCatalog.models.map(({ model }) => model)
+        : catalogFeedback
+          ? []
+          : collectRoutedCatalogModels(
+              selectedRoutes,
+              selectedCatalog.models,
+              providersById,
+            ),
+    [
+      catalogFeedback,
+      compiledRoutes,
+      providersById,
+      selectedRoutes,
+      selectedCatalog.models,
+    ],
   );
   const draftVisibleModels = draftSpawnAgentModels.map(
     (model) => selectedCatalogByModel.get(model) ?? { model },
@@ -8485,9 +8749,7 @@ function SpawnAgentCandidatesPanel({
       } finally {
         // A successful DB write always refreshes canonical cache, including
         // stale/unmounted responses and invalid verification metadata.
-        await queryClient.invalidateQueries({
-          queryKey: ["providers", "codex"],
-        });
+        await refreshCodexProviderWriteViews(queryClient);
       }
     } catch (error) {
       if (isCurrentOperation(token, generation)) {
@@ -8529,9 +8791,7 @@ function SpawnAgentCandidatesPanel({
           detail: savedProvider.projection?.warning?.message,
         });
       } finally {
-        await queryClient.invalidateQueries({
-          queryKey: ["providers", "codex"],
-        });
+        await refreshCodexProviderWriteViews(queryClient);
       }
     } catch (error) {
       if (isCurrentOperation(token, generation)) {
@@ -8580,9 +8840,7 @@ function SpawnAgentCandidatesPanel({
           detail: savedProvider.projection?.warning?.message,
         });
       } finally {
-        await queryClient.invalidateQueries({
-          queryKey: ["providers", "codex"],
-        });
+        await refreshCodexProviderWriteViews(queryClient);
       }
     } catch (error) {
       if (isCurrentOperation(token, generation)) {
@@ -8870,7 +9128,9 @@ function SpawnAgentCandidatesPanel({
         mid-session.
       </div>
 
-      {activeSubagentVersion === "v2" && selectedPlan ? (
+      {catalogFeedback}
+
+      {!catalogFeedback && activeSubagentVersion === "v2" && selectedPlan ? (
         <div className="mt-3">
           <div className="mb-2">
             <div className="text-sm font-semibold text-emerald-800 dark:text-emerald-100">
@@ -8891,7 +9151,7 @@ function SpawnAgentCandidatesPanel({
         </div>
       ) : null}
 
-      {activeSubagentVersion === "v2" ? (
+      {!catalogFeedback && activeSubagentVersion === "v2" ? (
         <div className="mt-3 grid gap-2 lg:grid-cols-2">
           <div className="rounded-md border border-emerald-200 bg-background/75 p-3 dark:border-emerald-700/50 dark:bg-slate-950/30">
             <div className="flex items-center justify-between gap-2">
@@ -8940,7 +9200,7 @@ function SpawnAgentCandidatesPanel({
         </div>
       ) : null}
 
-      {selectedPlan ? (
+      {!catalogFeedback && selectedPlan ? (
         <div className="mt-3 rounded-md border border-amber-200 bg-background/70 p-3 dark:border-amber-700/50 dark:bg-slate-950/30">
           <div className="text-sm font-semibold text-amber-800 dark:text-amber-100">
             {activeSubagentVersion === "v2"
@@ -9213,27 +9473,45 @@ function SpawnAgentCandidatesPanel({
 function CodexProjectionStatusPanel({
   status,
   queryError,
-  retryError,
   isRefreshing,
   isInitialLoading,
-  onRetry,
+  repairBlocked,
+  publicationFailed,
 }: {
   status?: CodexRoutingProjectionStatus;
   queryError: Error | null;
-  retryError: string | null;
   isRefreshing: boolean;
   isInitialLoading: boolean;
-  onRetry: () => void;
+  repairBlocked: boolean;
+  publicationFailed: boolean;
 }) {
-  const inactive = status?.state === "not_required";
+  const { t } = useTranslation();
   const checking = isRefreshing;
-  const pending = Boolean(queryError) || status?.state === "pending";
-  const needsAttention = checking || pending;
-  const errorMessage =
-    retryError ||
-    status?.lastError ||
-    (queryError instanceof Error ? queryError.message : null);
+  const inactive = !checking && !queryError && status?.state === "not_required";
+  const synchronized = !checking && !queryError && status?.state === "ready";
+  const needsAttention = !inactive && !synchronized;
+  const errorMessage = queryError?.message ?? status?.lastError;
+  const errorCode = queryError ? null : status?.lastErrorCode;
+  const retryPublication =
+    publicationFailed ||
+    errorCode === "projection_publish_failed" ||
+    errorCode === "projection_readback_mismatch";
   const routeRows = (status?.routes ?? []).slice(0, 8);
+  const detail = inactive
+    ? "This is not the active MultiRouter; it does not own the shared live file and is generated from the latest provider config when activated."
+    : checking
+      ? isInitialLoading
+        ? "Checking the current provider/model catalog projection."
+        : "Checking the updated provider/model catalog projection."
+      : synchronized
+        ? `Confirmed ${status.routes.length} rule model mappings match the current provider catalog.`
+        : repairBlocked
+          ? null
+          : t(
+              retryPublication
+                ? "codexOfficialCatalogRefresh.retryProjection"
+                : "codexOfficialCatalogRefresh.pendingProjection",
+            );
 
   return (
     <div
@@ -9247,47 +9525,21 @@ function CodexProjectionStatusPanel({
             : "border-emerald-200 bg-emerald-50 text-emerald-900 dark:border-emerald-700/50 dark:bg-emerald-950/25 dark:text-emerald-100",
       )}
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="font-semibold">
-          MultiRouter catalog projection:
-          {inactive
-            ? "Generated on activation"
-            : checking
-              ? "Checking…"
-              : pending
-                ? "Pending sync"
-                : "Synchronized"}
-        </div>
-        {pending && !inactive && !checking ? (
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={onRetry}
-            disabled={isRefreshing}
-            className="h-8 gap-1.5 border-amber-300 bg-background/70 text-amber-800 hover:bg-amber-100 dark:border-amber-500/50 dark:bg-amber-500/10 dark:text-amber-100 dark:hover:bg-amber-500/20"
-          >
-            <RefreshCw
-              className={cn("h-3.5 w-3.5", isRefreshing && "animate-spin")}
-            />
-            {isRefreshing ? "Syncing…" : "Resync catalog"}
-          </Button>
-        ) : null}
-      </div>
-      <div className="mt-1">
+      <div className="font-semibold">
+        MultiRouter catalog projection:{" "}
         {inactive
-          ? "This is not the active MultiRouter; it does not own the shared live file and is generated from the latest provider config when activated."
+          ? "Generated on activation"
           : checking
-            ? isInitialLoading
-              ? "Checking the current provider/model catalog projection."
-              : "Checking the updated provider/model catalog projection."
-            : pending
-              ? "The current provider/model catalog may differ from the Codex live projection; resync before sending requests."
-              : `Confirmed ${status?.routes.length ?? 0} rule model mappings match the current provider catalog.`}
+            ? "Checking…"
+            : synchronized
+              ? "Synchronized"
+              : "Pending sync"}
       </div>
+      {detail ? <div className="mt-1">{detail}</div> : null}
       {errorMessage ? (
         <div className="mt-1">
-          Reason:{errorMessage}
-          {status?.lastErrorCode ? ` (${status.lastErrorCode})` : ""}
+          Reason: {errorMessage}
+          {errorCode ? ` (${errorCode})` : ""}
         </div>
       ) : null}
       {(status?.warnings ?? []).length > 0 ? (
@@ -9356,11 +9608,14 @@ function StatusTab({
   onEditPlan: (provider: Provider, detail?: string) => void;
   onDeletePlan: (provider: Provider) => void;
 }) {
+  const { t } = useTranslation();
   const queryClient = useQueryClient();
   const range = useMemo(() => ({ preset: "today" as const }), []);
   const [statusView, setStatusView] = useState<StatusView>("link");
   const trafficViewActive = statusView === "traffic";
   const requestHealthViewActive = statusView === "request-health";
+  const requestLogsNeeded =
+    trafficViewActive || statusView === "link" || statusView === "protocol";
   const {
     snapshot: requestHealthSnapshot,
     isRefreshing: requestHealthLoading,
@@ -9372,7 +9627,7 @@ function StatusTab({
     range,
     page: 0,
     pageSize: 50,
-    options: { refetchInterval: 30000 },
+    options: { enabled: requestLogsNeeded, refetchInterval: 30000 },
   });
   const {
     data: subagentUsage,
@@ -9395,10 +9650,23 @@ function StatusTab({
     useState<CodexModelPickerUnlockResult | null>(null);
   const [isRefreshingOfficialCatalog, setIsRefreshingOfficialCatalog] =
     useState(false);
-  const [officialCatalogRefreshResult, setOfficialCatalogRefreshResult] =
-    useState<CodexOfficialCatalogRefreshResult | null>(null);
-  const [officialCatalogRefreshError, setOfficialCatalogRefreshError] =
-    useState<string | null>(null);
+  const [officialCatalogRefresh, setOfficialCatalogRefresh] = useState<{
+    planId: string | undefined;
+    activeProviderId?: string;
+    projectionUpdatedAt?: number;
+    result?: CodexOfficialCatalogRefreshResult;
+    error?: string;
+  } | null>(null);
+  const selectedCatalogRefresh =
+    officialCatalogRefresh?.planId === selectedPlan?.id
+      ? officialCatalogRefresh
+      : null;
+  const officialCatalogRefreshResult = selectedCatalogRefresh?.result;
+  const officialCatalogRefreshError = selectedCatalogRefresh?.error;
+  const projectionRouterId =
+    selectedRouting?.schemaVersion === 2 ? selectedPlan?.id : undefined;
+  const projectionQueryKey =
+    codexMultiRouterProjectionQueryKey(projectionRouterId);
 
   const { data: guardianStatus } = useQuery<CodexGuardianStatus | null>({
     queryKey: ["codexGuardianStatus"],
@@ -9408,21 +9676,40 @@ function StatusTab({
   });
   const {
     data: projectionStatus,
+    dataUpdatedAt: projectionUpdatedAt,
     error: projectionError,
     isLoading: isProjectionLoading,
     isFetching: isRefreshingProjection,
   } = useQuery<CodexRoutingProjectionStatus>({
-    queryKey: ["codexMultiRouterProjection", selectedPlan?.id],
+    queryKey: projectionQueryKey,
     queryFn: () =>
-      providersApi.inspectCodexMultiRouterProjection(selectedPlan!.id),
-    enabled: statusView === "link" && Boolean(selectedPlan?.id),
+      providersApi.inspectCodexMultiRouterProjection(projectionRouterId!),
+    enabled: statusView === "link" && Boolean(projectionRouterId),
+    networkMode: "always",
     retry: false,
-    refetchInterval: 15_000,
+    refetchInterval: isRefreshingOfficialCatalog ? false : 15_000,
   });
-  const [projectionRetryError, setProjectionRetryError] = useState<
-    string | null
-  >(null);
-  const [isRetryingProjection, setIsRetryingProjection] = useState(false);
+  // The projection query owns V2 status. An unconfirmed command can add
+  // context until a later owner or projection read supersedes it.
+  const publicationOutcome =
+    selectedCatalogRefresh?.activeProviderId === activeProviderId &&
+    !officialCatalogRefreshResult?.projectionStatus &&
+    (!projectionRouterId ||
+      selectedCatalogRefresh?.projectionUpdatedAt === projectionUpdatedAt)
+      ? officialCatalogRefreshResult
+      : undefined;
+  const publicationFailure =
+    publicationOutcome?.projectionApplied === false &&
+    projectionStatus?.state !== "ready" &&
+    (publicationOutcome.projectionReason !== "requested_router_not_active" ||
+      selectedPlan?.id !== activeProviderId)
+      ? publicationOutcome
+      : undefined;
+  const projectionRepairBlocked =
+    publicationFailure?.projectionReason === "catalog_not_cc_switch_owned" ||
+    publicationFailure?.projectionReason === "provider_not_cc_switch_router";
+  const legacyPublicationSucceeded =
+    !projectionRouterId && publicationOutcome?.projectionApplied;
   const [modelPickerUnlockError, setModelPickerUnlockError] = useState<
     string | null
   >(null);
@@ -9575,23 +9862,8 @@ function StatusTab({
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["proxyStatus"] }),
         queryClient.invalidateQueries({ queryKey: ["proxyTakeoverStatus"] }),
-        queryClient.invalidateQueries({ queryKey: ["providers", "codex"] }),
+        refreshCodexProviderWriteViews(queryClient),
         queryClient.invalidateQueries({ queryKey: usageKeys.all }),
-      ]);
-      await Promise.all([
-        queryClient.refetchQueries({
-          queryKey: ["proxyStatus"],
-          type: "active",
-        }),
-        queryClient.refetchQueries({
-          queryKey: ["proxyTakeoverStatus"],
-          type: "active",
-        }),
-        queryClient.refetchQueries({
-          queryKey: ["providers", "codex"],
-          type: "active",
-        }),
-        queryClient.refetchQueries({ queryKey: usageKeys.all, type: "active" }),
       ]);
       setValidationRefreshMessage(
         "Validation status refreshed. Check the link card and recent forwarding records.",
@@ -9605,38 +9877,19 @@ function StatusTab({
     }
   }
 
-  async function retryProjection() {
-    if (!selectedPlan) return;
-    setIsRetryingProjection(true);
-    setProjectionRetryError(null);
-    try {
-      const refreshed = await providersApi.retryCodexMultiRouterProjection(
-        selectedPlan.id,
-      );
-      queryClient.setQueryData(
-        ["codexMultiRouterProjection", selectedPlan.id],
-        refreshed,
-      );
-      await queryClient.invalidateQueries({ queryKey: ["providers", "codex"] });
-    } catch (error) {
-      setProjectionRetryError(workspaceErrorMessage(error));
-    } finally {
-      setIsRetryingProjection(false);
-    }
-  }
-
   /// 手动同步 Codex JSONL 会话用量，让子 Agent 统计立即看到最新 token_count。
   async function syncCodexSessionUsage() {
     setIsSyncingSessionUsage(true);
     setSessionSyncMessage(null);
     try {
-      const result = await usageApi.syncSessionUsage();
+      const result = await usageApi.syncSessionUsage("codex");
       setSessionSyncMessage(
-        result.imported > 0
-          ? `Synchronized ${result.imported}  rulessession usage records`
-          : "Session usage is up to date",
+        result.errors.length > 0 || result.deferredFiles > 0
+          ? `Synchronized ${result.imported} Codex session usage records. Some files could not be fully read.`
+          : result.imported > 0
+            ? `Synchronized ${result.imported} Codex session usage records`
+            : "Codex session usage is up to date",
       );
-      await queryClient.invalidateQueries({ queryKey: usageKeys.all });
     } catch (error) {
       setSessionSyncMessage(`Sync failed: ${workspaceErrorMessage(error)}`);
     } finally {
@@ -9663,22 +9916,35 @@ function StatusTab({
 
   /// 明确的手动强制刷新：结果必须区分上游新快照、旧缓存与接管目录是否已重生成。
   async function refreshOfficialCatalog() {
+    const planId = selectedPlan?.id;
+    const projectionQueries = captureCodexProjectionQueries(queryClient);
     setIsRefreshingOfficialCatalog(true);
-    setOfficialCatalogRefreshError(null);
-    setOfficialCatalogRefreshResult(null);
+    setOfficialCatalogRefresh(null);
     try {
-      const result = await refreshCodexOfficialModelCatalog();
-      setOfficialCatalogRefreshResult(result);
-      if (result.projectionApplied) {
-        await queryClient.invalidateQueries({
-          queryKey: ["providers", "codex"],
-        });
-        await queryClient.invalidateQueries({
-          queryKey: ["codexMultiRouterProjection"],
-        });
+      const result = await refreshCodexOfficialModelCatalog(planId);
+      const status = result.projectionStatus;
+      if (status) {
+        await projectionQueries.applyActiveProjection(
+          status,
+          projectionStatus?.state === "not_required"
+            ? undefined
+            : projectionRouterId,
+        );
+      } else if (projectionRouterId) {
+        await projectionQueries.invalidateActiveProjection(projectionRouterId);
       }
+      setOfficialCatalogRefresh({
+        planId,
+        activeProviderId,
+        projectionUpdatedAt:
+          queryClient.getQueryState(projectionQueryKey)?.dataUpdatedAt ?? 0,
+        result,
+      });
     } catch (error) {
-      setOfficialCatalogRefreshError(workspaceErrorMessage(error));
+      setOfficialCatalogRefresh({
+        planId,
+        error: workspaceErrorMessage(error),
+      });
     } finally {
       setIsRefreshingOfficialCatalog(false);
     }
@@ -9779,8 +10045,8 @@ function StatusTab({
                       )}
                     />
                     {isRefreshingOfficialCatalog
-                      ? "Refreshing official catalog"
-                      : "Force refresh official model catalog"}
+                      ? t("codexOfficialCatalogRefresh.refreshing")
+                      : t("codexOfficialCatalogRefresh.action")}
                   </Button>
                   <TooltipProvider delayDuration={200}>
                     <Tooltip>
@@ -9924,14 +10190,16 @@ function StatusTab({
                 </div>
               </div>
             ) : null}
-            {selectedPlan ? (
+            {projectionRouterId ? (
               <CodexProjectionStatusPanel
                 status={projectionStatus}
                 queryError={projectionError}
-                retryError={projectionRetryError}
-                isRefreshing={isRefreshingProjection || isRetryingProjection}
+                isRefreshing={
+                  isRefreshingProjection || isRefreshingOfficialCatalog
+                }
                 isInitialLoading={isProjectionLoading}
-                onRetry={retryProjection}
+                repairBlocked={projectionRepairBlocked}
+                publicationFailed={Boolean(publicationFailure)}
               />
             ) : null}
             {validationRefreshMessage ? (
@@ -9952,9 +10220,8 @@ function StatusTab({
                 role="alert"
                 className="mt-3 rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-800 dark:border-rose-700/50 dark:bg-rose-950/25 dark:text-rose-100"
               >
-                Official catalog refresh did not complete:
+                {t("codexOfficialCatalogRefresh.failed")}.{" "}
                 {officialCatalogRefreshError}
-                .The existing catalog is unchanged.
               </div>
             ) : null}
             {officialCatalogRefreshResult ? (
@@ -9962,78 +10229,51 @@ function StatusTab({
                 role="status"
                 className={cn(
                   "mt-3 rounded-lg border p-3 text-xs leading-5",
-                  officialCatalogRefreshResult.projectionApplied
-                    ? "border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-700/50 dark:bg-emerald-950/25 dark:text-emerald-100"
-                    : "border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-700/50 dark:bg-amber-950/25 dark:text-amber-100",
+                  officialCatalogRefreshResult.refreshError ||
+                    publicationFailure
+                    ? "border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-700/50 dark:bg-amber-950/25 dark:text-amber-100"
+                    : "border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-700/50 dark:bg-emerald-950/25 dark:text-emerald-100",
                 )}
               >
                 <div className="font-semibold">
-                  {officialCatalogRefreshResult.source === "unavailable" ||
-                  officialCatalogRefreshResult.usedStaleCache
-                    ? "Official catalog refresh failed"
-                    : officialCatalogRefreshResult.projectionApplied
-                      ? "Official catalog refreshed successfully; the takeover catalog was regenerated"
-                      : "Official snapshot refreshed, but the takeover catalog was not updated"}
+                  {legacyPublicationSucceeded
+                    ? t("codexOfficialCatalogRefresh.activeCatalogRefreshed")
+                    : officialCatalogRefreshResult.refreshError
+                      ? t("codexOfficialCatalogRefresh.snapshotUnavailable")
+                      : t("codexOfficialCatalogRefresh.snapshotRefreshed")}
                 </div>
-                <div>
-                  Source:
-                  {officialCatalogRefreshResult.source ===
-                  "openai_codex_models_json"
-                    ? "OpenAI Codex models.json"
-                    : officialCatalogRefreshResult.source === "stale_cache"
-                      ? "CCSM legacy official snapshot"
-                      : officialCatalogRefreshResult.source === "unavailable"
-                        ? "No snapshot available"
-                        : officialCatalogRefreshResult.source}
-                  ; {officialCatalogRefreshResult.modelCount} models; refresh
-                  time:
-                  {officialCatalogRefreshResult.fetchedAt ?? "None"}.
-                  {officialCatalogRefreshResult.usedStaleCache
-                    ? "Using the previous cache for this run."
-                    : ""}
-                </div>
+                {officialCatalogRefreshResult.usedStaleCache ||
+                !officialCatalogRefreshResult.refreshError ? (
+                  <div>
+                    {t(
+                      officialCatalogRefreshResult.fetchedAt
+                        ? "codexOfficialCatalogRefresh.snapshotDetails"
+                        : "codexOfficialCatalogRefresh.snapshotDetailsWithoutTimestamp",
+                      {
+                        source: t(
+                          officialCatalogRefreshResult.usedStaleCache
+                            ? "codexOfficialCatalogRefresh.cachedSource"
+                            : "codexOfficialCatalogRefresh.publicSource",
+                        ),
+                        count: officialCatalogRefreshResult.modelCount,
+                        fetchedAt: officialCatalogRefreshResult.fetchedAt,
+                      },
+                    )}
+                  </div>
+                ) : null}
                 {officialCatalogRefreshResult.refreshError ? (
                   <div>
-                    Upstream refresh failed:
+                    {t("codexOfficialCatalogRefresh.upstreamError")}.{" "}
                     {officialCatalogRefreshResult.refreshError}
                   </div>
                 ) : null}
-                {officialCatalogRefreshResult.projectionApplied ? (
+                {publicationFailure ? (
                   <div>
-                    Refresh the Codex model picker; if Desktop does not
-                    hot-reload the new catalog, create a new task and check
-                    again.
+                    {t("codexOfficialCatalogRefresh.projectionError")}.{" "}
+                    {publicationFailure.projectionError ??
+                      publicationFailure.projectionReason}
                   </div>
-                ) : officialCatalogRefreshResult.projectionReason ===
-                    "projection_failed" ||
-                  officialCatalogRefreshResult.projectionReason ===
-                    "projection_outputs_unconfirmed" ? (
-                  <div>
-                    Catalog regeneration failed; dual-catalog sync was not
-                    confirmed. Outputs may be partially changed; inspect
-                    diagnostics before use.
-                  </div>
-                ) : (
-                  <div>
-                    The generated Codex catalog was not modified in this run
-                    {officialCatalogRefreshResult.projectionReason
-                      ? ` (${
-                          {
-                            takeover_not_active: "Codex takeover is disabled",
-                            catalog_not_cc_switch_owned:
-                              "The current catalog is not managed by CCSwitchMulti",
-                            refresh_failed: "upstream refresh failures",
-                            projection_failed: "Catalog regeneration failed",
-                            projection_outputs_unconfirmed:
-                              "Dual-catalog update status was not confirmed",
-                          }[officialCatalogRefreshResult.projectionReason] ??
-                          officialCatalogRefreshResult.projectionReason
-                        })`
-                      : ""}
-                    The snapshot update must not be treated as active runtime
-                    state.
-                  </div>
-                )}
+                ) : null}
               </div>
             ) : null}
             {!modelPickerUnlockResult ? (
@@ -10398,7 +10638,10 @@ function TestTab({
   routeModels,
   testModel,
   testResult,
+  previewStatus,
+  onRetryPreview,
   onModelChange,
+  onModelSuggestion,
   onPreviewRoute,
   onEditPlan,
 }: {
@@ -10407,7 +10650,10 @@ function TestTab({
   routeModels: string[];
   testModel: string;
   testResult: string | null;
+  previewStatus: string | null;
+  onRetryPreview?: () => void;
   onModelChange: (value: string) => void;
+  onModelSuggestion: (model: string) => void;
   onPreviewRoute: () => void;
   onEditPlan: (provider: Provider, detail?: string) => void;
 }) {
@@ -10417,7 +10663,7 @@ function TestTab({
         <SectionHeader
           icon={Play}
           title="Match preview"
-          detail="Enter the model from a Codex request to preview the matching rule locally."
+          detail="Enter a Codex model name to check the saved routing rules."
         />
         <div className="mt-4 grid gap-3 md:grid-cols-[1fr_auto]">
           <input
@@ -10428,6 +10674,7 @@ function TestTab({
           />
           <Button
             onClick={onPreviewRoute}
+            disabled={Boolean(previewStatus)}
             className="gap-2 bg-purple-600 hover:bg-purple-500"
           >
             <Play className="h-4 w-4" />
@@ -10440,7 +10687,7 @@ function TestTab({
               <button
                 key={model}
                 type="button"
-                onClick={() => onModelChange(model.replace(/\*$/, ""))}
+                onClick={() => onModelSuggestion(model)}
                 className="rounded-full border border-purple-200 bg-purple-50 px-3 py-1 text-xs text-purple-800 transition hover:border-purple-300 hover:bg-purple-100 dark:border-purple-500/40 dark:bg-purple-500/10 dark:text-purple-100 dark:hover:bg-purple-500/20"
               >
                 {model}
@@ -10453,10 +10700,24 @@ function TestTab({
             <Activity className="h-4 w-4 text-purple-600 dark:text-purple-300" />
             Preview result
           </div>
-          <p className="text-sm leading-6 text-muted-foreground dark:text-slate-300">
-            {testResult ??
+          <p
+            role="status"
+            className="text-sm leading-6 text-muted-foreground dark:text-slate-300"
+          >
+            {previewStatus ??
+              testResult ??
               "No preview run yet. This does not call a real upstream or consume quota."}
           </p>
+          {onRetryPreview && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={onRetryPreview}
+              className="mt-2"
+            >
+              Retry preview
+            </Button>
+          )}
         </div>
       </section>
 

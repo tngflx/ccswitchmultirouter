@@ -1,9 +1,16 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  type QueryClient,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { profilesApi, providersApi } from "@/lib/api";
-import type { ProfileScope } from "@/lib/api/profiles";
+import type { ProfileAppliedEvent, ProfileScope } from "@/lib/api/profiles";
 import { extractErrorMessage } from "@/utils/errorUtils";
+import { invalidateQueriesAfterWrite } from "./invalidateAfterWrite";
+import { proxyKeys } from "./proxy";
 
 const updateTrayMenuSafely = async () => {
   try {
@@ -111,6 +118,38 @@ export const useClearProfileMutation = () => {
   });
 };
 
+function refreshAppliedProfileQueries(
+  queryClient: QueryClient,
+  scope?: ProfileScope,
+) {
+  const queryKeys = [
+    ["profiles"],
+    ...(scope
+      ? [
+          ["providers", scope],
+          ["mcp", "all"],
+          ["skills"],
+          proxyKeys.takeoverStatus,
+          proxyKeys.status,
+        ]
+      : []),
+  ];
+
+  return invalidateQueriesAfterWrite(queryClient, queryKeys);
+}
+
+export async function refreshProfileAppliedEvent(
+  queryClient: QueryClient,
+  event: ProfileAppliedEvent,
+) {
+  // The window mutation already refreshes after its native command returns.
+  if (event.source === "command") return;
+  await refreshAppliedProfileQueries(
+    queryClient,
+    event.profileId === null ? undefined : event.scope,
+  );
+}
+
 export const useApplyProfileMutation = () => {
   const queryClient = useQueryClient();
   const { t } = useTranslation();
@@ -118,18 +157,8 @@ export const useApplyProfileMutation = () => {
   return useMutation({
     mutationFn: ({ id, scope }: { id: string; scope: ProfileScope }) =>
       profilesApi.apply(id, scope),
-    onSuccess: async (warnings) => {
-      await queryClient.invalidateQueries({ queryKey: ["profiles"] });
-      await queryClient.invalidateQueries({
-        queryKey: ["providers", "claude"],
-      });
-      await queryClient.invalidateQueries({
-        queryKey: ["providers", "claude-desktop"],
-      });
-      await queryClient.invalidateQueries({ queryKey: ["providers", "codex"] });
-      await queryClient.invalidateQueries({ queryKey: ["mcp", "all"] });
-      await queryClient.invalidateQueries({ queryKey: ["skills"] });
-      await updateTrayMenuSafely();
+    onSuccess: async (warnings, { scope }) => {
+      await refreshAppliedProfileQueries(queryClient, scope);
 
       if (warnings.length > 0) {
         toast.warning(

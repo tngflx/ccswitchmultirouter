@@ -40,10 +40,16 @@ type Mode = (typeof modes)[number];
 interface CodexUsageLimitResumeCount {
   count: number;
   complete: boolean;
+  /**
+   * `partial` indicates active enumeration. `incomplete` indicates a scan
+   * that finished with gaps. `unverified` indicates no current scan receipt.
+   */
+  scanState?: "complete" | "partial" | "incomplete" | "unverified";
   scanVerifiedAtMs?: number;
 }
 
 interface CodexUsageLimitResumeResult {
+  candidateCount: number;
   submitted: number;
   deferred: number;
   skipped: number;
@@ -112,10 +118,9 @@ export function CodexUsageLimitResumeButton({
   const queryClient = useQueryClient();
   const activeAction = useRef<"resume" | "refresh" | null>(null);
   const [manualRefresh, setManualRefresh] = useState<
-    | "idle"
-    | "pending"
-    | { reason: RecoveryRefreshFailure; failedAtMs: number | null }
+    "idle" | "pending" | { reason: RecoveryRefreshFailure; failedAtMs: number }
   >("idle");
+  const [manualScanSupported, setManualScanSupported] = useState(true);
   const isManuallyRefreshing = manualRefresh === "pending";
   const countQuery = useQuery({
     queryKey: codexUsageLimitResumeCountKey,
@@ -141,7 +146,7 @@ export function CodexUsageLimitResumeButton({
     typeof manualRefresh === "object" ? manualRefresh : null;
   const scanVerifiedAtMs = countQuery.data?.scanVerifiedAtMs;
   const recoveredFromRefreshFailure =
-    refreshFailure?.failedAtMs != null &&
+    refreshFailure !== null &&
     countQuery.isSuccess &&
     typeof scanVerifiedAtMs === "number" &&
     scanVerifiedAtMs > refreshFailure.failedAtMs;
@@ -165,13 +170,20 @@ export function CodexUsageLimitResumeButton({
     : null;
   const recoveryFailure = manualFailure ?? countFailure;
   const isChecking =
-    isManuallyRefreshing || (countQuery.isFetching && !manualFailure);
+    isManuallyRefreshing ||
+    (countQuery.isFetching && !countQuery.data && !manualFailure);
   const availableCount =
     recoveryFailure || isChecking ? null : (countQuery.data ?? null);
-  const canResume = availableCount !== null && availableCount.count > 0;
+  const hasReadyChats = availableCount !== null && availableCount.count > 0;
+  const canResume = hasReadyChats && !countQuery.isFetching;
   const displayedCount = pendingCount ?? availableCount;
   const isIncompleteEmpty =
     displayedCount?.complete === false && displayedCount.count === 0;
+  const observerUnverified =
+    displayedCount?.complete === false &&
+    displayedCount.scanState === "unverified";
+  const scanInProgress = displayedCount?.scanState === "partial";
+  const scanIncomplete = displayedCount?.scanState === "incomplete";
   const busy = pendingCount !== null || isChecking;
   const lastResult = lastSubmission === "failed" ? null : lastSubmission;
   const desktopUnavailable = lastResult?.desktopUnavailable ?? 0;
@@ -186,7 +198,11 @@ export function CodexUsageLimitResumeButton({
   if (isChecking) {
     label = t("streamRetry.usageLimitResume.checking");
     description = t("streamRetry.usageLimitResume.description");
-    status = t("streamRetry.usageLimitResume.checkingStatus");
+    status = t(
+      isManuallyRefreshing && manualScanSupported
+        ? "streamRetry.usageLimitResume.refreshing"
+        : "streamRetry.usageLimitResume.checkingStatus",
+    );
   } else if (recoveryFailure) {
     label = t("streamRetry.usageLimitResume.unavailable");
     if (recoveryFailure === "failed") {
@@ -201,26 +217,43 @@ export function CodexUsageLimitResumeButton({
       );
     }
   } else if (displayedCount && displayedCount.count > 0) {
-    label = t("streamRetry.usageLimitResume.action", {
+    label = t("streamRetry.usageLimitResume.action");
+    description = t(
+      displayedCount.complete || observerUnverified || scanInProgress
+        ? "streamRetry.usageLimitResume.description"
+        : "streamRetry.usageLimitResume.partialDescription",
+    );
+    const statusKey = displayedCount.complete
+      ? "readyStatus"
+      : observerUnverified
+        ? "observerWaitingReadyStatus"
+        : scanInProgress
+          ? "scanningReadyStatus"
+          : "partialStatus";
+    status = t(`streamRetry.usageLimitResume.${statusKey}`, {
       count: displayedCount.count,
     });
-    description = displayedCount.complete
-      ? t("streamRetry.usageLimitResume.description")
-      : t("streamRetry.usageLimitResume.partialDescription");
-    status = displayedCount.complete
-      ? t("streamRetry.usageLimitResume.readyStatus", {
-          count: displayedCount.count,
-        })
-      : t("streamRetry.usageLimitResume.partialStatus", {
-          count: displayedCount.count,
-        });
   } else if (displayedCount?.complete) {
     label = t("streamRetry.usageLimitResume.emptyAction");
     description = t("streamRetry.usageLimitResume.emptyDescription");
     status = t("streamRetry.usageLimitResume.emptyStatus");
+  } else if (observerUnverified) {
+    // No verified snapshot at all: say the observer is reconnecting rather
+    // than claiming a scan is running and sessions will "appear" soon.
+    label = t("streamRetry.usageLimitResume.observerWaitingAction");
+    description = t("streamRetry.usageLimitResume.observerWaitingDescription");
+    status = t("streamRetry.usageLimitResume.observerWaitingStatus");
+  } else if (scanIncomplete) {
+    label = t("streamRetry.usageLimitResume.emptyAction");
+    description = t("streamRetry.usageLimitResume.incompleteZeroDetails");
+    status = t("streamRetry.usageLimitResume.partialStatus", { count: 0 });
   } else {
     label = t("streamRetry.usageLimitResume.partialEmptyAction");
-    description = t("streamRetry.usageLimitResume.partialDescription");
+    description = t(
+      scanInProgress
+        ? "streamRetry.usageLimitResume.partialZeroDetails"
+        : "streamRetry.usageLimitResume.partialDescription",
+    );
     status = t("streamRetry.usageLimitResume.partialEmptyStatus");
   }
 
@@ -264,17 +297,21 @@ export function CodexUsageLimitResumeButton({
     activeAction.current = "refresh";
     setManualRefresh("pending");
     try {
-      await invoke<void>(refreshCodexUsageLimitCommand);
+      if (manualScanSupported) {
+        await invoke<void>(refreshCodexUsageLimitCommand).catch((error) => {
+          if (getRecoveryRefreshFailure(error) !== "refreshUnsupported") {
+            throw error;
+          }
+          setManualScanSupported(false);
+        });
+      }
       // A read that started before the scan could still be in flight.
       await queryClient.cancelQueries(codexUsageLimitResumeCountFilter);
       await countQuery.refetch();
       setManualRefresh("idle");
     } catch (error) {
       const reason = getRecoveryRefreshFailure(error);
-      const failedAtMs =
-        reason === "failed" || reason === "refreshUnsupported"
-          ? null
-          : Date.now();
+      const failedAtMs = Date.now();
       // A pre-failure read must not clear this failure, even if it resolves late.
       await queryClient.cancelQueries(codexUsageLimitResumeCountFilter);
       setManualRefresh({ reason, failedAtMs });
@@ -283,7 +320,7 @@ export function CodexUsageLimitResumeButton({
     }
   };
 
-  const unavailable = busy || !canResume;
+  const unavailable = busy || (!recoveryFailure && !canResume);
   const countValue = isIncompleteEmpty ? null : (displayedCount?.count ?? null);
   const countLabel =
     countValue !== null
@@ -298,18 +335,24 @@ export function CodexUsageLimitResumeButton({
       ? status
       : displayedCount?.complete
         ? t("streamRetry.usageLimitResume.scanComplete")
-        : t("streamRetry.usageLimitResume.scanPartial");
-  const details = isIncompleteEmpty
-    ? t("streamRetry.usageLimitResume.partialZeroDetails")
-    : countValue === 0
-      ? t("streamRetry.usageLimitResume.zeroDetails")
-      : description;
+        : observerUnverified
+          ? t("streamRetry.usageLimitResume.observerWaitingScan")
+          : scanIncomplete
+            ? t("streamRetry.usageLimitResume.scanIncomplete")
+            : t("streamRetry.usageLimitResume.scanPartial");
+  const details = observerUnverified
+    ? t("streamRetry.usageLimitResume.observerWaitingDetails")
+    : isIncompleteEmpty && !scanIncomplete
+      ? t("streamRetry.usageLimitResume.partialZeroDetails")
+      : countValue === 0
+        ? t("streamRetry.usageLimitResume.zeroDetails")
+        : description;
   const statusIcon =
     isSending || isChecking ? (
       <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
     ) : recoveryFailure ? (
       <CircleAlert className="h-3.5 w-3.5 text-amber-500" aria-hidden="true" />
-    ) : canResume ? (
+    ) : hasReadyChats ? (
       <CheckCircle2
         className="h-3.5 w-3.5 text-emerald-500"
         aria-hidden="true"
@@ -347,7 +390,7 @@ export function CodexUsageLimitResumeButton({
           aria-label={countLabel}
           className={cn(
             "inline-flex h-6 min-w-6 items-center justify-center rounded-full px-1.5 text-xs font-semibold tabular-nums",
-            canResume
+            hasReadyChats
               ? "bg-primary/15 text-primary"
               : "bg-muted text-muted-foreground",
           )}
@@ -366,12 +409,12 @@ export function CodexUsageLimitResumeButton({
             data-testid="codex-usage-limit-resume-button"
             className={cn(
               "h-7 shrink-0 gap-1 px-2 text-xs",
-              canResume && "bg-primary text-primary-foreground shadow-sm",
+              hasReadyChats && "bg-primary text-primary-foreground shadow-sm",
             )}
             title={description}
             aria-busy={busy}
             disabled={unavailable}
-            onClick={() => void resume()}
+            onClick={() => void (recoveryFailure ? refresh() : resume())}
           >
             {busy && <Loader2 className="h-3 w-3 animate-spin" />}
             {label}
@@ -420,6 +463,13 @@ export function CodexUsageLimitResumeButton({
               <p className="text-[11px] leading-4 text-muted-foreground">
                 {details}
               </p>
+              {!manualScanSupported && (
+                <p className="text-[11px] leading-4 text-muted-foreground">
+                  {t(
+                    "streamRetry.usageLimitResume.errors.refreshUnsupported.description",
+                  )}
+                </p>
+              )}
               {lastSubmission !== null && (
                 <div className="space-y-1 border-t pt-2 text-xs leading-4">
                   <p className="font-medium">

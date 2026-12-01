@@ -1065,6 +1065,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn explicit_config_scope_uses_the_same_canonical_fingerprint() {
         assert_eq!(
             config_scope_fingerprint(),

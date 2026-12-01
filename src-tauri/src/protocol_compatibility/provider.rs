@@ -2,12 +2,14 @@ use serde_json::Value;
 use std::collections::HashMap;
 
 use crate::{
-    codex_multirouter::catalog::provider_catalog_models,
-    codex_multirouter::{compiler::compile_v2, schema::CodexRoutingDocument},
+    codex_multirouter::{
+        catalog::{lookup_provider_catalog_model, provider_catalog_models, CatalogModelLookup},
+        compiler::{compile_provider_v2, CompiledCodexRoutingPlan},
+    },
     provider::Provider,
     proxy::providers::{
         codex_provider_upstream_model, codex_request::CodexThirdPartyRequestPolicy,
-        explain_codex_responses_upstream_protocol, resolve_codex_v2_routed_provider,
+        explain_codex_responses_upstream_protocol, CodexV2RouteIndex,
     },
 };
 
@@ -20,7 +22,7 @@ pub fn compile_provider_probe_candidate(provider: &Provider) -> Result<ProbeCand
 
     let configured_model = codex_provider_upstream_model(provider)
         .ok_or_else(|| "Codex provider has no configured model".to_string())?;
-    let (public_model, upstream_model) = resolve_primary_model(provider, &configured_model);
+    let (public_model, upstream_model) = resolve_primary_model(provider, &configured_model)?;
     compile_provider_probe_candidate_for_model(provider, public_model, upstream_model)
 }
 
@@ -95,27 +97,30 @@ pub fn compile_codex_router_probe_candidates(
     router: &Provider,
     providers: &HashMap<String, Provider>,
 ) -> Result<Vec<ProbeCandidate>, String> {
-    let Some(routing) = router.settings_config.get("codexRouting") else {
-        return Ok(Vec::new());
-    };
-    let document = CodexRoutingDocument::parse(routing)
-        .map_err(|error| format!("{}: {}", error.code, error.message))?;
-    let CodexRoutingDocument::V2(plan) = document else {
-        return Ok(Vec::new());
-    };
-    if !plan.enabled {
-        return Ok(Vec::new());
-    }
-    let compiled = compile_v2(&plan, providers)
-        .map_err(|error| format!("{}: {}", error.code, error.message))?;
-    let mut candidates = Vec::with_capacity(compiled.model_catalog.len());
-    for model in compiled.model_catalog {
-        let Some(resolved) = resolve_codex_v2_routed_provider(
-            router,
-            &serde_json::json!({"model": model.visible_model}),
-            providers,
-        )
+    let Some((_, compiled)) = compile_provider_v2(router, providers)
         .map_err(|error| format!("{}: {}", error.code, error.message))?
+    else {
+        return Ok(Vec::new());
+    };
+    router_probe_candidates_from_compiled(router, providers, compiled)
+}
+
+pub(crate) fn router_probe_candidates_from_compiled(
+    router: &Provider,
+    providers: &HashMap<String, Provider>,
+    compiled: CompiledCodexRoutingPlan,
+) -> Result<Vec<ProbeCandidate>, String> {
+    let mut candidates = Vec::with_capacity(compiled.model_catalog.len());
+    let routes = CodexV2RouteIndex::new(compiled, router, providers);
+    for model in &routes.compiled.model_catalog {
+        let Some(resolved) = routes
+            .resolve(
+                router,
+                &serde_json::json!({"model": model.visible_model}),
+                providers,
+                None,
+            )
+            .map_err(|error| format!("{}: {}", error.code, error.message))?
         else {
             continue;
         };
@@ -131,21 +136,34 @@ pub fn compile_codex_router_probe_candidates(
     Ok(candidates)
 }
 
-fn resolve_primary_model(provider: &Provider, configured_model: &str) -> (String, String) {
-    let models = provider_catalog_models(provider);
-    if let Some(models) = models {
-        for model in models {
-            let Some(public_model) = string_field(model, &["model", "id", "slug"]) else {
-                continue;
-            };
-            let upstream_model =
-                string_field(model, &["upstreamModel", "upstream_model"]).unwrap_or(public_model);
-            if public_model == configured_model || upstream_model == configured_model {
-                return (public_model.to_string(), upstream_model.to_string());
+fn resolve_primary_model(
+    provider: &Provider,
+    configured_model: &str,
+) -> Result<(String, String), String> {
+    if provider_catalog_models(provider).is_some() {
+        match lookup_provider_catalog_model(provider, configured_model) {
+            CatalogModelLookup::Found(model) => {
+                if model.get("enabled").and_then(Value::as_bool) == Some(false) {
+                    return Err(format!(
+                        "Codex provider configured model is disabled in its catalog: {configured_model}"
+                    ));
+                }
+                let Some(public_model) = string_field(model, &["model", "id", "slug"]) else {
+                    return Ok((configured_model.to_string(), configured_model.to_string()));
+                };
+                let upstream_model = string_field(model, &["upstreamModel", "upstream_model"])
+                    .unwrap_or(public_model);
+                return Ok((public_model.to_string(), upstream_model.to_string()));
             }
+            CatalogModelLookup::Ambiguous => {
+                return Err(format!(
+                    "Codex provider configured model is ambiguous in its catalog: {configured_model}"
+                ));
+            }
+            CatalogModelLookup::Missing => {}
         }
     }
-    (configured_model.to_string(), configured_model.to_string())
+    Ok((configured_model.to_string(), configured_model.to_string()))
 }
 
 fn string_field<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {

@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { TFunction } from "i18next";
 import { toast } from "sonner";
+import type { CodexRoutingProjectionStatus } from "./providers";
 import type {
   CodexModelProtocolCapability,
   CodexModelReasoningCapability,
@@ -172,12 +173,18 @@ export interface CodexOfficialCatalogRefreshResult {
   usedStaleCache: boolean;
   projectionApplied: boolean;
   projectionReason: string | null;
+  projectionError: string | null;
+  projectionStatus: CodexRoutingProjectionStatus | null;
   refreshError: string | null;
 }
 
-/** 强制跳过快照 TTL，只有后端的接管所有权检查通过才重生成 Codex 目录。 */
-export async function refreshCodexOfficialModelCatalog(): Promise<CodexOfficialCatalogRefreshResult> {
-  return invoke("refresh_codex_official_model_catalog");
+/** Refresh the official snapshot and reconcile the live catalog for the active router. */
+export async function refreshCodexOfficialModelCatalog(
+  routerProviderId?: string,
+): Promise<CodexOfficialCatalogRefreshResult> {
+  return invoke("refresh_codex_official_model_catalog", {
+    routerProviderId: routerProviderId ?? null,
+  });
 }
 
 /**

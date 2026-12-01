@@ -17,6 +17,7 @@ import {
 import type { Provider } from "@/types";
 import { prepareUnverifiedCodexProvider } from "@/lib/protocol-lab/unverified-save";
 import { readCodexCatalogSettings } from "@/lib/codexCatalogSchema";
+import { refreshCodexProviderWriteViews } from "@/lib/query/orchestration";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -41,26 +42,26 @@ export function useCodexProviderSetSave() {
   const adapter = useMemo(() => createSingleCodexProtocolLabAdapter(), []);
   const workflow = useProtocolLabWorkflow(adapter);
 
-  const refreshProviderViews = useCallback(async () => {
-    await queryClient.invalidateQueries({ queryKey: ["providers", "codex"] });
-    await queryClient.invalidateQueries({
-      queryKey: ["codex-provider-adaptation-summaries"],
-    });
-    try {
-      await providersApi.updateTrayMenu();
-    } catch (error) {
-      console.warn(
-        "Failed to refresh tray menu after Provider Set commit",
-        error,
-      );
-      toast.warning(
-        t("providerSet.trayRefreshFailed", {
-          defaultValue:
-            "The model source was saved, but the tray menu could not refresh. Reopen the app to restore it.",
-        }),
-      );
-    }
-  }, [queryClient, t]);
+  const refreshProviderViews = useCallback(
+    async (projections: CodexProviderSetCommitOutcome["projections"]) => {
+      await refreshCodexProviderWriteViews(queryClient, projections);
+      try {
+        await providersApi.updateTrayMenu();
+      } catch (error) {
+        console.warn(
+          "Failed to refresh tray menu after Provider Set commit",
+          error,
+        );
+        toast.warning(
+          t("providerSet.trayRefreshFailed", {
+            defaultValue:
+              "The model source was saved, but the tray menu could not refresh. Reopen the app to restore it.",
+          }),
+        );
+      }
+    },
+    [queryClient, t],
+  );
 
   const persistCodexProviderSet = useCallback(
     async (
@@ -105,11 +106,8 @@ export function useCodexProviderSetSave() {
         ? prepareUnverifiedCodexProvider(provider)
         : provider;
       const outcome = await workflow.save(draft, reusableReceiptIds);
-      await refreshProviderViews();
-      if (
-        (outcome as CodexProviderSetCommitOutcome).status ===
-        "committed_with_projection_error"
-      ) {
+      await refreshProviderViews(outcome.projections);
+      if (outcome.status === "committed_with_projection_error") {
         toast.warning(
           t("providerSet.projectionPending", {
             defaultValue:
@@ -124,6 +122,7 @@ export function useCodexProviderSetSave() {
           }),
         );
       }
+      return outcome;
     },
     [adapter, refreshProviderViews, workflow, t],
   );

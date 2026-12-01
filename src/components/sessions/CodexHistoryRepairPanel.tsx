@@ -33,6 +33,7 @@ import { proxyApi } from "@/lib/api/proxy";
 import { cn } from "@/lib/utils";
 import type {
   CodexModelPickerUnlockResult,
+  CodexHistorySessionDetailOptions,
   CodexHistorySessionDetailOutcome,
   CodexHistorySessionListOutcome,
   CodexHistorySessionSummary,
@@ -83,19 +84,21 @@ export function CodexHistoryRepairPanel({
   const [repairResult, setRepairResult] =
     useState<CodexHistoryVisibilityRepairOutcome | null>(null);
   const [repairError, setRepairError] = useState<string | null>(null);
-  const [isPreviewingRepair, setIsPreviewingRepair] = useState(false);
-  const [isApplyingRepair, setIsApplyingRepair] = useState(false);
+  const [isRepairingHistory, setIsRepairingHistory] = useState(false);
   const [appRepairResult, setAppRepairResult] =
     useState<CodexModelPickerUnlockResult | null>(null);
   const [appRepairError, setAppRepairError] = useState<string | null>(null);
   const [isRepairingAppHistory, setIsRepairingAppHistory] = useState(false);
   const didAutoLoadRef = useRef(false);
+  const historyListRequest = useRef(0);
+  const activeDetailRequest = useRef<CodexHistorySessionDetailOptions | null>(
+    null,
+  );
 
   const normalizedCodexHome = codexHome.trim();
   const normalizedStateDbPath = stateDbPath.trim();
   const normalizedProjectPath = limitToSingleProject ? projectPath.trim() : "";
   const suggestedProjectPath = (initialProjectPath ?? "").trim();
-  const canConfirmRepair = !isPreviewingRepair && !isApplyingRepair;
   const selectedSet = useMemo(
     () => new Set(selectedSessionIds),
     [selectedSessionIds],
@@ -139,13 +142,24 @@ export function CodexHistoryRepairPanel({
   }
 
   /// 从后端 active SQLite 加载可修复会话摘要和 source/provider 分布。
-  async function loadHistorySessions(forceRescan = false) {
+  async function loadHistorySessions({
+    forceRescan = false,
+    refreshDetail = forceRescan,
+    scope = {
+      codexHome: normalizedCodexHome || null,
+      stateDbPath: normalizedStateDbPath || null,
+    },
+  }: {
+    forceRescan?: boolean;
+    refreshDetail?: boolean;
+    scope?: { codexHome: string | null; stateDbPath: string | null };
+  } = {}) {
+    const request = ++historyListRequest.current;
     setIsLoadingHistory(true);
     setHistoryListError(null);
     try {
       const result = await proxyApi.listCodexHistorySessions({
-        codexHome: normalizedCodexHome || null,
-        stateDbPath: normalizedStateDbPath || null,
+        ...scope,
         projectPath: normalizedProjectPath || null,
         sourceFilter,
         query: historyQuery.trim() || null,
@@ -154,38 +168,64 @@ export function CodexHistoryRepairPanel({
         includeSubagents,
         forceRolloutMetadataScan: forceRescan,
       });
+      if (request !== historyListRequest.current) return;
       setHistoryList(result);
+      const visibleIds = new Set(result.items.map((item) => item.id));
       setSelectedSessionIds((current) => {
-        const visibleIds = new Set(result.items.map((item) => item.id));
         return current.filter((id) => visibleIds.has(id));
       });
-      if (!activeHistoryId && result.items[0]) {
-        void openHistorySession(result.items[0]);
+
+      const previousDetail = activeDetailRequest.current;
+      const nextSession =
+        result.items.find((item) => item.id === previousDetail?.sessionId) ??
+        result.items[0];
+      if (!nextSession) {
+        activeDetailRequest.current = null;
+        setActiveHistoryId(null);
+        setSessionDetail(null);
+        setSessionDetailError(null);
+        setIsLoadingDetail(false);
+      } else if (
+        refreshDetail ||
+        previousDetail?.sessionId !== nextSession.id ||
+        previousDetail.codexHome !== result.codexHome ||
+        previousDetail.stateDbPath !== result.stateDbPath
+      ) {
+        await openHistorySession(nextSession, result);
       }
     } catch (error) {
-      setHistoryListError(extractErrorMessage(error) || String(error));
+      if (request === historyListRequest.current) {
+        setHistoryListError(extractErrorMessage(error) || String(error));
+      }
     } finally {
-      setIsLoadingHistory(false);
+      if (request === historyListRequest.current) setIsLoadingHistory(false);
     }
   }
 
   /// 读取单条历史的 JSONL 正文，供修复前确认内容。
-  async function openHistorySession(session: CodexHistorySessionSummary) {
+  async function openHistorySession(
+    session: CodexHistorySessionSummary,
+    scope: CodexHistorySessionListOutcome,
+  ) {
+    const options = {
+      codexHome: scope.codexHome,
+      stateDbPath: scope.stateDbPath,
+      sessionId: session.id,
+    };
+    activeDetailRequest.current = options;
     setActiveHistoryId(session.id);
     setIsLoadingDetail(true);
     setSessionDetailError(null);
     try {
-      const result = await proxyApi.readCodexHistorySession({
-        codexHome: normalizedCodexHome || null,
-        stateDbPath: normalizedStateDbPath || null,
-        sessionId: session.id,
-      });
-      setSessionDetail(result);
+      const result = await proxyApi.readCodexHistorySession(options);
+      if (options === activeDetailRequest.current) setSessionDetail(result);
     } catch (error) {
-      setSessionDetail(null);
-      setSessionDetailError(extractErrorMessage(error) || String(error));
+      if (options === activeDetailRequest.current) {
+        setSessionDetail(null);
+        setSessionDetailError(extractErrorMessage(error) || String(error));
+      }
     } finally {
-      setIsLoadingDetail(false);
+      if (options === activeDetailRequest.current) setIsLoadingDetail(false);
     }
   }
 
@@ -226,11 +266,6 @@ export function CodexHistoryRepairPanel({
   async function runHistoryRepair(
     dryRun: boolean,
   ): Promise<CodexHistoryVisibilityRepairOutcome | null> {
-    if (dryRun) {
-      setIsPreviewingRepair(true);
-    } else {
-      setIsApplyingRepair(true);
-    }
     setRepairError(null);
     try {
       const result = await proxyApi.repairCodexHistoryVisibility({
@@ -250,15 +285,6 @@ export function CodexHistoryRepairPanel({
         includeSubagents,
       });
       setRepairResult(result);
-      if (!dryRun) {
-        try {
-          await onRepairApplied?.();
-        } catch (callbackError) {
-          toast.error(
-            `History repair completed, but the follow-up guide failed:${extractErrorMessage(callbackError) || String(callbackError)}`,
-          );
-        }
-      }
       return result;
     } catch (error) {
       const message = historyRepairErrorMessage(
@@ -267,15 +293,12 @@ export function CodexHistoryRepairPanel({
       setRepairError(message);
       toast.error(message);
       return null;
-    } finally {
-      setIsPreviewingRepair(false);
-      setIsApplyingRepair(false);
     }
   }
 
   /// 一个按钮完成预览、确认和写入，避免把 dry-run/apply 暴露成两套用户流程。
   async function confirmAndRepairHistory() {
-    if (!canConfirmRepair) return;
+    if (isRepairingHistory) return;
     if (limitToSingleProject && !normalizedProjectPath) {
       const message =
         "Single-project repair is selected; enter a project path first.";
@@ -283,40 +306,76 @@ export function CodexHistoryRepairPanel({
       toast.error(message);
       return;
     }
-    const preview = await runHistoryRepair(true);
-    if (!preview) return;
-    const confirmed = await confirmDialog(
-      [
-        "Before confirming repair, fully exit the Codex / ChatGPT app.",
-        "If the app is still running, CCSwitchMulti will refuse to write so the active app-server cannot overwrite the repair.",
-        "",
-        `active DB: ${preview.stateDbPath ?? "not found"}`,
-        `Target provider: ${preview.targetProvider}`,
-        `Scope: ${repairScopeLabel}`,
-        `Selected sessions: ${selectedSessionIds.length}`,
-        `Rollout threads found: ${preview.rolloutThreadsDiscovered}`,
-        `New thread-store rows: ${preview.threadRowsToInsert}`,
-        `Longest-conversation duplicate threads removed: ${preview.prefixDuplicateRowsToRemove}`,
-        `Mis-indexed internal transcripts removed: ${preview.internalTranscriptRowsToRemove}`,
-        `Index metadata rebuilt: ${preview.threadMetadataRowsToRebuild}`,
-        `Backfill status: ${preview.backfillStateToUpdate ? "will be updated to complete" : "table not present in current DB"}`,
-        `provider rows: ${preview.providerRowsToUpdate}`,
-        `Provider state files (session_meta + thread_settings_applied): ${preview.rolloutFirstLinesToUpdate}`,
-        `session_index append: ${preview.sessionIndexMissingToAppend}`,
-        `session_index duplicates removed: ${preview.sessionIndexDuplicateRowsToRemove}`,
-        `recent rows: ${preview.balancedRecentWindowRows}`,
-        `rollout mtimes: ${preview.rolloutMtimesToTouch}`,
-        "",
-        "After a successful write, reopen Codex. The new app rebuilds the sidebar from the active DB; if it is still stale, use “Start and refresh the new index”.",
-        "",
-        "Write these changes now?",
-      ].join("\n"),
-      { title: "Confirm history repair", kind: "warning" },
-    );
-    if (!confirmed) return;
-    const applied = await runHistoryRepair(false);
-    if (applied) {
-      toast.success("History repair written. Restart the Codex / ChatGPT app.");
+    setIsRepairingHistory(true);
+    try {
+      const preview = await runHistoryRepair(true);
+      if (!preview) return;
+      const confirmed = await confirmDialog(
+        [
+          "Before confirming repair, fully exit the Codex / ChatGPT app.",
+          "If the app is still running, CCSwitchMulti will refuse to write so the active app-server cannot overwrite the repair.",
+          "",
+          `active DB: ${preview.stateDbPath ?? "not found"}`,
+          `Target provider: ${preview.targetProvider}`,
+          `Scope: ${repairScopeLabel}`,
+          `Selected sessions: ${selectedSessionIds.length}`,
+          `Rollout threads found: ${preview.rolloutThreadsDiscovered}`,
+          `New thread-store rows: ${preview.threadRowsToInsert}`,
+          `Longest-conversation duplicate threads removed: ${preview.prefixDuplicateRowsToRemove}`,
+          `Mis-indexed internal transcripts removed: ${preview.internalTranscriptRowsToRemove}`,
+          `Index metadata rebuilt: ${preview.threadMetadataRowsToRebuild}`,
+          `Backfill status: ${preview.backfillStateToUpdate ? "will be updated to complete" : "table not present in current DB"}`,
+          `provider rows: ${preview.providerRowsToUpdate}`,
+          `Provider state files (session_meta + thread_settings_applied): ${preview.rolloutFirstLinesToUpdate}`,
+          `session_index append: ${preview.sessionIndexMissingToAppend}`,
+          `session_index duplicates removed: ${preview.sessionIndexDuplicateRowsToRemove}`,
+          `recent rows: ${preview.balancedRecentWindowRows}`,
+          `rollout mtimes: ${preview.rolloutMtimesToTouch}`,
+          "",
+          "After a successful write, reopen Codex. The new app rebuilds the sidebar from the active DB; if it is still stale, use “Start and refresh the new index”.",
+          "",
+          "Write these changes now?",
+        ].join("\n"),
+        { title: "Confirm history repair", kind: "warning" },
+      );
+      if (!confirmed) return;
+      const applied = await runHistoryRepair(false);
+      if (!applied) return;
+      if (applied.skippedReason) {
+        toast.info(
+          applied.skippedReason === "already_repaired"
+            ? "Codex history is already repaired."
+            : "The Codex history database could not be found.",
+        );
+        return;
+      }
+      const [, sessionRefresh] = await Promise.allSettled([
+        loadHistorySessions({
+          refreshDetail: true,
+          scope: {
+            codexHome: applied.codexHome,
+            stateDbPath: applied.stateDbPath,
+          },
+        }),
+        Promise.resolve().then(() => onRepairApplied?.()),
+      ]);
+      toast.success(
+        "History repair written. Restart the Codex / ChatGPT app.",
+        {
+          closeButton: true,
+          duration: 10000,
+          description:
+            sessionRefresh.status === "rejected"
+              ? "The Session Manager could not refresh its session list."
+              : undefined,
+        },
+      );
+    } catch (error) {
+      const message = extractErrorMessage(error) || String(error);
+      setRepairError(message);
+      toast.error(message);
+    } finally {
+      setIsRepairingHistory(false);
     }
   }
 
@@ -371,8 +430,8 @@ export function CodexHistoryRepairPanel({
             <Button
               size="sm"
               variant="outline"
-              onClick={() => void loadHistorySessions(true)}
-              disabled={isLoadingHistory}
+              onClick={() => void loadHistorySessions({ forceRescan: true })}
+              disabled={isLoadingHistory || isRepairingHistory}
               className="gap-2"
             >
               {isLoadingHistory ? (
@@ -385,10 +444,10 @@ export function CodexHistoryRepairPanel({
             <Button
               size="sm"
               onClick={confirmAndRepairHistory}
-              disabled={!canConfirmRepair}
+              disabled={isRepairingHistory}
               className="gap-2"
             >
-              {isPreviewingRepair || isApplyingRepair ? (
+              {isRepairingHistory ? (
                 <RefreshCw className="size-4 animate-spin" />
               ) : (
                 <ShieldCheck className="size-4" />
@@ -523,10 +582,19 @@ export function CodexHistoryRepairPanel({
                 Selected {selectedSessionIds.length}
               </Badge>
             </div>
-            <div className="mt-2 flex gap-2">
+            <form
+              className="mt-2 flex gap-2"
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (!isLoadingHistory && !isRepairingHistory) {
+                  void loadHistorySessions();
+                }
+              }}
+            >
               <div className="relative min-w-0 flex-1">
                 <Search className="absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
                 <Input
+                  aria-label="Search Codex history"
                   value={historyQuery}
                   onChange={(event) => setHistoryQuery(event.target.value)}
                   placeholder="Search title, path, provider, or session ID"
@@ -536,14 +604,12 @@ export function CodexHistoryRepairPanel({
               <Button
                 size="sm"
                 variant="outline"
-                onClick={() => void loadHistorySessions()}
-                disabled={isLoadingHistory}
+                type="submit"
+                disabled={isLoadingHistory || isRepairingHistory}
               >
-                <RefreshCw
-                  className={cn("size-3.5", isLoadingHistory && "animate-spin")}
-                />
+                Search cached history
               </Button>
-            </div>
+            </form>
             <div className="mt-2 flex flex-wrap gap-2">
               <Button
                 size="sm"
@@ -583,7 +649,7 @@ export function CodexHistoryRepairPanel({
                     selected={selectedSet.has(session.id)}
                     active={activeHistoryId === session.id}
                     onToggle={() => toggleHistorySession(session.id)}
-                    onOpen={() => void openHistorySession(session)}
+                    onOpen={() => void openHistorySession(session, historyList)}
                   />
                 ))}
               </div>

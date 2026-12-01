@@ -2,7 +2,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::app_config::AppType;
-use crate::codex_multirouter::catalog::{catalog_models, read_catalog};
+use crate::codex_multirouter::catalog::{
+    catalog_models, lookup_catalog_model, read_catalog, CatalogModelIndex, CatalogModelLookup,
+};
+use crate::codex_multirouter::compiler::{
+    declared_reasoning_summary_field, REASONING_SUMMARY_PICKER_FIELDS,
+};
+use crate::codex_multirouter::projection::{CodexRoutingProjectionArtifact, ProjectionReadBack};
 use crate::codex_subagent_profiles::{
     compile_subagent_v2_profiles, deepseek_role_identity_for_model, deepseek_role_models_match,
     initialize_legacy_subagent_v2, normalize_profile_key, parse_persisted_subagent_v2,
@@ -20,17 +26,22 @@ use crate::config::{
     atomic_write, delete_file, get_home_dir, path_is_within, read_json_file,
     sanitize_provider_name, write_json_file, write_text_file,
 };
+use crate::database::Database;
 use crate::error::AppError;
 use crate::file_revision::FileRevision;
-use crate::model_capabilities::{image_input_capability_from_modalities, ImageInputCapability};
+use crate::model_capabilities::{
+    codex_catalog_capabilities_are_text_only, codex_catalog_model_capabilities,
+    image_input_capability_from_modalities, ImageInputCapability,
+};
 use crate::provider::Provider;
 use crate::proxy::providers::codex_reasoning::{
-    ReasoningSupportKind, ResolvedSubagentReasoningCapability,
+    CodexReasoningEffort, ReasoningSupportKind, ResolvedSubagentReasoningCapability,
 };
 use crate::proxy::providers::{
     codex_route_target_provider_id_from_route, codex_route_uses_official_agent_backend,
     is_codex_official_provider, resolve_codex_primary_route_from_settings,
 };
+use crate::reasoning_capabilities::resolve_codex_model_capability_for_indexed_settings;
 use crate::services::ProviderService;
 use crate::store::AppState;
 use serde::{Deserialize, Serialize};
@@ -49,6 +60,8 @@ pub const CC_SWITCH_CODEX_MODEL_PROVIDER_ID: &str = "custom";
 /// provider id 主要影响历史/线程归属，不能随构建漂移。
 pub const CC_SWITCH_CODEX_ROUTER_MODEL_PROVIDER_ID: &str = "codex_model_router_v2";
 pub const CC_SWITCH_CODEX_MODEL_CATALOG_FILENAME: &str = "cc-switch-model-catalog.json";
+const CODEX_CATALOG_REVISION_FIELD: &str = "ccSwitchModelCatalogRevision";
+const CODEX_CATALOG_REVISION_COMMENT: &str = "# ccswitch-model-catalog-revision:";
 /// CCSM 托管 Codex provider 的重试预算。
 ///
 /// `request_max_retries` 只覆盖流建立前的传输/HTTP 5xx 重试；`error sending request`
@@ -159,6 +172,23 @@ static CODEX_OFFICIAL_MODELS_CACHE: Mutex<Vec<OfficialModelsSnapshot>> = Mutex::
 #[cfg(test)]
 thread_local! {
     static OFFICIAL_MODELS_MERGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CODEX_CATALOG_PUBLICATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CODEX_CONFIG_PREPARATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CODEX_PROVIDER_CLASSIFICATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CODEX_PROJECTION_REASONING_DERIVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn codex_catalog_publication_count() -> usize {
+    CODEX_CATALOG_PUBLICATIONS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn codex_projection_input_work_counts() -> (usize, usize) {
+    (
+        CODEX_PROVIDER_CLASSIFICATIONS.with(std::cell::Cell::get),
+        CODEX_PROJECTION_REASONING_DERIVATIONS.with(std::cell::Cell::get),
+    )
 }
 
 type CachedCodexRuntimeDeclaration = (PathBuf, Option<FileRevision>, Option<DeclaredCodexRuntime>);
@@ -365,20 +395,7 @@ fn write_codex_live_atomic_locked(
     auth: &Value,
     config_text_opt: Option<&str>,
 ) -> Result<(), AppError> {
-    let auth_path = get_codex_auth_path();
     let config_path = get_codex_config_path();
-
-    if let Some(parent) = auth_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| AppError::io(parent, e))?;
-    }
-
-    // 读取旧内容用于回滚
-    let old_auth = if auth_path.exists() {
-        Some(fs::read(&auth_path).map_err(|e| AppError::io(&auth_path, e))?)
-    } else {
-        None
-    };
-    // 准备写入内容
     let cfg_text = match config_text_opt {
         Some(s) => with_codex_env_injection(&normalize_codex_config_text_for_live_read(s)?),
         None => String::new(),
@@ -386,24 +403,26 @@ fn write_codex_live_atomic_locked(
     if !cfg_text.trim().is_empty() {
         toml::from_str::<toml::Table>(&cfg_text).map_err(|e| AppError::toml(&config_path, e))?;
     }
-
-    // 第一步：写 auth.json
-    write_json_file(&auth_path, auth)?;
-
-    // 第二步：写 config.toml（失败则回滚 auth.json）
-    if let Err(e) = write_text_file(&config_path, &cfg_text) {
-        // 回滚 auth.json
-        if let Some(bytes) = old_auth {
-            let _ = atomic_write(&auth_path, &bytes);
-        } else {
-            let _ = delete_file(&auth_path);
-        }
-        return Err(e);
-    }
-
+    write_codex_auth_and_config_locked(auth, &config_path, &cfg_text)?;
     record_codex_managed_config_write(&cfg_text);
-
     Ok(())
+}
+
+fn write_codex_auth_and_config_locked(
+    auth: &Value,
+    config_path: &Path,
+    config_text: &str,
+) -> Result<Vec<u8>, AppError> {
+    let auth_path = get_codex_auth_path();
+    let old_auth = capture_optional_file(&auth_path)?;
+    let written_auth = crate::config::write_json_file_with_contents(&auth_path, auth)?;
+    if let Err(error) = write_text_file(config_path, config_text) {
+        if capture_optional_file(&auth_path)?.as_deref() == Some(written_auth.as_slice()) {
+            restore_optional_file(&auth_path, old_auth.as_deref())?;
+        }
+        return Err(error);
+    }
+    Ok(written_auth)
 }
 
 /// 读取 `~/.codex/config.toml`，若不存在返回空字符串
@@ -684,34 +703,56 @@ fn write_codex_live_config_atomic_locked(config_text_opt: Option<&str>) -> Resul
     Ok(())
 }
 
-fn read_codex_live_config_bytes(path: &Path) -> Result<Vec<u8>, AppError> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(bytes),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(error) => Err(AppError::io(path, error)),
+#[cfg(test)]
+type TestCodexReconcileMutations = HashMap<PathBuf, std::collections::VecDeque<Vec<u8>>>;
+
+#[cfg(test)]
+fn test_codex_reconcile_mutations() -> &'static Mutex<TestCodexReconcileMutations> {
+    static MUTATIONS: OnceLock<Mutex<TestCodexReconcileMutations>> = OnceLock::new();
+    MUTATIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_codex_reconcile_mutations(mutations: Vec<Vec<u8>>) {
+    let path = get_codex_config_path();
+    let mut pending = test_codex_reconcile_mutations()
+        .lock()
+        .expect("Codex reconcile mutation lock");
+    if mutations.is_empty() {
+        pending.remove(&path);
+    } else {
+        pending.insert(path, mutations.into());
     }
 }
 
 #[cfg(test)]
-fn test_codex_reconcile_mutations() -> &'static Mutex<Vec<Vec<u8>>> {
-    static MUTATIONS: OnceLock<Mutex<Vec<Vec<u8>>>> = OnceLock::new();
-    MUTATIONS.get_or_init(|| Mutex::new(Vec::new()))
+thread_local! {
+    static TEST_CODEX_RECONCILE_OBSERVER: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
-fn set_test_codex_reconcile_mutations(mutations: Vec<Vec<u8>>) {
-    *test_codex_reconcile_mutations()
-        .lock()
-        .expect("Codex reconcile mutation lock") = mutations;
+pub(crate) fn set_test_codex_reconcile_observer(observer: impl FnOnce() + 'static) {
+    TEST_CODEX_RECONCILE_OBSERVER.set(Some(Box::new(observer)));
 }
 
 #[cfg(test)]
 fn apply_test_codex_reconcile_mutation(path: &Path) -> Result<(), AppError> {
+    if let Some(observer) = TEST_CODEX_RECONCILE_OBSERVER.take() {
+        observer();
+    }
     let mutation = {
         let mut mutations = test_codex_reconcile_mutations()
             .lock()
             .expect("Codex reconcile mutation lock");
-        (!mutations.is_empty()).then(|| mutations.remove(0))
+        if let Some(queue) = mutations.get_mut(path) {
+            let mutation = queue.pop_front();
+            if queue.is_empty() {
+                mutations.remove(path);
+            }
+            mutation
+        } else {
+            None
+        }
     };
     if let Some(bytes) = mutation {
         fs::write(path, bytes).map_err(|error| AppError::io(path, error))?;
@@ -723,118 +764,183 @@ fn apply_test_codex_reconcile_mutation(path: &Path) -> Result<(), AppError> {
 /// byte snapshot. All CCSM writers share the same in-process lock. External
 /// changes observed before replacement or after our replacement cause a
 /// bounded rebuild from the latest snapshot instead of a stale overwrite.
-pub(crate) fn reconcile_codex_live_config_atomic<F>(mut build: F) -> Result<String, AppError>
+pub(crate) fn reconcile_codex_live_config_atomic<F>(build: F) -> Result<String, AppError>
 where
     F: FnMut(&str) -> Result<String, AppError>,
+{
+    reconcile_codex_live_with_auth_atomic(None, build)
+}
+
+/// Reconcile only if the current live config still qualifies for the change.
+pub(crate) fn reconcile_codex_live_config_if<F>(mut build: F) -> Result<String, AppError>
+where
+    F: FnMut(&str) -> Result<Option<String>, AppError>,
+{
+    reconcile_codex_live_config_atomic_impl(
+        None,
+        |before| build(before).map(|config| config.map(|text| (text, ()))),
+        |_, (), commit| commit(),
+    )
+}
+
+pub(crate) fn reconcile_codex_live_with_auth_atomic<F>(
+    auth: Option<&Value>,
+    mut build: F,
+) -> Result<String, AppError>
+where
+    F: FnMut(&str) -> Result<String, AppError>,
+{
+    reconcile_codex_live_config_atomic_impl(
+        auth,
+        |before| build(before).map(|config| Some((config, ()))),
+        |_, (), commit| commit(),
+    )
+}
+
+pub(crate) type CommitCodexLiveConfig<'a> = dyn FnMut() -> Result<bool, AppError> + 'a;
+
+pub(crate) fn reconcile_codex_live_config_with_publication<F, P>(
+    mut build: F,
+    publish: P,
+) -> Result<String, AppError>
+where
+    F: FnMut(&str) -> Result<String, AppError>,
+    P: FnMut(&str, &mut CommitCodexLiveConfig<'_>) -> Result<bool, AppError>,
+{
+    let mut publish = publish;
+    reconcile_codex_live_config_atomic_impl(
+        None,
+        |before| build(before).map(|config| Some((config, ()))),
+        |before, (), commit| publish(before, commit),
+    )
+}
+
+pub(crate) fn reconcile_codex_live_config_with_staged_publication<T, F, P>(
+    mut build: F,
+    mut publish: P,
+) -> Result<String, AppError>
+where
+    F: FnMut(&str) -> Result<(String, T), AppError>,
+    P: FnMut(T, &mut CommitCodexLiveConfig<'_>) -> Result<bool, AppError>,
+{
+    reconcile_codex_live_config_atomic_impl(
+        None,
+        |before| build(before).map(Some),
+        |_, publication, commit| publish(publication, commit),
+    )
+}
+
+fn reconcile_codex_live_config_atomic_impl<T, F, P>(
+    auth: Option<&Value>,
+    mut build: F,
+    mut publish_and_commit: P,
+) -> Result<String, AppError>
+where
+    F: FnMut(&str) -> Result<Option<(String, T)>, AppError>,
+    P: FnMut(&str, T, &mut CommitCodexLiveConfig<'_>) -> Result<bool, AppError>,
 {
     let _guard = codex_live_write_lock()
         .lock()
         .map_err(|_| AppError::Config("Codex live config write lock is poisoned".to_string()))?;
-    reconcile_codex_live_config_atomic_locked(&mut build)
-}
-
-fn reconcile_codex_live_config_atomic_locked<F>(build: &mut F) -> Result<String, AppError>
-where
-    F: FnMut(&str) -> Result<String, AppError>,
-{
     const MAX_ATTEMPTS: usize = 4;
     let config_path = get_codex_config_path();
+    let initial_auth = auth
+        .map(|_| capture_optional_file(&get_codex_auth_path()))
+        .transpose()?;
+    let mut written_auth = None;
 
-    for attempt in 1..=MAX_ATTEMPTS {
-        let before = read_codex_live_config_bytes(&config_path)?;
-        let before_text = String::from_utf8(before.clone()).map_err(|error| {
-            AppError::Config(format!("Codex config.toml is not valid UTF-8: {error}"))
-        })?;
-        let normalized_before = normalize_codex_config_text_for_live_read(&before_text)?;
-        let built = with_codex_env_injection(&build(&normalized_before)?);
-        let candidate = normalize_codex_config_text_for_live_read(&built)?;
-        if !candidate.trim().is_empty() {
-            toml::from_str::<toml::Table>(&candidate)
-                .map_err(|error| AppError::toml(&config_path, error))?;
-        }
+    let result = (|| {
+        for attempt in 1..=MAX_ATTEMPTS {
+            let before = capture_optional_file(&config_path)?;
+            let before_text =
+                std::str::from_utf8(before.as_deref().unwrap_or_default()).map_err(|error| {
+                    AppError::Config(format!("Codex config.toml is not valid UTF-8: {error}"))
+                })?;
+            let normalized_before = normalize_codex_config_text_for_live_read(before_text)?;
+            let Some((config, publication)) = build(&normalized_before)? else {
+                return Ok(before_text.to_owned());
+            };
+            let built = with_codex_env_injection(&config);
+            let candidate = normalize_codex_config_text_for_live_read(&built)?;
+            if !candidate.trim().is_empty() {
+                toml::from_str::<toml::Table>(&candidate)
+                    .map_err(|error| AppError::toml(&config_path, error))?;
+            }
 
-        #[cfg(test)]
-        apply_test_codex_reconcile_mutation(&config_path)?;
+            #[cfg(test)]
+            apply_test_codex_reconcile_mutation(&config_path)?;
 
-        let observed = read_codex_live_config_bytes(&config_path)?;
-        if observed != before {
-            log::warn!(
+            let observed = capture_optional_file(&config_path)?;
+            if observed != before {
+                log::warn!(
                 "Codex config.toml changed during reconcile attempt {attempt}/{MAX_ATTEMPTS}; rebuilding from the latest snapshot"
             );
-            continue;
-        }
-        atomic_write(&config_path, candidate.as_bytes())?;
-        let after = read_codex_live_config_bytes(&config_path)?;
-        if after == candidate.as_bytes() {
+                continue;
+            }
+            // Verify both sides of the write while publication can still roll back.
+            let mut wrote_config = false;
+            let mut commit = || {
+                if capture_optional_file(&config_path)? != before {
+                    return Ok(false);
+                }
+                if let Some(auth) = auth {
+                    written_auth = Some(write_codex_auth_and_config_locked(
+                        auth,
+                        &config_path,
+                        &candidate,
+                    )?);
+                } else {
+                    atomic_write(&config_path, candidate.as_bytes())?;
+                }
+                wrote_config = true;
+                if capture_optional_file(&config_path)?.as_deref() == Some(candidate.as_bytes()) {
+                    return Ok(true);
+                }
+                log::warn!(
+                "Codex config.toml changed after reconcile attempt {attempt}/{MAX_ATTEMPTS}; rebuilding from the latest snapshot"
+            );
+                Ok(false)
+            };
+            match publish_and_commit(before_text, publication, &mut commit) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    // SQLite can reject its transaction after the Live write was verified.
+                    // Restore only our write and preserve any newer external edit.
+                    if wrote_config {
+                        let restore = capture_optional_file(&config_path).and_then(|current| {
+                            if current.as_deref() == Some(candidate.as_bytes()) {
+                                restore_optional_file(&config_path, before.as_deref())?;
+                            }
+                            Ok(())
+                        });
+                        if let Err(restore_error) = restore {
+                            return Err(AppError::Config(format!(
+                                "{error}. Failed to restore Codex config.toml: {restore_error}"
+                            )));
+                        }
+                    }
+                    return Err(error);
+                }
+            }
             record_codex_managed_config_write(&candidate);
             return Ok(candidate);
         }
-        log::warn!(
-            "Codex config.toml changed after reconcile attempt {attempt}/{MAX_ATTEMPTS}; rebuilding from the latest snapshot"
-        );
-    }
 
-    Err(AppError::Config(
-        "codex_live_config_concurrent_modification: config.toml kept changing while CCSwitchMulti was reconciling it"
-            .to_string(),
-    ))
-}
-
-fn reconcile_codex_live_with_auth_atomic<F>(auth: &Value, mut build: F) -> Result<String, AppError>
-where
-    F: FnMut(&str) -> Result<String, AppError>,
-{
-    const MAX_ATTEMPTS: usize = 4;
-    let _guard = codex_live_write_lock()
-        .lock()
-        .map_err(|_| AppError::Config("Codex live config write lock is poisoned".to_string()))?;
-    let config_path = get_codex_config_path();
-    let auth_path = get_codex_auth_path();
-    let initial_auth = match fs::read(&auth_path) {
-        Ok(bytes) => Some(bytes),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(AppError::io(&auth_path, error)),
-    };
-
-    for attempt in 1..=MAX_ATTEMPTS {
-        let before = read_codex_live_config_bytes(&config_path)?;
-        let before_text = String::from_utf8(before.clone()).map_err(|error| {
-            AppError::Config(format!("Codex config.toml is not valid UTF-8: {error}"))
-        })?;
-        let normalized_before = normalize_codex_config_text_for_live_read(&before_text)?;
-        let built = with_codex_env_injection(&build(&normalized_before)?);
-        let candidate = normalize_codex_config_text_for_live_read(&built)?;
-        if !candidate.trim().is_empty() {
-            toml::from_str::<toml::Table>(&candidate)
-                .map_err(|error| AppError::toml(&config_path, error))?;
+        Err(AppError::Config(
+            "codex_live_config_concurrent_modification: config.toml kept changing while CCSwitchMulti was reconciling it"
+                .to_string(),
+        ))
+    })();
+    if result.is_err() {
+        if let Some(written_auth) = written_auth {
+            let auth_path = get_codex_auth_path();
+            if capture_optional_file(&auth_path)?.as_deref() == Some(written_auth.as_slice()) {
+                restore_optional_file(&auth_path, initial_auth.flatten().as_deref())?;
+            }
         }
-
-        #[cfg(test)]
-        apply_test_codex_reconcile_mutation(&config_path)?;
-
-        if read_codex_live_config_bytes(&config_path)? != before {
-            log::warn!(
-                "Codex config.toml changed during auth/config reconcile attempt {attempt}/{MAX_ATTEMPTS}; rebuilding from the latest snapshot"
-            );
-            continue;
-        }
-        write_codex_live_atomic_locked(auth, Some(&candidate))?;
-        if read_codex_live_config_bytes(&config_path)? == candidate.as_bytes() {
-            return Ok(candidate);
-        }
-        log::warn!(
-            "Codex config.toml changed after auth/config reconcile attempt {attempt}/{MAX_ATTEMPTS}; rebuilding from the latest snapshot"
-        );
     }
-
-    match initial_auth {
-        Some(bytes) => atomic_write(&auth_path, &bytes)?,
-        None => delete_file(&auth_path)?,
-    }
-    Err(AppError::Config(
-        "codex_live_config_concurrent_modification: config.toml kept changing while CCSwitchMulti was reconciling auth and config"
-            .to_string(),
-    ))
+    result
 }
 
 pub fn extract_codex_auth_api_key(auth: &Value) -> Option<String> {
@@ -1091,16 +1197,19 @@ fn parse_codex_positive_u64(value: Option<&Value>) -> Option<u64> {
 /// GPT/Codex 模型上下文的动态来源，避免把 OpenAI 经常调整的数值固化在
 /// CC Switch 代码或用户 DB 中。读取失败时静默回退到后续默认值。
 fn codex_cached_model_context_windows() -> std::collections::HashMap<String, u64> {
-    let Ok(Some(cache)) = read_json_file_if_exists(&get_codex_models_cache_path()) else {
+    let Ok(cache) = read_json_file_if_exists(&get_codex_models_cache_path()) else {
         return codex_oauth_model_context_windows_from_safe_fallback();
     };
-    let trusted_cache = if codex_models_cache_is_cc_switch_owned(&cache) {
+    let trusted_cache = if cache
+        .as_ref()
+        .is_none_or(codex_models_cache_is_cc_switch_owned)
+    {
         read_json_file_if_exists(&get_codex_models_cache_backup_path())
             .ok()
             .flatten()
             .filter(|backup| !codex_models_cache_is_cc_switch_owned(backup))
     } else {
-        Some(cache)
+        cache
     };
     let mut windows = trusted_cache
         .as_ref()
@@ -1341,54 +1450,18 @@ fn codex_catalog_route_include_allows(route: &Value, model: &str) -> bool {
 }
 
 /// 根据 route capability 判断 catalog 是否应写成 text-only。
-fn codex_catalog_capabilities_are_text_only(capabilities: &Value) -> Option<bool> {
-    if let Some(text_only) = capabilities
-        .get("textOnly")
-        .or_else(|| capabilities.get("text_only"))
-        .and_then(|value| value.as_bool())
-    {
-        return Some(text_only);
-    }
-
-    if let Some(supports_image) = capabilities
-        .get("supportsImage")
-        .or_else(|| capabilities.get("supports_image"))
-        .or_else(|| capabilities.get("vision"))
-        .or_else(|| capabilities.get("supportsImageDetailOriginal"))
-        .or_else(|| capabilities.get("supports_image_detail_original"))
-        .and_then(|value| value.as_bool())
-    {
-        return Some(!supports_image);
-    }
-
-    capabilities
-        .get("inputModalities")
-        .or_else(|| capabilities.get("input_modalities"))
-        .and_then(|value| value.as_array())
-        .map(|modalities| {
-            !modalities
-                .iter()
-                .filter_map(|value| value.as_str())
-                .any(|modality| modality.eq_ignore_ascii_case("image"))
-        })
-}
-
 /// 从 `modelCatalog.models[]` 中读取指定模型的能力声明。
 ///
 /// route 能力仍是最强声明；catalog 能力用于 provider 预设和 MultiRouter 聚合目录，
 /// 避免只靠模型名硬编码判断多模态能力。
 fn codex_catalog_capabilities_for_model<'a>(settings: &'a Value, model: &str) -> Option<&'a Value> {
-    let models = catalog_models(settings)?;
-
-    models
-        .iter()
-        .find(|entry| {
-            ["model", "id", "slug"]
-                .into_iter()
-                .filter_map(|field| entry.get(field).and_then(|value| value.as_str()))
-                .any(|candidate| candidate.trim().eq_ignore_ascii_case(model))
-        })
-        .map(|entry| entry.get("capabilities").unwrap_or(entry))
+    let CatalogModelLookup::Found(entry) = lookup_catalog_model(settings, model) else {
+        return None;
+    };
+    if entry.get("enabled").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    Some(codex_catalog_model_capabilities(entry))
 }
 
 /// Read one reasoning level from either the official string form or the
@@ -1422,31 +1495,118 @@ fn codex_reasoning_level_description<'a>(level: &'a Value, effort: &'a str) -> &
         .unwrap_or(effort)
 }
 
-/// 为 Codex Desktop renderer 生成 camelCase reasoning effort 数组。
-///
-/// 官方 catalog 模板使用 `supported_reasoning_levels[].effort`，但 Desktop
-/// `list-models-for-host` 返回到前端后会访问
-/// `supportedReasoningEfforts[].reasoningEffort`。这里保留 snake_case 源字段，
-/// 额外投影 camelCase 别名，避免 app-server 或 renderer 只认其中一种形态。
-fn codex_desktop_reasoning_efforts_from_levels(levels: Option<&Value>) -> Value {
-    let efforts = levels
-        .and_then(|value| value.as_array())
-        .map(|levels| {
-            levels
-                .iter()
-                .filter_map(|level| {
-                    let effort = codex_reasoning_effort_name(level)?;
-                    let description = codex_reasoning_level_description(level, effort);
-                    Some(json!({
-                        "reasoningEffort": effort,
-                        "description": description,
-                    }))
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+const CODEX_PICKER_REASONING_LEVEL_FIELDS: [&str; 4] = [
+    "supported_reasoning_levels",
+    "supported_reasoning_efforts",
+    "supportedReasoningEfforts",
+    "supportedReasoningLevels",
+];
+const CODEX_PICKER_REASONING_ENTRY_FIELDS: [&str; 4] =
+    ["effort", "reasoning_effort", "reasoningEffort", "effort"];
+const CODEX_PICKER_DEFAULT_REASONING_FIELDS: [&str; 4] = [
+    "default_reasoning_level",
+    "default_reasoning_effort",
+    "defaultReasoningEffort",
+    "defaultReasoningLevel",
+];
 
-    Value::Array(efforts)
+fn codex_picker_reasoning_levels(model: &serde_json::Map<String, Value>) -> Option<&[Value]> {
+    // A declared empty array is as authoritative as a nonempty one.
+    CODEX_PICKER_REASONING_LEVEL_FIELDS
+        .iter()
+        .find_map(|field| {
+            model
+                .get(*field)
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+        })
+}
+
+fn declared_codex_picker_default_reasoning_effort(
+    model: &serde_json::Map<String, Value>,
+) -> Option<&str> {
+    CODEX_PICKER_DEFAULT_REASONING_FIELDS
+        .iter()
+        .find_map(|field| {
+            model
+                .get(*field)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|effort| !effort.is_empty())
+        })
+}
+
+fn recognized_codex_picker_efforts(levels: &[Value]) -> impl Iterator<Item = &str> + Clone {
+    levels.iter().filter_map(|level| {
+        codex_reasoning_effort_name(level)
+            .filter(|effort| effort.parse::<CodexReasoningEffort>().is_ok())
+    })
+}
+
+fn codex_picker_default_reasoning_effort(model: &serde_json::Map<String, Value>) -> Option<&str> {
+    let requested = declared_codex_picker_default_reasoning_effort(model)?;
+    let Some(levels) = codex_picker_reasoning_levels(model) else {
+        // Keep default-only legacy metadata on the wire without inventing levels.
+        return Some(requested);
+    };
+    let mut efforts = recognized_codex_picker_efforts(levels);
+    efforts
+        .clone()
+        .find(|effort| *effort == requested)
+        .or_else(|| efforts.next())
+}
+
+fn write_codex_picker_default_reasoning_aliases(
+    model: &mut serde_json::Map<String, Value>,
+    default_effort: Option<&str>,
+) {
+    for field in CODEX_PICKER_DEFAULT_REASONING_FIELDS {
+        match default_effort {
+            Some(effort) if field != "defaultReasoningLevel" || model.contains_key(field) => {
+                model.insert(field.to_string(), json!(effort));
+            }
+            None => {
+                model.remove(field);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn project_codex_picker_reasoning_aliases(model: &mut serde_json::Map<String, Value>) {
+    let default_effort = codex_picker_default_reasoning_effort(model).map(str::to_owned);
+    write_codex_picker_default_reasoning_aliases(model, default_effort.as_deref());
+
+    let Some(levels) = codex_picker_reasoning_levels(model).map(<[Value]>::to_vec) else {
+        for field in CODEX_PICKER_REASONING_LEVEL_FIELDS {
+            model.remove(field);
+        }
+        return;
+    };
+
+    for (field, entry_field) in CODEX_PICKER_REASONING_LEVEL_FIELDS
+        .into_iter()
+        .zip(CODEX_PICKER_REASONING_ENTRY_FIELDS)
+    {
+        match field {
+            // Preserve extra metadata on native ModelInfo levels.
+            "supported_reasoning_levels" if model.get(field).is_some_and(Value::is_array) => {
+                continue;
+            }
+            "supported_reasoning_levels" | "supportedReasoningEfforts" => {}
+            _ if model.contains_key(field) => {}
+            _ => continue,
+        }
+        let projected = levels
+            .iter()
+            .filter_map(|level| {
+                let effort = codex_reasoning_effort_name(level)?;
+                let description = codex_reasoning_level_description(level, effort);
+                Some(json!({ (entry_field): effort, "description": description }))
+            })
+            .collect();
+        model.insert(field.to_string(), Value::Array(projected));
+    }
 }
 
 /// 把 Provider 原生档位与已确认映射归一为 Codex 可选择的 reasoning levels。
@@ -1454,15 +1614,11 @@ fn apply_codex_model_reasoning_capability(
     entry_obj: &mut serde_json::Map<String, Value>,
     capability: Option<&crate::proxy::providers::codex_reasoning::CodexModelReasoningCapability>,
 ) {
-    for field in [
-        "default_reasoning_level",
-        "default_reasoning_effort",
-        "defaultReasoningEffort",
-        "supported_reasoning_levels",
-        "supported_reasoning_efforts",
-        "supportedReasoningEfforts",
-        "ccSwitchReasoningControl",
-    ] {
+    for field in CODEX_PICKER_DEFAULT_REASONING_FIELDS
+        .into_iter()
+        .chain(CODEX_PICKER_REASONING_LEVEL_FIELDS)
+        .chain(["ccSwitchReasoningControl"])
+    {
         entry_obj.remove(field);
     }
     entry_obj.insert(
@@ -1505,31 +1661,6 @@ fn apply_codex_model_reasoning_capability(
     );
 }
 
-/// 为最新版 Codex `ModelInfo` 保留 snake_case reasoning levels。
-///
-/// `spawn_agent` 的 `model` 参数校验走 `ModelInfo.supported_reasoning_levels`；
-/// 只写 Desktop renderer 的 camelCase 别名会让工具说明可读但运行时元数据不完整。
-fn codex_model_info_reasoning_levels_from_efforts(efforts: &Value) -> Value {
-    let levels = efforts
-        .as_array()
-        .map(|efforts| {
-            efforts
-                .iter()
-                .filter_map(|effort| {
-                    let effort_name = codex_reasoning_effort_name(effort)?;
-                    let description = codex_reasoning_level_description(effort, effort_name);
-                    Some(json!({
-                        "effort": effort_name,
-                        "description": description,
-                    }))
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-
-    Value::Array(levels)
-}
-
 /// 给 catalog 模型条目补齐 Codex Desktop app-server/renderer 使用的字段别名。
 ///
 /// 这些字段不参与路由决策，只用于候选菜单、reasoning effort 和速度档展示。
@@ -1539,47 +1670,11 @@ fn project_codex_desktop_model_fields(
     entry_obj: &mut serde_json::Map<String, Value>,
     spec: &CodexCatalogModelSpec,
 ) {
-    let default_reasoning_effort = entry_obj
-        .get("default_reasoning_level")
-        .or_else(|| entry_obj.get("defaultReasoningEffort"))
-        .and_then(|value| value.as_str())
-        .map(str::trim)
-        .filter(|effort| !effort.is_empty())
-        .map(ToString::to_string);
-    let supported_reasoning_efforts =
-        codex_desktop_reasoning_efforts_from_levels(entry_obj.get("supported_reasoning_levels"));
-    let supported_reasoning_levels =
-        codex_model_info_reasoning_levels_from_efforts(&supported_reasoning_efforts);
-
     entry_obj.insert("id".to_string(), json!(spec.model));
     entry_obj.insert("displayName".to_string(), json!(spec.display_name));
     entry_obj.insert("contextWindow".to_string(), json!(spec.context_window));
     entry_obj.insert("maxContextWindow".to_string(), json!(spec.context_window));
-    if let Some(default_reasoning_effort) = default_reasoning_effort {
-        entry_obj.insert(
-            "default_reasoning_level".to_string(),
-            json!(default_reasoning_effort.clone()),
-        );
-        entry_obj.insert(
-            "default_reasoning_effort".to_string(),
-            json!(default_reasoning_effort.clone()),
-        );
-        entry_obj.insert(
-            "defaultReasoningEffort".to_string(),
-            json!(default_reasoning_effort),
-        );
-    }
-    // Empty is an authoritative no-effort contract too. Keep both consumers'
-    // aliases explicit so a renderer that reads only camelCase cannot fall
-    // back to stale/template reasoning tiers for Unknown or boolean models.
-    entry_obj.insert(
-        "supported_reasoning_levels".to_string(),
-        supported_reasoning_levels,
-    );
-    entry_obj.insert(
-        "supportedReasoningEfforts".to_string(),
-        supported_reasoning_efforts,
-    );
+    project_codex_picker_reasoning_aliases(entry_obj);
     entry_obj.insert("visibility".to_string(), json!("list"));
     entry_obj.insert("show_in_picker".to_string(), json!(true));
     entry_obj.insert("supported_in_api".to_string(), json!(true));
@@ -1675,18 +1770,10 @@ fn codex_catalog_model_entry(
         entry_obj.insert("webSearchToolType".to_string(), json!("text"));
     }
     apply_codex_model_reasoning_capability(entry_obj, spec.reasoning.as_ref());
-    // DeepSeek's native Responses contract emits raw reasoning text and does
-    // not generate a summary. The router projection may only carry the public
-    // alias (for example `deepseek-flash`), so preserve the official picker
-    // metadata even when the legacy provider row lacks those optional fields.
-    if spec.model.to_ascii_lowercase().starts_with("deepseek") {
-        entry_obj.insert(
-            "reasoning_summary_format".to_string(),
-            json!("experimental"),
-        );
-        entry_obj.insert("reasoningSummaryFormat".to_string(), json!("experimental"));
-        entry_obj.insert("default_reasoning_summary".to_string(), json!("none"));
-        entry_obj.insert("defaultReasoningSummary".to_string(), json!("none"));
+    // The cloned template may describe a different transport. Explicit model
+    // summary metadata is applied after the same-slug official merge.
+    for field in REASONING_SUMMARY_PICKER_FIELDS[0] {
+        entry_obj.remove(field);
     }
     if let Some(parallel) = spec.supports_parallel_tool_calls {
         entry_obj.insert("supports_parallel_tool_calls".to_string(), json!(parallel));
@@ -1856,11 +1943,19 @@ pub(crate) fn official_models_revision() -> Option<OfficialModelsRevision> {
     current_official_models_snapshot().0
 }
 
-fn current_official_models_snapshot() -> (Option<OfficialModelsRevision>, Option<Arc<[Value]>>) {
+pub(crate) fn current_official_models_snapshot(
+) -> (Option<OfficialModelsRevision>, Option<Arc<[Value]>>) {
     let mut cache = CODEX_OFFICIAL_MODELS_CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let paths = OfficialModelsPaths::current();
+    load_official_models_snapshot(&mut cache, OfficialModelsPaths::current)
+}
+
+fn load_official_models_snapshot(
+    cache: &mut Vec<OfficialModelsSnapshot>,
+    resolve_paths: impl Fn() -> OfficialModelsPaths,
+) -> (Option<OfficialModelsRevision>, Option<Arc<[Value]>>) {
+    let paths = resolve_paths();
     let revision = official_models_source_revision(&paths);
     if let Some((_, models)) = cache
         .iter()
@@ -1897,7 +1992,7 @@ fn current_official_models_snapshot() -> (Option<OfficialModelsRevision>, Option
         local.is_ok()
             && backup.is_ok()
             && public.is_ok()
-            && paths == OfficialModelsPaths::current()
+            && paths == resolve_paths()
             && official_models_source_revision(&paths).as_ref() == Some(revision)
     });
     if let Some(revision) = stable_revision.as_ref() {
@@ -1979,15 +2074,9 @@ fn official_models_with_bundled_fallback(
     bundled_models: Option<&[Value]>,
 ) -> Option<Vec<Value>> {
     let trusted_backup = backup_cache.filter(|cache| !codex_models_cache_is_cc_switch_owned(cache));
-    let official_cache = match existing_cache {
-        Some(cache) if codex_models_cache_is_cc_switch_owned(cache) => trusted_backup,
-        _ => existing_cache,
-    };
-    let cached_models = official_cache
-        .and_then(|cache| cache.get("models"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let official_cache = existing_cache
+        .filter(|cache| !codex_models_cache_is_cc_switch_owned(cache))
+        .or(trusted_backup);
     let mut models = packaged_models
         .map(|models| models.to_vec())
         .unwrap_or_default();
@@ -2025,7 +2114,23 @@ fn official_models_with_bundled_fallback(
     // the newest on-machine source: it keeps its metadata and is appended for
     // ids only it knows about, while the public catalog still contributes
     // future ids it lists before it.
-    overlay_local_models(&mut models, &mut model_indexes, &cached_models);
+    match official_cache.and_then(|cache| cache.get("models")) {
+        Some(Value::Array(rows)) => overlay_local_models(&mut models, &mut model_indexes, rows),
+        Some(Value::Object(rows)) => {
+            // Older caches also use an object keyed by model ID.
+            for (id, row) in rows {
+                if !row.is_object() {
+                    continue;
+                }
+                let mut row = row.clone();
+                if codex_model_stable_id(&row).is_none() {
+                    row["slug"] = json!(id);
+                }
+                overlay_local_models(&mut models, &mut model_indexes, &[row]);
+            }
+        }
+        _ => {}
+    }
     for overlay in public_models.into_iter().flatten() {
         let Some(model_id) = codex_model_stable_id(overlay) else {
             continue;
@@ -2124,28 +2229,55 @@ pub(crate) fn codex_public_official_models_cache_needs_refresh() -> bool {
         >= CODEX_PUBLIC_OFFICIAL_MODELS_CACHE_MAX_AGE_SECS
 }
 
-pub(crate) fn store_codex_public_official_models_cache(models: &[Value]) -> Result<bool, AppError> {
+fn public_catalog_models_changed(previous: &[Value], next: &[Value]) -> bool {
+    if previous == next {
+        return false;
+    }
+    if previous.len() != next.len() {
+        return true;
+    }
+
+    // The public overlay applies rows in order within each model ID, so
+    // swapping two entries for the same ID can change the resolved metadata.
+    fn by_model(models: &[Value]) -> HashMap<Option<String>, Vec<&Value>> {
+        let mut rows = HashMap::<_, Vec<_>>::new();
+        for model in models {
+            rows.entry(codex_model_stable_id(model))
+                .or_default()
+                .push(model);
+        }
+        rows
+    }
+    by_model(previous) != by_model(next)
+}
+
+pub(crate) fn store_codex_public_official_models_cache(
+    models: &[Value],
+) -> Result<(bool, String), AppError> {
     let path = codex_public_official_models_cache_path();
-    let previous = read_json_file_if_exists(&path)
-        .ok()
-        .flatten()
-        .and_then(|cache| cache.get("models").and_then(Value::as_array).cloned())
+    let previous = read_json_file_if_exists(&path).ok().flatten();
+    let previous_models = previous
+        .as_ref()
+        .and_then(|cache| cache.get("models"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
         .unwrap_or_default();
-    let changed =
-        crate::services::codex_oauth_models::public_catalog_models_changed(&previous, models);
+    let changed = public_catalog_models_changed(previous_models, models);
+    let fetched_at = current_utc_rfc3339_nanos();
     write_json_file(
         &path,
         &json!({
             "source": "https://github.com/openai/codex",
-            "fetched_at": current_utc_rfc3339_nanos(),
+            "fetched_at": &fetched_at,
             "models": models,
         }),
     )?;
-    Ok(changed)
+    Ok((changed, fetched_at))
 }
 
 fn codex_catalog_model_specs(settings: &Value, config_text: &str) -> Vec<CodexCatalogModelSpec> {
-    codex_catalog_model_specs_with_compiled_reasoning(settings, config_text, None)
+    let source_models = CatalogModelIndex::new(settings);
+    codex_catalog_model_specs_with_compiled_reasoning(settings, &source_models, config_text, None)
 }
 
 type CompiledReasoning = std::collections::HashMap<
@@ -2172,6 +2304,9 @@ fn compiled_reasoning_for_projection(
     settings: &Value,
     artifact: &crate::codex_multirouter::projection::CodexRoutingProjectionArtifact,
 ) -> Result<CompiledReasoning, AppError> {
+    #[cfg(test)]
+    CODEX_PROJECTION_REASONING_DERIVATIONS.with(|count| count.set(count.get() + 1));
+
     // Live config/auth may be merged after compilation, but the canonical
     // catalog and dependency identity must still be exactly those compiled.
     let projection_fingerprint = artifact
@@ -2227,6 +2362,18 @@ fn compiled_reasoning_for_projection(
             || row.get("upstreamModel").and_then(Value::as_str)
                 != Some(compiled.upstream_model.as_str())
             || row.get("reasoning") != compiled.capability_summary.reasoning.as_ref()
+            || REASONING_SUMMARY_PICKER_FIELDS
+                .map(|fields| declared_reasoning_summary_field(row, fields))
+                != [
+                    compiled
+                        .capability_summary
+                        .reasoning_summary_format
+                        .as_deref(),
+                    compiled
+                        .capability_summary
+                        .default_reasoning_summary
+                        .as_deref(),
+                ]
         {
             return Err(AppError::Message(
                 "Codex MultiRouter compiled model evidence differs from projection".into(),
@@ -2276,15 +2423,14 @@ fn compiled_reasoning_for_projection(
 
 fn codex_catalog_model_specs_with_compiled_reasoning(
     settings: &Value,
+    source_models: &CatalogModelIndex<'_>,
     config_text: &str,
     compiled_reasoning: Option<&CompiledReasoning>,
 ) -> Vec<CodexCatalogModelSpec> {
-    let Some(models) = read_catalog(settings)
-        .and_then(|catalog| catalog.get("models"))
-        .and_then(Value::as_array)
-    else {
+    let models = source_models.models();
+    if models.is_empty() {
         return Vec::new();
-    };
+    }
 
     let default_context_window =
         extract_codex_top_level_u64(config_text, "model_context_window").unwrap_or(128_000);
@@ -2298,28 +2444,58 @@ fn codex_catalog_model_specs_with_compiled_reasoning(
         ],
     );
     let default_model = extract_codex_top_level_string(config_text, "model");
-    let cached_context_windows = codex_cached_model_context_windows();
-    let mut specs = Vec::new();
-    let official_models = codex_official_models_snapshot().unwrap_or_default();
-    let mut resolver_settings = settings.clone();
-    if !config_text.trim().is_empty() {
-        resolver_settings["config"] = json!(config_text);
-    }
-    if settings
+    let mut specs = Vec::with_capacity(models.len());
+    let is_projection = settings
         .pointer("/codexRoutingProjection/dependencyFingerprint")
-        .is_some()
-    {
-        if let Some(mut document) = resolver_settings
-            .get("config")
-            .and_then(Value::as_str)
-            .and_then(|config| config.parse::<DocumentMut>().ok())
-        {
-            if codex_document_uses_multi_router(&document) {
-                remove_active_codex_provider_models(&mut document);
-                resolver_settings["config"] = json!(document.to_string());
+        .is_some();
+    let official_models = if is_projection || compiled_reasoning.is_none() {
+        codex_official_models_snapshot().unwrap_or_default()
+    } else {
+        Arc::default()
+    };
+    // The cache can change ownership during publication. Use the same normalized
+    // official rows as catalog enrichment so moving or rebuilding the backup
+    // cannot change a Router model's default context window during readback.
+    let cached_context_windows = if is_projection {
+        official_models
+            .iter()
+            .filter_map(|row| {
+                Some((
+                    codex_model_stable_id(row)?,
+                    crate::codex_context::explicit_context_window(
+                        row,
+                        &["context_window", "contextWindow"],
+                    )?,
+                ))
+            })
+            .collect()
+    } else {
+        codex_cached_model_context_windows()
+    };
+    let standalone_reasoning = compiled_reasoning.is_none().then(|| {
+        let mut resolver_settings = settings.clone();
+        if !config_text.trim().is_empty() {
+            resolver_settings["config"] = json!(config_text);
+        }
+        if is_projection {
+            if let Some(mut document) = resolver_settings
+                .get("config")
+                .and_then(Value::as_str)
+                .and_then(|config| config.parse::<DocumentMut>().ok())
+            {
+                if codex_document_uses_multi_router(&document) {
+                    remove_active_codex_provider_models(&mut document);
+                    resolver_settings["config"] = json!(document.to_string());
+                }
             }
         }
-    }
+        let platform =
+            crate::reasoning_capabilities::provider_metadata::detect_platform_from_settings(
+                &resolver_settings,
+            );
+        let library = crate::reasoning_capabilities::catalog::global_library();
+        (resolver_settings, platform, library)
+    });
 
     for model_config in models {
         let Some(model) = model_config
@@ -2344,10 +2520,7 @@ fn codex_catalog_model_specs_with_compiled_reasoning(
         // be bypassed by taking the first row. The shared reader still keeps
         // distinct public aliases (including compiler-owned provider aliases)
         // separate even when they bind to the same upstream model.
-        if !matches!(
-            crate::codex_multirouter::catalog::lookup_catalog_model(settings, model),
-            crate::codex_multirouter::catalog::CatalogModelLookup::Found(_)
-        ) {
+        if !matches!(source_models.lookup(model), CatalogModelLookup::Found(_)) {
             continue;
         }
 
@@ -2370,14 +2543,22 @@ fn codex_catalog_model_specs_with_compiled_reasoning(
             &["contextWindow", "context_window"],
         )
         .or(provider_context_window)
-        .or_else(|| cached_context_windows.get(model).copied())
+        .or_else(|| {
+            if is_projection {
+                cached_context_windows.get(&model.to_ascii_lowercase())
+            } else {
+                cached_context_windows.get(model)
+            }
+            .copied()
+        })
         .unwrap_or(default_context_window);
 
         let text_only = codex_routing_capabilities_for_model(settings, model)
             .and_then(codex_catalog_capabilities_are_text_only)
             .or_else(|| {
-                codex_catalog_capabilities_for_model(settings, model)
-                    .and_then(codex_catalog_capabilities_are_text_only)
+                codex_catalog_capabilities_are_text_only(codex_catalog_model_capabilities(
+                    model_config,
+                ))
             })
             .unwrap_or_else(|| codex_catalog_model_name_is_text_only(model));
         let supports_parallel_tool_calls = model_config
@@ -2420,17 +2601,29 @@ fn codex_catalog_model_specs_with_compiled_reasoning(
         // 让 OpenRouter/vLLM 的维护能力库条目也能命中；没有平台上下文时仍保持
         // provider-agnostic 行为。detection=None（静态投影不读 TTL 检测缓存）。
         // 若 catalog 模型名是别名、上游模型名命中不同来源，则用上游名重试一次。
-        let library = crate::reasoning_capabilities::catalog::global_library();
-        let platform =
-            crate::reasoning_capabilities::provider_metadata::detect_platform_from_settings(
-                &resolver_settings,
-            );
         let (reasoning, reasoning_fingerprint, reasoning_source) =
-            if let Some(compiled_reasoning) = compiled_reasoning {
+            if let Some((resolver_settings, platform, library)) = &standalone_reasoning {
+                let resolved = resolve_codex_model_capability_for_indexed_settings(
+                    resolver_settings,
+                    source_models,
+                    *platform,
+                    model,
+                    library.as_deref(),
+                    &official_models,
+                );
+                (
+                    resolved.capability,
+                    resolved.fingerprint,
+                    resolved.source.as_str().to_string(),
+                )
+            } else {
                 // This typed map comes from a fresh compiler artifact, not a
                 // forgeable persisted projection marker. Never re-resolve target
                 // evidence against MultiRouter's loopback transport.
-                let reasoning = compiled_reasoning.get(model).cloned().flatten();
+                let reasoning = compiled_reasoning
+                    .and_then(|reasoning| reasoning.get(model))
+                    .cloned()
+                    .flatten();
                 let fingerprint = reasoning.as_ref().map_or_else(String::new, |capability| {
                     crate::proxy::providers::codex_reasoning::capability_fingerprint(capability)
                 });
@@ -2439,22 +2632,6 @@ fn codex_catalog_model_specs_with_compiled_reasoning(
                     .and_then(|capability| capability.source.clone())
                     .unwrap_or_else(|| "unknown".to_string());
                 (reasoning, fingerprint, source)
-            } else {
-                let resolved =
-                    crate::reasoning_capabilities::resolve_codex_model_capability_for_settings(
-                        &resolver_settings,
-                        platform,
-                        None,
-                        model,
-                        library.as_deref(),
-                        &official_models,
-                        |_| None,
-                    );
-                (
-                    resolved.capability,
-                    resolved.fingerprint,
-                    resolved.source.as_str().to_string(),
-                )
             };
 
         let sort_index = model_config
@@ -2482,16 +2659,12 @@ fn codex_catalog_model_specs_with_compiled_reasoning(
         });
     }
 
-    let spawn_agent_model_priority = codex_spawn_agent_model_priority(settings);
     // A compiled router already owns the complete picker order. Sub-agent
     // priority and provider heuristics must not silently reorder that projection.
-    let mut specs = if settings
-        .pointer("/codexRoutingProjection/dependencyFingerprint")
-        .is_some()
-    {
+    let mut specs = if is_projection {
         specs
     } else {
-        sort_codex_catalog_specs_for_picker(specs, &spawn_agent_model_priority)
+        sort_codex_catalog_specs_for_picker(specs, &codex_spawn_agent_model_priority(settings))
     };
 
     if default_model.is_none() {
@@ -3112,17 +3285,6 @@ fn load_codex_native_responses_template() -> Value {
     })
 }
 
-/// Hosts whose native `/responses` gateway publishes an OFFICIAL Codex model
-/// catalog (models.json) that cc-switch mirrors verbatim. Matched against
-/// `base_url` ONLY — deliberately NOT by model brand, unlike
-/// `CODEX_WEB_SEARCH_REJECT_MODEL_PREFIXES`: the official entries GRANT
-/// capabilities (freeform `apply_patch`, vendor harness), and an aggregator
-/// merely hosting the same model may not honor them. The safe failure
-/// direction for aggregators is the neutral template (degraded but working);
-/// wrongly granting freeform apply_patch would reintroduce the custom-tool
-/// rejection bug.
-const CODEX_DEEPSEEK_OFFICIAL_CATALOG_HOSTS: &[&str] = &["deepseek.com"];
-
 /// Bundled copy of DeepSeek's official Codex models.json — the exact file
 /// their one-click integration script writes (api-docs.deepseek.com →
 /// quick_start/agent_integrations/codex): freeform apply_patch, GPT-5 harness
@@ -3142,9 +3304,8 @@ fn load_codex_deepseek_official_catalog_models() -> Vec<Value> {
 /// Official vendor catalog entries for the provider in `config_text`, if its
 /// gateway ships one. Only the `NativeResponses` profile qualifies: ProxyChat
 /// runs through cc-switch's converter (gpt-5.5 template contract) and the
-/// Anthropic transform drops custom tools, so both must keep their existing
-/// templates. Host-driven like the web_search blacklist, so existing providers
-/// pick it up on their next switch without a re-save.
+/// Anthropic transform drops custom tools. The exact DeepSeek endpoint owns
+/// the vendor harness and freeform tools.
 fn codex_official_vendor_catalog_models(
     config_text: &str,
     profile: CodexCatalogToolProfile,
@@ -3152,11 +3313,8 @@ fn codex_official_vendor_catalog_models(
     if profile != CodexCatalogToolProfile::NativeResponses {
         return None;
     }
-    let base_url = extract_codex_base_url(config_text)?.to_ascii_lowercase();
-    if CODEX_DEEPSEEK_OFFICIAL_CATALOG_HOSTS
-        .iter()
-        .any(|host| base_url.contains(host))
-    {
+    use crate::reasoning_capabilities::provider_metadata::detect_platform_from_settings;
+    if detect_platform_from_settings(&json!({"config": config_text})) == Some("deepseek") {
         let models = load_codex_deepseek_official_catalog_models();
         if !models.is_empty() {
             return Some(models);
@@ -3393,29 +3551,18 @@ fn codex_model_catalog_from_specs(
 /// Codex Desktop 的不同读取路径对 TOML provider model 的字段兼容度不同；
 /// 因此 inline model 同时写 snake_case 和 camelCase 两组字段，后续 app-server
 /// 无论是按 config schema 解析还是直接转成前端对象，都能保留 reasoning 菜单。
-fn codex_provider_reasoning_efforts_toml_array(
-    levels: Option<&Value>,
-    key: &str,
-) -> toml_edit::Value {
+fn codex_provider_reasoning_efforts_toml_array(levels: &[Value], key: &str) -> toml_edit::Value {
     let mut array = Array::default();
-    let normalized_levels = levels
-        .and_then(Value::as_array)
-        .map(|levels| {
-            levels
-                .iter()
-                .filter_map(|level| {
-                    let effort = codex_reasoning_effort_name(level)?;
-                    let description = codex_reasoning_level_description(level, effort);
-                    Some((effort.to_string(), description.to_string()))
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    for (effort, description) in normalized_levels {
-        let mut level = InlineTable::new();
-        level.insert(key, effort.into());
-        level.insert("description", description.into());
-        array.push(toml_edit::Value::InlineTable(level));
+    for level in levels {
+        if let Some(effort) = codex_reasoning_effort_name(level) {
+            let mut entry = InlineTable::new();
+            entry.insert(key, effort.into());
+            entry.insert(
+                "description",
+                codex_reasoning_level_description(level, effort).into(),
+            );
+            array.push(toml_edit::Value::InlineTable(entry));
+        }
     }
     toml_edit::Value::Array(array)
 }
@@ -3465,20 +3612,15 @@ fn codex_model_catalog_from_settings(
     config_text: &str,
     profile: CodexCatalogToolProfile,
 ) -> Result<Option<Value>, AppError> {
-    codex_model_catalog_from_settings_with_compiled_reasoning(settings, config_text, profile, None)
+    let specs = codex_catalog_model_specs(settings, config_text);
+    render_codex_model_catalog(&specs, config_text, profile)
 }
 
-fn codex_model_catalog_from_settings_with_compiled_reasoning(
-    settings: &Value,
+fn render_codex_model_catalog(
+    specs: &[CodexCatalogModelSpec],
     config_text: &str,
     profile: CodexCatalogToolProfile,
-    compiled_reasoning: Option<&CompiledReasoning>,
 ) -> Result<Option<Value>, AppError> {
-    let specs = codex_catalog_model_specs_with_compiled_reasoning(
-        settings,
-        config_text,
-        compiled_reasoning,
-    );
     if specs.is_empty() {
         return Ok(None);
     }
@@ -3510,7 +3652,7 @@ fn codex_model_catalog_from_settings_with_compiled_reasoning(
         CodexCatalogToolProfile::ProxyChat => load_codex_model_catalog_template(config_text)?,
     };
     Ok(Some(codex_model_catalog_from_specs(
-        &specs,
+        specs,
         &template,
         profile,
         default_context_window,
@@ -3541,17 +3683,9 @@ fn codex_provider_models_toml_array(
             })
             .and_then(Value::as_str)
             .unwrap_or(&spec.display_name);
-        let default_reasoning_effort = catalog_entry
-            .and_then(|entry| {
-                entry
-                    .get("default_reasoning_level")
-                    .or_else(|| entry.get("defaultReasoningEffort"))
-            })
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|effort| !effort.is_empty());
-        let supported_reasoning_levels =
-            catalog_entry.and_then(|entry| entry.get("supported_reasoning_levels"));
+        let picker_model = catalog_entry.and_then(Value::as_object);
+        let default_reasoning_effort = picker_model.and_then(codex_picker_default_reasoning_effort);
+        let supported_reasoning_levels = picker_model.and_then(codex_picker_reasoning_levels);
         let mut model = InlineTable::new();
         model.insert("model", spec.model.as_str().into());
         model.insert("slug", spec.model.as_str().into());
@@ -3580,24 +3714,26 @@ fn codex_provider_models_toml_array(
             model.insert("default_reasoning_level", default_reasoning_effort.into());
             model.insert("defaultReasoningEffort", default_reasoning_effort.into());
         }
-        model.insert(
-            "supported_reasoning_levels",
-            codex_provider_reasoning_efforts_toml_array(supported_reasoning_levels, "effort"),
-        );
-        model.insert(
-            "supported_reasoning_efforts",
-            codex_provider_reasoning_efforts_toml_array(
-                supported_reasoning_levels,
-                "reasoning_effort",
-            ),
-        );
-        model.insert(
-            "supportedReasoningEfforts",
-            codex_provider_reasoning_efforts_toml_array(
-                supported_reasoning_levels,
-                "reasoningEffort",
-            ),
-        );
+        if let Some(levels) = supported_reasoning_levels {
+            for (field, entry_field) in CODEX_PICKER_REASONING_LEVEL_FIELDS[..3]
+                .iter()
+                .zip(CODEX_PICKER_REASONING_ENTRY_FIELDS)
+            {
+                model.insert(
+                    *field,
+                    codex_provider_reasoning_efforts_toml_array(levels, entry_field),
+                );
+            }
+        }
+        if let Some(entry) = catalog_entry {
+            for fields in REASONING_SUMMARY_PICKER_FIELDS {
+                if let Some(value) = declared_reasoning_summary_field(entry, fields) {
+                    for field in fields {
+                        model.insert(field, value.into());
+                    }
+                }
+            }
+        }
         // Mirror the generated canonical projection for Desktop's inline
         // fallback too; do not reclassify capabilities or retain stale data.
         if let Some((kind, disable_allowed, fingerprint)) = catalog_entry
@@ -3908,7 +4044,16 @@ fn set_codex_model_catalog_projection_fields(
 
     match (catalog_path, specs) {
         (Some(path), Some(specs)) => {
-            doc["model_catalog_json"] = toml_edit::value(path.to_string_lossy().as_ref());
+            let mut pointer = toml_edit::Value::from(path.to_string_lossy().as_ref());
+            if let Some(revision) = catalog
+                .and_then(|catalog| catalog.get(CODEX_CATALOG_REVISION_FIELD))
+                .and_then(Value::as_str)
+            {
+                pointer
+                    .decor_mut()
+                    .set_suffix(format!(" {CODEX_CATALOG_REVISION_COMMENT} {revision}"));
+            }
+            doc["model_catalog_json"] = Item::Value(pointer);
             if write_inline_provider_models {
                 set_active_codex_provider_models(&mut doc, specs, catalog);
             } else {
@@ -4122,64 +4267,25 @@ fn apply_codex_multi_agent_transport_policy(catalog: &mut Value, settings: &Valu
         // Ultra 的主动委派语义仅存在于 V2。V1 中它只会被 Codex 降为 max，
         // 因此不要把 Ultra 暴露为可选入口，避免用户以为会自动调用 Sub-Agent。
         if version == "v1" {
-            for field in [
-                "supported_reasoning_levels",
-                "supported_reasoning_efforts",
-                "supportedReasoningEfforts",
-            ] {
+            let ultra_default =
+                declared_codex_picker_default_reasoning_effort(model) == Some("ultra");
+            for field in CODEX_PICKER_REASONING_LEVEL_FIELDS {
                 if let Some(levels) = model.get_mut(field).and_then(Value::as_array_mut) {
-                    levels.retain(|level| {
-                        level
-                            .as_str()
-                            .or_else(|| level.get("effort").and_then(Value::as_str))
-                            .or_else(|| level.get("reasoning_effort").and_then(Value::as_str))
-                            .or_else(|| level.get("reasoningEffort").and_then(Value::as_str))
-                            != Some("ultra")
-                    });
+                    levels.retain(|level| codex_reasoning_effort_name(level) != Some("ultra"));
                 }
             }
-            let fallback_default = [
-                "supported_reasoning_levels",
-                "supported_reasoning_efforts",
-                "supportedReasoningEfforts",
-            ]
-            .iter()
-            .find_map(|field| model.get(*field).and_then(Value::as_array))
-            .and_then(|levels| {
-                levels
-                    .iter()
-                    .find_map(|level| {
-                        level
-                            .as_str()
-                            .or_else(|| level.get("effort").and_then(Value::as_str))
-                            .or_else(|| level.get("reasoning_effort").and_then(Value::as_str))
-                            .or_else(|| level.get("reasoningEffort").and_then(Value::as_str))
-                            .filter(|effort| *effort == "max")
-                    })
-                    .or_else(|| {
-                        levels.iter().find_map(|level| {
-                            level
-                                .as_str()
-                                .or_else(|| level.get("effort").and_then(Value::as_str))
-                                .or_else(|| level.get("reasoning_effort").and_then(Value::as_str))
-                                .or_else(|| level.get("reasoningEffort").and_then(Value::as_str))
-                        })
-                    })
-                    .map(ToString::to_string)
-            });
-            for field in [
-                "default_reasoning_level",
-                "default_reasoning_effort",
-                "defaultReasoningEffort",
-            ] {
-                if model.get(field).and_then(Value::as_str) == Some("ultra") {
-                    if let Some(default_effort) = &fallback_default {
-                        model.insert(field.to_string(), json!(default_effort));
-                    } else {
-                        model.remove(field);
-                    }
-                }
+            if ultra_default {
+                let fallback_default = codex_picker_reasoning_levels(model).and_then(|levels| {
+                    let mut efforts = recognized_codex_picker_efforts(levels);
+                    efforts
+                        .clone()
+                        .find(|effort| *effort == "max")
+                        .or_else(|| efforts.next())
+                        .map(str::to_owned)
+                });
+                write_codex_picker_default_reasoning_aliases(model, fallback_default.as_deref());
             }
+            project_codex_picker_reasoning_aliases(model);
         }
     }
 }
@@ -4494,9 +4600,11 @@ fn codex_agent_nickname_candidates_for_role(role: &str) -> Vec<&'static str> {
 
 /// 判断已有 custom agent 文件是否由 CCSwitchMulti 管理。
 fn codex_agent_file_is_cc_switch_managed(path: &Path) -> bool {
-    let Ok(content) = fs::read_to_string(path) else {
-        return false;
-    };
+    fs::read_to_string(path)
+        .is_ok_and(|content| codex_agent_content_is_cc_switch_managed(path, &content))
+}
+
+fn codex_agent_content_is_cc_switch_managed(path: &Path, content: &str) -> bool {
     if content.lines().next() != Some(CC_SWITCH_MANAGED_AGENT_MARKER) {
         return false;
     }
@@ -4522,9 +4630,15 @@ fn codex_agent_file_is_cc_switch_managed(path: &Path) -> bool {
 
 /// 判断旧版 CC Switch 生成但没有托管标记的 role 文件。
 fn codex_agent_file_is_legacy_cc_switch_role(path: &Path, spec: &CodexCatalogModelSpec) -> bool {
-    let Ok(content) = fs::read_to_string(path) else {
-        return false;
-    };
+    fs::read_to_string(path)
+        .is_ok_and(|content| codex_agent_content_is_legacy_cc_switch_role(path, spec, &content))
+}
+
+fn codex_agent_content_is_legacy_cc_switch_role(
+    path: &Path,
+    spec: &CodexCatalogModelSpec,
+    content: &str,
+) -> bool {
     if content.lines().next() == Some(CC_SWITCH_MANAGED_AGENT_MARKER) {
         return false;
     }
@@ -4674,39 +4788,81 @@ fn inspect_legacy_codex_managed_agent_roles<'a>(
     roles
 }
 
-/// Avoid redundant Windows atomic replacements and their temporary backup files.
-/// Ownership checks remain with the role-sync callers; read errors fail closed.
-fn write_codex_managed_agent_file_if_changed(path: &Path, content: &str) -> Result<(), AppError> {
-    match fs::read(path) {
-        Ok(existing) if existing == content.as_bytes() => Ok(()),
-        Ok(_) => write_text_file(path, content),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            write_text_file(path, content)
+enum CodexRoleFile {
+    Missing,
+    Regular(String),
+    Other,
+}
+
+fn read_codex_role_file(path: &Path) -> CodexRoleFile {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => {
+            fs::read_to_string(path).map_or(CodexRoleFile::Other, CodexRoleFile::Regular)
         }
-        Err(error) => Err(AppError::io(path, error)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => CodexRoleFile::Missing,
+        _ => CodexRoleFile::Other,
     }
+}
+
+struct CodexRoleFileChange {
+    path: PathBuf,
+    before: Option<String>,
+    after: Option<String>,
+}
+
+fn write_codex_managed_agent_file_if_changed(
+    path: &Path,
+    content: String,
+    legacy_spec: Option<&CodexCatalogModelSpec>,
+    changes: &mut Vec<CodexRoleFileChange>,
+) -> Result<(), AppError> {
+    let before = match read_codex_role_file(path) {
+        CodexRoleFile::Missing => None,
+        CodexRoleFile::Regular(existing)
+            if codex_agent_content_is_cc_switch_managed(path, &existing)
+                || legacy_spec.is_some_and(|spec| {
+                    codex_agent_content_is_legacy_cc_switch_role(path, spec, &existing)
+                }) =>
+        {
+            Some(existing)
+        }
+        _ => return Ok(()),
+    };
+    // Avoid rewriting identical role TOML and creating Windows temporary backups.
+    if before.as_deref() == Some(content.as_str()) {
+        return Ok(());
+    }
+    write_text_file(path, &content)?;
+    changes.push(CodexRoleFileChange {
+        path: path.to_path_buf(),
+        before,
+        after: Some(content),
+    });
+    Ok(())
 }
 
 /// 同步 CCSwitchMulti 托管的官方 custom agent TOML 文件。
 ///
 /// 已有用户手写同名文件不会被覆盖；这种情况下使用 `ccswitch-<role>` 作为托管角色名。
+#[cfg(test)]
 fn sync_codex_managed_agent_files(
     specs: &[CodexCatalogModelSpec],
     version: CodexSubagentVersion,
 ) -> Result<(), AppError> {
-    sync_codex_managed_agent_files_with_optional_settings(specs, version, None)
+    sync_codex_managed_agent_files_with_optional_settings(specs, version, None, &mut Vec::new())
 }
 
 fn sync_codex_managed_agent_files_with_optional_settings(
     specs: &[CodexCatalogModelSpec],
     version: CodexSubagentVersion,
     settings: Option<&Value>,
+    changes: &mut Vec<CodexRoleFileChange>,
 ) -> Result<(), AppError> {
     let agents_dir = get_codex_agents_dir();
     fs::create_dir_all(&agents_dir).map_err(|e| AppError::io(&agents_dir, e))?;
 
     if version == CodexSubagentVersion::V1 {
-        return prune_stale_codex_managed_agent_files(&agents_dir, &HashSet::new());
+        return prune_stale_codex_managed_agent_files(&agents_dir, &HashSet::new(), changes);
     }
 
     let mut desired_paths = HashSet::new();
@@ -4720,10 +4876,10 @@ fn sync_codex_managed_agent_files_with_optional_settings(
             ),
             None => render_codex_managed_agent_toml(&role.effective_role_name, role.spec),
         };
-        write_codex_managed_agent_file_if_changed(&role.path, &rendered)?;
+        write_codex_managed_agent_file_if_changed(&role.path, rendered, Some(role.spec), changes)?;
     }
 
-    prune_stale_codex_managed_agent_files(&agents_dir, &desired_paths)?;
+    prune_stale_codex_managed_agent_files(&agents_dir, &desired_paths, changes)?;
 
     Ok(())
 }
@@ -4736,6 +4892,9 @@ pub(crate) struct ProviderClassificationContext {
 
 impl ProviderClassificationContext {
     pub(crate) fn from_providers<'a>(providers: impl IntoIterator<Item = &'a Provider>) -> Self {
+        #[cfg(test)]
+        CODEX_PROVIDER_CLASSIFICATIONS.with(|count| count.set(count.get() + 1));
+
         let mut provider_kinds = HashMap::new();
         let mut provider_models = HashMap::new();
         for provider in providers {
@@ -7163,40 +7322,46 @@ fn preview_codex_subagent_profile_with_context(
     })
 }
 
+#[cfg(test)]
 fn sync_codex_managed_agent_files_with_settings(
     specs: &[CodexCatalogModelSpec],
     version: CodexSubagentVersion,
     settings: &Value,
     provider_context: Option<&ProviderClassificationContext>,
 ) -> Result<(), AppError> {
+    publish_codex_managed_agent_files(specs, version, settings, provider_context, &mut Vec::new())
+}
+
+fn publish_codex_managed_agent_files(
+    specs: &[CodexCatalogModelSpec],
+    version: CodexSubagentVersion,
+    settings: &Value,
+    provider_context: Option<&ProviderClassificationContext>,
+    changes: &mut Vec<CodexRoleFileChange>,
+) -> Result<(), AppError> {
     let Some(compilation) =
         compile_configured_codex_subagent_roles(settings, specs, version, provider_context)?
     else {
-        return match codex_subagent_reasoning_effort_override(settings) {
-            Some(_) => sync_codex_managed_agent_files_with_optional_settings(
-                specs,
-                version,
-                Some(settings),
-            ),
-            None => sync_codex_managed_agent_files(specs, version),
-        };
+        return sync_codex_managed_agent_files_with_optional_settings(
+            specs,
+            version,
+            codex_subagent_reasoning_effort_override(settings).map(|_| settings),
+            changes,
+        );
     };
     let agents_dir = get_codex_agents_dir();
     fs::create_dir_all(&agents_dir).map_err(|error| AppError::io(&agents_dir, error))?;
     let mut desired_paths = HashSet::new();
     for role in compilation.output.generated_roles {
         let path = agents_dir.join(format!("{}.toml", role.effective_role_name));
-        if path.exists() && !codex_agent_file_is_cc_switch_managed(&path) {
-            continue;
-        }
         desired_paths.insert(path.clone());
         let rendered =
             render_generated_role_toml(&role, CC_SWITCH_MANAGED_AGENT_MARKER).map_err(|error| {
                 AppError::Message(format!("Unable to render Codex subagent role: {error:?}"))
             })?;
-        write_codex_managed_agent_file_if_changed(&path, &rendered)?;
+        write_codex_managed_agent_file_if_changed(&path, rendered, None, changes)?;
     }
-    prune_stale_codex_managed_agent_files(&agents_dir, &desired_paths)
+    prune_stale_codex_managed_agent_files(&agents_dir, &desired_paths, changes)
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -7303,6 +7468,7 @@ fn verify_codex_subagent_role_files_with_specs(
 fn prune_stale_codex_managed_agent_files(
     agents_dir: &Path,
     desired_paths: &HashSet<PathBuf>,
+    changes: &mut Vec<CodexRoleFileChange>,
 ) -> Result<(), AppError> {
     if !agents_dir.exists() {
         return Ok(());
@@ -7310,13 +7476,23 @@ fn prune_stale_codex_managed_agent_files(
     for entry in fs::read_dir(agents_dir).map_err(|e| AppError::io(agents_dir, e))? {
         let entry = entry.map_err(|e| AppError::io(agents_dir, e))?;
         let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("toml") {
+        if path.extension().and_then(|ext| ext.to_str()) != Some("toml")
+            || desired_paths.contains(&path)
+        {
             continue;
         }
-        if desired_paths.contains(&path) || !codex_agent_file_is_cc_switch_managed(&path) {
+        let CodexRoleFile::Regular(before) = read_codex_role_file(&path) else {
+            continue;
+        };
+        if !codex_agent_content_is_cc_switch_managed(&path, &before) {
             continue;
         }
         delete_file(&path)?;
+        changes.push(CodexRoleFileChange {
+            path,
+            before: Some(before),
+            after: None,
+        });
     }
     Ok(())
 }
@@ -7326,8 +7502,90 @@ fn codex_model_catalog_path_is_cc_switch_owned(path: &str) -> bool {
         == Some(CC_SWITCH_CODEX_MODEL_CATALOG_FILENAME)
 }
 
+fn codex_catalog_revision_in_document(doc: &DocumentMut) -> Option<&str> {
+    let pointer = doc.get("model_catalog_json")?.as_value()?;
+    if !codex_model_catalog_path_is_cc_switch_owned(pointer.as_str()?) {
+        return None;
+    }
+    Some(
+        pointer
+            .decor()
+            .suffix()?
+            .as_str()?
+            .trim_start()
+            .strip_prefix(CODEX_CATALOG_REVISION_COMMENT)?
+            .trim(),
+    )
+}
+
+fn bind_codex_catalog_revision(catalog: &mut Value, logical_provider: Option<&str>) -> String {
+    use sha2::{Digest, Sha256};
+
+    if let Some(object) = catalog.as_object_mut() {
+        object.remove(CODEX_CATALOG_REVISION_FIELD);
+    }
+    // Persisted cache objects have sorted keys, while model array order
+    // determines picker order and must participate in the revision.
+    catalog.sort_all_objects();
+    let mut hash = Sha256::new();
+    hash.update(b"ccswitch-model-catalog-v1\0");
+    hash.update(logical_provider.unwrap_or_default().as_bytes());
+    hash.update(b"\0");
+    // The JSON contains the finalized model rows and public projection metadata.
+    // Provider credentials and source config text are deliberately outside the digest.
+    hash.update(serde_json::to_vec(catalog).expect("catalog Value is serializable"));
+    let revision = format!("sha256-{}", hex::encode(hash.finalize()));
+    catalog[CODEX_CATALOG_REVISION_FIELD] = json!(&revision);
+    revision
+}
+
+fn codex_catalog_router_id(settings: &Value) -> Option<&str> {
+    settings
+        .pointer("/codexRoutingProjection/routerProviderId")
+        .and_then(Value::as_str)
+}
+
+pub(crate) fn codex_model_catalog_revision_from_config(config_text: &str) -> Option<String> {
+    if !config_text.contains(CODEX_CATALOG_REVISION_COMMENT) {
+        return None;
+    }
+    let document = config_text.parse::<DocumentMut>().ok()?;
+    codex_catalog_revision_in_document(&document).map(str::to_string)
+}
+
+pub(crate) fn codex_model_catalog_matches_live_snapshot(
+    catalog: &Value,
+    model_provider: Option<&str>,
+    config_revision: Option<&str>,
+    allow_legacy_unbound_provider: bool,
+) -> bool {
+    let expected_provider = model_provider.unwrap_or(CODEX_OPENAI_MODEL_PROVIDER_ID);
+    let observed_provider = catalog.get("ccSwitchModelProvider");
+    let provider_matches = observed_provider
+        .and_then(Value::as_str)
+        .is_some_and(|provider| provider.trim() == expected_provider);
+    let observed_revision = catalog.get(CODEX_CATALOG_REVISION_FIELD);
+    match config_revision {
+        Some(revision) => {
+            provider_matches
+                && revision.strip_prefix("sha256-").is_some_and(|digest| {
+                    digest.len() == 64
+                        && digest
+                            .bytes()
+                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                })
+                && observed_revision.and_then(Value::as_str) == Some(revision)
+        }
+        None => {
+            observed_revision.is_none()
+                && (provider_matches
+                    || (allow_legacy_unbound_provider && observed_provider.is_none()))
+        }
+    }
+}
+
 /// 返回 Codex 官方模型缓存路径；custom provider 热切时会从这里读取候选模型。
-fn get_codex_models_cache_path() -> PathBuf {
+pub(crate) fn get_codex_models_cache_path() -> PathBuf {
     get_codex_config_dir().join(CODEX_MODELS_CACHE_FILENAME)
 }
 
@@ -7336,9 +7594,60 @@ fn get_codex_models_cache_backup_path() -> PathBuf {
     get_codex_config_dir().join(CODEX_MODELS_CACHE_BACKUP_FILENAME)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct LegacyCodexCatalogRevisions {
+    config: FileRevision,
+    catalog: FileRevision,
+    official_models: OfficialModelsRevision,
+    agents: Vec<(PathBuf, FileRevision)>,
+}
+
+pub(crate) fn legacy_codex_catalog_revisions() -> Option<LegacyCodexCatalogRevisions> {
+    let config = FileRevision::read(&get_codex_config_path())?;
+    let catalog = FileRevision::read(&get_codex_model_catalog_path())?;
+    let official_models = official_models_source_revision(&OfficialModelsPaths::current())?;
+    let mut agents = Vec::new();
+    match fs::read_dir(get_codex_agents_dir()) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.ok()?;
+                let path = entry.path();
+                // Unmanaged role files participate in managed role name selection.
+                if path.extension().and_then(|ext| ext.to_str()) == Some("toml") {
+                    let revision = FileRevision::read(&path)?;
+                    agents.push((path, revision));
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    agents.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    Some(LegacyCodexCatalogRevisions {
+        config,
+        catalog,
+        official_models,
+        agents,
+    })
+}
+
 /// 判断当前模型缓存是否由 CC Switch 写入，避免误删用户或 Codex 官方自己的缓存。
 fn codex_models_cache_is_cc_switch_owned(cache: &Value) -> bool {
     cache.get("etag").and_then(|etag| etag.as_str()) == Some(CC_SWITCH_CODEX_MODELS_CACHE_ETAG)
+}
+
+fn codex_models_cache_client_version(cache: &Value) -> Option<&str> {
+    cache
+        .get("client_version")
+        .and_then(Value::as_str)
+        .filter(|version| !version.trim().is_empty())
+}
+
+fn official_models_backup_client_version(backup: &Value) -> Option<&str> {
+    if codex_models_cache_is_cc_switch_owned(backup) {
+        return None;
+    }
+    codex_models_cache_client_version(backup)
 }
 
 /// 读取可选 JSON 文件；文件不存在不是错误，解析失败才向上返回。
@@ -7378,6 +7687,7 @@ fn merge_codex_model_entry_with_reasoning_authority(
     official: Option<&Value>,
     routed: &Value,
     reasoning_authoritative: bool,
+    summary_authoritative: bool,
 ) -> Value {
     let (Some(official_object), Some(routed_object)) =
         (official.and_then(Value::as_object), routed.as_object())
@@ -7389,16 +7699,17 @@ fn merge_codex_model_entry_with_reasoning_authority(
     // Only the current resolved capability can publish a CCSM Boolean control.
     merged.remove("ccSwitchReasoningControl");
     if reasoning_authoritative {
-        for field in [
-            "default_reasoning_level",
-            "default_reasoning_effort",
-            "defaultReasoningLevel",
-            "defaultReasoningEffort",
-            "supported_reasoning_levels",
-            "supported_reasoning_efforts",
-            "supportedReasoningLevels",
-            "supportedReasoningEfforts",
-        ] {
+        for field in CODEX_PICKER_DEFAULT_REASONING_FIELDS
+            .into_iter()
+            .chain(CODEX_PICKER_REASONING_LEVEL_FIELDS)
+        {
+            merged.remove(field);
+        }
+    }
+    if summary_authoritative {
+        // A public alias may match a cached slug for a different transport.
+        // Only the compiled row or the current template owns these fields.
+        for field in REASONING_SUMMARY_PICKER_FIELDS.into_iter().flatten() {
             merged.remove(field);
         }
     }
@@ -7412,6 +7723,7 @@ fn merge_codex_model_entry_with_reasoning_authority(
     if !reasoning_authoritative {
         project_official_picker_metadata_aliases(&mut merged, official_object);
     }
+    project_codex_picker_reasoning_aliases(&mut merged);
     Value::Object(merged)
 }
 
@@ -7464,20 +7776,12 @@ fn codex_official_picker_metadata_field(
         "display_name" | "displayName" | "description" => {
             official_has_any(&["display_name", "displayName"])
         }
-        "default_reasoning_level" | "default_reasoning_effort" | "defaultReasoningEffort" => {
-            official_has_any(&[
-                "default_reasoning_level",
-                "default_reasoning_effort",
-                "defaultReasoningEffort",
-            ])
+        field if CODEX_PICKER_DEFAULT_REASONING_FIELDS.contains(&field) => {
+            declared_codex_picker_default_reasoning_effort(official).is_some()
         }
-        "supported_reasoning_levels"
-        | "supported_reasoning_efforts"
-        | "supportedReasoningEfforts" => official_has_any(&[
-            "supported_reasoning_levels",
-            "supported_reasoning_efforts",
-            "supportedReasoningEfforts",
-        ]),
+        field if CODEX_PICKER_REASONING_LEVEL_FIELDS.contains(&field) => {
+            codex_picker_reasoning_levels(official).is_some()
+        }
         "additional_speed_tiers" | "additionalSpeedTiers" => {
             official_has_any(&["additional_speed_tiers", "additionalSpeedTiers"])
         }
@@ -7514,29 +7818,6 @@ fn project_official_picker_metadata_aliases(
     if let Some(value) = official.get("display_name").cloned() {
         merged.insert("displayName".to_string(), value);
     }
-    if let Some(value) = [
-        "default_reasoning_level",
-        "default_reasoning_effort",
-        "defaultReasoningEffort",
-    ]
-    .into_iter()
-    .find_map(|field| official.get(field).cloned())
-    {
-        merged.insert("defaultReasoningEffort".to_string(), value);
-    }
-    if let Some(levels) = [
-        "supported_reasoning_levels",
-        "supported_reasoning_efforts",
-        "supportedReasoningEfforts",
-    ]
-    .into_iter()
-    .find_map(|field| official.get(field))
-    {
-        merged.insert(
-            "supportedReasoningEfforts".to_string(),
-            codex_desktop_reasoning_efforts_from_levels(Some(levels)),
-        );
-    }
     for (snake_case, camel_case) in [
         ("additional_speed_tiers", "additionalSpeedTiers"),
         ("service_tiers", "serviceTiers"),
@@ -7559,13 +7840,19 @@ fn project_official_picker_metadata_aliases(
 /// 官方独有模型重新追加到 MultiRouter 目录。
 #[cfg(test)]
 fn merge_codex_models(official_models: &[Value], routed_models: &[Value]) -> Vec<Value> {
-    merge_codex_models_with_reasoning_authority(official_models, routed_models, &HashSet::new())
+    merge_codex_models_with_reasoning_authority(
+        official_models,
+        routed_models,
+        &HashSet::new(),
+        false,
+    )
 }
 
 fn merge_codex_models_with_reasoning_authority(
     official_models: &[Value],
     routed_models: &[Value],
     reasoning_authoritative_ids: &HashSet<String>,
+    compiled_summary_is_authoritative: bool,
 ) -> Vec<Value> {
     let mut official_by_id = HashMap::new();
     for model in official_models {
@@ -7594,6 +7881,7 @@ fn merge_codex_models_with_reasoning_authority(
             official_model,
             routed_model,
             reasoning_authoritative,
+            compiled_summary_is_authoritative && reasoning_authoritative,
         ));
     }
     merged_models
@@ -7603,6 +7891,7 @@ fn merge_codex_models_with_reasoning_authority(
 fn enrich_codex_catalog_with_official_metadata_and_authority(
     catalog: &Value,
     reasoning_authoritative_ids: &HashSet<String>,
+    compiled_summary_is_authoritative: bool,
 ) -> Result<Value, AppError> {
     let Some(routed_models) = catalog.get("models").and_then(Value::as_array) else {
         return Ok(catalog.clone());
@@ -7617,6 +7906,7 @@ fn enrich_codex_catalog_with_official_metadata_and_authority(
                 &official_models,
                 routed_models,
                 reasoning_authoritative_ids,
+                compiled_summary_is_authoritative,
             )),
         );
     }
@@ -7642,6 +7932,7 @@ fn projected_codex_models_cache_entries(
         official_models,
         models,
         reasoning_authoritative_ids,
+        false,
     );
     // The merge above keeps the first normalized public identity. Presentation
     // and transport overlays must use that same owner, not HashMap::collect's
@@ -7669,18 +7960,26 @@ fn projected_codex_models_cache_entries(
             .get("ccSwitchRoutingDependencyFingerprint")
             .is_some()
         {
-            projected_fields.extend([
-                "display_name",
-                "displayName",
-                "description",
-                "default_reasoning_level",
-                "default_reasoning_effort",
-                "defaultReasoningEffort",
-            ]);
+            projected_fields.extend(["display_name", "displayName", "description"]);
         }
         for field in projected_fields {
             if let Some(value) = routed_model.get(field).cloned() {
                 merged_object.insert(field.to_string(), value);
+            }
+        }
+        // Preserve the finalized reasoning capabilities and summary metadata
+        // when refreshing the published catalog from the official cache.
+        if catalog.get("ccSwitchModelProvider").is_some() {
+            for field in CODEX_PICKER_REASONING_LEVEL_FIELDS
+                .into_iter()
+                .chain(CODEX_PICKER_DEFAULT_REASONING_FIELDS)
+                .chain(REASONING_SUMMARY_PICKER_FIELDS.into_iter().flatten())
+            {
+                if let Some(value) = routed_model.get(field) {
+                    merged_object.insert(field.to_string(), value.clone());
+                } else {
+                    merged_object.remove(field);
+                }
             }
         }
     }
@@ -7698,29 +7997,47 @@ fn sync_codex_models_cache_with_cc_switch_catalog_and_authority(
     let cache_path = get_codex_models_cache_path();
     let backup_path = get_codex_models_cache_backup_path();
     let existing_cache = read_json_file_if_exists(&cache_path)?;
-    // 官方同 slug 元数据优先来自接管前 backup；backup 为空时使用 Codex 自带
-    // bundled 官方目录，因此新模型不会被旧缓存/空 backup 卡住。
-    let official_models = codex_official_models_snapshot().unwrap_or_default();
+    let cache_owned = existing_cache
+        .as_ref()
+        .is_some_and(codex_models_cache_is_cc_switch_owned);
+    let backup = if cache_owned || existing_cache.is_none() {
+        read_json_file_if_exists(&backup_path)?
+    } else {
+        None
+    };
     let client_version = existing_cache
         .as_ref()
-        .and_then(|cache| cache.get("client_version"))
-        .and_then(|version| version.as_str())
+        .and_then(codex_models_cache_client_version)
+        .or_else(|| {
+            backup
+                .as_ref()
+                .and_then(official_models_backup_client_version)
+        })
         .map(ToString::to_string);
 
     // Codex 0.140+ 的 custom provider 不会主动请求 /models，只会读取新鲜 cache。
     // 因此这里复用已有 client_version 写入同格式 cache，让模型菜单立刻看到
     // cc-switch 生成的完整 catalog，同时用 etag 标记所有权便于恢复 official。
     let Some(client_version) = client_version else {
-        log::warn!(
-            "skip Codex models_cache sync: existing cache has no client_version, path={}",
-            cache_path.display()
-        );
-        return Ok(());
+        if !cache_owned {
+            return Ok(());
+        }
+        // Keep trusted official metadata in use even when the runtime has never
+        // recorded a client version. The TOML catalog remains the live projection.
+        return match backup.filter(|backup| !codex_models_cache_is_cc_switch_owned(backup)) {
+            Some(backup) => {
+                copy_codex_models_cache_with_instruction_sources(&backup_path, &cache_path, backup)
+            }
+            None => delete_file(&cache_path),
+        };
     };
 
-    if let Some(cache) = existing_cache.as_ref() {
-        if codex_models_cache_is_cc_switch_owned(cache) {
-            let backup = read_json_file_if_exists(&backup_path)?;
+    // 官方同 slug 元数据优先来自接管前 backup；backup 为空时使用 Codex 自带
+    // bundled 官方目录，因此新模型不会被旧缓存/空 backup 卡住。
+    let official_models = codex_official_models_snapshot().unwrap_or_default();
+
+    let mut cache = if let Some(cache) = existing_cache {
+        if cache_owned {
             let backup_needs_rebuild = backup.as_ref().is_none_or(|backup| {
                 codex_models_cache_is_cc_switch_owned(backup)
                     || backup
@@ -7743,21 +8060,24 @@ fn sync_codex_models_cache_with_cc_switch_catalog_and_authority(
                 if let Some(object) = restored.as_object_mut() {
                     object.remove("ccSwitchModelProvider");
                     object.remove("ccSwitchRoutingDependencyFingerprint");
+                    object.remove(CODEX_CATALOG_REVISION_FIELD);
                 }
                 write_json_file(&backup_path, &restored)?;
             }
-        } else if !backup_path.exists() {
-            if let Some(parent) = backup_path.parent() {
-                fs::create_dir_all(parent).map_err(|e| AppError::io(parent, e))?;
-            }
-            let mut backup = cache.clone();
-            if backfill_codex_cache_instruction_sources(&mut backup) {
-                write_json_file(&backup_path, &backup)?;
-            } else {
-                fs::copy(&cache_path, &backup_path).map_err(|e| AppError::io(&backup_path, e))?;
-            }
+        } else {
+            // Once the live cache becomes CCSM-owned, the resolver reads its
+            // official metadata from the backup. Carry the current source across
+            // that transition even if a backup from an earlier takeover exists.
+            copy_codex_models_cache_with_instruction_sources(
+                &cache_path,
+                &backup_path,
+                cache.clone(),
+            )?;
         }
-    }
+        cache
+    } else {
+        backup.unwrap_or_else(|| json!({}))
+    };
 
     let merged_models = projected_codex_models_cache_entries(
         catalog,
@@ -7768,7 +8088,6 @@ fn sync_codex_models_cache_with_cc_switch_catalog_and_authority(
 
     // 以现有缓存对象为底稿还能保留新版 App 可能新增的顶层元数据；这里只覆盖
     // CCSM 必须维护的刷新时间、所有权标记、客户端版本和合并后的模型数组。
-    let mut cache = existing_cache.unwrap_or_else(|| json!({}));
     if !cache.is_object() {
         cache = json!({});
     }
@@ -7788,6 +8107,7 @@ fn sync_codex_models_cache_with_cc_switch_catalog_and_authority(
     for field in [
         "ccSwitchModelProvider",
         "ccSwitchRoutingDependencyFingerprint",
+        CODEX_CATALOG_REVISION_FIELD,
     ] {
         if let Some(value) = catalog.get(field) {
             cache_object.insert(field.to_string(), value.clone());
@@ -7819,21 +8139,139 @@ fn restore_optional_file(path: &Path, snapshot: Option<&[u8]>) -> Result<(), App
     }
 }
 
-/// Publish the two generated Codex model files as a compensating transaction.
-/// Each file write is atomic; this boundary additionally restores catalog,
-/// cache, and cache backup if the dependent cache projection fails, avoiding a
-/// mixed pair after a partial publish. It does not claim a filesystem-wide
-/// atomic rename across both files.
-fn publish_codex_catalog_and_models_cache_transactionally<F>(
-    catalog_path: &Path,
-    catalog: &Value,
-    cache_path: &Path,
-    backup_path: &Path,
-    sync_cache: F,
-) -> Result<(), AppError>
-where
-    F: FnOnce() -> Result<(), AppError>,
-{
+fn restore_codex_role_changes(changes: &[CodexRoleFileChange]) -> Vec<String> {
+    let mut errors = Vec::new();
+    for change in changes.iter().rev() {
+        let unchanged = match read_codex_role_file(&change.path) {
+            CodexRoleFile::Missing => change.after.is_none(),
+            CodexRoleFile::Regular(current) => change.after.as_ref() == Some(&current),
+            CodexRoleFile::Other => false,
+        };
+        if !unchanged {
+            errors.push(format!(
+                "Codex agent role changed during publication: {}",
+                change.path.display()
+            ));
+            continue;
+        }
+        if let Err(error) =
+            restore_optional_file(&change.path, change.before.as_deref().map(str::as_bytes))
+        {
+            errors.push(error.to_string());
+        }
+    }
+    errors
+}
+
+thread_local! {
+    // Force repair wraps the synchronous switch, which also polls any
+    // takeover and hot-switch futures on the calling thread.
+    static FORCE_REPAIR_ROLE_CHANGES: std::cell::RefCell<Option<Vec<CodexRoleFileChange>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct CaptureCodexRoleChanges<'a> {
+    changes: &'a mut Vec<CodexRoleFileChange>,
+    previous: Option<Vec<CodexRoleFileChange>>,
+}
+
+impl Drop for CaptureCodexRoleChanges<'_> {
+    fn drop(&mut self) {
+        let recorded =
+            FORCE_REPAIR_ROLE_CHANGES.with(|changes| changes.replace(self.previous.take()));
+        self.changes.extend(recorded.unwrap_or_default());
+    }
+}
+
+/// Exact live inputs and generated outputs for rollback of a force repair.
+pub(crate) struct CodexLivePublicationSnapshot {
+    config_path: PathBuf,
+    config: Option<String>,
+    dependents: Vec<(PathBuf, Option<Vec<u8>>)>,
+    role_changes: Vec<CodexRoleFileChange>,
+}
+
+impl CodexLivePublicationSnapshot {
+    pub(crate) fn config_text(&self) -> &str {
+        self.config.as_deref().unwrap_or_default()
+    }
+
+    pub(crate) fn record_role_changes<T>(&mut self, switch: impl FnOnce() -> T) -> T {
+        let _capture = CaptureCodexRoleChanges {
+            changes: &mut self.role_changes,
+            previous: FORCE_REPAIR_ROLE_CHANGES.with(|changes| changes.replace(Some(Vec::new()))),
+        };
+        switch()
+    }
+
+    pub(crate) fn restore(&self) -> Result<(), AppError> {
+        let _live_guard = codex_live_write_lock()
+            .lock()
+            .map_err(|_| AppError::Config("Codex live config write lock is poisoned".into()))?;
+        let _catalog_guard = codex_catalog_cache_publish_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut errors = restore_codex_role_changes(&self.role_changes);
+        let files = self
+            .dependents
+            .iter()
+            .map(|(path, bytes)| (path, bytes.as_deref()))
+            .chain(std::iter::once((
+                &self.config_path,
+                self.config.as_deref().map(str::as_bytes),
+            )));
+        for (path, bytes) in files {
+            let restore = capture_optional_file(path).and_then(|current| {
+                if current.as_deref() == bytes {
+                    return Ok(());
+                }
+                restore_optional_file(path, bytes)
+            });
+            if let Err(error) = restore {
+                errors.push(error.to_string());
+            }
+        }
+        if errors.is_empty() {
+            return Ok(());
+        }
+        Err(AppError::Message(errors.join("; ")))
+    }
+}
+
+pub(crate) fn capture_codex_live_publication_snapshot(
+) -> Result<CodexLivePublicationSnapshot, AppError> {
+    let _live_guard = codex_live_write_lock()
+        .lock()
+        .map_err(|_| AppError::Config("Codex live config write lock is poisoned".into()))?;
+    let _catalog_guard = codex_catalog_cache_publish_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let config_path = get_codex_config_path();
+    let config = capture_optional_file(&config_path)?
+        .map(String::from_utf8)
+        .transpose()
+        .map_err(|error| {
+            AppError::Config(format!("Codex config.toml is not valid UTF-8: {error}"))
+        })?;
+    let dependents = [
+        get_codex_model_catalog_path(),
+        get_codex_models_cache_backup_path(),
+        get_codex_models_cache_path(),
+        get_codex_auth_path(),
+        crate::codex_config_consistency::managed_activation_receipt_path(),
+    ]
+    .into_iter()
+    .map(|path| capture_optional_file(&path).map(|snapshot| (path, snapshot)))
+    .collect::<Result<_, _>>()?;
+    Ok(CodexLivePublicationSnapshot {
+        config_path,
+        config,
+        dependents,
+        role_changes: Vec::new(),
+    })
+}
+
+fn validate_generated_codex_catalog(catalog: &Value) -> Result<(), AppError> {
     let models = catalog
         .get("models")
         .and_then(Value::as_array)
@@ -7848,33 +8286,92 @@ where
             "Codex generated model catalog entry {index} is missing both base_instructions and model_messages.instructions_template"
         )));
     }
+    Ok(())
+}
+
+type VerifyCatalogPublication<'a> = dyn Fn() -> Result<(), AppError> + 'a;
+
+/// Restore the generated files when the dependent publication fails or the
+/// TOML commit must be retried. The live TOML selects the readable revision.
+fn publish_codex_catalog_and_models_cache_transactionally<F>(
+    catalog_path: &Path,
+    catalog: Option<&Value>,
+    cache_path: &Path,
+    backup_path: &Path,
+    verify_before_write: Option<&VerifyCatalogPublication<'_>>,
+    publish_dependents: F,
+) -> Result<bool, AppError>
+where
+    F: FnOnce(&mut Vec<CodexRoleFileChange>) -> Result<bool, AppError>,
+{
+    if let Some(catalog) = catalog {
+        validate_generated_codex_catalog(catalog)?;
+    }
     let _guard = codex_catalog_cache_publish_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let catalog_before = capture_optional_file(catalog_path)?;
+    let catalog_before = catalog
+        .map(|_| capture_optional_file(catalog_path))
+        .transpose()?;
     let cache_before = capture_optional_file(cache_path)?;
     let backup_before = capture_optional_file(backup_path)?;
 
-    write_json_file(catalog_path, catalog)?;
-    if let Err(error) = sync_cache() {
-        let rollback = [
-            (backup_path, backup_before.as_deref()),
-            (cache_path, cache_before.as_deref()),
-            (catalog_path, catalog_before.as_deref()),
+    if let Some(verify) = verify_before_write {
+        verify()?;
+    }
+    if let Some(catalog) = catalog {
+        write_json_file(catalog_path, catalog)?;
+        #[cfg(test)]
+        CODEX_CATALOG_PUBLICATIONS.with(|count| count.set(count.get() + 1));
+    }
+    let mut role_changes = Vec::new();
+    let result = publish_dependents(&mut role_changes);
+    if matches!(&result, Ok(true)) {
+        FORCE_REPAIR_ROLE_CHANGES.with(|changes| {
+            if let Some(changes) = changes.borrow_mut().as_mut() {
+                changes.extend(role_changes);
+            }
+        });
+        return result;
+    }
+    let mut rollback = restore_codex_role_changes(&role_changes);
+    rollback.extend(
+        [
+            Some((backup_path, backup_before.as_deref())),
+            Some((cache_path, cache_before.as_deref())),
+            catalog_before
+                .as_ref()
+                .map(|bytes| (catalog_path, bytes.as_deref())),
         ]
         .into_iter()
+        .flatten()
         .filter_map(|(path, snapshot)| restore_optional_file(path, snapshot).err())
-        .map(|rollback_error| rollback_error.to_string())
-        .collect::<Vec<_>>();
-        if rollback.is_empty() {
-            return Err(error);
-        }
-        return Err(AppError::Message(format!(
-            "Codex catalog/cache projection failed: {error}; rollback also failed: {}",
-            rollback.join("; ")
-        )));
+        .map(|error| error.to_string()),
+    );
+    if rollback.is_empty() {
+        return result;
     }
-    Ok(())
+    let reason = match result {
+        Err(error) => error.to_string(),
+        Ok(_) => "config.toml changed before commit".to_string(),
+    };
+    Err(AppError::Message(format!(
+        "Codex catalog projection failed: {reason}; rollback also failed: {}",
+        rollback.join("; ")
+    )))
+}
+
+fn copy_codex_models_cache_with_instruction_sources(
+    source: &Path,
+    destination: &Path,
+    mut cache: Value,
+) -> Result<(), AppError> {
+    if backfill_codex_cache_instruction_sources(&mut cache) {
+        write_json_file(destination, &cache)
+    } else {
+        let bytes = fs::read(source).map_err(|e| AppError::io(source, e))?;
+        atomic_write(destination, &bytes)
+    }
 }
 
 /// 在退出 MultiRouter 或清空模型目录时恢复 Codex 原始模型缓存。
@@ -7888,18 +8385,13 @@ fn restore_codex_models_cache_if_cc_switch_owned() -> Result<(), AppError> {
         return Ok(());
     }
 
-    if let Some(mut backup) = read_json_file_if_exists(&backup_path)? {
+    if let Some(backup) = read_json_file_if_exists(&backup_path)? {
         if codex_models_cache_is_cc_switch_owned(&backup) {
             delete_file(&cache_path)?;
             delete_file(&backup_path)?;
             return Ok(());
         }
-        if backfill_codex_cache_instruction_sources(&mut backup) {
-            write_json_file(&cache_path, &backup)?;
-        } else {
-            let backup = fs::read(&backup_path).map_err(|e| AppError::io(&backup_path, e))?;
-            atomic_write(&cache_path, &backup)?;
-        }
+        copy_codex_models_cache_with_instruction_sources(&backup_path, &cache_path, backup)?;
         delete_file(&backup_path).ok();
     } else {
         delete_file(&cache_path).ok();
@@ -7909,26 +8401,13 @@ fn restore_codex_models_cache_if_cc_switch_owned() -> Result<(), AppError> {
 
 /// Generate Codex `model_catalog_json` from provider settings and inject/remove
 /// the top-level TOML field that points Codex to the generated file.
+#[cfg(test)]
 pub(crate) fn prepare_codex_config_text_with_model_catalog_without_provider_context(
     settings: &Value,
     config_text: &str,
     profile: CodexCatalogToolProfile,
 ) -> Result<String, AppError> {
     prepare_codex_config_text_with_model_catalog_impl(settings, config_text, profile, None)
-}
-
-pub(crate) fn prepare_codex_config_text_with_model_catalog_and_provider_context(
-    settings: &Value,
-    config_text: &str,
-    profile: CodexCatalogToolProfile,
-    provider_context: &ProviderClassificationContext,
-) -> Result<String, AppError> {
-    prepare_codex_config_text_with_model_catalog_impl(
-        settings,
-        config_text,
-        profile,
-        Some(provider_context),
-    )
 }
 
 /// Presentation is applied after official enrichment. Raw provider metadata
@@ -8002,16 +8481,9 @@ fn apply_codex_router_catalog_preferences(catalog: &mut Value, settings: &Value)
             .and_then(Value::as_str)
             .is_some_and(|candidate| candidate.eq_ignore_ascii_case(&first_id))
     });
-    let supported_levels = first
-        .get("supported_reasoning_levels")
-        .or_else(|| first.get("supported_reasoning_efforts"))
-        .or_else(|| first.get("supportedReasoningEfforts"));
-    let requested_effort = requested
-        .parse::<crate::proxy::providers::codex_reasoning::CodexReasoningEffort>()
-        .ok()?;
-    let supported = if requested_effort
-        == crate::proxy::providers::codex_reasoning::CodexReasoningEffort::Ultra
-    {
+    let supported_levels = first.as_object().and_then(codex_picker_reasoning_levels);
+    let requested_effort = requested.parse::<CodexReasoningEffort>().ok()?;
+    let supported = if requested_effort == CodexReasoningEffort::Ultra {
         if codex_subagent_version(settings).as_str() == "v1" {
             false
         } else {
@@ -8032,30 +8504,20 @@ fn apply_codex_router_catalog_preferences(catalog: &mut Value, settings: &Value)
                 })
         }
     } else {
-        supported_levels
-            .and_then(Value::as_array)
-            .is_some_and(|levels| {
-                levels
-                    .iter()
-                    .any(|level| codex_reasoning_effort_name(level) == Some(requested))
-            })
+        supported_levels.is_some_and(|levels| {
+            recognized_codex_picker_efforts(levels).any(|effort| effort == requested)
+        })
     };
     if !supported {
         return None;
     }
-    if requested_effort == crate::proxy::providers::codex_reasoning::CodexReasoningEffort::Ultra {
+    if requested_effort == CodexReasoningEffort::Ultra {
         // Ultra is a Codex V2 orchestration preference. It is deliberately
         // kept out of the provider-native catalog default fields.
         return Some(requested.to_string());
     }
     let object = first.as_object_mut()?;
-    for field in [
-        "default_reasoning_level",
-        "default_reasoning_effort",
-        "defaultReasoningEffort",
-    ] {
-        object.insert(field.to_string(), json!(requested));
-    }
+    write_codex_picker_default_reasoning_aliases(object, Some(requested));
     Some(requested.to_string())
 }
 
@@ -8111,22 +8573,39 @@ fn compact_codex_router_provider_label(provider: &str) -> String {
 
 fn projected_codex_model_catalog(
     settings: &Value,
+    source_models: &CatalogModelIndex<'_>,
     config_text: &str,
     profile: CodexCatalogToolProfile,
+    specs: &[CodexCatalogModelSpec],
     reasoning_authoritative_ids: &HashSet<String>,
-    compiled_reasoning: Option<&CompiledReasoning>,
+    compiled_summary_is_authoritative: bool,
 ) -> Result<(Value, Option<String>), AppError> {
-    let generated_catalog = codex_model_catalog_from_settings_with_compiled_reasoning(
-        settings,
-        config_text,
-        profile,
-        compiled_reasoning,
-    )?
-    .unwrap_or_else(|| json!({ "models": [] }));
+    let generated_catalog = render_codex_model_catalog(specs, config_text, profile)?
+        .unwrap_or_else(|| json!({ "models": [] }));
     let mut catalog = enrich_codex_catalog_with_official_metadata_and_authority(
         &generated_catalog,
         reasoning_authoritative_ids,
+        compiled_summary_is_authoritative,
     )?;
+    if let Some(models) = catalog.get_mut("models").and_then(Value::as_array_mut) {
+        for model in models {
+            let Some(id) = codex_model_stable_id(model) else {
+                continue;
+            };
+            let CatalogModelLookup::Found(source) = source_models.lookup(&id) else {
+                continue;
+            };
+            for fields in REASONING_SUMMARY_PICKER_FIELDS {
+                let value = declared_reasoning_summary_field(source, fields)
+                    .or_else(|| declared_reasoning_summary_field(model, fields));
+                if let Some(value) = value.map(ToString::to_string) {
+                    for field in fields {
+                        model[field] = json!(value);
+                    }
+                }
+            }
+        }
+    }
     if let Some(fingerprint) = settings
         .pointer("/codexRoutingProjection/dependencyFingerprint")
         .and_then(Value::as_str)
@@ -8146,6 +8625,7 @@ fn projected_codex_model_catalog(
     Ok((catalog, router_effort))
 }
 
+#[cfg(test)]
 fn prepare_codex_config_text_with_model_catalog_impl(
     settings: &Value,
     config_text: &str,
@@ -8159,11 +8639,13 @@ fn prepare_codex_config_text_with_model_catalog_impl(
         provider_context,
         None,
         None,
+        None,
     )
 }
 
 /// Use only a fresh compiler artifact to carry target-scoped evidence into
 /// the Codex-facing projection. A stored fingerprint by itself grants nothing.
+#[cfg(test)]
 pub(crate) fn prepare_codex_config_text_with_model_catalog_and_projection_artifact(
     settings: &Value,
     config_text: &str,
@@ -8179,9 +8661,11 @@ pub(crate) fn prepare_codex_config_text_with_model_catalog_and_projection_artifa
         provider_context,
         Some(&reasoning),
         artifact.common_reasoning_effort(),
+        Some(&artifact.router_provider_id),
     )
 }
 
+#[cfg(test)]
 fn prepare_codex_config_text_with_model_catalog_compiled(
     settings: &Value,
     config_text: &str,
@@ -8189,7 +8673,266 @@ fn prepare_codex_config_text_with_model_catalog_compiled(
     provider_context: Option<&ProviderClassificationContext>,
     compiled_reasoning: Option<&CompiledReasoning>,
     common_reasoning_effort: Option<SubagentReasoningEffort>,
+    logical_provider: Option<&str>,
 ) -> Result<String, AppError> {
+    let prepared = plan_codex_config_with_model_catalog_compiled(
+        settings,
+        config_text,
+        profile,
+        provider_context,
+        compiled_reasoning,
+        common_reasoning_effort,
+        CodexCatalogOwner {
+            logical_provider,
+            ..Default::default()
+        },
+    )?;
+    prepared.publish(settings, provider_context)?;
+    Ok(prepared.config_text)
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CodexCatalogOwner<'a> {
+    pub(crate) logical_provider: Option<&'a str>,
+    pub(crate) is_official: bool,
+}
+
+pub(crate) struct PreparedCodexConfig {
+    pub(crate) config_text: String,
+    pub(crate) owns_official_context: bool,
+    catalog: Option<PreparedCodexCatalog>,
+}
+
+struct PreparedCodexCatalog {
+    path: PathBuf,
+    contents: Value,
+    specs: Vec<CodexCatalogModelSpec>,
+    reasoning_authoritative_ids: HashSet<String>,
+}
+
+impl PreparedCodexConfig {
+    pub(crate) fn matches_published_catalog(&self, config_text: &str) -> bool {
+        self.catalog.as_ref().is_none_or(|expected| {
+            read_codex_model_catalog_snapshot(config_text)
+                .is_ok_and(|actual| actual.as_ref() == Some(&expected.contents))
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn publish(
+        &self,
+        settings: &Value,
+        provider_context: Option<&ProviderClassificationContext>,
+    ) -> Result<(), AppError> {
+        self.publish_and_commit(settings, provider_context, || Ok(true))
+            .map(|_| ())
+    }
+
+    pub(crate) fn publish_and_commit(
+        &self,
+        settings: &Value,
+        provider_context: Option<&ProviderClassificationContext>,
+        commit: impl FnOnce() -> Result<bool, AppError>,
+    ) -> Result<bool, AppError> {
+        // Publication may run while a provider switch lock is held. Refresh
+        // the official snapshot asynchronously so the writer never waits on
+        // the network. Planning and inspection only read the cached snapshot.
+        schedule_codex_public_official_catalog_refresh();
+        publish_prepared_codex_catalog(
+            self.catalog.as_ref(),
+            settings,
+            provider_context,
+            None,
+            commit,
+        )
+    }
+}
+
+fn publish_prepared_codex_catalog(
+    catalog: Option<&PreparedCodexCatalog>,
+    settings: &Value,
+    provider_context: Option<&ProviderClassificationContext>,
+    verify_before_write: Option<&VerifyCatalogPublication<'_>>,
+    commit: impl FnOnce() -> Result<bool, AppError>,
+) -> Result<bool, AppError> {
+    let catalog_path = catalog
+        .map(|catalog| catalog.path.clone())
+        .unwrap_or_else(get_codex_model_catalog_path);
+    publish_codex_catalog_and_models_cache_transactionally(
+        &catalog_path,
+        catalog.map(|catalog| &catalog.contents),
+        &get_codex_models_cache_path(),
+        &get_codex_models_cache_backup_path(),
+        verify_before_write,
+        |changes| {
+            if let Some(catalog) = catalog {
+                sync_codex_models_cache_with_cc_switch_catalog_and_authority(
+                    &catalog.contents,
+                    &catalog.reasoning_authoritative_ids,
+                )?;
+                publish_codex_managed_agent_files(
+                    &catalog.specs,
+                    codex_subagent_version(settings),
+                    settings,
+                    provider_context,
+                    changes,
+                )?;
+            } else {
+                restore_codex_models_cache_if_cc_switch_owned()?;
+                prune_stale_codex_managed_agent_files(
+                    &get_codex_agents_dir(),
+                    &HashSet::new(),
+                    changes,
+                )?;
+            }
+            commit()
+        },
+    )
+}
+
+/// Refresh an already-owned catalog using the current TOML snapshot. Its
+/// catalog can depend on the live model, so replan when an external edit is
+/// detected.
+pub(crate) fn reconcile_codex_live_catalog_atomic<F>(
+    settings: &Value,
+    profile: CodexCatalogToolProfile,
+    provider_context: &ProviderClassificationContext,
+    owner: CodexCatalogOwner<'_>,
+    validate_live: F,
+    verify_provider_revision: &VerifyCatalogPublication<'_>,
+) -> Result<String, AppError>
+where
+    F: Fn(&str) -> Result<(), AppError>,
+{
+    reconcile_codex_catalog_plan_checked(
+        settings,
+        Some(provider_context),
+        false,
+        None,
+        Some(verify_provider_revision),
+        |live| {
+            validate_live(live)?;
+            plan_codex_config_with_model_catalog(
+                settings,
+                live,
+                profile,
+                Some(provider_context),
+                None,
+                owner,
+            )
+        },
+    )
+}
+
+pub(crate) fn reconcile_codex_catalog_plan<F>(
+    settings: &Value,
+    provider_context: Option<&ProviderClassificationContext>,
+    schedule_official_refresh: bool,
+    auth: Option<&Value>,
+    plan: F,
+) -> Result<String, AppError>
+where
+    F: FnMut(&str) -> Result<PreparedCodexConfig, AppError>,
+{
+    reconcile_codex_catalog_plan_checked(
+        settings,
+        provider_context,
+        schedule_official_refresh,
+        auth,
+        None,
+        plan,
+    )
+}
+
+fn reconcile_codex_catalog_plan_checked<F>(
+    settings: &Value,
+    provider_context: Option<&ProviderClassificationContext>,
+    schedule_official_refresh: bool,
+    auth: Option<&Value>,
+    verify_before_write: Option<&VerifyCatalogPublication<'_>>,
+    mut plan: F,
+) -> Result<String, AppError>
+where
+    F: FnMut(&str) -> Result<PreparedCodexConfig, AppError>,
+{
+    let mut refresh_scheduled = false;
+    reconcile_codex_live_config_atomic_impl(
+        auth,
+        |live| {
+            let prepared = plan(live)?;
+            Ok(Some((prepared.config_text, prepared.catalog)))
+        },
+        |_, catalog, commit| {
+            if schedule_official_refresh && !refresh_scheduled {
+                schedule_codex_public_official_catalog_refresh();
+                refresh_scheduled = true;
+            }
+            publish_prepared_codex_catalog(
+                catalog.as_ref(),
+                settings,
+                provider_context,
+                verify_before_write,
+                commit,
+            )
+        },
+    )
+}
+
+/// Rebuild a catalog from a provider backup when its Provider record is no
+/// longer available. Route classification uses the backup's inline data.
+pub(crate) fn reconcile_codex_catalog_for_verbatim_restore_without_provider_context(
+    settings: &Value,
+    auth: Option<&Value>,
+    mut prepare_config: impl FnMut(&str) -> Result<String, AppError>,
+) -> Result<(), AppError> {
+    reconcile_codex_catalog_plan(settings, None, true, auth, |live| {
+        let config = prepare_config(live)?;
+        plan_codex_config_with_model_catalog(
+            settings,
+            &config,
+            CodexCatalogToolProfile::ProxyChat,
+            None,
+            None,
+            CodexCatalogOwner::default(),
+        )
+    })
+    .map(|_| ())
+}
+
+pub(crate) fn plan_codex_config_with_model_catalog(
+    settings: &Value,
+    config_text: &str,
+    profile: CodexCatalogToolProfile,
+    provider_context: Option<&ProviderClassificationContext>,
+    artifact: Option<&crate::codex_multirouter::projection::CodexRoutingProjectionArtifact>,
+    owner: CodexCatalogOwner<'_>,
+) -> Result<PreparedCodexConfig, AppError> {
+    let reasoning = artifact
+        .map(|artifact| compiled_reasoning_for_projection(settings, artifact))
+        .transpose()?;
+    plan_codex_config_with_model_catalog_compiled(
+        settings,
+        config_text,
+        profile,
+        provider_context,
+        reasoning.as_ref(),
+        artifact.and_then(|artifact| artifact.common_reasoning_effort()),
+        owner,
+    )
+}
+
+fn plan_codex_config_with_model_catalog_compiled(
+    settings: &Value,
+    config_text: &str,
+    profile: CodexCatalogToolProfile,
+    provider_context: Option<&ProviderClassificationContext>,
+    compiled_reasoning: Option<&CompiledReasoning>,
+    common_reasoning_effort: Option<SubagentReasoningEffort>,
+    owner: CodexCatalogOwner<'_>,
+) -> Result<PreparedCodexConfig, AppError> {
+    #[cfg(test)]
+    CODEX_CONFIG_PREPARATIONS.with(|count| count.set(count.get() + 1));
+
     let mut normalized_config = config_text
         .parse::<DocumentMut>()
         .map_err(|e| AppError::Message(format!("Invalid Codex config.toml: {e}")))?;
@@ -8201,19 +8944,19 @@ fn prepare_codex_config_text_with_model_catalog_compiled(
         })?,
         None => "",
     };
-    // Reject malformed app-owned boundaries before scheduling asynchronous
-    // refreshes, publishing files, or restoring/pruning a previous projection.
+    // Validate app-owned boundaries before deriving a projection.
     let _ = strip_codex_subagent_v2_policy_block(existing_instructions)?;
-    // Codex switches custom providers to StaticModelsManager when this catalog
-    // pointer is present, and the projection below only reads the official
-    // snapshot from disk. This function runs on synchronous projection paths,
-    // including the takeover write that holds the per-app switch lock: blocking
-    // here on the network used to stall takeover for the whole fetch timeout (or
-    // forever when the caller drives its own runtime). Refresh is therefore
-    // scheduled in the background instead of awaited.
-    schedule_codex_public_official_catalog_refresh();
+    let projection_fingerprint = settings
+        .pointer("/codexRoutingProjection/dependencyFingerprint")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|fingerprint| !fingerprint.is_empty());
+    // An explicitly empty inventory owns the generated catalog as well.
+    let generates_catalog = catalog_models(settings).is_some() || projection_fingerprint.is_some();
+    let owns_official_context = owner.is_official && generates_catalog;
     let normalized_config_text;
-    let config_text = if codex_multi_router_is_enabled(settings)
+    let config_text = if owns_official_context
+        || codex_multi_router_is_enabled(settings)
         || codex_document_uses_multi_router(&normalized_config)
     {
         remove_multi_router_context_overrides(&mut normalized_config);
@@ -8223,18 +8966,15 @@ fn prepare_codex_config_text_with_model_catalog_compiled(
         config_text
     };
     let catalog_path = get_codex_model_catalog_path();
+    let source_models = CatalogModelIndex::new(settings);
     let specs = codex_catalog_model_specs_with_compiled_reasoning(
         settings,
+        &source_models,
         config_text,
         compiled_reasoning,
     );
     let reasoning_authoritative_ids =
         codex_catalog_reasoning_authoritative_ids(&specs, compiled_reasoning);
-    let projection_fingerprint = settings
-        .pointer("/codexRoutingProjection/dependencyFingerprint")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|fingerprint| !fingerprint.is_empty());
     // A compiled router has one Codex-facing contract regardless of a caller's
     // legacy upstream format. Takeover and explicit resync must publish the
     // same template; per-model transport policy is applied from the catalog.
@@ -8243,7 +8983,6 @@ fn prepare_codex_config_text_with_model_catalog_compiled(
     } else {
         profile
     };
-    let has_catalog_inventory = catalog_models(settings).is_some();
 
     // 只使用与本次配置匹配的 runtime 声明；不借用其他已安装 Desktop 的版本。
     // 已知严格诊断生效时只保留 catalog 指针。
@@ -8251,14 +8990,20 @@ fn prepare_codex_config_text_with_model_catalog_compiled(
 
     // An explicitly empty included list must replace stale picker models, not
     // restore official models. Only an absent/malformed inventory relinquishes ownership.
-    if !specs.is_empty() || has_catalog_inventory || projection_fingerprint.is_some() {
-        let (catalog, router_effort) = projected_codex_model_catalog(
+    if generates_catalog {
+        let (mut catalog, router_effort) = projected_codex_model_catalog(
             settings,
+            &source_models,
             config_text,
             profile,
+            &specs,
             &reasoning_authoritative_ids,
-            compiled_reasoning,
+            compiled_reasoning.is_some(),
         )?;
+        let logical_provider = owner
+            .logical_provider
+            .or_else(|| codex_catalog_router_id(settings));
+        bind_codex_catalog_revision(&mut catalog, logical_provider);
         let config_text = set_codex_model_catalog_projection_fields(
             config_text,
             Some(&catalog_path),
@@ -8315,25 +9060,16 @@ fn prepare_codex_config_text_with_model_catalog_compiled(
             codex_subagent_version(settings),
             provider_context,
         )?;
-        publish_codex_catalog_and_models_cache_transactionally(
-            &catalog_path,
-            &catalog,
-            &get_codex_models_cache_path(),
-            &get_codex_models_cache_backup_path(),
-            || {
-                sync_codex_models_cache_with_cc_switch_catalog_and_authority(
-                    &catalog,
-                    &reasoning_authoritative_ids,
-                )
-            },
-        )?;
-        sync_codex_managed_agent_files_with_settings(
-            &specs,
-            codex_subagent_version(settings),
-            settings,
-            provider_context,
-        )?;
-        Ok(config_text)
+        Ok(PreparedCodexConfig {
+            config_text,
+            owns_official_context,
+            catalog: Some(PreparedCodexCatalog {
+                path: catalog_path,
+                contents: catalog,
+                specs,
+                reasoning_authoritative_ids,
+            }),
+        })
     } else {
         let config_text = set_codex_model_catalog_projection_fields(
             config_text,
@@ -8356,9 +9092,11 @@ fn prepare_codex_config_text_with_model_catalog_compiled(
             codex_subagent_version(settings),
             provider_context,
         )?;
-        restore_codex_models_cache_if_cc_switch_owned()?;
-        prune_stale_codex_managed_agent_files(&get_codex_agents_dir(), &HashSet::new())?;
-        Ok(config_text)
+        Ok(PreparedCodexConfig {
+            config_text,
+            owns_official_context,
+            catalog: None,
+        })
     }
 }
 
@@ -8379,15 +9117,100 @@ pub(crate) fn publish_codex_multirouter_projection_for_database(
     db: &crate::database::Database,
     artifact: &crate::codex_multirouter::projection::CodexRoutingProjectionArtifact,
 ) -> Result<crate::codex_multirouter::projection::ProjectionReadBack, AppError> {
-    let provider_context = codex_provider_classification_context(db)?;
-    let compiled_reasoning =
-        compiled_reasoning_for_projection(&artifact.projection_settings, artifact)?;
-    publish_codex_multirouter_projection_compiled(
-        &artifact.projection_settings,
-        Some(&provider_context),
-        Some(&compiled_reasoning),
-        artifact.common_reasoning_effort(),
-    )
+    publish_codex_multirouter_projection_with_provider_config(db, artifact, None)
+}
+
+pub(crate) fn publish_codex_multirouter_projection_with_provider_config(
+    db: &Database,
+    artifact: &CodexRoutingProjectionArtifact,
+    provider_config: Option<&str>,
+) -> Result<ProjectionReadBack, AppError> {
+    let providers = db.get_all_providers("codex")?.into_iter().collect();
+    CodexProjectionInputs::new(db, artifact, &providers)?
+        .publish_with_provider_config(provider_config)
+}
+
+/// Provider-derived inputs shared within one live projection attempt.
+pub(crate) struct CodexProjectionInputs<'a> {
+    db: &'a Database,
+    artifact: &'a CodexRoutingProjectionArtifact,
+    providers: &'a HashMap<String, Provider>,
+    provider_context: ProviderClassificationContext,
+    compiled_reasoning: CompiledReasoning,
+}
+
+impl<'a> CodexProjectionInputs<'a> {
+    pub(crate) fn new(
+        db: &'a Database,
+        artifact: &'a CodexRoutingProjectionArtifact,
+        providers: &'a HashMap<String, Provider>,
+    ) -> Result<Self, AppError> {
+        Ok(Self {
+            db,
+            artifact,
+            providers,
+            provider_context: ProviderClassificationContext::from_providers(providers.values()),
+            compiled_reasoning: compiled_reasoning_for_projection(
+                &artifact.projection_settings,
+                artifact,
+            )?,
+        })
+    }
+
+    fn plan_auth(&self, live: &str) -> Result<Option<String>, AppError> {
+        crate::services::proxy::ProxyService::plan_codex_v2_takeover_auth_config(
+            self.db,
+            self.artifact,
+            live,
+            self.providers,
+        )
+    }
+
+    pub(crate) fn publish_with_provider_config(
+        &self,
+        provider_config: Option<&str>,
+    ) -> Result<ProjectionReadBack, AppError> {
+        self.publish(provider_config, None)
+    }
+
+    pub(crate) fn publish_after_official_refresh(
+        &self,
+        scope: OfficialCatalogRefreshScope,
+        verify_provider_revision: &dyn Fn() -> Result<(), AppError>,
+    ) -> Result<ProjectionReadBack, AppError> {
+        self.publish(
+            None,
+            Some(OfficialCatalogRefreshPublication {
+                scope,
+                verify_provider_revision,
+            }),
+        )
+    }
+
+    fn publish(
+        &self,
+        provider_config: Option<&str>,
+        refresh: Option<OfficialCatalogRefreshPublication<'_>>,
+    ) -> Result<ProjectionReadBack, AppError> {
+        publish_codex_multirouter_projection_compiled(
+            &self.artifact.projection_settings,
+            Some(&self.provider_context),
+            Some(&self.compiled_reasoning),
+            self.artifact.common_reasoning_effort(),
+            provider_config,
+            refresh,
+            Some(&|live: &str| self.plan_auth(live)),
+        )
+    }
+
+    pub(crate) fn read_back(&self) -> Result<ProjectionReadBack, AppError> {
+        read_back_codex_multirouter_projection_compiled(
+            &self.artifact.projection_settings,
+            Some(&self.provider_context),
+            Some(&self.compiled_reasoning),
+            Some(&|live: &str| self.plan_auth(live)),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -8395,7 +9218,78 @@ fn publish_codex_multirouter_projection_impl(
     projection_settings: &Value,
     provider_context: Option<&ProviderClassificationContext>,
 ) -> Result<crate::codex_multirouter::projection::ProjectionReadBack, AppError> {
-    publish_codex_multirouter_projection_compiled(projection_settings, provider_context, None, None)
+    publish_codex_multirouter_projection_compiled(
+        projection_settings,
+        provider_context,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+}
+
+type PlanCodexAuthConfig<'a> = dyn Fn(&str) -> Result<Option<String>, AppError> + 'a;
+
+struct OfficialCatalogRefreshPublication<'a> {
+    scope: OfficialCatalogRefreshScope,
+    verify_provider_revision: &'a VerifyCatalogPublication<'a>,
+}
+
+fn codex_router_facade_is_installed(document: &DocumentMut) -> bool {
+    let provider = CC_SWITCH_CODEX_ROUTER_MODEL_PROVIDER_ID;
+    document.get("model_provider").and_then(Item::as_str) == Some(provider)
+        && document
+            .get("model_providers")
+            .and_then(|providers| providers.get(provider))
+            .and_then(|provider| provider.get("base_url"))
+            .and_then(Item::as_str)
+            .is_some_and(|base_url| !base_url.trim().is_empty())
+}
+
+fn codex_router_projection_config<'a>(
+    live: &'a str,
+    provider_config: Option<&str>,
+) -> Result<std::borrow::Cow<'a, str>, AppError> {
+    let mut live_document = live
+        .parse::<DocumentMut>()
+        .map_err(|error| AppError::Config(format!("Invalid live Codex config.toml: {error}")))?;
+    if codex_router_facade_is_installed(&live_document) {
+        let Some(provider_config) = provider_config else {
+            return Ok(live.into());
+        };
+        let provider_config = normalize_codex_config_text_for_live_read(provider_config)?;
+        let provider_document = provider_config.parse::<DocumentMut>().map_err(|error| {
+            AppError::Config(format!("Invalid provider Codex config.toml: {error}"))
+        })?;
+        // The active facade owns routing and credentials. V2 records can
+        // retain an older provider's TOML or store preferences alone.
+        merge_codex_provider_preferences(&mut live_document, &provider_document, |key| {
+            !matches!(
+                key,
+                "model_provider"
+                    | "openai_base_url"
+                    | "base_url"
+                    | "wire_api"
+                    | "experimental_bearer_token"
+            )
+        });
+        apply_codex_desktop_reasoning_efforts(&mut live_document);
+        return Ok(live_document.to_string().into());
+    }
+
+    if let Some(provider_config) = provider_config {
+        let merged = merge_codex_provider_config_texts(live, provider_config)?;
+        let document = merged.parse::<DocumentMut>().map_err(|error| {
+            AppError::Config(format!("Invalid merged Codex config.toml: {error}"))
+        })?;
+        if codex_router_facade_is_installed(&document) {
+            return Ok(merged.into());
+        }
+    }
+    Err(AppError::Config(
+        "Activate the Codex Router before publishing its live model catalog".to_string(),
+    ))
 }
 
 fn publish_codex_multirouter_projection_compiled(
@@ -8403,6 +9297,9 @@ fn publish_codex_multirouter_projection_compiled(
     provider_context: Option<&ProviderClassificationContext>,
     compiled_reasoning: Option<&CompiledReasoning>,
     common_reasoning_effort: Option<SubagentReasoningEffort>,
+    provider_config: Option<&str>,
+    refresh: Option<OfficialCatalogRefreshPublication<'_>>,
+    plan_auth: Option<&PlanCodexAuthConfig<'_>>,
 ) -> Result<crate::codex_multirouter::projection::ProjectionReadBack, AppError> {
     let _expected_fingerprint = projection_settings
         .pointer("/codexRoutingProjection/dependencyFingerprint")
@@ -8414,21 +9311,42 @@ fn publish_codex_multirouter_projection_compiled(
                 "Codex MultiRouter projection dependency fingerprint is missing".to_string(),
             )
         })?;
-    reconcile_codex_live_config_atomic(|live_config| {
-        prepare_codex_config_text_with_model_catalog_compiled(
-            projection_settings,
-            live_config,
-            CodexCatalogToolProfile::NativeResponses,
-            provider_context,
-            compiled_reasoning,
-            common_reasoning_effort,
-        )
-    })?;
+    reconcile_codex_catalog_plan_checked(
+        projection_settings,
+        provider_context,
+        refresh.is_none(),
+        None,
+        refresh
+            .as_ref()
+            .map(|refresh| refresh.verify_provider_revision),
+        |live_config| {
+            if let Some(refresh) = &refresh {
+                refresh
+                    .scope
+                    .verify_live_config(live_config, &get_codex_config_dir())
+                    .map_err(|reason| AppError::Config(reason.to_string()))?;
+            }
+            // Provider preferences and the compiled catalog share one config write.
+            let config = codex_router_projection_config(live_config, provider_config)?;
+            let config = config.as_ref();
+            let auth_config = plan_auth.map(|plan| plan(config)).transpose()?.flatten();
+            plan_codex_config_with_model_catalog_compiled(
+                projection_settings,
+                auth_config.as_deref().unwrap_or(config),
+                CodexCatalogToolProfile::NativeResponses,
+                provider_context,
+                compiled_reasoning,
+                common_reasoning_effort,
+                CodexCatalogOwner::default(),
+            )
+        },
+    )?;
 
     read_back_codex_multirouter_projection_compiled(
         projection_settings,
         provider_context,
         compiled_reasoning,
+        plan_auth,
     )
 }
 
@@ -8436,14 +9354,19 @@ pub(crate) fn read_back_codex_multirouter_projection_for_database(
     db: &crate::database::Database,
     artifact: &crate::codex_multirouter::projection::CodexRoutingProjectionArtifact,
 ) -> Result<crate::codex_multirouter::projection::ProjectionReadBack, AppError> {
-    let provider_context = codex_provider_classification_context(db)?;
-    let compiled_reasoning =
-        compiled_reasoning_for_projection(&artifact.projection_settings, artifact)?;
-    read_back_codex_multirouter_projection_compiled(
-        &artifact.projection_settings,
-        Some(&provider_context),
-        Some(&compiled_reasoning),
-    )
+    let providers = db
+        .get_all_providers("codex")?
+        .into_iter()
+        .collect::<HashMap<_, _>>();
+    read_back_codex_multirouter_projection_with_providers(db, artifact, &providers)
+}
+
+pub(crate) fn read_back_codex_multirouter_projection_with_providers(
+    db: &Database,
+    artifact: &CodexRoutingProjectionArtifact,
+    providers: &HashMap<String, Provider>,
+) -> Result<ProjectionReadBack, AppError> {
+    CodexProjectionInputs::new(db, artifact, providers)?.read_back()
 }
 
 #[cfg(test)]
@@ -8451,13 +9374,19 @@ fn read_back_codex_multirouter_projection_impl(
     projection_settings: &Value,
     provider_context: Option<&ProviderClassificationContext>,
 ) -> Result<crate::codex_multirouter::projection::ProjectionReadBack, AppError> {
-    read_back_codex_multirouter_projection_compiled(projection_settings, provider_context, None)
+    read_back_codex_multirouter_projection_compiled(
+        projection_settings,
+        provider_context,
+        None,
+        None,
+    )
 }
 
 fn read_back_codex_multirouter_projection_compiled(
     projection_settings: &Value,
     provider_context: Option<&ProviderClassificationContext>,
     compiled_reasoning: Option<&CompiledReasoning>,
+    plan_auth: Option<&PlanCodexAuthConfig<'_>>,
 ) -> Result<crate::codex_multirouter::projection::ProjectionReadBack, AppError> {
     let expected_fingerprint = projection_settings
         .pointer("/codexRoutingProjection/dependencyFingerprint")
@@ -8471,33 +9400,50 @@ fn read_back_codex_multirouter_projection_compiled(
         })?;
 
     let live_after = read_codex_config_text()?;
+    let facade_verified = plan_auth
+        .map(|plan| plan(&live_after))
+        .transpose()?
+        .flatten()
+        .is_none();
+    let source_models = CatalogModelIndex::new(projection_settings);
     let specs = codex_catalog_model_specs_with_compiled_reasoning(
         projection_settings,
+        &source_models,
         &live_after,
         compiled_reasoning,
     );
     let reasoning_authoritative_ids =
         codex_catalog_reasoning_authoritative_ids(&specs, compiled_reasoning);
-    let (expected_catalog, _) = projected_codex_model_catalog(
+    let (mut expected_catalog, _) = projected_codex_model_catalog(
         projection_settings,
+        &source_models,
         &live_after,
         CodexCatalogToolProfile::NativeResponses,
+        &specs,
         &reasoning_authoritative_ids,
-        compiled_reasoning,
+        compiled_reasoning.is_some(),
     )?;
+    let expected_revision = bind_codex_catalog_revision(
+        &mut expected_catalog,
+        codex_catalog_router_id(projection_settings),
+    );
+    let live_document = live_after.parse::<DocumentMut>().ok();
+    let config_revision_matches = live_document
+        .as_ref()
+        .and_then(codex_catalog_revision_in_document)
+        == Some(expected_revision.as_str());
     let catalog: Value = read_json_file(&get_codex_model_catalog_path())?;
     let read_fingerprint = catalog
         .get("ccSwitchRoutingDependencyFingerprint")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let catalog_verified = read_fingerprint == expected_fingerprint && catalog == expected_catalog;
-    let config_verified = live_after
-        .parse::<DocumentMut>()
-        .ok()
-        .is_some_and(|document| {
-            let provider_id = active_codex_model_provider_id(&document);
-            if provider_id.as_deref() != Some(CC_SWITCH_CODEX_ROUTER_MODEL_PROVIDER_ID) {
+    let catalog_verified = config_revision_matches
+        && read_fingerprint == expected_fingerprint
+        && catalog == expected_catalog;
+    let config_verified = config_revision_matches
+        && live_document.is_some_and(|document| {
+            if !codex_router_facade_is_installed(&document) {
                 return false;
             }
             if document.get("model_context_window").is_some()
@@ -8557,27 +9503,43 @@ fn read_back_codex_multirouter_projection_compiled(
             };
             provider_models(&observed_config) == provider_models(&expected_config)
         });
-    let expected_cache_models = projected_codex_models_cache_entries(
-        &expected_catalog,
-        &codex_official_models_snapshot().unwrap_or_default(),
-        &reasoning_authoritative_ids,
-    )
-    .map(Value::Array);
-    let cache_verified = read_json_file_if_exists(&get_codex_models_cache_path())?
-        .as_ref()
-        .is_some_and(|cache| {
-            codex_models_cache_is_cc_switch_owned(cache)
-                && cache.get("ccSwitchModelProvider")
-                    == expected_catalog.get("ccSwitchModelProvider")
-                && cache
+    let cache_verified = match read_json_file_if_exists(&get_codex_models_cache_path())? {
+        // On initial publication the TOML catalog can be usable before Codex
+        // has recorded its client version. A versioned backup makes the
+        // missing live cache recoverable and part of the read-back contract.
+        None => read_json_file_if_exists(&get_codex_models_cache_backup_path())?
+            .as_ref()
+            .and_then(official_models_backup_client_version)
+            .is_none(),
+        Some(cache) if codex_models_cache_client_version(&cache).is_none() => {
+            !codex_models_cache_is_cc_switch_owned(&cache)
+        }
+        Some(cache)
+            if !codex_models_cache_is_cc_switch_owned(&cache)
+                || !config_revision_matches
+                || cache.get(CODEX_CATALOG_REVISION_FIELD)
+                    != expected_catalog.get(CODEX_CATALOG_REVISION_FIELD)
+                || cache.get("ccSwitchModelProvider")
+                    != expected_catalog.get("ccSwitchModelProvider")
+                || cache
                     .get("ccSwitchRoutingDependencyFingerprint")
                     .and_then(Value::as_str)
-                    == Some(expected_fingerprint)
-                && cache
-                    .get("models")
-                    .zip(expected_cache_models.as_ref())
-                    .is_some_and(|(observed, expected)| observed == expected)
-        });
+                    != Some(expected_fingerprint) =>
+        {
+            false
+        }
+        Some(cache) => {
+            let official_models = codex_official_models_snapshot().unwrap_or_default();
+            projected_codex_models_cache_entries(
+                &expected_catalog,
+                &official_models,
+                &reasoning_authoritative_ids,
+            )
+            .as_ref()
+            .zip(cache.get("models").and_then(Value::as_array))
+            .is_some_and(|(expected, observed)| expected == observed)
+        }
+    };
     let agent_files_verified =
         verify_codex_subagent_role_files_with_specs(projection_settings, provider_context, &specs)?
             .iter()
@@ -8586,61 +9548,143 @@ fn read_back_codex_multirouter_projection_compiled(
     Ok(crate::codex_multirouter::projection::ProjectionReadBack {
         dependency_fingerprint: read_fingerprint,
         catalog_verified,
-        config_verified,
+        config_verified: config_verified && facade_verified,
         cache_verified,
         agent_files_verified,
     })
 }
 
-/// Reverse of the model-catalog prepare pipeline: read the
-/// cc-switch–maintained catalog file referenced by `~/.codex/config.toml` and
-/// convert it back into the simplified shape the frontend table uses:
-/// `{ "models": [{ "model", "displayName"?, "contextWindow"?, hidden overrides... }, ...] }`.
-///
-/// We only reverse-parse catalogs whose `model_catalog_json` path is the
-/// cc-switch–generated file (identified by filename
-/// `cc-switch-model-catalog.json`). A user-managed external catalog file is
-/// left alone — surfacing its richer structure as the simplified table would
-/// be a downgrade we can't safely round-trip.
-///
-/// `displayName` and `contextWindow` are omitted from the returned entry when
-/// the on-disk value matches the fallback that catalog projection injects for
-/// unset inputs (slug for display_name, `model_context_window` or 128_000). This
-/// preserves the "user left it blank" intent across round-trip; an unavoidable
-/// edge case is that a user-typed value that happens to equal the fallback
-/// will also collapse to blank, but the next save writes the same fallback so
-/// behavior stays consistent.
-///
-/// All failure modes (missing file, parse error, no `model_catalog_json`,
-/// entries without `slug`) collapse to `Ok(None)` so callers can treat this
-/// as best-effort enrichment without making `read_live_settings` brittle.
 /// 模型目录文件读取上限（32 MiB）。目录 JSON 正常只有几百 KiB；超过则视为异常，
 /// 避免指向外部大文件时耗尽内存。
 const MAX_CODEX_CATALOG_BYTES: u64 = 32 * 1024 * 1024;
 
-pub fn read_codex_model_catalog_simplified_from_live() -> Result<Option<Value>, AppError> {
-    let config_text = read_codex_config_text()?;
-    let config_dir = get_codex_config_dir();
-    let Some(catalog_path) = resolve_cc_switch_catalog_path(&config_text, &config_dir) else {
-        return Ok(None);
-    };
-    if !catalog_path.exists() {
-        return Ok(None);
-    }
-    let catalog_text = match read_limited_string(&catalog_path, MAX_CODEX_CATALOG_BYTES) {
-        Ok(text) => text,
-        Err(error) => {
-            log::warn!(
-                "拒绝读取越界或过大的 Codex 模型目录 {}: {error}",
-                catalog_path.display()
-            );
-            return Ok(None);
+/// Read the generated primary catalog paired with this exact TOML snapshot.
+pub(crate) fn read_codex_model_catalog_snapshot(
+    config_text: &str,
+) -> Result<Option<Value>, AppError> {
+    let document = config_text
+        .parse::<DocumentMut>()
+        .map_err(|error| AppError::Config(format!("Invalid Codex config.toml: {error}")))?;
+    let revision = codex_catalog_revision_in_document(&document);
+    let missing = || {
+        if revision.is_some() {
+            Err(AppError::Config(
+                "Codex model catalog does not match the live config revision".into(),
+            ))
+        } else {
+            Ok(None)
         }
     };
-    Ok(build_simplified_catalog_from_texts(
-        &config_text,
-        &catalog_text,
-    ))
+    let Some(catalog_path) =
+        resolve_cc_switch_catalog_path_in_document(&document, &get_codex_config_dir())
+    else {
+        return missing();
+    };
+    let text = match read_codex_model_catalog_text(&catalog_path) {
+        Ok(text) => text,
+        Err(AppError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            return missing();
+        }
+        Err(error) => return Err(error),
+    };
+    let Ok(catalog) = serde_json::from_str::<Value>(&text) else {
+        return missing();
+    };
+    if !catalog.get("models").is_some_and(Value::is_array)
+        || !codex_model_catalog_matches_live_snapshot(
+            &catalog,
+            active_codex_model_provider_id(&document).as_deref(),
+            revision,
+            true,
+        )
+    {
+        return missing();
+    }
+    Ok(Some(catalog))
+}
+
+pub(crate) fn read_codex_model_catalog_simplified(
+    config_text: &str,
+) -> Result<Option<Value>, AppError> {
+    let Some(catalog) = read_codex_model_catalog_snapshot(config_text)? else {
+        return Ok(None);
+    };
+    Ok(build_simplified_catalog(config_text, &catalog))
+}
+
+/// Restore the captured catalog and regenerate its cache before committing TOML.
+pub(crate) fn restore_codex_model_catalog_snapshot(
+    catalog: &Value,
+    config_text: &str,
+    auth: Option<&Value>,
+) -> Result<(), AppError> {
+    let _guard = codex_live_write_lock()
+        .lock()
+        .map_err(|_| AppError::Config("Codex live config write lock is poisoned".into()))?;
+    let config_dir = get_codex_config_dir();
+    let config_path = get_codex_config_path();
+    let document = config_text
+        .parse::<DocumentMut>()
+        .map_err(|error| AppError::Config(format!("Invalid Codex config.toml: {error}")))?;
+    let catalog_path = resolve_cc_switch_catalog_path_in_document(&document, &config_dir)
+        .ok_or_else(|| AppError::Config("Codex catalog restore pointer is invalid".into()))?;
+    let parent = catalog_path.parent().expect("catalog path has a parent");
+    let config_revision = codex_catalog_revision_in_document(&document);
+    let real_parent = fs::canonicalize(parent).map_err(|error| AppError::io(parent, error))?;
+    let real_config_dir =
+        fs::canonicalize(&config_dir).map_err(|error| AppError::io(&config_dir, error))?;
+    if !path_is_within(&real_config_dir, &real_parent)
+        || !codex_model_catalog_matches_live_snapshot(
+            catalog,
+            active_codex_model_provider_id(&document).as_deref(),
+            config_revision,
+            true,
+        )
+    {
+        return Err(AppError::Config(
+            "Codex catalog restore does not match the backed-up config".into(),
+        ));
+    }
+    let write_live = || {
+        if let Some(auth) = auth {
+            return write_codex_live_atomic_locked(auth, Some(config_text));
+        }
+        write_text_file(&config_path, config_text)?;
+        record_codex_managed_config_write(config_text);
+        Ok(())
+    };
+    // Older snapshots could capture a partial, untagged native catalog.
+    // Preserve their config pointer without publishing the incomplete payload.
+    if config_revision.is_none() && validate_generated_codex_catalog(catalog).is_err() {
+        return write_live();
+    }
+    let reasoning_authoritative_ids = catalog
+        .get("models")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(codex_model_stable_id)
+        .collect::<HashSet<_>>();
+    publish_codex_catalog_and_models_cache_transactionally(
+        &real_parent.join(
+            catalog_path
+                .file_name()
+                .expect("catalog path has a filename"),
+        ),
+        Some(catalog),
+        &get_codex_models_cache_path(),
+        &get_codex_models_cache_backup_path(),
+        None,
+        |_| {
+            sync_codex_models_cache_with_cc_switch_catalog_and_authority(
+                catalog,
+                &reasoning_authoritative_ids,
+            )?;
+            write_live()?;
+            Ok(true)
+        },
+    )
+    .map(|_| ())
 }
 
 /// 安全地读取文件为字符串，并在超过字节上限时返回错误。
@@ -8669,10 +9713,14 @@ pub(crate) fn resolve_cc_switch_catalog_path(
     config_text: &str,
     base_dir: &Path,
 ) -> Option<PathBuf> {
-    if config_text.trim().is_empty() {
-        return None;
-    }
     let doc = config_text.parse::<DocumentMut>().ok()?;
+    resolve_cc_switch_catalog_path_in_document(&doc, base_dir)
+}
+
+fn resolve_cc_switch_catalog_path_in_document(
+    doc: &DocumentMut,
+    base_dir: &Path,
+) -> Option<PathBuf> {
     let catalog_path_str = doc
         .get("model_catalog_json")
         .and_then(|item| item.as_str())
@@ -8741,29 +9789,40 @@ pub(crate) fn resolve_cc_switch_catalog_path(
     Some(resolved)
 }
 
-/// The manual official-directory action may rebuild generated artifacts only
-/// when both takeover and the live CCSM-owned catalog pointer prove that this
-/// process owns the projection. A stale filename alone is deliberately not
-/// enough: users may keep a generated file after disabling takeover.
-pub(crate) fn manual_official_catalog_projection_eligibility(
-    takeover_enabled: bool,
-    config_text: &str,
-    config_dir: &Path,
-) -> Result<(), &'static str> {
-    if !takeover_enabled {
-        return Err("takeover_not_active");
+#[derive(Clone, Copy)]
+pub(crate) enum OfficialCatalogRefreshScope {
+    Takeover,
+    ActiveRouter,
+}
+
+impl OfficialCatalogRefreshScope {
+    pub(crate) fn verify_live_config(
+        self,
+        config_text: &str,
+        config_dir: &Path,
+    ) -> Result<(), &'static str> {
+        let document = config_text
+            .parse::<DocumentMut>()
+            .map_err(|_| "codex_config_unreadable")?;
+        if active_codex_model_provider_id(&document).as_deref()
+            != Some(CC_SWITCH_CODEX_ROUTER_MODEL_PROVIDER_ID)
+        {
+            return Err("provider_not_cc_switch_router");
+        }
+        // An explicit request for the active V2 router may recover a lost pointer.
+        if matches!(self, Self::ActiveRouter) && document.get("model_catalog_json").is_none() {
+            return Ok(());
+        }
+        resolve_cc_switch_catalog_path_in_document(&document, config_dir)
+            .map(|_| ())
+            .ok_or("catalog_not_cc_switch_owned")
     }
-    resolve_cc_switch_catalog_path(config_text, config_dir)
-        .is_some()
-        .then_some(())
-        .ok_or("catalog_not_cc_switch_owned")
 }
 
 /// Pure reverse-parsing core: convert Codex catalog JSON text back into the
-/// frontend's simplified model-mapping shape. Returns `None` when the catalog
-/// is unparseable, has no `models` array, or yields zero valid entries.
-fn build_simplified_catalog_from_texts(config_text: &str, catalog_text: &str) -> Option<Value> {
-    let catalog: Value = serde_json::from_str(catalog_text).ok()?;
+/// frontend's simplified model-mapping shape. Omit labels and context windows
+/// that equal the generated defaults, and keep a deliberately empty inventory.
+fn build_simplified_catalog(config_text: &str, catalog: &Value) -> Option<Value> {
     let models = catalog.get("models").and_then(|m| m.as_array())?;
 
     let default_context_window =
@@ -8822,56 +9881,17 @@ fn build_simplified_catalog_from_texts(config_text: &str, catalog_text: &str) ->
         entries.push(Value::Object(obj));
     }
 
-    if entries.is_empty() {
+    if entries.is_empty() && !models.is_empty() {
         return None;
     }
 
     Some(json!({ "models": entries }))
 }
 
-/// Decide the `config.toml` text to write during a takeover-off restore,
-/// projecting the model catalog **only when `settings` carries an inline
-/// `modelCatalog`**.
-///
-/// Restore feeds back a stored backup, and Codex backups come in two shapes that
-/// need opposite handling:
-///
-/// - **Snapshot backup** (`read_codex_live_settings`): `{ auth, config }` with no
-///   inline `modelCatalog`. Its `config.toml` text already carries whatever
-///   `model_catalog_json` pointer existed at backup time, and the generated
-///   catalog file on disk is untouched. Here we must keep the config **raw** —
-///   running catalog projection would see "no specs" and strip the live pointer.
-/// - **Provider-rebuilt backup** (`update_live_backup_from_provider`): the DB
-///   provider's settings, i.e. `{ auth, config (no pointer), modelCatalog
-///   (inline DB SSOT) }`. Here the pointer/catalog file must be (re)generated
-///   from the inline `modelCatalog`, or the mapping is lost on restore.
-///
-/// Gating on the presence of the inline `modelCatalog` key routes each shape
-/// correctly; an explicit empty catalog retains an empty managed projection,
-/// while an absent key leaves the snapshot text and model cache untouched. This is
-/// **orthogonal to auth** — a provider-rebuilt backup can pair an inline
-/// `modelCatalog` with empty `auth.json` (the API key living in the config's
-/// `experimental_bearer_token`), so the caller must decide config projection
-/// independently of whether it writes or deletes `auth.json`.
-/// Prepare a deleted-provider backup when its target Provider record can no longer be loaded.
-///
-/// This boundary is intentionally narrow: classification can only use the route's inline auth,
-/// and any target Provider id therefore emits the controlled inline-fallback warning. Ordinary
-/// activation/takeover paths must use the context-aware prepare function above.
-pub(crate) fn prepare_codex_live_config_text_for_verbatim_restore_without_provider_context(
-    settings: &Value,
-    config_text: &str,
-    profile: CodexCatalogToolProfile,
-) -> Result<String, AppError> {
-    if read_catalog(settings).is_some() {
-        prepare_codex_config_text_with_model_catalog_without_provider_context(
-            settings,
-            config_text,
-            profile,
-        )
-    } else {
-        Ok(config_text.to_string())
-    }
+#[cfg(test)]
+fn build_simplified_catalog_from_texts(config_text: &str, catalog_text: &str) -> Option<Value> {
+    let catalog = serde_json::from_str(catalog_text).ok()?;
+    build_simplified_catalog(config_text, &catalog)
 }
 
 /// 判断 TOML 节点是否是表结构。
@@ -9021,7 +10041,7 @@ fn codex_provider_table_has_takeover_artifact(item: &Item) -> bool {
     })
 }
 
-fn codex_provider_table_has_custom_history_alias_marker(item: &Item) -> bool {
+pub(crate) fn codex_provider_table_has_custom_history_alias_marker(item: &Item) -> bool {
     let Some(headers) = item
         .as_table_like()
         .and_then(|table| table.get("http_headers"))
@@ -9286,6 +10306,108 @@ pub fn force_codex_builtin_openai_live_provider() -> Result<(), AppError> {
     reconcile_codex_live_config_atomic(force_builtin_openai_provider_in_config_text).map(|_| ())
 }
 
+/// Codex Desktop filters every model's reasoning efforts through its hidden
+/// `desktop.enabled-reasoning-efforts` list, whose built-in default omits
+/// `max`. A managed catalog that declares `max` therefore loses it in the
+/// native picker again on every `model/list` refetch. Keep Codex's default
+/// floor plus `max` on every managed live write and guardian repair; a user's
+/// extra entries are preserved and never removed.
+const CODEX_DESKTOP_REASONING_EFFORTS_KEY: &str = "enabled-reasoning-efforts";
+const CODEX_DESKTOP_REASONING_EFFORT_FLOOR: [&str; 7] = [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+];
+
+/// Whether the live `desktop.enabled-reasoning-efforts` list already covers the
+/// floor. Unparseable or missing values count as incomplete.
+pub(crate) fn codex_desktop_reasoning_efforts_complete(config_text: &str) -> bool {
+    config_text
+        .parse::<DocumentMut>()
+        .map(|doc| missing_codex_desktop_reasoning_efforts(&doc).is_empty())
+        .unwrap_or(false)
+}
+
+/// Add the floor to a live config text. Returns the input unchanged when
+/// nothing is missing, so callers can skip a write.
+pub(crate) fn ensure_codex_desktop_reasoning_efforts(
+    config_text: &str,
+) -> Result<String, AppError> {
+    let mut doc = config_text
+        .parse::<DocumentMut>()
+        .map_err(|e| AppError::Message(format!("Invalid Codex config.toml: {e}")))?;
+    if !apply_codex_desktop_reasoning_efforts(&mut doc) {
+        return Ok(config_text.to_string());
+    }
+    Ok(doc.to_string())
+}
+
+fn missing_codex_desktop_reasoning_efforts(doc: &DocumentMut) -> Vec<&'static str> {
+    let existing = codex_desktop_reasoning_efforts(doc).unwrap_or_default();
+    CODEX_DESKTOP_REASONING_EFFORT_FLOOR
+        .iter()
+        .copied()
+        .filter(|effort| !existing.iter().any(|value| value.as_str() == *effort))
+        .collect()
+}
+
+fn codex_desktop_reasoning_efforts(doc: &DocumentMut) -> Option<Vec<String>> {
+    doc.get("desktop")?
+        .get(CODEX_DESKTOP_REASONING_EFFORTS_KEY)?
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        })
+}
+
+/// Returns whether the document changed. Existing entries keep their order and
+/// any extra values; missing floor entries are appended in floor order. A
+/// missing or malformed list is replaced by the floor.
+fn apply_codex_desktop_reasoning_efforts(doc: &mut DocumentMut) -> bool {
+    let Some(existing) = codex_desktop_reasoning_efforts(doc) else {
+        return write_codex_desktop_reasoning_efforts(
+            doc,
+            CODEX_DESKTOP_REASONING_EFFORT_FLOOR
+                .map(str::to_string)
+                .to_vec(),
+        );
+    };
+    let missing = missing_codex_desktop_reasoning_efforts(doc);
+    if missing.is_empty() {
+        return false;
+    }
+    let merged = existing
+        .into_iter()
+        .chain(missing.into_iter().map(str::to_string))
+        .collect::<Vec<_>>();
+    write_codex_desktop_reasoning_efforts(doc, merged)
+}
+
+fn write_codex_desktop_reasoning_efforts(doc: &mut DocumentMut, efforts: Vec<String>) -> bool {
+    if doc.get("desktop").is_none() {
+        doc["desktop"] = toml_edit::table();
+    }
+    let Some(desktop) = doc.get_mut("desktop").and_then(Item::as_table_like_mut) else {
+        return false;
+    };
+    let efforts = efforts
+        .into_iter()
+        .map(toml_edit::Value::from)
+        .collect::<toml_edit::Array>();
+    desktop.insert(
+        CODEX_DESKTOP_REASONING_EFFORTS_KEY,
+        toml_edit::value(efforts),
+    );
+    true
+}
+
 /// 将待切换 provider 的 Codex 配置叠加到当前 live `config.toml`。
 ///
 /// CC Switch 的 provider 记录只应该负责 provider 相关的字段；如果直接把
@@ -9294,6 +10416,18 @@ pub fn force_codex_builtin_openai_live_provider() -> Result<(), AppError> {
 /// 行为突然退回旧状态。这里以 live 配置为底，叠加 provider 顶层标量和当前
 /// provider 的 `[model_providers.<id>]` 表，从而既完成模型切换，又保留用户配置。
 pub(crate) fn merge_codex_provider_config_texts(
+    live_config_text: &str,
+    provider_config_text: &str,
+) -> Result<String, AppError> {
+    let merged = merge_codex_provider_config_texts_preserving_desktop_settings(
+        live_config_text,
+        provider_config_text,
+    )?;
+    ensure_codex_desktop_reasoning_efforts(&merged)
+}
+
+/// Merge a raw backup without applying managed Desktop picker defaults.
+pub(crate) fn merge_codex_provider_config_texts_preserving_desktop_settings(
     live_config_text: &str,
     provider_config_text: &str,
 ) -> Result<String, AppError> {
@@ -9317,25 +10451,7 @@ pub(crate) fn merge_codex_provider_config_texts(
 
     remove_codex_provider_owned_fields_missing_from_provider(&mut live_doc, &provider_doc);
 
-    for (key, item) in provider_doc.as_table().iter() {
-        if key == "model_providers" || codex_toml_item_is_table_like(item) {
-            continue;
-        }
-        live_doc[key] = item.clone();
-    }
-
-    for (key, item) in provider_doc.as_table().iter() {
-        if key == "model_providers" || !codex_toml_item_is_table_like(item) {
-            continue;
-        }
-
-        match live_doc.as_table_mut().get_mut(key) {
-            Some(live_item) => merge_missing_codex_toml_item(live_item, item),
-            None => {
-                live_doc.as_table_mut().insert(key, item.clone());
-            }
-        }
-    }
+    merge_codex_provider_preferences(&mut live_doc, &provider_doc, |_| true);
 
     let provider_id = active_codex_model_provider_id(&provider_doc);
     if let Some(provider_id) = provider_id.as_deref() {
@@ -9357,6 +10473,12 @@ pub(crate) fn merge_codex_provider_config_texts(
                         if codex_provider_table_has_takeover_artifact(live_item) {
                             *live_item = provider_item;
                         } else {
+                            // Inline models are a projection of the incoming provider catalog.
+                            if provider_item.get("models").is_none() {
+                                if let Some(live_table) = live_item.as_table_like_mut() {
+                                    live_table.remove("models");
+                                }
+                            }
                             merge_codex_toml_item_prefer_provider(live_item, &provider_item);
                         }
                     }
@@ -9371,13 +10493,38 @@ pub(crate) fn merge_codex_provider_config_texts(
     Ok(live_doc.to_string())
 }
 
+fn merge_codex_provider_preferences(
+    live_doc: &mut DocumentMut,
+    provider_doc: &DocumentMut,
+    include: impl Fn(&str) -> bool,
+) {
+    for (key, item) in provider_doc.as_table().iter() {
+        if key == "model_providers" || !include(key) || codex_toml_item_is_table_like(item) {
+            continue;
+        }
+        live_doc[key] = item.clone();
+    }
+
+    for (key, item) in provider_doc.as_table().iter() {
+        if key == "model_providers" || !include(key) || !codex_toml_item_is_table_like(item) {
+            continue;
+        }
+        match live_doc.as_table_mut().get_mut(key) {
+            Some(live_item) => merge_missing_codex_toml_item(live_item, item),
+            None => {
+                live_doc.as_table_mut().insert(key, item.clone());
+            }
+        }
+    }
+}
+
 /// 读取当前 live 配置，并把 provider 配置叠加进去。
 pub(crate) fn merge_codex_provider_config_with_live(config_text: &str) -> Result<String, AppError> {
     let live_config = read_codex_config_text()?;
     merge_codex_provider_config_texts(&live_config, config_text)
 }
 
-fn merge_codex_provider_config_for_context(
+pub(crate) fn merge_codex_provider_config_for_context(
     live: &str,
     provider_config: &str,
     is_official: bool,
@@ -9473,23 +10620,15 @@ pub(crate) fn write_codex_provider_live_with_catalog_and_provider_context(
     provider_context: &ProviderClassificationContext,
     context_provider: Option<&Provider>,
 ) -> Result<(), AppError> {
-    let (effective_settings, is_official) =
-        codex_context_projection(settings, category, context_provider);
-    let prepared_config = config_text
-        .map(|text| {
-            prepare_codex_config_text_with_model_catalog_and_provider_context(
-                &effective_settings,
-                text,
-                profile,
-                provider_context,
-            )
-        })
-        .transpose()?;
-    write_codex_live_for_provider_with_context(
+    write_codex_provider_live_with_catalog(
+        settings,
         category,
         auth,
-        prepared_config.as_deref(),
-        is_official,
+        config_text,
+        profile,
+        Some(provider_context),
+        context_provider,
+        None,
     )
 }
 
@@ -9504,24 +10643,15 @@ pub(crate) fn write_codex_provider_live_with_catalog_and_provider_context_and_pr
     context_provider: Option<&Provider>,
     artifact: &crate::codex_multirouter::projection::CodexRoutingProjectionArtifact,
 ) -> Result<(), AppError> {
-    let (effective_settings, is_official) =
-        codex_context_projection(settings, category, context_provider);
-    let prepared_config = config_text
-        .map(|text| {
-            prepare_codex_config_text_with_model_catalog_and_projection_artifact(
-                &effective_settings,
-                text,
-                profile,
-                Some(provider_context),
-                artifact,
-            )
-        })
-        .transpose()?;
-    write_codex_live_for_provider_with_context(
+    write_codex_provider_live_with_catalog(
+        settings,
         category,
         auth,
-        prepared_config.as_deref(),
-        is_official,
+        config_text,
+        profile,
+        Some(provider_context),
+        context_provider,
+        Some(artifact),
     )
 }
 
@@ -9533,106 +10663,64 @@ pub(crate) fn write_codex_provider_live_with_catalog_without_provider_context(
     profile: CodexCatalogToolProfile,
     context_provider: Option<&Provider>,
 ) -> Result<(), AppError> {
-    let (effective_settings, is_official) =
-        codex_context_projection(settings, category, context_provider);
-    let prepared_config = config_text
-        .map(|text| {
-            prepare_codex_config_text_with_model_catalog_without_provider_context(
-                &effective_settings,
-                text,
-                profile,
-            )
-        })
-        .transpose()?;
-    write_codex_live_for_provider_with_context(
+    write_codex_provider_live_with_catalog(
+        settings,
         category,
         auth,
-        prepared_config.as_deref(),
-        is_official,
+        config_text,
+        profile,
+        None,
+        context_provider,
+        None,
     )
 }
 
-/// 只按 provider 配置刷新 Codex `config.toml`，显式保留当前 `auth.json`。
-///
-/// 这用于“退出本地接管并切回 official”的路径：接管恢复出来的 live `auth.json`
-/// 才是当前用户真实登录态，而 DB 里的 official provider 可能只是早期导入的旧
-/// OAuth 快照。该函数仍会走 model catalog 投影、统一会话路由注入和 live 配置
-/// 合并，但最终只写 `config.toml`，避免把旧快照覆盖到 `auth.json`。
-pub(crate) fn write_codex_provider_config_only_with_catalog_and_provider_context(
+#[allow(clippy::too_many_arguments)]
+fn write_codex_provider_live_with_catalog(
     settings: &Value,
     category: Option<&str>,
+    auth: &Value,
     config_text: Option<&str>,
     profile: CodexCatalogToolProfile,
-    provider_context: &ProviderClassificationContext,
+    provider_context: Option<&ProviderClassificationContext>,
     context_provider: Option<&Provider>,
+    artifact: Option<&crate::codex_multirouter::projection::CodexRoutingProjectionArtifact>,
 ) -> Result<(), AppError> {
     let (effective_settings, is_official) =
         codex_context_projection(settings, category, context_provider);
-    let prepared_config = config_text
-        .map(|text| {
-            prepare_codex_config_text_with_model_catalog_and_provider_context(
+    let unified = unified_official_codex_config(category, config_text)?;
+    let Some(provider_config) = unified.as_deref().or(config_text) else {
+        return write_codex_live_for_provider_with_context(category, auth, None, is_official);
+    };
+    let auth_to_write = codex_provider_live_auth_to_write(category, auth);
+    let logical_provider = artifact
+        .map(|artifact| artifact.router_provider_id.as_str())
+        .or_else(|| context_provider.map(|provider| provider.id.as_str()));
+    reconcile_codex_catalog_plan(
+        &effective_settings,
+        provider_context,
+        true,
+        auth_to_write,
+        |live| {
+            let candidate = prepare_codex_provider_catalog_candidate(
+                live,
+                provider_config,
+                auth,
+                auth_to_write.is_some(),
+            )?;
+            plan_codex_config_with_model_catalog(
                 &effective_settings,
-                text,
+                &candidate,
                 profile,
                 provider_context,
-            )
-        })
-        .transpose()?;
-    let unified_official_config =
-        if category == Some("official") && crate::settings::unify_codex_session_history() {
-            Some(inject_codex_unified_session_bucket(
-                prepared_config.as_deref().unwrap_or(""),
-            )?)
-        } else {
-            None
-        };
-    let config_text = unified_official_config
-        .as_deref()
-        .or(prepared_config.as_deref())
-        .unwrap_or("");
-    reconcile_codex_live_config_atomic(|live| {
-        merge_codex_provider_config_for_context(live, config_text, is_official)
-    })
-    .map(|_| ())
-}
-
-pub(crate) fn write_codex_provider_config_only_with_catalog_and_provider_context_and_projection_artifact(
-    settings: &Value,
-    category: Option<&str>,
-    config_text: Option<&str>,
-    profile: CodexCatalogToolProfile,
-    provider_context: &ProviderClassificationContext,
-    context_provider: Option<&Provider>,
-    artifact: &crate::codex_multirouter::projection::CodexRoutingProjectionArtifact,
-) -> Result<(), AppError> {
-    let (effective_settings, is_official) =
-        codex_context_projection(settings, category, context_provider);
-    let prepared_config = config_text
-        .map(|text| {
-            prepare_codex_config_text_with_model_catalog_and_projection_artifact(
-                &effective_settings,
-                text,
-                profile,
-                Some(provider_context),
                 artifact,
+                CodexCatalogOwner {
+                    logical_provider,
+                    is_official,
+                },
             )
-        })
-        .transpose()?;
-    let unified_official_config =
-        if category == Some("official") && crate::settings::unify_codex_session_history() {
-            Some(inject_codex_unified_session_bucket(
-                prepared_config.as_deref().unwrap_or(""),
-            )?)
-        } else {
-            None
-        };
-    let config_text = unified_official_config
-        .as_deref()
-        .or(prepared_config.as_deref())
-        .unwrap_or("");
-    reconcile_codex_live_config_atomic(|live| {
-        merge_codex_provider_config_for_context(live, config_text, is_official)
-    })
+        },
+    )
     .map(|_| ())
 }
 
@@ -10444,48 +11532,58 @@ fn write_codex_live_for_provider_with_context(
     config_text: Option<&str>,
     is_official_context: bool,
 ) -> Result<(), AppError> {
-    let unified_official_config =
-        if category == Some("official") && crate::settings::unify_codex_session_history() {
-            Some(inject_codex_unified_session_bucket(
-                config_text.unwrap_or(""),
-            )?)
-        } else {
-            None
-        };
+    let unified_official_config = unified_official_codex_config(category, config_text)?;
     let config_text = unified_official_config.as_deref().or(config_text);
 
-    let should_write_auth = category == Some("official")
-        && codex_auth_has_login_material(auth)
-        && !should_preserve_live_codex_oauth_for_official_switch(auth);
-    if should_write_auth {
-        reconcile_codex_live_with_auth_atomic(auth, |live| {
-            config_text
-                .map(|provider_config| {
-                    merge_codex_provider_config_for_context(
-                        live,
-                        provider_config,
-                        is_official_context,
-                    )
-                })
-                .transpose()
-                .map(|merged| merged.unwrap_or_else(|| live.to_string()))
-        })
-        .map(|_| ())
-    } else {
-        reconcile_codex_live_config_atomic(|live| {
-            let merged = config_text
-                .map(|provider_config| {
-                    merge_codex_provider_config_for_context(
-                        live,
-                        provider_config,
-                        is_official_context,
-                    )
-                })
-                .transpose()?
-                .unwrap_or_else(|| live.to_string());
+    let auth_to_write = codex_provider_live_auth_to_write(category, auth);
+    reconcile_codex_live_with_auth_atomic(auth_to_write, |live| {
+        let merged = config_text
+            .map(|provider_config| {
+                merge_codex_provider_config_for_context(live, provider_config, is_official_context)
+            })
+            .transpose()?
+            .unwrap_or_else(|| live.to_string());
+        if auth_to_write.is_some() {
+            Ok(merged)
+        } else {
             prepare_codex_provider_live_config(auth, &merged)
-        })
-        .map(|_| ())
+        }
+    })
+    .map(|_| ())
+}
+
+pub(crate) fn unified_official_codex_config(
+    category: Option<&str>,
+    config_text: Option<&str>,
+) -> Result<Option<String>, AppError> {
+    if category == Some("official") && crate::settings::unify_codex_session_history() {
+        inject_codex_unified_session_bucket(config_text.unwrap_or("")).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+pub(crate) fn codex_provider_live_auth_to_write<'a>(
+    category: Option<&str>,
+    auth: &'a Value,
+) -> Option<&'a Value> {
+    (category == Some("official")
+        && codex_auth_has_login_material(auth)
+        && !should_preserve_live_codex_oauth_for_official_switch(auth))
+    .then_some(auth)
+}
+
+pub(crate) fn prepare_codex_provider_catalog_candidate(
+    live: &str,
+    provider_config: &str,
+    auth: &Value,
+    write_auth: bool,
+) -> Result<String, AppError> {
+    let merged = merge_codex_provider_config_texts(live, provider_config)?;
+    if write_auth {
+        Ok(merged)
+    } else {
+        prepare_codex_provider_live_config(auth, &merged)
     }
 }
 
@@ -10960,15 +12058,30 @@ mod tests {
             let profile = CodexCatalogToolProfile::NativeResponses;
             let context = ProviderClassificationContext::from_providers(std::iter::empty());
             if writer == "config-only" {
-                write_codex_provider_config_only_with_catalog_and_provider_context(
-                    &settings,
-                    Some("official"),
-                    Some(provider),
-                    profile,
-                    &context,
+                let db = crate::database::Database::memory().unwrap();
+                db.set_config_snippet("codex", Some("approval_policy = \"never\"\n".into()))
+                    .unwrap();
+                let mut record = Provider::with_id(
+                    "official-context".into(),
+                    "Official context".into(),
+                    settings.clone(),
                     None,
-                )
-                .unwrap();
+                );
+                record.category = Some("official".into());
+                record.settings_config["config"] = json!(provider);
+                record.meta = Some(crate::provider::ProviderMeta {
+                    common_config_enabled: Some(true),
+                    ..Default::default()
+                });
+                let preparations = CODEX_CONFIG_PREPARATIONS.with(std::cell::Cell::get);
+                let publications = codex_catalog_publication_count();
+                crate::services::provider::write_codex_config_only_with_common_config(&db, &record)
+                    .unwrap();
+                assert_eq!(
+                    CODEX_CONFIG_PREPARATIONS.with(std::cell::Cell::get),
+                    preparations + 1
+                );
+                assert_eq!(codex_catalog_publication_count(), publications + 1);
             } else {
                 let empty_auth = json!({});
                 let auth = if writer == "auth" {
@@ -10989,6 +12102,9 @@ mod tests {
             }
             let written = read_codex_config_text().unwrap();
             let doc = written.parse::<DocumentMut>().unwrap();
+            if writer == "config-only" {
+                assert_eq!(doc["approval_policy"].as_str(), Some("never"));
+            }
             assert!(doc.get("model_context_window").is_none(), "{writer}");
             assert!(
                 doc.get("model_auto_compact_token_limit").is_none(),
@@ -11006,6 +12122,53 @@ mod tests {
             );
             assert_eq!(settings, before, "effective writes preserve source catalog");
         }
+    }
+
+    #[test]
+    #[serial]
+    fn provider_catalog_uses_migrated_native_provider_id() {
+        let _home = TestHomeGuard::new();
+        seed_codex_models_cache(json!([]));
+        let auth = json!({"OPENAI_API_KEY": "<redacted>"});
+        let provider_config = r#"
+model_provider = "openai"
+model = "route-model"
+[model_providers.openai]
+name = "Route"
+base_url = "https://provider.example/v1"
+wire_api = "responses"
+"#;
+        let settings = json!({"modelCatalog": {"models": [{"model": "route-model"}]}});
+
+        write_codex_provider_live_with_catalog_without_provider_context(
+            &settings,
+            Some("custom"),
+            &auth,
+            Some(provider_config),
+            CodexCatalogToolProfile::NativeResponses,
+            None,
+        )
+        .expect("write provider and its catalog");
+
+        let config = read_codex_config_text().unwrap();
+        assert_eq!(
+            active_codex_model_provider_id(&config.parse::<DocumentMut>().unwrap()).as_deref(),
+            Some(CODEX_MIGRATED_PROVIDER_ID)
+        );
+        let catalog = read_codex_model_catalog_snapshot(&config)
+            .expect("catalog must match the final TOML provider and revision")
+            .unwrap();
+        let cache: Value = read_json_file(&get_codex_models_cache_path()).unwrap();
+        assert_eq!(catalog["ccSwitchModelProvider"], CODEX_MIGRATED_PROVIDER_ID);
+        assert_eq!(
+            cache["ccSwitchModelProvider"],
+            catalog["ccSwitchModelProvider"]
+        );
+        assert_eq!(
+            cache[CODEX_CATALOG_REVISION_FIELD],
+            catalog[CODEX_CATALOG_REVISION_FIELD]
+        );
+        assert_eq!(catalog["models"][0]["slug"], "route-model");
     }
 
     #[test]
@@ -11077,13 +12240,9 @@ mod tests {
                     profile,
                     Some(&provider),
                 ),
-                _ => write_codex_provider_config_only_with_catalog_and_provider_context(
-                    settings,
-                    category,
-                    config,
-                    profile,
-                    &context,
-                    Some(&provider),
+                _ => crate::services::provider::write_codex_config_only_with_common_config(
+                    &crate::database::Database::memory().unwrap(),
+                    &provider,
                 ),
             }
             .unwrap();
@@ -11226,18 +12385,48 @@ wire_api = "responses"
 
     #[test]
     #[serial_test::serial]
-    fn router_catalog_marks_deepseek_alias_as_raw_reasoning() {
+    fn router_catalog_marks_deepseek_alias_as_raw_reasoning_across_picker_sources() {
         let _home = TestHomeGuard::new();
-        let settings = json!({
-            "modelCatalog": {
-                "models": [{
-                    "model": "deepseek-flash",
-                    "displayName": "DeepSeek Flash",
-                    "contextWindow": 1000000,
-                    "inputModalities": ["text"]
-                }]
-            }
-        });
+        let db = crate::database::Database::memory().expect("memory database");
+        let target = Provider::with_id(
+            "deepseek".into(),
+            "DeepSeek".into(),
+            json!({
+                "baseUrl": "https://api.deepseek.com/v1",
+                "apiFormat": "openai_responses",
+                "modelCatalog": {"models": [
+                    {"model": "deepseek-flash"},
+                    {"model": "deepseek-pro", "reasoning_summary_format": " concise ",
+                     "defaultReasoningSummary": "auto"}
+                ]}
+            }),
+            None,
+        );
+        let relay = Provider::with_id(
+            "relay".into(),
+            "Relay".into(),
+            json!({"baseUrl": "https://relay.example/v1", "apiFormat": "openai_chat",
+                "modelCatalog": {"models": [{"model": "deepseek-relay"}]}}),
+            None,
+        );
+        let router = Provider::with_id(
+            "router".into(),
+            "Router".into(),
+            json!({"codexRouting": {
+                "schemaVersion": 2, "enabled": true, "defaultRouteId": "native",
+                "routes": [
+                    {"id": "native", "enabled": true, "targetProviderId": "deepseek",
+                     "modelSelection": {"mode": "all"}, "authPolicy": {"source": "provider_config"},
+                     "aliases": {"native-raw": "deepseek-flash", "native-override": "deepseek-pro"}},
+                    {"id": "relay", "enabled": true, "targetProviderId": "relay",
+                     "modelSelection": {"mode": "all"}, "authPolicy": {"source": "provider_config"}}
+                ]
+            }}),
+            None,
+        );
+        for provider in [&target, &relay, &router] {
+            db.save_provider("codex", provider).expect("save provider");
+        }
         let config = r#"
 model_provider = "codex_model_router_v2"
 wire_api = "responses"
@@ -11246,19 +12435,238 @@ wire_api = "responses"
 base_url = "http://127.0.0.1:15721/v1"
 wire_api = "responses"
 "#;
-
-        let catalog = codex_model_catalog_from_settings(
-            &settings,
+        seed_codex_models_cache(json!([
+            {"slug": "native-raw", "reasoning_summary_format": "disabled", "default_reasoning_summary": "auto"},
+            {"slug": "native-override", "reasoningSummaryFormat": "experimental", "defaultReasoningSummary": "none"},
+            {"slug": "deepseek-relay", "reasoningSummaryFormat": "experimental",
+             "reasoning_summary_format": "experimental", "defaultReasoningSummary": "auto",
+             "default_reasoning_summary": "auto"}
+        ]));
+        let artifact =
+            crate::codex_multirouter::projection::build_projection_artifact(&db, "router")
+                .expect("compile provider aliases");
+        let settings = &artifact.projection_settings;
+        let reasoning = compiled_reasoning_for_projection(settings, &artifact)
+            .expect("validate the compiled catalog evidence");
+        let source_models = CatalogModelIndex::new(settings);
+        let specs = codex_catalog_model_specs_with_compiled_reasoning(
+            settings,
+            &source_models,
             config,
-            CodexCatalogToolProfile::ProxyChat,
+            Some(&reasoning),
+        );
+        let ids = codex_catalog_reasoning_authoritative_ids(&specs, Some(&reasoning));
+        let (catalog, _) = projected_codex_model_catalog(
+            settings,
+            &source_models,
+            config,
+            CodexCatalogToolProfile::NativeResponses,
+            &specs,
+            &ids,
+            true,
         )
-        .expect("router catalog generation should not error")
-        .expect("deepseek catalog should be generated");
-        let model = &catalog["models"][0];
-        assert_eq!(model["reasoning_summary_format"], "experimental");
-        assert_eq!(model["default_reasoning_summary"], "none");
-        assert_eq!(model["reasoningSummaryFormat"], "experimental");
-        assert_eq!(model["defaultReasoningSummary"], "none");
+        .expect("publish compiled picker catalog");
+        let cache = projected_codex_models_cache_entries(
+            &catalog,
+            &codex_official_models_snapshot().expect("seeded official metadata"),
+            &ids,
+        )
+        .expect("project cache");
+        let mut document = DocumentMut::new();
+        document["models"] = codex_provider_models_toml_array(&specs, Some(&catalog));
+        let inline: toml::Value = toml::from_str(&document.to_string()).expect("inline models");
+        let entries = catalog["models"].as_array().expect("catalog models");
+        for (model_id, expected_fields) in [
+            ("native-raw", [Some("experimental"), Some("none")]),
+            ("native-override", [Some("concise"), Some("auto")]),
+            ("deepseek-relay", [None, Some("none")]),
+        ] {
+            let index = entries
+                .iter()
+                .position(|model| model["model"] == model_id)
+                .expect("projected model exists");
+            let inline_entry = &inline["models"][index];
+            for (fields, expected) in REASONING_SUMMARY_PICKER_FIELDS
+                .into_iter()
+                .zip(expected_fields)
+            {
+                for field in fields {
+                    assert_eq!(
+                        entries[index][field].as_str(),
+                        expected,
+                        "catalog {model_id} {field}"
+                    );
+                    assert_eq!(
+                        cache[index][field].as_str(),
+                        expected,
+                        "cache {model_id} {field}"
+                    );
+                    assert_eq!(
+                        inline_entry.get(field).and_then(toml::Value::as_str),
+                        expected,
+                        "inline {model_id} {field}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn catalog_projection_resolves_specs_from_one_inventory_pass() {
+        use crate::codex_multirouter::catalog::take_catalog_row_visits;
+
+        let _home = TestHomeGuard::new();
+        let config = "model = \"catalog-work-model-0\"\n";
+        for row_count in [8, 256] {
+            let rows = (0..row_count)
+                .map(|index| json!({"model": format!("catalog-work-model-{index}")}))
+                .collect::<Vec<_>>();
+            let settings = json!({"modelCatalog": {"models": rows}});
+            for _ in 0..2 {
+                take_catalog_row_visits();
+                let prepared = plan_codex_config_with_model_catalog_compiled(
+                    &settings,
+                    config,
+                    CodexCatalogToolProfile::NativeResponses,
+                    None,
+                    None,
+                    None,
+                    CodexCatalogOwner::default(),
+                )
+                .expect("plan catalog projection")
+                .catalog
+                .expect("prepared catalog");
+                assert_eq!(prepared.specs.len(), row_count);
+                assert_eq!(
+                    prepared.contents["models"].as_array().unwrap().len(),
+                    row_count
+                );
+                assert_eq!(take_catalog_row_visits(), row_count);
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn catalog_modalities_follow_the_unique_enabled_public_model() {
+        let _home = TestHomeGuard::new();
+        let settings = json!({"modelCatalog": {"models": [
+            {"model": "old", "slug": "new", "enabled": false, "supportsImage": false},
+            {"model": "new", "capabilities": {"supportsImage": true}},
+            {"model": "shared", "supportsImage": true},
+            {"model": "Shared", "enabled": false, "supportsImage": false}
+        ]}});
+        let specs = codex_catalog_model_specs(&settings, "");
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].model, "new");
+        assert!(!specs[0].text_only);
+        assert_eq!(
+            codex_catalog_capabilities_for_model(&settings, "new")
+                .and_then(codex_catalog_capabilities_are_text_only),
+            Some(false)
+        );
+        assert!(codex_catalog_capabilities_for_model(&settings, "old").is_none());
+        assert!(codex_catalog_capabilities_for_model(&settings, "shared").is_none());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn standalone_catalog_preserves_official_summary_fallback() {
+        let _home = TestHomeGuard::new();
+        let model = "official-summary-fixture";
+        seed_codex_models_cache(json!([{
+            "slug": model,
+            "reasoning_summary_format": "experimental",
+            "default_reasoning_summary": "auto"
+        }]));
+        let settings = json!({"modelCatalog": {"models": [{"model": model}]}});
+        let source_models = CatalogModelIndex::new(&settings);
+        let specs =
+            codex_catalog_model_specs_with_compiled_reasoning(&settings, &source_models, "", None);
+        let (catalog, _) = projected_codex_model_catalog(
+            &settings,
+            &source_models,
+            "",
+            CodexCatalogToolProfile::NativeResponses,
+            &specs,
+            &HashSet::new(),
+            false,
+        )
+        .expect("publish standalone picker catalog");
+        let row = &catalog["models"][0];
+        for (fields, expected) in REASONING_SUMMARY_PICKER_FIELDS
+            .into_iter()
+            .zip(["experimental", "auto"])
+        {
+            for field in fields {
+                assert_eq!(row[field].as_str(), Some(expected), "{field}");
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn deepseek_vendor_catalog_requires_exact_native_responses_transport() {
+        let _home = TestHomeGuard::new();
+        for (endpoint, profile, vendor_catalog_expected) in [
+            (
+                "https://api.deepseek.com/v1",
+                CodexCatalogToolProfile::NativeResponses,
+                true,
+            ),
+            (
+                "https://api.deepseek.com/v1",
+                CodexCatalogToolProfile::ProxyChat,
+                false,
+            ),
+            (
+                "https://api.deepseek.com.example/v1",
+                CodexCatalogToolProfile::NativeResponses,
+                false,
+            ),
+            (
+                "https://relay.example/api.deepseek.com/v1",
+                CodexCatalogToolProfile::NativeResponses,
+                false,
+            ),
+        ] {
+            let config = format!(
+                "model_provider = \"deepseek\"\n[model_providers.deepseek]\nbase_url = \"{endpoint}\"\nwire_api = \"responses\"\n"
+            );
+            assert_eq!(
+                codex_official_vendor_catalog_models(&config, profile).is_some(),
+                vendor_catalog_expected,
+                "{endpoint} {profile:?}"
+            );
+            if vendor_catalog_expected {
+                let settings = json!({"modelCatalog": {"models": [
+                    {"model": "deepseek-v4-flash", "reasoning_summary_format": "concise"},
+                    {"model": "deepseek-v4-pro"}
+                ]}});
+                let source_models = CatalogModelIndex::new(&settings);
+                let specs = codex_catalog_model_specs_with_compiled_reasoning(
+                    &settings,
+                    &source_models,
+                    &config,
+                    None,
+                );
+                let (catalog, _) = projected_codex_model_catalog(
+                    &settings,
+                    &source_models,
+                    &config,
+                    profile,
+                    &specs,
+                    &HashSet::new(),
+                    false,
+                )
+                .expect("publish native vendor catalog");
+                for field in REASONING_SUMMARY_PICKER_FIELDS[0] {
+                    assert_eq!(catalog["models"][0][field], "concise");
+                    assert_eq!(catalog["models"][1][field], "experimental");
+                }
+            }
+        }
     }
 
     #[test]
@@ -11921,6 +13329,7 @@ wire_api = "responses"
                 official.as_array().unwrap(),
                 generated["models"].as_array().unwrap(),
                 &authority,
+                false,
             );
             assert_eq!(merged[0].get("ccSwitchReasoningControl"), expected);
             assert_eq!(merged[0]["model_specialty"], "official picker hint");
@@ -11994,15 +13403,27 @@ wire_api = "responses"
 
     #[test]
     fn subagent_v1_hides_ultra_because_it_cannot_enable_proactive_delegation() {
-        let mut catalog = json!({
-            "models": [{
-                "default_reasoning_level": "ultra",
-                "default_reasoning_effort": "ultra",
+        let official = [
+            json!({
+                "slug": "with-max",
+                "default_reasoning_level": " ultra ",
+                "default_reasoning_effort": " ultra ",
                 "defaultReasoningEffort": "ultra",
+                "defaultReasoningLevel": "ultra",
                 "supported_reasoning_levels": [{"effort": "max"}, {"effort": "ultra"}],
                 "supported_reasoning_efforts": [{"reasoning_effort": "max"}, {"reasoning_effort": "ultra"}],
-                "supportedReasoningEfforts": [{"reasoningEffort": "max"}, {"reasoningEffort": "ultra"}]
-            }]
+                "supportedReasoningEfforts": [{"reasoningEffort": "max"}, {"reasoningEffort": "ultra"}],
+                "supportedReasoningLevels": [{"effort": "ultra"}]
+            }),
+            json!({
+                "slug": "ultra-only",
+                "default_reasoning_effort": " ultra ",
+                "supported_reasoning_levels": [{"effort": " ultra "}]
+            }),
+        ];
+        let mut catalog = json!({
+            "ccSwitchModelProvider": "codex_model_router_v2",
+            "models": official.clone()
         });
         let settings = json!({
             "codexRouting": {
@@ -12017,35 +13438,45 @@ wire_api = "responses"
 
         apply_codex_multi_agent_transport_policy(&mut catalog, &settings);
 
-        for field in [
-            "supported_reasoning_levels",
-            "supported_reasoning_efforts",
-            "supportedReasoningEfforts",
-        ] {
+        for (field, entry_field) in CODEX_PICKER_REASONING_LEVEL_FIELDS
+            .into_iter()
+            .zip(CODEX_PICKER_REASONING_ENTRY_FIELDS)
+        {
             let values = catalog["models"][0][field]
                 .as_array()
                 .expect("levels")
                 .iter()
-                .filter_map(|value| {
-                    value
-                        .get("effort")
-                        .or_else(|| value.get("reasoning_effort"))
-                        .or_else(|| value.get("reasoningEffort"))
-                        .and_then(Value::as_str)
-                })
+                .map(|value| value[entry_field].as_str().expect("effort"))
                 .collect::<Vec<_>>();
             assert_eq!(values, vec!["max"], "field {field}");
         }
-        for field in [
-            "default_reasoning_level",
-            "default_reasoning_effort",
-            "defaultReasoningEffort",
-        ] {
+        for field in CODEX_PICKER_DEFAULT_REASONING_FIELDS {
             assert_eq!(
                 catalog["models"][0][field].as_str(),
                 Some("max"),
                 "V1 default must remain selectable after hiding Ultra: {field}"
             );
+            assert!(catalog["models"][1].get(field).is_none(), "{field}");
+        }
+        assert_eq!(
+            catalog["models"][1]["supported_reasoning_levels"],
+            json!([])
+        );
+        assert_eq!(catalog["models"][1]["supportedReasoningEfforts"], json!([]));
+
+        let cache = projected_codex_models_cache_entries(&catalog, &official, &HashSet::new())
+            .expect("cache models");
+        for (index, cached) in cache.iter().enumerate() {
+            for field in CODEX_PICKER_REASONING_LEVEL_FIELDS
+                .into_iter()
+                .chain(CODEX_PICKER_DEFAULT_REASONING_FIELDS)
+            {
+                assert_eq!(
+                    cached.get(field),
+                    catalog["models"][index].get(field),
+                    "{field}"
+                );
+            }
         }
     }
 
@@ -14391,7 +15822,7 @@ wire_api = "responses"
         let config_source = include_str!("codex_config.rs");
         let proxy_source = include_str!("services/proxy.rs");
         let boundary = concat!(
-            "prepare_codex_live_config_text_for_verbatim_restore_",
+            "reconcile_codex_catalog_for_verbatim_restore_",
             "without_provider_context"
         );
         assert!(
@@ -14580,6 +16011,25 @@ wire_api = "responses"
         assert!(written.contains("value = \"external\""));
         let parsed: toml::Value = toml::from_str(&written).expect("parse reconciled config");
         assert_eq!(parsed["managed"]["enabled"].as_bool(), Some(true));
+    }
+
+    #[test]
+    #[serial]
+    fn reconcile_fixture_mutations_only_apply_to_the_registered_config_path() {
+        let _home = TestHomeGuard::new();
+        let fixture_path = get_codex_config_path();
+        let other_home = tempfile::tempdir().expect("create another test home");
+        let other_path = other_home.path().join("config.toml");
+        let original = "model = \"initial\"\n";
+        let external_edit = b"model = \"external\"\n";
+        write_codex_live_config_atomic(Some(original)).expect("seed fixture config");
+        fs::write(&other_path, original).expect("seed other config");
+        set_test_codex_reconcile_mutations(vec![external_edit.to_vec()]);
+
+        apply_test_codex_reconcile_mutation(&other_path).expect("check other config");
+        assert_eq!(fs::read_to_string(&other_path).unwrap(), original);
+        apply_test_codex_reconcile_mutation(&fixture_path).expect("inject external fixture edit");
+        assert_eq!(fs::read(&fixture_path).unwrap(), external_edit);
     }
 
     #[test]
@@ -14808,7 +16258,7 @@ wire_api = "responses"
         );
         std::fs::write(&path, &user_content).expect("seed user role with marker substring");
 
-        prune_stale_codex_managed_agent_files(&agents_dir, &HashSet::new())
+        prune_stale_codex_managed_agent_files(&agents_dir, &HashSet::new(), &mut Vec::new())
             .expect("prune only genuinely managed roles");
 
         assert_eq!(
@@ -15214,11 +16664,12 @@ trust_level = "trusted"
 
     /// 写入一份带官方 client_version 的模型缓存，模拟 Codex 已经启动过的环境。
     fn seed_codex_models_cache(models: Value) {
-        let cache_path = get_codex_models_cache_path();
-        std::fs::create_dir_all(cache_path.parent().expect("cache parent"))
-            .expect("create cache parent");
+        seed_codex_models_cache_at(&get_codex_models_cache_path(), models);
+    }
+
+    fn seed_codex_models_cache_at(cache_path: &Path, models: Value) {
         write_json_file(
-            &cache_path,
+            cache_path,
             &json!({
                 "fetched_at": "2026-06-01T00:00:00.000000000Z",
                 "etag": "official-cache",
@@ -15229,12 +16680,22 @@ trust_level = "trusted"
         .expect("seed models cache");
     }
 
+    fn official_models_test_paths(home: &Path) -> OfficialModelsPaths {
+        OfficialModelsPaths {
+            codex_home: home.join(".codex"),
+            public: home.join(CODEX_PUBLIC_OFFICIAL_MODELS_CACHE_FILENAME),
+        }
+    }
+
     #[test]
-    #[serial]
     fn official_model_snapshot_reuses_one_merge_per_revision_and_respects_ownership() {
-        let _home = TestHomeGuard::new();
-        let local_path = get_codex_models_cache_path();
-        let backup_path = get_codex_models_cache_backup_path();
+        let home = tempfile::tempdir().expect("create official model fixture home");
+        let paths = official_models_test_paths(home.path());
+        let other_paths = official_models_test_paths(&home.path().join("other"));
+        let local_path = paths.codex_home.join(CODEX_MODELS_CACHE_FILENAME);
+        let backup_path = paths.codex_home.join(CODEX_MODELS_CACHE_BACKUP_FILENAME);
+        let mut cache = Vec::new();
+        let mut snapshot = || load_official_models_snapshot(&mut cache, || paths.clone());
         let local = "snapshot-local-a";
         let rewritten = "snapshot-local-b";
         let backup = "snapshot-backup";
@@ -15246,16 +16707,17 @@ trust_level = "trusted"
         };
         let merges = || OFFICIAL_MODELS_MERGES.with(std::cell::Cell::get);
 
-        seed_codex_models_cache(json!([{ "slug": local }]));
+        seed_codex_models_cache_at(&local_path, json!([{ "slug": local }]));
         let before = merges();
-        let (revision, initial) = current_official_models_snapshot();
+        let (revision, initial) = snapshot();
         let initial = initial.expect("initial snapshot");
         assert!(revision.is_some());
         assert!(contains(&initial, local));
         for _ in 0..10 {
-            assert_eq!(official_models_revision(), revision);
-            let snapshot = codex_official_models_snapshot().expect("warm snapshot");
-            assert!(Arc::ptr_eq(&snapshot, &initial));
+            let (warm_revision, warm_snapshot) = snapshot();
+            let warm_snapshot = warm_snapshot.expect("warm snapshot");
+            assert_eq!(warm_revision, revision);
+            assert!(Arc::ptr_eq(&warm_snapshot, &initial));
         }
         assert_eq!(merges() - before, 1);
 
@@ -15266,7 +16728,7 @@ trust_level = "trusted"
         assert_eq!(contents.len(), rewritten_contents.len());
         fs::write(&local_path, rewritten_contents).unwrap();
         filetime::set_file_mtime(&local_path, last_modified).unwrap();
-        let (rewritten_revision, updated) = current_official_models_snapshot();
+        let (rewritten_revision, updated) = snapshot();
         let updated = updated.expect("rewritten snapshot");
         assert_ne!(rewritten_revision, revision);
         assert!(contains(&updated, rewritten));
@@ -15286,24 +16748,24 @@ trust_level = "trusted"
             }),
         )
         .expect("simulate managed catalog");
-        let (managed_revision, managed) = current_official_models_snapshot();
+        let (managed_revision, managed) = snapshot();
         let managed = managed.expect("managed snapshot");
         assert_ne!(managed_revision, rewritten_revision);
         assert!(contains(&managed, backup));
         assert!(!contains(&managed, rewritten));
         assert_eq!(merges() - before, 3);
 
-        store_codex_public_official_models_cache(&[json!({ "slug": public })])
+        write_json_file(&paths.public, &json!({ "models": [{ "slug": public }] }))
             .expect("store public model");
-        let (public_revision, refreshed) = current_official_models_snapshot();
+        let (public_revision, refreshed) = snapshot();
         let refreshed = refreshed.expect("refreshed snapshot");
         assert_ne!(public_revision, managed_revision);
         assert!(contains(&refreshed, public));
         assert!(contains(&refreshed, backup));
         assert_eq!(merges() - before, 4);
 
-        let _other_profile = TestHomeGuard::new();
-        let (other_revision, other) = current_official_models_snapshot();
+        let (other_revision, other) =
+            load_official_models_snapshot(&mut cache, || other_paths.clone());
         let other = other.expect("packaged snapshot for empty profile");
         assert!(other_revision.is_some());
         assert_ne!(other_revision, public_revision);
@@ -15314,35 +16776,84 @@ trust_level = "trusted"
     }
 
     #[test]
-    #[serial]
     fn official_model_snapshot_reuses_each_isolated_home_after_switching() {
-        let _first_home = TestHomeGuard::new();
+        let home = tempfile::tempdir().expect("create official model fixture home");
+        let first_paths = official_models_test_paths(home.path());
+        let second_paths = official_models_test_paths(&home.path().join("other"));
+        let mut cache = Vec::new();
         let first_slug = "snapshot-switch-first";
-        seed_codex_models_cache(json!([{ "slug": first_slug }]));
+        seed_codex_models_cache_at(
+            &first_paths.codex_home.join(CODEX_MODELS_CACHE_FILENAME),
+            json!([{ "slug": first_slug }]),
+        );
         let merges = || OFFICIAL_MODELS_MERGES.with(std::cell::Cell::get);
         let before = merges();
-        let first_snapshot = codex_official_models_snapshot().expect("first snapshot");
+        let first_snapshot = load_official_models_snapshot(&mut cache, || first_paths.clone())
+            .1
+            .expect("first snapshot");
         assert!(first_snapshot
             .iter()
             .any(|model| model["slug"].as_str() == Some(first_slug)));
         assert_eq!(merges() - before, 1);
 
-        let second_home = TestHomeGuard::new();
         let second_slug = "snapshot-switch-second";
-        seed_codex_models_cache(json!([{ "slug": second_slug }]));
-        let second_snapshot = codex_official_models_snapshot().expect("second snapshot");
+        seed_codex_models_cache_at(
+            &second_paths.codex_home.join(CODEX_MODELS_CACHE_FILENAME),
+            json!([{ "slug": second_slug }]),
+        );
+        let second_snapshot = load_official_models_snapshot(&mut cache, || second_paths.clone())
+            .1
+            .expect("second snapshot");
         assert!(second_snapshot
             .iter()
             .any(|model| model["slug"].as_str() == Some(second_slug)));
         assert_eq!(merges() - before, 2);
 
-        drop(second_home);
-        let first_again = codex_official_models_snapshot().expect("reused first snapshot");
+        let first_again = load_official_models_snapshot(&mut cache, || first_paths.clone())
+            .1
+            .expect("reused first snapshot");
         assert!(Arc::ptr_eq(&first_snapshot, &first_again));
         assert!(first_again
             .iter()
             .any(|model| model["slug"].as_str() == Some(first_slug)));
         assert_eq!(merges() - before, 2);
+    }
+
+    #[test]
+    fn public_catalog_change_detection_ignores_model_order_but_not_metadata() {
+        let original = [
+            json!({"slug": "gpt-6-sol", "supported_reasoning_levels": ["low", "max"]}),
+            json!({"slug": "gpt-6-luna", "context_window": 128000}),
+        ];
+        let reordered = [original[1].clone(), original[0].clone()];
+        let changed = [
+            json!({"slug": "gpt-6-sol", "supported_reasoning_levels": ["low", "max", "ultra"]}),
+            original[1].clone(),
+        ];
+
+        assert!(!public_catalog_models_changed(&original, &reordered));
+        assert!(public_catalog_models_changed(&original, &changed));
+    }
+
+    #[test]
+    fn public_catalog_change_detection_preserves_overlay_order_within_a_model() {
+        let first = json!({"slug": "gpt-test", "context_window": 32000});
+        let last = json!({"model": " GPT-TEST ", "context_window": 64000});
+        let other = json!({"id": "gpt-other", "context_window": 128000});
+        let original = [first.clone(), other.clone(), last.clone()];
+        let reordered = [other.clone(), first.clone(), last.clone()];
+        let changed = [last, other, first];
+
+        assert!(!public_catalog_models_changed(&original, &reordered));
+        assert!(public_catalog_models_changed(&original, &changed));
+        let project = |models: &[Value]| {
+            official_models_with_bundled_fallback(None, None, None, Some(models), None).unwrap()[0]
+                ["context_window"]
+                .as_u64()
+                .unwrap()
+        };
+        assert_eq!(project(&original), 64000);
+        assert_eq!(project(&changed), 32000);
     }
 
     #[test]
@@ -15353,21 +16864,26 @@ trust_level = "trusted"
             "slug": "gpt-6-sol",
             "supported_reasoning_levels": ["low", "max"]
         })];
-        assert!(store_codex_public_official_models_cache(&initial).expect("store initial catalog"));
+        let (changed, _) =
+            store_codex_public_official_models_cache(&initial).expect("store initial catalog");
+        assert!(changed);
 
         let updated = vec![json!({
             "slug": "gpt-6-sol",
             "supported_reasoning_levels": ["low", "max", "ultra"]
         })];
-        assert!(store_codex_public_official_models_cache(&updated).expect("store updated catalog"));
-        assert!(
-            !store_codex_public_official_models_cache(&updated).expect("store unchanged catalog")
-        );
+        let (changed, _) =
+            store_codex_public_official_models_cache(&updated).expect("store updated catalog");
+        assert!(changed);
+        let (changed, fetched_at) =
+            store_codex_public_official_models_cache(&updated).expect("store unchanged catalog");
+        assert!(!changed);
 
         let persisted = read_official_model_cache(&codex_public_official_models_cache_path())
             .expect("read public catalog")
             .expect("public catalog exists");
         assert_eq!(persisted["models"], json!(updated));
+        assert_eq!(persisted["fetched_at"], json!(fetched_at));
     }
 
     /// 注入一次性的官方 OAuth 模型上下文覆盖值，供缺缓存场景的单测使用。
@@ -16504,6 +18020,48 @@ requires_openai_auth = true
     }
 
     #[test]
+    fn merge_same_provider_config_removes_omitted_inline_models() {
+        let live_config = r#"model_provider = "vendor"
+
+[model_providers.vendor]
+name = "Old Vendor"
+base_url = "https://vendor.example/v1"
+wire_api = "responses"
+request_max_retries = 2
+models = [{ slug = "stale-model" }]
+
+[model_providers.other]
+models = [{ slug = "other-model" }]
+"#;
+        let provider_config = r#"model_provider = "vendor"
+model_catalog_json = "cc-switch-model-catalog.json"
+
+[model_providers.vendor]
+name = "Vendor"
+base_url = "https://vendor.example/v1"
+wire_api = "responses"
+"#;
+
+        let merged =
+            merge_codex_provider_config_texts(live_config, provider_config).expect("merge config");
+        let parsed: toml::Value = toml::from_str(&merged).expect("parse merged config");
+        let providers = &parsed["model_providers"];
+        let vendor = &providers["vendor"];
+
+        assert!(vendor.get("models").is_none());
+        assert_eq!(vendor["name"].as_str(), Some("Vendor"));
+        assert_eq!(vendor["request_max_retries"].as_integer(), Some(2));
+        assert_eq!(
+            parsed["model_catalog_json"].as_str(),
+            Some("cc-switch-model-catalog.json")
+        );
+        assert_eq!(
+            providers["other"]["models"][0]["slug"].as_str(),
+            Some("other-model")
+        );
+    }
+
+    #[test]
     fn merge_provider_config_removes_stale_takeover_custom_section_for_different_provider() {
         // 关闭 takeover 时，恢复备份会以仍处于接管态的 live config 为底合并。
         // 如果目标 provider 不再使用 `custom`，旧表里的 PROXY_MANAGED 必须被清掉。
@@ -17261,12 +18819,13 @@ openai_base_url = "http://127.0.0.1:15721/v1"
         let mut sync_called = false;
         let error = publish_codex_catalog_and_models_cache_transactionally(
             &catalog_path,
-            &json!({"models": [{"slug": "invalid-model", "base_instructions": null}]}),
+            Some(&json!({"models": [{"slug": "invalid-model", "base_instructions": null}]})),
             &cache_path,
             &backup_path,
-            || {
+            None,
+            |_| {
                 sync_called = true;
-                Ok(())
+                Ok(true)
             },
         )
         .expect_err("an instruction-less catalog must never replace a usable file");
@@ -18051,12 +19610,21 @@ base_url = "http://127.0.0.1:15721/v1"
                     }]
                 }
             });
+            let source_models = CatalogModelIndex::new(&settings);
+            let specs = codex_catalog_model_specs_with_compiled_reasoning(
+                &settings,
+                &source_models,
+                config,
+                None,
+            );
             let (catalog, selected) = projected_codex_model_catalog(
                 &settings,
+                &source_models,
                 config,
                 CodexCatalogToolProfile::ProxyChat,
+                &specs,
                 &HashSet::from(["metadata-audit-custom".to_string()]),
-                None,
+                false,
             )
             .expect("project router");
             assert_eq!(selected.as_deref(), expected, "{version} {advertised}");
@@ -18445,6 +20013,7 @@ base_url = "http://127.0.0.1:15721/v1"
             "slug": "official",
             "display_name": "Official",
             "default_reasoning_level": "low",
+            "defaultReasoningLevel": "low",
             "supported_reasoning_levels": ["low", "high"]
         });
         let mut catalog =
@@ -18456,6 +20025,7 @@ base_url = "http://127.0.0.1:15721/v1"
         );
         assert_eq!(catalog["models"][0]["default_reasoning_level"], "high");
         assert_eq!(catalog["models"][0]["defaultReasoningEffort"], "high");
+        assert_eq!(catalog["models"][0]["defaultReasoningLevel"], "high");
         assert_eq!(
             catalog["models"][0]["supportedReasoningEfforts"],
             json!([
@@ -20834,8 +22404,11 @@ base_url = "http://127.0.0.1:15721/v1"
         let agents_dir = get_codex_agents_dir();
         std::fs::create_dir_all(&agents_dir).expect("create agents dir");
         let role_path = agents_dir.join("same-role.toml");
-        let content = "# CCSwitchMulti managed Codex agent\nname = \"same-role\"\n";
-        std::fs::write(&role_path, content).expect("seed managed role");
+        let content = format!(
+            "{CC_SWITCH_MANAGED_AGENT_MARKER}\nname = \"same-role\"\nmodel = \"gpt-6.1-sol-sublyx\"\n\
+             model_provider = \"{CC_SWITCH_CODEX_ROUTER_MODEL_PROVIDER_ID}\"\n"
+        );
+        std::fs::write(&role_path, &content).expect("seed managed role");
         let unchanged_at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
         std::fs::OpenOptions::new()
             .write(true)
@@ -20844,8 +22417,10 @@ base_url = "http://127.0.0.1:15721/v1"
             .set_times(std::fs::FileTimes::new().set_modified(unchanged_at))
             .expect("set stable timestamp");
 
-        write_codex_managed_agent_file_if_changed(&role_path, content)
+        let mut changes = Vec::new();
+        write_codex_managed_agent_file_if_changed(&role_path, content.clone(), None, &mut changes)
             .expect("skip identical managed role write");
+        assert!(changes.is_empty());
         assert_eq!(
             std::fs::metadata(&role_path).unwrap().modified().unwrap(),
             unchanged_at,
@@ -20861,9 +22436,10 @@ base_url = "http://127.0.0.1:15721/v1"
             std::fs::read_to_string(&role_path).expect("read managed role"),
             content
         );
-        let changed = format!("{content}model = \"gpt-6.1-sol-sublyx\"\n");
-        write_codex_managed_agent_file_if_changed(&role_path, &changed)
+        let changed = format!("{content}model_context_window = 272000\n");
+        write_codex_managed_agent_file_if_changed(&role_path, changed.clone(), None, &mut changes)
             .expect("changed role still uses atomic write");
+        assert_eq!(changes.len(), 1);
         assert_eq!(std::fs::read_to_string(&role_path).unwrap(), changed);
         assert_ne!(
             std::fs::metadata(&role_path).unwrap().modified().unwrap(),
@@ -21826,9 +23402,10 @@ trust_level = "trusted"
     fn build_simplified_catalog_returns_none_when_unparseable() {
         assert!(build_simplified_catalog_from_texts("", "not json").is_none());
         assert!(build_simplified_catalog_from_texts("", "{}").is_none());
-        assert!(
-            build_simplified_catalog_from_texts("", r#"{"models": []}"#).is_none(),
-            "empty models array should yield None so the field is not inserted at all"
+        assert_eq!(
+            build_simplified_catalog_from_texts("", r#"{"models": []}"#),
+            Some(json!({"models": []})),
+            "valid empty inventory is still authoritative"
         );
         assert!(
             build_simplified_catalog_from_texts(
@@ -22827,6 +24404,194 @@ model_catalog_json = "cc-switch-model-catalog.json"
                 .map(Vec::len),
             Some(6)
         );
+    }
+
+    #[test]
+    fn official_reasoning_aliases_project_the_same_choices_in_json_and_inline_toml() {
+        let specs = [review_codex_catalog_spec("gpt-6.2-sol")];
+        let routed = [json!({
+            "model": "gpt-6.2-sol",
+            "supported_reasoning_levels": [{"effort": "medium"}]
+        })];
+        for (official, expected_levels, expected_default) in [
+            (
+                json!({
+                    "supportedReasoningEfforts": [
+                        {"reasoningEffort": "max"}, {"reasoningEffort": "ultra"}
+                    ],
+                    "defaultReasoningEffort": "max"
+                }),
+                vec!["max", "ultra"],
+                Some("max"),
+            ),
+            (
+                json!({
+                    "supported_reasoning_levels": null,
+                    "supported_reasoning_efforts": [{"reasoning_effort": "max"}],
+                    "supportedReasoningEfforts": [{"reasoningEffort": "ultra"}],
+                    "supportedReasoningLevels": [{"effort": "low"}],
+                    "default_reasoning_effort": "max",
+                    "defaultReasoningEffort": "ultra",
+                    "defaultReasoningLevel": "low"
+                }),
+                vec!["max"],
+                Some("max"),
+            ),
+            (
+                json!({
+                    "supported_reasoning_levels": [],
+                    "supported_reasoning_efforts": [{"reasoning_effort": "high"}],
+                    "supportedReasoningEfforts": [{"reasoningEffort": "max"}],
+                    "supportedReasoningLevels": [{"effort": "low"}],
+                    "default_reasoning_level": "max",
+                    "default_reasoning_effort": "high",
+                    "defaultReasoningEffort": "max",
+                    "defaultReasoningLevel": "low"
+                }),
+                vec![],
+                None,
+            ),
+        ] {
+            let mut official = official;
+            official["slug"] = json!("gpt-6.2-sol");
+            let models = merge_codex_models(std::slice::from_ref(&official), &routed);
+            for (field, effort_field) in CODEX_PICKER_REASONING_LEVEL_FIELDS
+                .into_iter()
+                .zip(CODEX_PICKER_REASONING_ENTRY_FIELDS)
+                .filter(|(field, _)| {
+                    matches!(
+                        *field,
+                        "supported_reasoning_levels" | "supportedReasoningEfforts"
+                    ) || official.get(*field).is_some()
+                })
+            {
+                let levels = models[0][field]
+                    .as_array()
+                    .expect("projected JSON array")
+                    .iter()
+                    .map(|level| level[effort_field].as_str().expect("projected JSON effort"))
+                    .collect::<Vec<_>>();
+                assert_eq!(levels, expected_levels, "JSON field {field}");
+            }
+            for field in CODEX_PICKER_DEFAULT_REASONING_FIELDS {
+                if field != "defaultReasoningLevel" || official.get(field).is_some() {
+                    assert_eq!(
+                        models[0][field].as_str(),
+                        expected_default,
+                        "JSON field {field}"
+                    );
+                }
+            }
+
+            for models in [models, vec![official]] {
+                let catalog = json!({ "models": models });
+                let inline_entry = codex_provider_models_toml_array(&specs, Some(&catalog));
+                let inline = inline_entry
+                    .as_value()
+                    .and_then(toml_edit::Value::as_array)
+                    .and_then(|models| models.get(0))
+                    .and_then(toml_edit::Value::as_inline_table)
+                    .expect("inline model");
+                for (field, effort_field) in [
+                    ("supported_reasoning_levels", "effort"),
+                    ("supported_reasoning_efforts", "reasoning_effort"),
+                    ("supportedReasoningEfforts", "reasoningEffort"),
+                ] {
+                    let levels = inline
+                        .get(field)
+                        .and_then(toml_edit::Value::as_array)
+                        .expect("projected inline array")
+                        .iter()
+                        .map(|level| {
+                            level
+                                .as_inline_table()
+                                .and_then(|level| level.get(effort_field))
+                                .and_then(toml_edit::Value::as_str)
+                                .expect("projected inline effort")
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(levels, expected_levels, "TOML field {field}");
+                }
+                assert_eq!(
+                    inline
+                        .get("defaultReasoningEffort")
+                        .and_then(toml_edit::Value::as_str),
+                    expected_default
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn official_reasoning_aliases_keep_native_level_metadata_and_default_only_models() {
+        let native = json!([{"effort": "max", "description": "Native max", "future": true}]);
+        let official = [
+            json!({"slug": "with-levels", "supported_reasoning_levels": native.clone()}),
+            json!({"slug": "default-only", "defaultReasoningLevel": " max "}),
+        ];
+        let routed = [
+            json!({"slug": "with-levels"}),
+            json!({"slug": "default-only"}),
+        ];
+        let models = merge_codex_models(&official, &routed);
+        assert_eq!(models[0]["supported_reasoning_levels"], native);
+        for field in CODEX_PICKER_DEFAULT_REASONING_FIELDS {
+            assert_eq!(models[1][field], "max", "default-only field {field}");
+        }
+        assert!(models[1].get("supported_reasoning_levels").is_none());
+
+        let mut config = DocumentMut::new();
+        config["models"] = codex_provider_models_toml_array(
+            &[review_codex_catalog_spec("default-only")],
+            Some(&json!({"models": models})),
+        );
+        let config: toml::Value = toml::from_str(&config.to_string()).expect("inline config");
+        let inline = &config["models"][0];
+        assert_eq!(inline["defaultReasoningEffort"].as_str(), Some("max"));
+        for field in CODEX_PICKER_REASONING_LEVEL_FIELDS {
+            assert!(
+                inline.get(field).is_none(),
+                "default-only inline field {field}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_picker_default_uses_first_recognized_effort_in_catalog_cache_and_inline() {
+        let official = [json!({
+            "slug": "invalid-default",
+            "supported_reasoning_levels": ["provider-private", "low", "max"],
+            "default_reasoning_level": "high",
+            "defaultReasoningEffort": "max"
+        })];
+        let routed = [json!({"slug": "invalid-default"})];
+        let catalog = json!({
+            "ccSwitchModelProvider": "custom",
+            "models": merge_codex_models(&official, &routed)
+        });
+        let cache = projected_codex_models_cache_entries(&catalog, &official, &HashSet::new())
+            .expect("cache models");
+        for row in [&catalog["models"][0], &cache[0]] {
+            for field in &CODEX_PICKER_DEFAULT_REASONING_FIELDS[..3] {
+                assert_eq!(row[*field].as_str(), Some("low"), "default field {field}");
+            }
+        }
+
+        for raw_catalog in [catalog, json!({"models": official})] {
+            let mut config = DocumentMut::new();
+            config["models"] = codex_provider_models_toml_array(
+                &[review_codex_catalog_spec("invalid-default")],
+                Some(&raw_catalog),
+            );
+            let config: toml::Value = toml::from_str(&config.to_string()).expect("inline config");
+            for field in &CODEX_PICKER_DEFAULT_REASONING_FIELDS[..3] {
+                assert_eq!(
+                    config["models"][0][*field].as_str(),
+                    Some("low"),
+                    "inline field {field}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -24200,6 +25965,220 @@ wire_api = "responses"
 
     #[test]
     #[serial]
+    fn multirouter_publication_preserves_all_outputs_without_an_installed_facade() {
+        let _home = TestHomeGuard::new();
+        let router_config = r#"model_provider = "codex_model_router_v2"
+
+[model_providers.codex_model_router_v2]
+base_url = "http://127.0.0.1:15721/v1"
+wire_api = "responses"
+"#;
+        write_codex_live_config_atomic(Some(router_config)).expect("seed live router config");
+        seed_codex_models_cache(json!([]));
+        let settings = json!({
+            "modelCatalog": {"models": [{"model": "worker"}]},
+            "codexRouting": {"schemaVersion": 2, "enabled": true, "routes": []},
+            "codexRoutingProjection": {"dependencyFingerprint": "installed-router"}
+        });
+        let baseline = publish_codex_multirouter_projection(&settings).expect("publish baseline");
+        assert!(baseline.config_verified && baseline.catalog_verified && baseline.cache_verified);
+
+        let paths = [
+            get_codex_config_path(),
+            get_codex_model_catalog_path(),
+            get_codex_models_cache_path(),
+            get_codex_models_cache_backup_path(),
+        ];
+        let mut settings = settings;
+        settings["codexRoutingProjection"]["dependencyFingerprint"] = json!("refreshed-router");
+        for broken in [
+            router_config.replace(
+                "model_provider = \"codex_model_router_v2\"",
+                "model_provider = \"openai\"",
+            ),
+            router_config.replace("http://127.0.0.1:15721/v1", ""),
+        ] {
+            write_codex_live_config_atomic(Some(&broken)).expect("seed incomplete live router");
+            let before = paths
+                .each_ref()
+                .map(|path| fs::read(path).expect("read baseline artifact"));
+            let publications = codex_catalog_publication_count();
+            let error = publish_codex_multirouter_projection(&settings)
+                .expect_err("require the installed router endpoint");
+            assert!(error.to_string().contains("Activate the Codex Router"));
+            assert_eq!(codex_catalog_publication_count(), publications);
+            assert_eq!(
+                paths
+                    .each_ref()
+                    .map(|path| fs::read(path).expect("read unchanged artifact")),
+                before
+            );
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn multirouter_projection_only_requires_cache_readback_when_applicable() {
+        let _home = TestHomeGuard::new();
+        write_codex_live_config_atomic(Some(
+            "model_provider = \"codex_model_router_v2\"\nmodel = \"worker\"\n\
+             [model_providers.codex_model_router_v2]\n\
+             base_url = \"http://127.0.0.1:15721/v1\"\nwire_api = \"responses\"\n",
+        ))
+        .expect("seed live router config");
+        let settings = json!({
+            "modelCatalog": {"models": [{"model": "worker", "contextWindow": 262144}]},
+            "codexRouting": {"schemaVersion": 2, "enabled": true, "routes": []},
+            "codexRoutingProjection": {"dependencyFingerprint": "router-dependencies"}
+        });
+        let cache_path = get_codex_models_cache_path();
+        let unmanaged_cache = json!({"models": [{"slug": "official"}]});
+        write_json_file(&cache_path, &unmanaged_cache).expect("seed unversioned cache");
+
+        let readback = publish_codex_multirouter_projection(&settings)
+            .expect("publish TOML catalog with no versioned cache");
+        assert!(readback.catalog_verified && readback.config_verified && readback.cache_verified);
+        assert_eq!(
+            read_json_file::<Value>(&cache_path).unwrap(),
+            unmanaged_cache
+        );
+
+        let incomplete_cache = json!({
+            "etag": CC_SWITCH_CODEX_MODELS_CACHE_ETAG,
+            "ccSwitchModelProvider": "codex_model_router_v2",
+            "ccSwitchRoutingDependencyFingerprint": "router-dependencies",
+            "models": []
+        });
+        write_json_file(&cache_path, &incomplete_cache).expect("seed incomplete managed cache");
+        let readback = read_back_codex_multirouter_projection_impl(&settings, None)
+            .expect("read back the incomplete managed cache");
+        assert!(readback.catalog_verified && readback.config_verified);
+        assert!(!readback.cache_verified);
+
+        let readback = publish_codex_multirouter_projection(&settings)
+            .expect("publish after discarding the incomplete cache");
+        assert!(readback.catalog_verified && readback.config_verified && readback.cache_verified);
+        assert!(!cache_path.exists());
+
+        let backup_path = get_codex_models_cache_backup_path();
+        let mut official_backup = json!({
+            "etag": "official-cache",
+            "models": [{"slug": "worker", "base_instructions": "Official instructions"}]
+        });
+        write_json_file(&backup_path, &official_backup).expect("seed unversioned official backup");
+        write_json_file(&cache_path, &incomplete_cache).expect("seed incomplete managed cache");
+        let readback = publish_codex_multirouter_projection(&settings)
+            .expect("publish after restoring the unversioned official cache");
+        assert!(readback.catalog_verified && readback.config_verified && readback.cache_verified);
+        assert_eq!(
+            read_json_file::<Value>(&cache_path).unwrap(),
+            official_backup
+        );
+        assert_eq!(
+            read_json_file::<Value>(&backup_path).unwrap(),
+            official_backup
+        );
+
+        official_backup["client_version"] = json!("0.153.0");
+        write_json_file(&backup_path, &official_backup).expect("seed versioned official backup");
+        write_json_file(&cache_path, &incomplete_cache).expect("seed incomplete managed cache");
+        let readback = publish_codex_multirouter_projection(&settings)
+            .expect("publish with the client version from the official backup");
+        assert!(readback.catalog_verified && readback.config_verified && readback.cache_verified);
+        let repaired_cache: Value = read_json_file(&cache_path).unwrap();
+        assert!(codex_models_cache_is_cc_switch_owned(&repaired_cache));
+        assert_eq!(
+            repaired_cache["client_version"],
+            official_backup["client_version"]
+        );
+        assert_eq!(
+            read_json_file::<Value>(&backup_path).unwrap(),
+            official_backup
+        );
+
+        fs::remove_file(&cache_path).expect("simulate a deleted picker cache");
+        let readback = read_back_codex_multirouter_projection_impl(&settings, None)
+            .expect("verify live projection with its picker cache missing");
+        assert!(readback.catalog_verified && readback.config_verified);
+        assert!(!readback.cache_verified);
+
+        let readback = publish_codex_multirouter_projection(&settings)
+            .expect("restore the picker cache from its official backup");
+        assert!(readback.catalog_verified && readback.config_verified && readback.cache_verified);
+        let restored_cache: Value = read_json_file(&cache_path).unwrap();
+        assert!(codex_models_cache_is_cc_switch_owned(&restored_cache));
+        assert_eq!(
+            restored_cache["client_version"],
+            repaired_cache["client_version"]
+        );
+        assert_eq!(restored_cache["models"], repaired_cache["models"]);
+        assert_eq!(
+            read_json_file::<Value>(&backup_path).unwrap(),
+            official_backup
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn multirouter_projection_preserves_new_official_cache_after_takeover() {
+        let _home = TestHomeGuard::new();
+        write_codex_live_config_atomic(Some(
+            "model_provider = \"codex_model_router_v2\"\nmodel = \"worker\"\n\
+             [model_providers.codex_model_router_v2]\n\
+             base_url = \"http://127.0.0.1:15721/v1\"\nwire_api = \"responses\"\n",
+        ))
+        .expect("seed live router config");
+        let settings = json!({
+            "modelCatalog": {"models": [{"model": "worker", "contextWindow": 262144}]},
+            "codexRouting": {"schemaVersion": 2, "enabled": true, "routes": []},
+            "codexRoutingProjection": {"dependencyFingerprint": "router-dependencies"}
+        });
+        let cache_path = get_codex_models_cache_path();
+        let backup_path = get_codex_models_cache_backup_path();
+        seed_codex_models_cache(json!([{
+            "slug": "worker",
+            "base_instructions": "Original official instructions",
+            "official_metadata": "original"
+        }]));
+        publish_codex_multirouter_projection(&settings).expect("publish original projection");
+        assert!(backup_path.exists());
+
+        let new_official_cache: &[u8] = br#"{
+    "client_version": "0.153.0",
+    "etag": "new-official-cache",
+    "models": [{
+        "slug": "worker",
+        "base_instructions": "New official instructions",
+        "official_metadata": "new"
+    }]
+}"#;
+        fs::write(&cache_path, new_official_cache).expect("seed newer official cache");
+        let publications = codex_catalog_publication_count();
+        let readback =
+            publish_codex_multirouter_projection(&settings).expect("publish once after takeover");
+
+        assert!(readback.catalog_verified && readback.config_verified && readback.cache_verified);
+        assert_eq!(codex_catalog_publication_count(), publications + 1);
+        assert_eq!(
+            fs::read(&backup_path).unwrap().as_slice(),
+            new_official_cache
+        );
+        let managed_cache: Value = read_json_file(&cache_path).unwrap();
+        assert_eq!(
+            managed_cache["models"][0]["official_metadata"],
+            json!("new")
+        );
+
+        restore_codex_models_cache_if_cc_switch_owned().expect("release managed cache");
+        assert_eq!(
+            fs::read(&cache_path).unwrap().as_slice(),
+            new_official_cache
+        );
+        assert!(!backup_path.exists());
+    }
+
+    #[test]
+    #[serial]
     fn multirouter_resync_uses_same_contract_across_catalog_writer_profiles() {
         let _home = TestHomeGuard::new();
         write_codex_live_config_atomic(Some(
@@ -24362,6 +26341,118 @@ wire_api = "responses"
     }
 
     #[test]
+    fn codex_catalog_revision_uses_content_and_picker_order() {
+        let mut original = json!({
+            "models": [
+                {"slug": "first", "context_window": 128000, "picker": {"default": "low", "visible": true}},
+                {"slug": "second"}
+            ],
+            "projection": "current"
+        });
+        let mut reordered_fields = json!({
+            "projection": "current",
+            "models": [
+                {"picker": {"visible": true, "default": "low"}, "context_window": 128000, "slug": "first"},
+                {"slug": "second"}
+            ]
+        });
+        let mut reordered_models = original.clone();
+        reordered_models["models"].as_array_mut().unwrap().reverse();
+        let mut changed_context = original.clone();
+        changed_context["models"][0]["context_window"] = json!(272000);
+        let mut other_provider = original.clone();
+
+        let revision = bind_codex_catalog_revision(&mut original, Some("router"));
+        assert_eq!(
+            bind_codex_catalog_revision(&mut reordered_fields, Some("router")),
+            revision
+        );
+        assert_eq!(
+            bind_codex_catalog_revision(&mut original, Some("router")),
+            revision
+        );
+        for mut changed in [reordered_models, changed_context] {
+            assert_ne!(
+                bind_codex_catalog_revision(&mut changed, Some("router")),
+                revision
+            );
+        }
+        assert_ne!(
+            bind_codex_catalog_revision(&mut other_provider, Some("other-router")),
+            revision
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn multirouter_projection_requires_matching_revisions_even_for_an_empty_catalog() {
+        let _home = TestHomeGuard::new();
+        write_codex_live_config_atomic(Some(
+            "model_provider = \"codex_model_router_v2\"\n\
+             [model_providers.codex_model_router_v2]\n\
+             base_url = \"http://127.0.0.1:15721/v1\"\nwire_api = \"responses\"\n",
+        ))
+        .unwrap();
+        seed_codex_models_cache(json!([]));
+        let settings = json!({
+            "modelCatalog": {"models": []},
+            "codexRouting": {"schemaVersion": 2, "enabled": true, "routes": []},
+            "codexRoutingProjection": {
+                "dependencyFingerprint": "current-dependencies",
+                "routerProviderId": "logical-router"
+            }
+        });
+        let verified = publish_codex_multirouter_projection(&settings).unwrap();
+        assert!(verified.config_verified && verified.catalog_verified && verified.cache_verified);
+        let config = read_codex_config_text().unwrap();
+        let revision = codex_model_catalog_revision_from_config(&config).unwrap();
+        let wrong_revision = format!("sha256-{}", "0".repeat(64));
+        for replacement in [
+            String::new(),
+            format!(" {CODEX_CATALOG_REVISION_COMMENT} {wrong_revision}"),
+        ] {
+            let drifted = config.replace(
+                &format!(" {CODEX_CATALOG_REVISION_COMMENT} {revision}"),
+                &replacement,
+            );
+            write_codex_live_config_atomic(Some(&drifted)).unwrap();
+            let readback = read_back_codex_multirouter_projection_impl(&settings, None).unwrap();
+            assert!(!readback.config_verified);
+            assert!(!readback.catalog_verified);
+            assert!(!readback.cache_verified);
+        }
+        write_codex_live_config_atomic(Some(&config)).unwrap();
+        for path in [
+            get_codex_model_catalog_path(),
+            get_codex_models_cache_path(),
+        ] {
+            let original: Value = read_json_file(&path).unwrap();
+            assert_eq!(original["models"], json!([]));
+            assert_eq!(original[CODEX_CATALOG_REVISION_FIELD], revision);
+            let mut drifted = original.clone();
+            drifted
+                .as_object_mut()
+                .unwrap()
+                .remove(CODEX_CATALOG_REVISION_FIELD);
+            for replace_revision in [false, true] {
+                if replace_revision {
+                    drifted[CODEX_CATALOG_REVISION_FIELD] = json!(&wrong_revision);
+                }
+                write_json_file(&path, &drifted).unwrap();
+                let readback =
+                    read_back_codex_multirouter_projection_impl(&settings, None).unwrap();
+                assert!(readback.config_verified);
+                if path == get_codex_model_catalog_path() {
+                    assert!(!readback.catalog_verified && readback.cache_verified);
+                } else {
+                    assert!(readback.catalog_verified && !readback.cache_verified);
+                }
+            }
+            write_json_file(&path, &original).unwrap();
+        }
+    }
+
+    #[test]
     #[serial]
     fn multirouter_projection_readback_uses_normalized_context_defaults() {
         let _home = TestHomeGuard::new();
@@ -24390,7 +26481,20 @@ wire_api = "responses"
     #[test]
     #[serial]
     fn multirouter_projection_readback_remains_verified_after_official_backup_rebuild() {
-        for initially_owned in [false, true] {
+        for (initially_owned, backup_models, legacy_context) in [
+            (false, None, 128_000),
+            (true, None, 128_000),
+            (
+                true,
+                Some(json!([{"slug": "legacy", "context_window": 64000}])),
+                64_000,
+            ),
+            (
+                true,
+                Some(json!({"legacy": {"context_window": 64000}})),
+                64_000,
+            ),
+        ] {
             let _home = TestHomeGuard::new();
             write_codex_live_config_atomic(Some(
                 "model_provider = \"codex_model_router_v2\"\n\
@@ -24405,6 +26509,17 @@ wire_api = "responses"
                 cache["models"] = json!([{"slug": "gpt-6-astra", "context_window": 42}]);
                 write_json_file(&get_codex_models_cache_path(), &cache).unwrap();
             }
+            if let Some(backup_models) = backup_models {
+                write_json_file(
+                    &get_codex_models_cache_backup_path(),
+                    &json!({
+                        "etag": "official-cache",
+                        "client_version": "0.140.0",
+                        "models": backup_models
+                    }),
+                )
+                .unwrap();
+            }
             let official_context = codex_official_models_cache()
                 .unwrap()
                 .iter()
@@ -24412,21 +26527,22 @@ wire_api = "responses"
                 .and_then(|model| parse_codex_positive_u64(model.get("context_window")))
                 .expect("packaged official context");
             let settings = json!({
-                "modelCatalog": {"models": [{"model": "gpt-6-astra"}]},
+                "modelCatalog": {"models": [{"model": "gpt-6-astra"}, {"model": "legacy"}]},
                 "codexRouting": {"schemaVersion": 2, "enabled": true, "routes": []},
                 "codexRoutingProjection": {"dependencyFingerprint": "official-context"}
             });
 
             for _ in 0..3 {
                 let readback = publish_codex_multirouter_projection(&settings).unwrap();
+                let catalog: Value = read_json_file(&get_codex_model_catalog_path()).unwrap();
+                assert_eq!(catalog["models"][0]["context_window"], official_context);
+                assert_eq!(catalog["models"][1]["context_window"], legacy_context);
                 assert!(
                     readback.catalog_verified
                         && readback.cache_verified
                         && readback.config_verified,
-                    "owned seed: {initially_owned}"
+                    "owned seed: {initially_owned}, legacy context: {legacy_context}"
                 );
-                let catalog: Value = read_json_file(&get_codex_model_catalog_path()).unwrap();
-                assert_eq!(catalog["models"][0]["context_window"], official_context);
             }
         }
     }
@@ -25480,8 +27596,13 @@ wire_api = "responses"
              [model_providers.codex_model_router_v2]\n\
              base_url = \"http://127.0.0.1:15721/v1\"\nwire_api = \"responses\"\n"
         );
-        let specs =
-            codex_catalog_model_specs_with_compiled_reasoning(settings, &config, Some(&reasoning));
+        let source_models = CatalogModelIndex::new(settings);
+        let specs = codex_catalog_model_specs_with_compiled_reasoning(
+            settings,
+            &source_models,
+            &config,
+            Some(&reasoning),
+        );
         let context = codex_provider_classification_context(&db).unwrap();
         let compiled = compile_configured_codex_subagent_roles(
             settings,
@@ -25960,10 +28081,15 @@ wire_api = "responses"
     #[test]
     #[serial]
     fn database_projection_publish_uses_provider_catalog_for_mode_all_agent_roles() {
+        use crate::codex_multirouter::projection::{
+            inspect_codex_multirouter_projection, ProjectionState,
+        };
+        use crate::database::Database;
+
         let _guard = TestHomeGuard::new();
-        let db = crate::database::Database::memory().expect("memory database");
+        let db = Database::memory().expect("memory database");
         let target = Provider::with_id(
-            "kimi".to_string(),
+            "inspect-kimi-source".to_string(),
             "Kimi".to_string(),
             json!({
                 "base_url": "https://kimi.example/v1",
@@ -26008,7 +28134,7 @@ wire_api = "responses"
                 "routes": [{
                     "id": "kimi-all",
                     "enabled": true,
-                    "targetProviderId": "kimi",
+                    "targetProviderId": "inspect-kimi-source",
                     "modelSelection": {"mode": "all"},
                     "matchPrefixes": [],
                     "authPolicy": {"source": "provider_config"}
@@ -26019,10 +28145,17 @@ wire_api = "responses"
             }
         });
 
-        let router = Provider::with_id("router".into(), "Router".into(), settings, None);
+        let router = Provider::with_id(
+            "inspect-kimi-router".into(),
+            "Router".into(),
+            settings,
+            None,
+        );
         db.save_provider("codex", &router).expect("save router");
+        db.set_current_provider("codex", &router.id)
+            .expect("activate Router in the test database");
         let artifact =
-            crate::codex_multirouter::projection::build_projection_artifact(&db, "router")
+            crate::codex_multirouter::projection::build_projection_artifact(&db, &router.id)
                 .expect("compile provider projection");
         let read_back = publish_codex_multirouter_projection_for_database(&db, &artifact)
             .expect("publish projection with Provider context");
@@ -26033,8 +28166,26 @@ wire_api = "responses"
             role_path.exists(),
             "mode=all target model must generate a managed Agent role"
         );
-        let role = std::fs::read_to_string(role_path).expect("read managed Agent role");
+        let role = std::fs::read_to_string(&role_path).expect("read managed Agent role");
         assert!(role.contains("model = \"k3\""));
+
+        let inspect = || {
+            let before = Database::codex_provider_list_read_count();
+            let status = inspect_codex_multirouter_projection(&db, &router.id)
+                .expect("inspect active projection");
+            assert_eq!(Database::codex_provider_list_read_count() - before, 1);
+            status
+        };
+        assert_eq!(inspect().state, ProjectionState::Ready);
+        assert_eq!(inspect().state, ProjectionState::Ready);
+
+        std::fs::remove_file(role_path).expect("simulate external Agent file deletion");
+        let drift = inspect();
+        assert_eq!(drift.state, ProjectionState::Pending);
+        assert_eq!(
+            drift.last_error_code.as_deref(),
+            Some("projection_live_drift")
+        );
     }
 
     #[test]
@@ -26062,22 +28213,38 @@ wire_api = "responses"
     }
 
     #[test]
-    fn manual_official_catalog_refresh_only_projects_a_takeover_owned_catalog() {
+    fn official_catalog_refresh_requires_live_router_ownership() {
         let base = Path::new("C:/test/.codex");
-        let managed = "model_catalog_json = \"cc-switch-model-catalog.json\"";
-        let user_managed = "model_catalog_json = \"my-models.json\"";
+        let router = "model_provider = \"codex_model_router_v2\"\n";
+        let managed = format!("{router}model_catalog_json = \"cc-switch-model-catalog.json\"");
+        let user_managed = format!("{router}model_catalog_json = \"my-models.json\"");
 
+        for scope in [
+            OfficialCatalogRefreshScope::Takeover,
+            OfficialCatalogRefreshScope::ActiveRouter,
+        ] {
+            assert_eq!(scope.verify_live_config(&managed, base), Ok(()));
+            assert_eq!(
+                scope.verify_live_config(&user_managed, base),
+                Err("catalog_not_cc_switch_owned")
+            );
+            for config in [
+                "model_provider = \"openai\"\nmodel_catalog_json = \"cc-switch-model-catalog.json\"",
+                "model_catalog_json = \"cc-switch-model-catalog.json\"",
+            ] {
+                assert_eq!(
+                    scope.verify_live_config(config, base),
+                    Err("provider_not_cc_switch_router")
+                );
+            }
+        }
         assert_eq!(
-            manual_official_catalog_projection_eligibility(true, managed, base),
-            Ok(())
-        );
-        assert_eq!(
-            manual_official_catalog_projection_eligibility(false, managed, base),
-            Err("takeover_not_active")
-        );
-        assert_eq!(
-            manual_official_catalog_projection_eligibility(true, user_managed, base),
+            OfficialCatalogRefreshScope::Takeover.verify_live_config(router, base),
             Err("catalog_not_cc_switch_owned")
+        );
+        assert_eq!(
+            OfficialCatalogRefreshScope::ActiveRouter.verify_live_config(router, base),
+            Ok(())
         );
     }
 
@@ -26093,10 +28260,11 @@ wire_api = "responses"
 
         let error = publish_codex_catalog_and_models_cache_transactionally(
             &catalog_path,
-            &json!({"models": [{"slug": "fresh", "base_instructions": "fixture instructions"}]}),
+            Some(&json!({"models": [{"slug": "fresh", "base_instructions": "fixture instructions"}]})),
             &cache_path,
             &backup_path,
-            || {
+            None,
+            |_| {
                 std::fs::write(&cache_path, b"new-cache-before-failure")
                     .expect("simulate cache write");
                 std::fs::write(&backup_path, b"new-backup-before-failure")
@@ -26118,5 +28286,233 @@ wire_api = "responses"
             std::fs::read(&backup_path).expect("restored backup"),
             b"old-backup"
         );
+    }
+
+    #[test]
+    fn catalog_publish_rolls_back_when_toml_commit_fails_or_retries() {
+        let temp = tempfile::tempdir().expect("temp output directory");
+        let catalog_path = temp.path().join("cc-switch-model-catalog.json");
+        let cache_path = temp.path().join("models_cache.json");
+        let backup_path = temp.path().join("models_cache.cc-switch-backup.json");
+        for path in [&catalog_path, &cache_path, &backup_path] {
+            fs::write(path, b"committed bytes").unwrap();
+        }
+        let results = [
+            Ok(false),
+            Err(AppError::Config("config.toml commit failed".into())),
+        ];
+        for commit_result in results {
+            let should_retry = commit_result.is_ok();
+            let result = publish_codex_catalog_and_models_cache_transactionally(
+                &catalog_path,
+                Some(&json!({"models": []})),
+                &cache_path,
+                &backup_path,
+                None,
+                |_| {
+                    let published: Value = read_json_file(&catalog_path).unwrap();
+                    assert_eq!(published["models"], json!([]));
+                    fs::write(&cache_path, b"uncommitted cache").unwrap();
+                    fs::write(&backup_path, b"uncommitted backup").unwrap();
+                    commit_result
+                },
+            );
+            if should_retry {
+                assert!(!result.unwrap());
+            } else {
+                assert!(result.unwrap_err().to_string().contains("commit failed"));
+            }
+            for path in [&catalog_path, &cache_path, &backup_path] {
+                assert_eq!(fs::read(path).unwrap(), b"committed bytes");
+            }
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn rejected_catalog_publication_restores_managed_and_legacy_role_files() {
+        let _guard = TestHomeGuard::new();
+        let settings = json!({
+            "modelCatalog": { "models": [
+                {"model": "qwen3.6", "contextWindow": 262144},
+                {"model": "fresh-model"}
+            ] },
+        });
+        let plan = plan_codex_config_with_model_catalog(
+            &settings,
+            "model = \"qwen3.6\"\n",
+            CodexCatalogToolProfile::NativeResponses,
+            None,
+            None,
+            CodexCatalogOwner::default(),
+        )
+        .expect("plan catalog publication");
+        let catalog = plan.catalog.as_ref().expect("generated catalog");
+        let qwen = catalog
+            .specs
+            .iter()
+            .find(|spec| spec.model == "qwen3.6")
+            .unwrap();
+        let agents_dir = get_codex_agents_dir();
+        fs::create_dir_all(&agents_dir).unwrap();
+        let legacy_path = agents_dir.join("qwen-local.toml");
+        let legacy = render_codex_managed_agent_toml("qwen-local", qwen)
+            .replacen(&format!("{CC_SWITCH_MANAGED_AGENT_MARKER}\n"), "", 1)
+            .replace(
+                CC_SWITCH_CODEX_ROUTER_MODEL_PROVIDER_ID,
+                "codex_model_router",
+            );
+        fs::write(&legacy_path, &legacy).unwrap();
+        assert!(codex_agent_file_is_legacy_cc_switch_role(
+            &legacy_path,
+            qwen
+        ));
+        let stale_path = agents_dir.join("stale.toml");
+        let stale = render_codex_managed_agent_toml("stale", qwen);
+        fs::write(&stale_path, &stale).unwrap();
+        let created_path = agents_dir.join("fresh-model.toml");
+        let user_path = agents_dir.join("user-role.toml");
+        let user = "name = \"user-role\"\nmodel = \"user-choice\"\n";
+        fs::write(&user_path, user).unwrap();
+        let commit_results = [
+            Ok(false),
+            Err(AppError::Config("fixture commit failure".into())),
+        ];
+        for commit_result in commit_results {
+            let should_retry = commit_result.is_ok();
+            let result =
+                publish_prepared_codex_catalog(Some(catalog), &settings, None, None, || {
+                    assert!(codex_agent_file_is_cc_switch_managed(&legacy_path));
+                    assert!(codex_agent_file_is_cc_switch_managed(&created_path));
+                    assert!(!stale_path.exists());
+                    commit_result
+                });
+            if should_retry {
+                assert!(!result.unwrap());
+            } else {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("fixture commit failure"));
+            }
+            assert_eq!(fs::read_to_string(&legacy_path).unwrap(), legacy);
+            assert_eq!(fs::read_to_string(&stale_path).unwrap(), stale);
+            assert!(!created_path.exists());
+            assert_eq!(fs::read_to_string(&user_path).unwrap(), user);
+        }
+        let conflict = publish_prepared_codex_catalog(Some(catalog), &settings, None, None, || {
+            fs::write(&created_path, user).unwrap();
+            Ok(false)
+        })
+        .expect_err("report the concurrent edit");
+        assert!(conflict
+            .to_string()
+            .contains("Codex agent role changed during publication"));
+        assert_eq!(fs::read_to_string(&created_path).unwrap(), user);
+        assert_eq!(fs::read_to_string(&legacy_path).unwrap(), legacy);
+        assert_eq!(fs::read_to_string(&stale_path).unwrap(), stale);
+    }
+
+    fn desktop_reasoning_efforts(text: &str) -> Vec<String> {
+        let parsed: toml::Value = toml::from_str(text).expect("parse config");
+        parsed["desktop"]["enabled-reasoning-efforts"]
+            .as_array()
+            .expect("effort list")
+            .iter()
+            .map(|value| value.as_str().expect("effort").to_string())
+            .collect()
+    }
+
+    #[test]
+    fn managed_live_write_keeps_max_in_codex_desktop_reasoning_efforts() {
+        let floor = [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra",
+            "persistent",
+        ];
+        let live = "model = \"old\"\n[desktop]\ncomposerPlainTextMode = true\n";
+        let provider = "model = \"glm-5.4\"\nmodel_provider = \"relay\"\n";
+
+        let merged = merge_codex_provider_config_texts(live, provider).expect("merge config");
+
+        assert_eq!(desktop_reasoning_efforts(&merged), floor);
+        assert_eq!(
+            merged.parse::<toml::Value>().expect("parse merged")["desktop"]
+                ["composerPlainTextMode"]
+                .as_bool(),
+            Some(true),
+            "existing desktop settings must survive"
+        );
+
+        let fresh = merge_codex_provider_config_texts("model = \"old\"\n", provider)
+            .expect("merge without a desktop table");
+
+        assert_eq!(desktop_reasoning_efforts(&fresh), floor);
+    }
+
+    #[test]
+    fn codex_desktop_reasoning_efforts_repair_preserves_user_entries_and_is_idempotent() {
+        let floor = [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra",
+            "persistent",
+        ];
+        let codex_default =
+            "[desktop]\nenabled-reasoning-efforts = [\"low\", \"medium\", \"high\", \"xhigh\", \"ultra\"]\n";
+
+        assert!(!codex_desktop_reasoning_efforts_complete(codex_default));
+
+        let repaired = ensure_codex_desktop_reasoning_efforts(codex_default).expect("repair");
+
+        assert_eq!(
+            desktop_reasoning_efforts(&repaired),
+            [
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "ultra",
+                "max",
+                "persistent"
+            ]
+        );
+        assert!(codex_desktop_reasoning_efforts_complete(&repaired));
+        assert_eq!(
+            ensure_codex_desktop_reasoning_efforts(&repaired).expect("idempotent"),
+            repaired
+        );
+
+        let custom =
+            "[desktop]\nenabled-reasoning-efforts = [\"none\", \"high\", \"max\", \"ultra\"]\n";
+
+        let repaired = ensure_codex_desktop_reasoning_efforts(custom).expect("repair custom");
+
+        assert_eq!(
+            desktop_reasoning_efforts(&repaired),
+            [
+                "none",
+                "high",
+                "max",
+                "ultra",
+                "low",
+                "medium",
+                "xhigh",
+                "persistent"
+            ]
+        );
+
+        let malformed = "[desktop]\nenabled-reasoning-efforts = \"high\"\n";
+
+        let repaired = ensure_codex_desktop_reasoning_efforts(malformed).expect("repair malformed");
+
+        assert_eq!(desktop_reasoning_efforts(&repaired), floor);
     }
 }

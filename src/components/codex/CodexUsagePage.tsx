@@ -30,8 +30,10 @@ import { settingsApi } from "@/lib/api";
 import { useSettingsQuery } from "@/lib/query";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
+import { extractErrorMessage } from "@/utils/errorUtils";
 import { useSubscriptionQuota } from "@/lib/query/subscription";
 import {
+  usageKeys,
   useModelStats,
   useQuotaCollaborationOverview,
   useSyncQuotaCollaboration,
@@ -106,8 +108,6 @@ const USAGE_PAGE_COLORS = {
   progressTrack: "bg-slate-200 dark:bg-slate-800",
   warning:
     "border-amber-200 bg-amber-50 text-amber-950 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-100",
-  warningButton:
-    "border-amber-300 bg-white text-amber-950 hover:bg-amber-100 dark:border-amber-700 dark:bg-slate-950/40 dark:text-amber-100 dark:hover:bg-amber-900/40",
   resetSummary: "bg-sky-100 text-sky-800 dark:bg-sky-500/10 dark:text-sky-300",
   analytics:
     "border-violet-200 bg-violet-50/60 text-slate-950 dark:border-violet-800/50 dark:bg-violet-950/15 dark:text-slate-100",
@@ -717,7 +717,8 @@ const QuotaCollaborationPanel: React.FC<{
   isLoading: boolean;
   onSync: () => void;
   isSyncing: boolean;
-}> = ({ overview, isLoading, onSync, isSyncing }) => {
+  isRefreshing: boolean;
+}> = ({ overview, isLoading, onSync, isSyncing, isRefreshing }) => {
   const queryClient = useQueryClient();
   const { data: settings } = useSettingsQuery();
   const [deviceName, setDeviceName] = useState("");
@@ -832,7 +833,7 @@ const QuotaCollaborationPanel: React.FC<{
           variant="outline"
           className="gap-2"
           onClick={onSync}
-          disabled={isSyncing}
+          disabled={isSyncing || isRefreshing}
         >
           <RefreshCw
             className={`h-3.5 w-3.5 ${isSyncing ? "animate-spin" : ""}`}
@@ -949,29 +950,6 @@ const QuotaCollaborationPanel: React.FC<{
         </div>
       </div>
 
-      <ol className="mt-4 grid gap-2 text-xs text-muted-foreground sm:grid-cols-2">
-        <li
-          className={`rounded-md border px-3 py-2 ${USAGE_PAGE_COLORS.inset}`}
-        >
-          1. Enable the same WebDAV or S3 on each device
-        </li>
-        <li
-          className={`rounded-md border px-3 py-2 ${USAGE_PAGE_COLORS.inset}`}
-        >
-          2. Refresh official quota on each device
-        </li>
-        <li
-          className={`rounded-md border px-3 py-2 ${USAGE_PAGE_COLORS.inset}`}
-        >
-          3. Click Sync device reports on each device
-        </li>
-        <li
-          className={`rounded-md border px-3 py-2 ${USAGE_PAGE_COLORS.inset}`}
-        >
-          4. Return to any device and confirm the list is aggregated
-        </li>
-      </ol>
-
       {overview?.warning ? (
         <div
           className={`mt-4 rounded-md border px-3 py-3 text-sm ${USAGE_PAGE_COLORS.warning}`}
@@ -982,9 +960,9 @@ const QuotaCollaborationPanel: React.FC<{
         <div
           className={`mt-4 rounded-md border border-dashed px-3 py-4 text-sm text-muted-foreground ${USAGE_PAGE_COLORS.inset}`}
         >
-          Only the local cache is available. Refresh official quota once to
-          create a local report; synced devices appear here after collaboration
-          is configured.
+          {overview?.configured
+            ? "Sync device reports to add this device and load reports from other devices."
+            : "Device reports appear here after collaboration is configured and synced."}
         </div>
       ) : (
         <>
@@ -1086,7 +1064,6 @@ const ResetCreditRow: React.FC<ResetCreditRowProps> = ({ credit, index }) => {
 function renderQuotaProblem(
   quota: SubscriptionQuota | undefined,
   loading: boolean,
-  refetch: () => void,
 ): React.ReactNode {
   if (loading && !quota) {
     return (
@@ -1124,18 +1101,7 @@ function renderQuotaProblem(
         <AlertCircle className="h-4 w-4" />
         {title}
       </div>
-      <p className="mb-4 opacity-90">{detail}</p>
-      <Button
-        type="button"
-        onClick={refetch}
-        disabled={loading}
-        size="sm"
-        variant="outline"
-        className={`gap-2 ${USAGE_PAGE_COLORS.warningButton}`}
-      >
-        <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-        Refresh again
-      </Button>
+      <p className="opacity-90">{detail}</p>
     </section>
   );
 }
@@ -1143,6 +1109,8 @@ function renderQuotaProblem(
 /** Codex 用量与 banked reset credits 的独立工具页。 */
 export const CodexUsagePage: React.FC = () => {
   const { t } = useTranslation();
+  const queryClient = useQueryClient();
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const {
     data: quota,
     isFetching,
@@ -1172,7 +1140,30 @@ export const CodexUsagePage: React.FC = () => {
     availableCount - availableCredits.length,
     0,
   );
-  const problem = renderQuotaProblem(quota, isFetching, () => void refetch());
+  const problem = renderQuotaProblem(quota, isFetching);
+
+  const refreshUsage = async () => {
+    setIsRefreshing(true);
+    try {
+      const refreshQuotaAndCollaboration = refetch({
+        cancelRefetch: false,
+      }).finally(async () => {
+        // The quota command records the local report before returning.
+        await queryClient.cancelQueries({
+          queryKey: usageKeys.quotaCollaboration(),
+          exact: true,
+        });
+        await refetchQuotaCollaboration();
+      });
+      await Promise.allSettled([
+        refreshQuotaAndCollaboration,
+        refetchTodayUsage({ cancelRefetch: false }),
+        refetchModelStats({ cancelRefetch: false }),
+      ]);
+    } finally {
+      setIsRefreshing(false);
+    }
+  };
 
   return (
     <div className="mx-auto flex w-full max-w-6xl flex-col gap-4 px-6 py-6">
@@ -1222,18 +1213,15 @@ export const CodexUsagePage: React.FC = () => {
             </div>
             <Button
               type="button"
-              onClick={() => {
-                void refetch();
-                void refetchTodayUsage();
-                void refetchModelStats();
-                void refetchQuotaCollaboration();
-              }}
-              disabled={isFetching}
+              onClick={() => void refreshUsage()}
+              disabled={
+                isRefreshing || isFetching || syncQuotaCollaboration.isPending
+              }
               size="sm"
               className="gap-2 bg-sky-600 hover:bg-sky-500 dark:bg-blue-600 dark:hover:bg-blue-500"
             >
               <RefreshCw
-                className={`h-4 w-4 ${isFetching ? "animate-spin" : ""}`}
+                className={`h-4 w-4 ${isRefreshing || isFetching ? "animate-spin" : ""}`}
               />
               {t("common.refresh", { defaultValue: "Refresh" })}
             </Button>
@@ -1265,74 +1253,77 @@ export const CodexUsagePage: React.FC = () => {
             modelStats={modelStats}
             isLoading={isTodayUsageFetching}
           />
-
-          <QuotaCollaborationPanel
-            overview={quotaCollaboration}
-            isLoading={isQuotaCollaborationFetching}
-            isSyncing={syncQuotaCollaboration.isPending}
-            onSync={() => {
-              void syncQuotaCollaboration.mutateAsync().catch((error) => {
-                toast.error(
-                  `Failed to sync device reports: ${error instanceof Error ? error.message : "Check your WebDAV or S3 configuration."}`,
-                );
-              });
-            }}
-          />
-
-          <section
-            className={`rounded-lg border p-5 ${USAGE_PAGE_COLORS.card}`}
-          >
-            <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-              <div className="flex items-center gap-2">
-                <RotateCcw className="h-4 w-4 text-sky-600 dark:text-sky-400" />
-                <h3 className="text-base font-semibold text-foreground">
-                  Stored reset credits
-                </h3>
-              </div>
-              <div
-                className={`inline-flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-semibold ${USAGE_PAGE_COLORS.resetSummary}`}
-              >
-                <TimerReset className="h-4 w-4" />
-                {availableCount} available
-              </div>
-            </div>
-
-            {availableCount > 0 ? (
-              <div className="flex flex-col gap-2">
-                {availableCredits.map((credit, index) => (
-                  <ResetCreditRow
-                    key={`${credit.expiresAt ?? "missing"}-${index}`}
-                    credit={credit}
-                    index={index}
-                  />
-                ))}
-                {missingExpiryCount > 0 && (
-                  <div
-                    className={`rounded-lg border border-dashed px-3 py-2 text-sm text-muted-foreground ${USAGE_PAGE_COLORS.inset}`}
-                  >
-                    {missingExpiryCount} available reset credits have no
-                    displayable expiry details.
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div
-                className={`flex items-center gap-2 rounded-lg border px-3 py-3 text-sm text-muted-foreground ${USAGE_PAGE_COLORS.inset}`}
-              >
-                <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-                There are no stored reset credits.
-              </div>
-            )}
-
-            {quota.resetCreditsError && (
-              <div
-                className={`mt-3 rounded-lg border px-3 py-2 text-sm ${USAGE_PAGE_COLORS.warning}`}
-              >
-                Reset credit details are incomplete: {quota.resetCreditsError}
-              </div>
-            )}
-          </section>
         </>
+      )}
+
+      {(quota?.success || quotaCollaboration?.configured) && (
+        <QuotaCollaborationPanel
+          overview={quotaCollaboration}
+          isLoading={isQuotaCollaborationFetching}
+          isSyncing={syncQuotaCollaboration.isPending}
+          isRefreshing={isRefreshing || isFetching}
+          onSync={() => {
+            void syncQuotaCollaboration.mutateAsync().catch((error) => {
+              toast.error(
+                `Failed to sync device reports: ${extractErrorMessage(error) || "Try again or check your sync settings."}`,
+              );
+            });
+          }}
+        />
+      )}
+
+      {quota?.success && (
+        <section className={`rounded-lg border p-5 ${USAGE_PAGE_COLORS.card}`}>
+          <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-center gap-2">
+              <RotateCcw className="h-4 w-4 text-sky-600 dark:text-sky-400" />
+              <h3 className="text-base font-semibold text-foreground">
+                Stored reset credits
+              </h3>
+            </div>
+            <div
+              className={`inline-flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-semibold ${USAGE_PAGE_COLORS.resetSummary}`}
+            >
+              <TimerReset className="h-4 w-4" />
+              {availableCount} available
+            </div>
+          </div>
+
+          {availableCount > 0 ? (
+            <div className="flex flex-col gap-2">
+              {availableCredits.map((credit, index) => (
+                <ResetCreditRow
+                  key={`${credit.expiresAt ?? "missing"}-${index}`}
+                  credit={credit}
+                  index={index}
+                />
+              ))}
+              {missingExpiryCount > 0 && (
+                <div
+                  className={`rounded-lg border border-dashed px-3 py-2 text-sm text-muted-foreground ${USAGE_PAGE_COLORS.inset}`}
+                >
+                  {missingExpiryCount} available reset credits have no
+                  displayable expiry details.
+                </div>
+              )}
+            </div>
+          ) : (
+            <div
+              className={`flex items-center gap-2 rounded-lg border px-3 py-3 text-sm text-muted-foreground ${USAGE_PAGE_COLORS.inset}`}
+            >
+              <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+              There are no stored reset credits.
+            </div>
+          )}
+
+          {quota.resetCreditsError && (
+            <div
+              className={`mt-3 rounded-lg border px-3 py-2 text-sm ${USAGE_PAGE_COLORS.warning}`}
+            >
+              Reset credit details are incomplete: {quota.resetCreditsError}
+            </div>
+          )}
+        </section>
       )}
     </div>
   );

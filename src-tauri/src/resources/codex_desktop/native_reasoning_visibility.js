@@ -16,6 +16,15 @@ const codexNativeReasoningOwnerRefusal = (inspection, reason) => {
   if (inspection) inspection.ownerFailureCounts[reason] = 1;
   return null;
 };
+const codexNativeReasoningCanonicalRefusal = (inspection, reason) => {
+  if (inspection) inspection.canonicalOwnerRefusalReason = reason;
+  return codexNativeReasoningOwnerRefusal(
+    inspection,
+    reason === "unavailable"
+      ? "canonical_owner_unavailable"
+      : "canonical_owner_unverified",
+  );
+};
 const codexNativeReasoningScopeQueryCache = (scope, inspection) => {
   if (!codexDeclaredDependencyScope(scope))
     return codexNativeReasoningOwnerRefusal(inspection, "scope_contract");
@@ -110,6 +119,244 @@ const codexNativeReasoningCompleteOwnerProof = (
   }
   return null;
 };
+const codexNativeReasoningProviderContract = (atom) =>
+  state.nativeReasoningVisibilityProviders?.get(atom);
+const codexNativeReasoningIsReactContext = (context) => {
+  const read = codexCommittedRendererField;
+  const consumer = read(context, "Consumer");
+  return (
+    read(context, "$$typeof") === Symbol.for("react.context") &&
+    read(context, "Provider") === context &&
+    read(consumer, "$$typeof") === Symbol.for("react.consumer") &&
+    read(consumer, "_context") === context
+  );
+};
+const codexNativeReasoningCommittedProvider = (fiber, provider, brand) => {
+  const read = codexCommittedRendererField;
+  if (
+    read(fiber, "type") !== provider ||
+    read(fiber, "tag") !== 0 ||
+    read(read(fiber, "memoizedProps"), "scope") !== brand
+  )
+    return null;
+  // The initialized provider reads its private chain and QueryClient contexts
+  // first. The rendered outer context provides the new committed chain.
+  const chainDependency = read(read(fiber, "dependencies"), "firstContext");
+  const clientDependency = read(chainDependency, "next");
+  const chainContext = read(chainDependency, "context");
+  const clientContext = read(clientDependency, "context");
+  const client = read(clientDependency, "memoizedValue");
+  const outer = read(fiber, "child");
+  if (
+    !client ||
+    !codexNativeReasoningIsReactContext(chainContext) ||
+    !codexNativeReasoningIsReactContext(clientContext) ||
+    chainContext === clientContext ||
+    read(outer, "tag") !== 10 ||
+    read(outer, "type") !== chainContext ||
+    read(outer, "sibling") != null
+  )
+    return null;
+  const chain = read(read(outer, "memoizedProps"), "value");
+  const node = Map.prototype.get.call(chain, read(brand, "id"));
+  const mapSize = Object.getOwnPropertyDescriptor(Map.prototype, "size").get;
+  if (
+    mapSize.call(chain) !== 1 ||
+    read(node, "token") !== brand ||
+    read(node, "parent") != null ||
+    read(node, "queryClient") !== client
+  )
+    return null;
+  // A nested provider can mask inherited tokens by inserting Contexts with
+  // one shared empty Map before the token-specific Context.
+  let mask;
+  let layer = read(outer, "child");
+  for (let depth = 0; depth < 32 && layer; depth += 1) {
+    const context = read(layer, "type");
+    const value = read(read(layer, "memoizedProps"), "value");
+    const name = read(context, "displayName");
+    if (
+      read(layer, "tag") !== 10 ||
+      read(layer, "sibling") != null ||
+      !codexNativeReasoningIsReactContext(context) ||
+      context === chainContext ||
+      context === clientContext ||
+      typeof name !== "string"
+    )
+      return null;
+    if (name === read(brand, "__scopeBrand"))
+      return value === chain
+        ? { context, clientContext, chainContext, chain, node, client }
+        : null;
+    if (mapSize.call(value) !== 0 || (mask && mask !== value)) return null;
+    mask = value;
+    layer = read(layer, "child");
+  }
+  return null;
+};
+const codexNativeReasoningCommittedRootsAreCurrent = (roots, generation) => {
+  const current = codexRendererScopeRootIdentities();
+  return (
+    roots.length > 0 &&
+    roots.length === current.length &&
+    roots.every(
+      (root, index) =>
+        root === current[index] && codexCommittedRendererRootIsCurrent(root),
+    ) &&
+    generation === codexRendererMutationGeneration() &&
+    !(state.pendingReactNodes?.size > 0)
+  );
+};
+const codexNativeReasoningCommittedOwnerProof = (
+  atom,
+  provider,
+  inspection,
+) => {
+  const refuse = (reason) =>
+    codexNativeReasoningCanonicalRefusal(inspection, reason);
+  const read = codexCommittedRendererField;
+  const counts = inspection?.canonicalOwnerCounts;
+  try {
+    const brand = read(atom, "scope");
+    const atomCount = read(state.nativeReasoningVisibilityAtoms, "length");
+    if (
+      typeof provider !== "function" ||
+      atomCount !== 1 ||
+      read(state.nativeReasoningVisibilityAtoms, "0") !== atom ||
+      read(atom, "cache") !== "cached" ||
+      typeof read(atom, "resolve") !== "function" ||
+      typeof read(brand, "id") !== "symbol" ||
+      typeof read(brand, "__scopeBrand") !== "string" ||
+      read(brand, "parent") != null
+    )
+      return refuse("provider_contract_unverified");
+    const roots = codexRendererScopeRootIdentities();
+    const mutationGeneration = codexRendererMutationGeneration();
+    if (counts) {
+      counts.uniqueBrandCount = 1;
+      counts.pendingNodeCount = Math.min(
+        state.pendingReactNodes?.size || 0,
+        30000,
+      );
+    }
+    if (
+      !codexNativeReasoningCommittedRootsAreCurrent(roots, mutationGeneration)
+    )
+      return refuse("provider_inventory_incomplete");
+    const scopeBindings = new Map();
+    const scopeCaches = new Map();
+    let failure;
+    let first;
+    let ownerCache;
+    const complete = codexVisitCommittedRendererFibers(
+      roots,
+      (binding, count) => {
+        if (counts) counts.committedFiberCount = count;
+        const fiber = binding.value;
+        if (read(fiber, "type") !== provider) return true;
+        const scope = read(read(fiber, "memoizedProps"), "scope");
+        // The same component supplies native scopes for unrelated features.
+        if (scope && scope !== brand) return true;
+        const owner = codexNativeReasoningCommittedProvider(
+          fiber,
+          provider,
+          brand,
+        );
+        if (
+          !owner ||
+          (first &&
+            (first.context !== owner.context ||
+              first.chainContext !== owner.chainContext ||
+              first.clientContext !== owner.clientContext))
+        ) {
+          failure = "provider_contract_unverified";
+          return false;
+        }
+        const existing = scopeBindings.get(owner.node);
+        if (existing) {
+          if (
+            existing.chain === owner.chain &&
+            existing.client === owner.client
+          )
+            return true;
+          failure = "provider_contract_unverified";
+          return false;
+        }
+        if (counts) counts.committedProviderCount = scopeBindings.size + 1;
+        if (scopeBindings.size === CODEX_RENDERER_SCOPE_OWNER_LIMIT)
+          return false;
+        const cache = codexNativeReasoningNodeQueryCache(
+          owner.node,
+          inspection,
+        );
+        if (!cache) {
+          failure = "provider_contract_unverified";
+          return false;
+        }
+        if (ownerCache && ownerCache !== cache) {
+          failure = "provider_cache_ambiguous";
+          return false;
+        }
+        first ??= owner;
+        ownerCache = cache;
+        scopeBindings.set(owner.node, { ...owner, binding });
+        scopeCaches.set(owner.node, cache);
+        return true;
+      },
+    );
+    if (
+      !complete ||
+      !codexNativeReasoningCommittedRootsAreCurrent(roots, mutationGeneration)
+    )
+      return refuse(failure || "provider_inventory_incomplete");
+    if (!ownerCache) return refuse("provider_inventory_empty");
+    return {
+      kind: "committed_providers",
+      atom,
+      brand,
+      provider,
+      scopes: new Set(scopeBindings.keys()),
+      scopeBindings,
+      scopeCaches,
+      caches: new Set([ownerCache]),
+      roots,
+      mutationGeneration,
+    };
+  } catch {
+    return refuse("provider_inventory_incomplete");
+  }
+};
+const codexNativeReasoningCommittedBindingIsCurrent = (proof, node, cache) => {
+  if (proof.scopeCaches.get(node) !== cache) return false;
+  const saved = proof.scopeBindings.get(node);
+  const { binding } = saved;
+  if (
+    !codexRendererScopePathIsCurrent(
+      binding.value,
+      binding,
+      CODEX_RENDERER_COMMITTED_FIBER_LIMIT,
+    )
+  )
+    return false;
+  const owner = codexNativeReasoningCommittedProvider(
+    binding.value,
+    proof.provider,
+    proof.brand,
+  );
+  return (
+    owner?.node === node &&
+    owner.chain === saved.chain &&
+    owner.context === saved.context &&
+    owner.chainContext === saved.chainContext &&
+    owner.clientContext === saved.clientContext &&
+    owner.client === saved.client &&
+    codexNativeReasoningNodeQueryCache(node) === cache &&
+    codexNativeReasoningCommittedRootsAreCurrent(
+      proof.roots,
+      proof.mutationGeneration,
+    )
+  );
+};
 // The broad Fiber/object inventory can be capped by unrelated renderer state.
 // Native reasoning has one narrower, independently validated owner boundary:
 // the current app-server status atom brand. This path never certifies the
@@ -120,20 +367,8 @@ const codexNativeReasoningCanonicalOwnerProof = (inspection) => {
   // Fixed counters describe only this proof's inspected prefix. Never retain
   // atom/brand identities, object paths, descriptor contents or error text.
   const counts = inspection?.canonicalOwnerCounts;
-  if (counts) {
-    counts.hintScanStatus =
-      state.scopedAppServerScopeHintScan?.status || "unknown";
-    counts.hintScanReason = state.scopedAppServerScopeHintScan?.reason || null;
-  }
-  const refuse = (reason) => {
-    if (inspection) inspection.canonicalOwnerRefusalReason = reason;
-    return codexNativeReasoningOwnerRefusal(
-      inspection,
-      reason === "unavailable"
-        ? "canonical_owner_unavailable"
-        : "canonical_owner_unverified",
-    );
-  };
+  const refuse = (reason) =>
+    codexNativeReasoningCanonicalRefusal(inspection, reason);
   if (typeof codexCurrentAppServerScopeHints !== "function")
     return refuse("unavailable");
   const atoms = state.appServerStatusAtoms;
@@ -231,6 +466,7 @@ const codexNativeReasoningCanonicalOwnerProof = (inspection) => {
   const scopeCaches = new Map();
   const brandCaches = new Map();
   const caches = new Set();
+  const managedCaches = new Set();
   for (const scope of scopes) {
     let cache;
     let brand;
@@ -253,19 +489,19 @@ const codexNativeReasoningCanonicalOwnerProof = (inspection) => {
     } catch {
       return refuse("scope_cache_unverified");
     }
-    if (
-      !cache ||
-      (!caches.has(cache) && !codexNativeReasoningCacheHasManagedQuery(cache))
-    )
-      return refuse("scope_cache_unverified");
-    // The brand identifies a scope definition, not a unique instance. Keep
-    // every mounted scope on its exact managed cache; never guess which cache
-    // owns the native preference when a single brand spans different caches.
+    if (!cache) return refuse("scope_cache_unverified");
+    // A mounted cache may not have initialized its picker query yet.
+    if (!caches.has(cache)) {
+      const hasManagedQuery = codexNativeReasoningCacheHasManagedQuery(cache);
+      if (hasManagedQuery === null) return refuse("scope_cache_unverified");
+      if (hasManagedQuery) managedCaches.add(cache);
+      caches.add(cache);
+    }
+    // Refuse when a single brand spans different caches, including idle ones.
     if (brandCaches.has(brand) && brandCaches.get(brand) !== cache)
       return refuse("hints_ambiguous");
     brandCaches.set(brand, cache);
     scopeCaches.set(scope, cache);
-    caches.add(cache);
   }
   if (brandCaches.size !== brands.size) return refuse("hint_count_mismatch");
   return {
@@ -274,11 +510,17 @@ const codexNativeReasoningCanonicalOwnerProof = (inspection) => {
     scopeCaches,
     scopeBindings,
     caches,
+    managedCaches,
     roots: afterRoots,
     mutationGeneration: beforeGeneration,
   };
 };
 const codexCurrentNativeReasoningOwnerProof = (inspection, scannedBindings) => {
+  const atoms = state.nativeReasoningVisibilityAtoms;
+  const atom = codexNativeReasoningOwnData(atoms, "0");
+  const provider = codexNativeReasoningProviderContract(atom);
+  if (provider !== undefined)
+    return codexNativeReasoningCommittedOwnerProof(atom, provider, inspection);
   const snapshotCurrent = codexRendererScopeSnapshotIsCurrent();
   const proof = snapshotCurrent
     ? codexNativeReasoningCompleteOwnerProof(inspection, snapshotCurrent)
@@ -346,11 +588,25 @@ const readCodexNativeReasoningVisibility = (cache, efforts, ownerProof) => {
       try {
         const currentCache = ownerProof.scopeCaches.get(scope);
         if (!currentCache || currentCache !== cache) continue;
-        const get = codexNativeReasoningOwnData(scope, "get");
-        if (typeof get !== "function") return unverified();
-        // Native scope.get resolves the exact definition through its parent
-        // chain. Never invoke atom.resolve or a new hook/factory ourselves.
-        const enabled = get.call(scope, atom);
+        let enabled;
+        if (ownerProof.kind === "committed_providers") {
+          if (
+            ownerProof.atom !== atom ||
+            !codexNativeReasoningCommittedBindingIsCurrent(
+              ownerProof,
+              scope,
+              cache,
+            )
+          )
+            return unverified();
+          const store = codexNativeReasoningOwnData(scope, "store");
+          const resolved = codexNativeReasoningResolvedAtom(scope, atom);
+          enabled = codexNativeReasoningReadStore(store, resolved);
+        } else {
+          const get = codexNativeReasoningOwnData(scope, "get");
+          if (typeof get !== "function") return unverified();
+          enabled = get.call(scope, atom);
+        }
         Set.prototype.has.call(enabled, "");
         const missing = expected.filter(
           (effort) => !Set.prototype.has.call(enabled, effort),
@@ -542,6 +798,122 @@ const codexNativeReasoningMatchesPickerProvider = (value, provider) => {
     return false;
   }
 };
+const CODEX_NATIVE_REASONING_PICKER_SELECTOR =
+  "span[data-reasoning-effort][data-max-effort]";
+const CODEX_NATIVE_REASONING_PICKER_MARKER_LIMIT = 32;
+const codexNativeReasoningPickerCandidate = (button) => {
+  if (!button?.isConnected) return null;
+  const path =
+    typeof nativeBooleanCurrentFiberPath === "function"
+      ? nativeBooleanCurrentFiberPath(button)
+      : null;
+  if (!Array.isArray(path)) return null;
+  let match = null;
+  for (const fiber of path) {
+    const props = codexNativeReasoningOwnData(fiber, "memoizedProps");
+    const candidate = codexNativeReasoningOwnData(
+      props,
+      "selectedLabelCandidate",
+    );
+    const selections = codexNativeReasoningOwnData(props, "powerSelections");
+    const trigger = codexNativeReasoningOwnData(props, "triggerConfig");
+    if (
+      candidate &&
+      typeof codexNativeReasoningOwnData(props, "onSelectPower") ===
+        "function" &&
+      Array.isArray(selections) &&
+      trigger &&
+      typeof trigger === "object"
+    ) {
+      if (match) return null;
+      match = { props, candidate, selections };
+    }
+  }
+  return match;
+};
+// Observe unlocked options from the current committed control with its menu closed.
+const readCodexComposerEffortOptions = () => {
+  try {
+    const payload = currentPayload();
+    const provider =
+      typeof payload.modelProvider === "string" && payload.modelProvider.trim();
+    if (
+      payload.catalogAvailable !== true ||
+      payload.catalogReleased === true ||
+      state.catalogReleased === true ||
+      !provider ||
+      provider === "openai" ||
+      typeof document === "undefined" ||
+      typeof document.querySelectorAll !== "function"
+    )
+      return null;
+
+    const markers = document.querySelectorAll(
+      CODEX_NATIVE_REASONING_PICKER_SELECTOR,
+    );
+    if (
+      !Number.isSafeInteger(markers.length) ||
+      markers.length < 1 ||
+      markers.length > CODEX_NATIVE_REASONING_PICKER_MARKER_LIMIT
+    )
+      return null;
+    let button = null;
+    for (let index = 0; index < markers.length; index += 1) {
+      const owner = markers[index]?.closest?.("button");
+      if (!owner?.isConnected || (button && button !== owner)) return null;
+      button = owner;
+    }
+    const match = codexNativeReasoningPickerCandidate(button);
+    if (!match) return null;
+    const { candidate, selections } = match;
+    const identity = normalizedIdentity(
+      codexNativeReasoningOwnData(candidate, "model"),
+    );
+    if (
+      !identity ||
+      !codexNativeReasoningMatchesPickerProvider(candidate, provider)
+    )
+      return null;
+    const model = modelNames().find(
+      (name) => normalizedIdentity(name) === identity,
+    );
+    if (!codexPickerModelIdentityIsSafe(model)) return null;
+    const length = codexNativeReasoningOwnData(selections, "length");
+    if (!Number.isSafeInteger(length) || length < 1 || length > 512)
+      return null;
+    const seenEfforts = new Set();
+    const efforts = [];
+    for (let index = 0; index < length; index += 1) {
+      const selection = codexNativeReasoningOwnData(selections, index);
+      const selectedIdentity = normalizedIdentity(
+        codexNativeReasoningOwnData(selection, "model"),
+      );
+      if (!selectedIdentity) return null;
+      if (selectedIdentity !== identity) continue;
+      const effort = codexNativeReasoningOwnData(selection, "reasoningEffort");
+      const isLocked = codexNativeReasoningOwnData(selection, "isLocked");
+      if (
+        !codexNativeReasoningMatchesPickerProvider(selection, provider) ||
+        (!CODEX_NATIVE_REASONING_EFFORTS.has(effort) && effort !== "ultra") ||
+        typeof isLocked !== "boolean" ||
+        seenEfforts.has(effort)
+      )
+        return null;
+      seenEfforts.add(effort);
+      if (!isLocked) efforts.push(effort);
+    }
+    if (!seenEfforts.size) return null;
+    return {
+      model,
+      efforts,
+      catalogDeclaresMax: codexNativeReasoningDeclaredModelEfforts(
+        descriptorFor(model),
+      ).includes("max"),
+    };
+  } catch {
+    return null;
+  }
+};
 const codexNativeReasoningPatchPickerPowerSelections = () => {
   const payload = currentPayload();
   if (
@@ -560,14 +932,12 @@ const codexNativeReasoningPatchPickerPowerSelections = () => {
   let patched = 0;
   let nodes;
   try {
-    nodes = document.querySelectorAll(
-      "span[data-reasoning-effort][data-max-effort]",
-    );
+    nodes = document.querySelectorAll(CODEX_NATIVE_REASONING_PICKER_SELECTOR);
   } catch {
     return codexNativeReasoningRestorePickerPowerSelections();
   }
   const count = Number.isSafeInteger(nodes?.length)
-    ? Math.min(nodes.length, 32)
+    ? Math.min(nodes.length, CODEX_NATIVE_REASONING_PICKER_MARKER_LIMIT)
     : 0;
   for (let index = 0; index < count; index += 1) {
     let button;
@@ -575,32 +945,9 @@ const codexNativeReasoningPatchPickerPowerSelections = () => {
       const node = nodes[index];
       button = node?.closest?.("button");
     } catch {}
-    if (!button?.isConnected) continue;
-    const path =
-      typeof nativeBooleanCurrentFiberPath === "function"
-        ? nativeBooleanCurrentFiberPath(button)
-        : null;
-    if (!Array.isArray(path)) continue;
-    const candidates = [];
-    for (const fiber of path) {
-      const props = codexNativeReasoningOwnData(fiber, "memoizedProps");
-      const candidate = codexNativeReasoningOwnData(
-        props,
-        "selectedLabelCandidate",
-      );
-      const selections = codexNativeReasoningOwnData(props, "powerSelections");
-      if (
-        candidate &&
-        typeof codexNativeReasoningOwnData(props, "onSelectPower") ===
-          "function" &&
-        Array.isArray(selections) &&
-        codexNativeReasoningOwnData(props, "triggerConfig") &&
-        typeof codexNativeReasoningOwnData(props, "triggerConfig") === "object"
-      )
-        candidates.push({ props, candidate, selections });
-    }
-    if (candidates.length !== 1) continue;
-    const { props, candidate, selections } = candidates[0];
+    const match = codexNativeReasoningPickerCandidate(button);
+    if (!match) continue;
+    const { props, candidate, selections } = match;
     const model = codexNativeReasoningOwnData(candidate, "model");
     if (typeof model !== "string" || !model.trim()) continue;
     if (
@@ -700,11 +1047,7 @@ const codexNativeReasoningPatchPickerPowerSelections = () => {
   // DOM and Fiber lookups precede one inventory check for the whole batch.
   if (
     (active.size || updates.size) &&
-    (!codexNativeReasoningRetainedOwnerProofIsCurrent() ||
-      (state.nativeReasoningVisibilityOwnerProof.kind === "complete" &&
-        !Array.from(state.nativeReasoningVisibilityOwnerProof.caches).some(
-          codexNativeReasoningCacheHasManagedQuery,
-        )))
+    !codexNativeReasoningRetainedOwnerProofIsCurrent()
   )
     return codexNativeReasoningRestorePickerPowerSelections();
   for (const [props, { field, next }] of updates) {
@@ -741,11 +1084,59 @@ const codexNativeReasoningPatchPickerPowerSelections = () => {
 // Refs can replace scopes without changing the root, node or mutation
 // generation. Scoped reads validate their exact current binding. Unscoped
 // picker mutations still require a fresh inventory of all owners.
+const codexNativeReasoningOwnerCachesMatch = (proof, current) => {
+  if (!current || current.scopeCaches.size !== proof.scopeCaches.size)
+    return false;
+  for (const [scope, cache] of proof.scopeCaches) {
+    if (current.scopeCaches.get(scope) !== cache) return false;
+  }
+  const managedCaches = codexNativeReasoningManagedOwnerCaches(current);
+  return (
+    managedCaches !== null &&
+    managedCaches.size === proof.managedCaches.size &&
+    Array.from(managedCaches).every((cache) => proof.managedCaches.has(cache))
+  );
+};
 const codexNativeReasoningRetainedOwnerProofIsCurrent = (scope, cache) => {
   const proof = state.nativeReasoningVisibilityOwnerProof;
   if (!proof) return false;
   try {
     if (scope && proof.scopeCaches.get(scope) !== cache) return false;
+    if (proof.kind === "committed_providers") {
+      const provider = codexNativeReasoningProviderContract(proof.atom);
+      if (provider !== proof.provider) return false;
+      if (
+        scope &&
+        codexNativeReasoningCommittedRootsAreCurrent(
+          proof.roots,
+          proof.mutationGeneration,
+        )
+      )
+        return codexNativeReasoningCommittedBindingIsCurrent(
+          proof,
+          scope,
+          cache,
+        );
+      // useSyncExternalStore reads again after React commits. Reuse the
+      // published patch only if the new committed tree proves the same owners.
+      const current = codexNativeReasoningCommittedOwnerProof(
+        proof.atom,
+        provider,
+      );
+      if (!codexNativeReasoningOwnerCachesMatch(proof, current)) {
+        if (scope) state.nativeReasoningVisibilityOwnerProof = null;
+        return false;
+      }
+      if (!scope) return true;
+      if (!codexNativeReasoningCommittedBindingIsCurrent(current, scope, cache))
+        return false;
+      state.nativeReasoningVisibilityOwnerProof = {
+        ...current,
+        managedCaches: proof.managedCaches,
+        payload: proof.payload,
+      };
+      return true;
+    }
     if (proof.kind === "complete" && scope)
       return (
         codexRendererScopeBindingIsCurrent(scope) &&
@@ -775,31 +1166,39 @@ const codexNativeReasoningRetainedOwnerProofIsCurrent = (scope, cache) => {
     } else if (proof.kind === "complete") {
       current = codexNativeReasoningCompleteOwnerProof();
     }
-    return Boolean(
-      current &&
-      current.scopeCaches.size === proof.scopeCaches.size &&
-      Array.from(proof.scopeCaches).every(
-        ([scope, cache]) => current.scopeCaches.get(scope) === cache,
-      ),
-    );
+    return codexNativeReasoningOwnerCachesMatch(proof, current);
   } catch {
     return false;
   }
 };
 const codexNativeReasoningScopeIsCurrent = (scope, cache) =>
   codexNativeReasoningRetainedOwnerProofIsCurrent(scope, cache);
+// A null result means the cache could not be read.
 const codexNativeReasoningCacheHasManagedQuery = (cache) => {
   try {
     const getAll = codexDeclaredMethod(cache, "getAll");
-    if (!getAll) return false;
-    return codexPickerDataArray(getAll.call(cache)).some((query) =>
+    const queries = getAll && codexPickerDataArray(getAll.call(cache));
+    if (!queries) return null;
+    return queries.some((query) =>
       isManagedCodexModelQuery(
         codexPickerDataArray(codexPickerOwnData(query, "queryKey")),
       ),
     );
   } catch {
-    return false;
+    return null;
   }
+};
+// The complete inventory also serves identity-only readers. Inspect its query
+// caches when authorizing a native projection, once per distinct cache.
+const codexNativeReasoningManagedOwnerCaches = (proof) => {
+  if (proof.managedCaches) return proof.managedCaches;
+  const managedCaches = new Set();
+  for (const cache of proof.caches) {
+    const hasManagedQuery = codexNativeReasoningCacheHasManagedQuery(cache);
+    if (hasManagedQuery === null) return null;
+    if (hasManagedQuery) managedCaches.add(cache);
+  }
+  return managedCaches;
 };
 const codexNativeReasoningPatchMap = () => {
   if (!(state.nativeReasoningVisibilityPatches instanceof Map))
@@ -827,6 +1226,16 @@ const codexNativeReasoningResolvedAtom = (node, atom) => {
   } catch {
     return undefined;
   }
+};
+const codexNativeReasoningReadStore = (store, resolved) => {
+  const get = codexNativeReasoningOwnData(store, "get");
+  if (
+    typeof get !== "function" ||
+    typeof codexNativeReasoningOwnData(store, "sub") !== "function" ||
+    typeof codexNativeReasoningOwnData(resolved, "read") !== "function"
+  )
+    return undefined;
+  return get.call(store, resolved);
 };
 const codexNativeReasoningAgreesWithScopeGet = (scope, brand, owner) => {
   // React uses the context chain. The imperative getter first checks the
@@ -921,6 +1330,7 @@ const codexNativeReasoningStoreBindingIsCurrent = (scope, binding) => {
     resolve,
     resolved,
     patch,
+    committed,
   } = binding;
   try {
     const atoms = state.nativeReasoningVisibilityAtoms;
@@ -930,17 +1340,22 @@ const codexNativeReasoningStoreBindingIsCurrent = (scope, binding) => {
       codexNativeReasoningOwnData(atoms, "0") === atom &&
       codexNativeReasoningOwnData(atom, "scope") === brand &&
       codexNativeReasoningOwnData(atom, "resolve") === resolve &&
-      codexNativeReasoningOwnData(scope, "scope") === scopeBrand &&
-      codexNativeReasoningOwnData(scope, "get") === scopeGet &&
-      codexNativeReasoningOwnData(scope, "node") === scopeNode &&
       codexNativeReasoningOwnData(store, "get") === patch.patched &&
       codexNativeReasoningOwnData(node, "store") === store &&
-      codexNativeReasoningComposerNode(scope, brand) === node &&
       codexNativeReasoningResolvedAtom(node, atom) === resolved &&
-      codexNativeReasoningAgreesWithScopeGet(scope, brand, node) &&
-      codexNativeReasoningStoreScopeIsCurrent(scope, cache) &&
-      (node === scopeNode ||
-        codexNativeReasoningNodeQueryCache(node) === cache) &&
+      (committed
+        ? node === scope &&
+          state.nativeReasoningVisibilityOwnerProof?.kind ===
+            "committed_providers" &&
+          codexNativeReasoningRetainedOwnerProofIsCurrent(node, cache)
+        : codexNativeReasoningOwnData(scope, "scope") === scopeBrand &&
+          codexNativeReasoningOwnData(scope, "get") === scopeGet &&
+          codexNativeReasoningOwnData(scope, "node") === scopeNode &&
+          codexNativeReasoningComposerNode(scope, brand) === node &&
+          codexNativeReasoningAgreesWithScopeGet(scope, brand, node) &&
+          codexNativeReasoningStoreScopeIsCurrent(scope, cache) &&
+          (node === scopeNode ||
+            codexNativeReasoningNodeQueryCache(node) === cache)) &&
       codexNativeReasoningCacheHasManagedQuery(cache)
     );
   } catch {
@@ -1074,41 +1489,49 @@ const codexNativeReasoningRestoreAndRefresh = () => {
   }
   return restoredScopes;
 };
-const reconcileCodexNativeReasoningVisibility = (requestedEfforts) => {
+const codexNativeReasoningOwnerInspection = () => ({
+  ownerScopeCount: 0,
+  canonicalOwnerRefusalReason: null,
+  canonicalOwnerCounts: {
+    // Counts saturate at the first excess atom/hint and 30000 pending nodes.
+    appServerStatusAtomCount: 0,
+    uniqueBrandCount: 0,
+    hintCount: 0,
+    pendingNodeCount: 0,
+    hintScanStatus: "unknown",
+    hintScanReason: null,
+    committedFiberCount: 0,
+    committedProviderCount: 0,
+  },
+  ownerFailureCounts: {
+    scope_contract: 0,
+    node_unavailable: 0,
+    node_client_absent: 0,
+    node_client_accessor: 0,
+    node_client_uninitialized: 0,
+    client_mismatch: 0,
+    client_methods_unavailable: 0,
+    cache_unavailable: 0,
+    scope_read_failed: 0,
+    inventory_empty: 0,
+    inventory_capped: 0,
+    inventory_read_failed: 0,
+    owner_snapshot_unverified: 0,
+    canonical_owner_unavailable: 0,
+    canonical_owner_unverified: 0,
+  },
+});
+const reconcileCodexNativeReasoningVisibility = (
+  requestedEfforts,
+  patchedCaches,
+) => {
   const result = {
     status: "unverified",
     managed: false,
     patchedScopes: 0,
     restoredScopes: 0,
     refusalReason: null,
-    ownerScopeCount: 0,
-    canonicalOwnerRefusalReason: null,
-    canonicalOwnerCounts: {
-      // Counts saturate at the first excess atom/hint and 30000 pending nodes.
-      appServerStatusAtomCount: 0,
-      uniqueBrandCount: 0,
-      hintCount: 0,
-      pendingNodeCount: 0,
-      hintScanStatus: "unknown",
-      hintScanReason: null,
-    },
-    ownerFailureCounts: {
-      scope_contract: 0,
-      node_unavailable: 0,
-      node_client_absent: 0,
-      node_client_accessor: 0,
-      node_client_uninitialized: 0,
-      client_mismatch: 0,
-      client_methods_unavailable: 0,
-      cache_unavailable: 0,
-      scope_read_failed: 0,
-      inventory_empty: 0,
-      inventory_capped: 0,
-      inventory_read_failed: 0,
-      owner_snapshot_unverified: 0,
-      canonical_owner_unavailable: 0,
-      canonical_owner_unverified: 0,
-    },
+    ...codexNativeReasoningOwnerInspection(),
   };
   if (state.nativeReasoningVisibilityRequired !== true) {
     result.status = "not_required";
@@ -1162,16 +1585,36 @@ const reconcileCodexNativeReasoningVisibility = (requestedEfforts) => {
     return result;
   }
   const currentScopes = ownerProof.scopes;
-  const managedCaches =
-    ownerProof.kind === "canonical_hints"
-      ? ownerProof.caches
-      : new Set(
-          Array.from(ownerProof.caches).filter(
-            codexNativeReasoningCacheHasManagedQuery,
-          ),
-        );
+  const committed = ownerProof.kind === "committed_providers";
+  if (committed) {
+    // Feed the proven QueryClient through the same selector used by runtime
+    // discovery. The broad continuation scan need not discover its aliases.
+    const { node, client } = ownerProof.scopeBindings.values().next().value;
+    const cache = ownerProof.scopeCaches.get(node);
+    let registered = false;
+    try {
+      registered =
+        codexNativeReasoningCommittedBindingIsCurrent(
+          ownerProof,
+          node,
+          cache,
+        ) && patchCodexModelReasoningQueryClient(client, patchedCaches, cache);
+    } catch {}
+    if (!registered) {
+      result.refusalReason = "owner_cache_inventory_unverified";
+      result.restoredScopes = codexNativeReasoningRestoreAndRefresh();
+      return result;
+    }
+  }
+  const managedCaches = codexNativeReasoningManagedOwnerCaches(ownerProof);
+  if (!managedCaches) {
+    result.refusalReason = "owner_cache_inventory_unverified";
+    result.restoredScopes = codexNativeReasoningRestoreAndRefresh();
+    return result;
+  }
   state.nativeReasoningVisibilityOwnerProof = {
     ...ownerProof,
+    managedCaches,
     payload: currentPayload(),
   };
   const patches = codexNativeReasoningPatchMap();
@@ -1181,7 +1624,9 @@ const reconcileCodexNativeReasoningVisibility = (requestedEfforts) => {
   if (usesComposerStore) {
     for (const [scope, cache] of ownerProof.scopeCaches) {
       if (managedCaches.has(cache)) continue;
-      const node = codexNativeReasoningComposerNode(scope, atomScope);
+      const node = committed
+        ? scope
+        : codexNativeReasoningComposerNode(scope, atomScope);
       const store = codexNativeReasoningOwnData(node, "store");
       if (store) unmanagedStores.add(store);
     }
@@ -1235,6 +1680,54 @@ const reconcileCodexNativeReasoningVisibility = (requestedEfforts) => {
     if (existing?.atom === atom) {
       result.patchedScopes += 1;
       continue;
+    }
+    if (committed) {
+      try {
+        const node = scope;
+        const store = codexNativeReasoningOwnData(node, "store");
+        if (
+          !store ||
+          unmanagedStores.has(store) ||
+          !codexNativeReasoningCommittedBindingIsCurrent(
+            ownerProof,
+            node,
+            cache,
+          )
+        ) {
+          result.refusalReason = "native_store_owner_unverified";
+          break;
+        }
+        const resolved = codexNativeReasoningResolvedAtom(node, atom);
+        if (
+          !codexNativeReasoningCloneSet(
+            codexNativeReasoningReadStore(store, resolved),
+          )
+        ) {
+          result.refusalReason = "native_set_unverified";
+          break;
+        }
+        const record = {
+          atom,
+          brand: atomScope,
+          cache,
+          node,
+          resolve,
+          resolved,
+          store,
+          committed,
+        };
+        if (!codexNativeReasoningAttachStoreReader(node, record)) {
+          result.refusalReason = "native_store_reader_unverified";
+          break;
+        }
+        patches.set(node, record);
+        newlyPatchedScopes += 1;
+        result.patchedScopes += 1;
+        continue;
+      } catch {
+        result.refusalReason = "native_store_read_failed";
+        break;
+      }
     }
     const ownDescriptor = Object.getOwnPropertyDescriptor(scope, "get");
     const original = codexDeclaredMethod(scope, "get");

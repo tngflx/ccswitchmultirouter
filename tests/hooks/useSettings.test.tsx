@@ -14,6 +14,7 @@ const updateTrayMenuMock = vi.fn();
 const getCurrentMock = vi.fn();
 const getAllMock = vi.fn();
 const getQueryDataMock = vi.fn();
+const invalidateQueriesMock = vi.fn();
 const toastErrorMock = vi.fn();
 const toastSuccessMock = vi.fn();
 
@@ -57,6 +58,7 @@ vi.mock("@tanstack/react-query", async () => {
     ...actual,
     useQueryClient: () => ({
       getQueryData: (...args: unknown[]) => getQueryDataMock(...args),
+      invalidateQueries: invalidateQueriesMock,
     }),
   };
 });
@@ -147,6 +149,8 @@ describe("useSettings hook", () => {
     getCurrentMock.mockReset();
     getAllMock.mockReset();
     getQueryDataMock.mockReset();
+    invalidateQueriesMock.mockReset();
+    updateTrayMenuMock.mockReset();
     toastErrorMock.mockReset();
     toastSuccessMock.mockReset();
     window.localStorage.clear();
@@ -446,12 +450,56 @@ describe("useSettings hook", () => {
     });
 
     expect(saveResult).toEqual({ requiresRestart: false });
-    expect(setAppConfigDirOverrideMock).toHaveBeenCalledWith(null);
+    expect(setAppConfigDirOverrideMock).not.toHaveBeenCalled();
     // 状态未改变，不应调用 API
     expect(applyClaudePluginConfigMock).not.toHaveBeenCalled();
     expect(metadataMock.setRequiresRestart).toHaveBeenCalledWith(false);
     // 目录未变化，不应触发同步
     expect(syncCurrentProvidersLiveMock).not.toHaveBeenCalled();
+  });
+
+  it("writes only changed app-directory overrides and tracks restart from the initial path", async () => {
+    directorySettingsMock = createDirectorySettingsMock({
+      appConfigDir: "/original/app",
+      initialAppConfigDir: "/original/app",
+    });
+    const { result, rerender } = renderHook(() => useSettings());
+
+    await act(async () => {
+      expect(await result.current.saveSettings()).toEqual({
+        requiresRestart: false,
+      });
+    });
+    expect(setAppConfigDirOverrideMock).not.toHaveBeenCalled();
+
+    directorySettingsMock = createDirectorySettingsMock({
+      initialAppConfigDir: "/original/app",
+    });
+    rerender();
+    await act(async () => {
+      expect(await result.current.saveSettings()).toEqual({
+        requiresRestart: true,
+      });
+      expect(await result.current.saveSettings()).toEqual({
+        requiresRestart: true,
+      });
+    });
+    expect(setAppConfigDirOverrideMock.mock.calls).toEqual([[null]]);
+
+    directorySettingsMock = createDirectorySettingsMock({
+      appConfigDir: "/original/app",
+      initialAppConfigDir: "/original/app",
+    });
+    rerender();
+    await act(async () => {
+      expect(await result.current.saveSettings()).toEqual({
+        requiresRestart: false,
+      });
+    });
+    expect(setAppConfigDirOverrideMock.mock.calls).toEqual([
+      [null],
+      ["/original/app"],
+    ]);
   });
 
   it("shows toast when Claude plugin sync fails but continues flow", async () => {
@@ -589,6 +637,59 @@ describe("useSettings hook", () => {
     expect(resultValue).toBeNull();
     expect(mutateAsyncMock).not.toHaveBeenCalled();
     expect(setAppConfigDirOverrideMock).not.toHaveBeenCalled();
+  });
+
+  it("autosaves window preferences without rebuilding the tray or querying OpenCode", async () => {
+    mutateAsyncMock.mockResolvedValueOnce({
+      settingsSaved: true,
+      opencodeConfigChanged: false,
+    });
+    const { result } = renderHook(() => useSettings());
+
+    await act(async () => {
+      await result.current.autoSaveSettings({ minimizeToTrayOnClose: false });
+    });
+
+    expect(mutateAsyncMock).toHaveBeenCalledOnce();
+    expect(updateTrayMenuMock).not.toHaveBeenCalled();
+    expect(invalidateQueriesMock).not.toHaveBeenCalled();
+  });
+
+  it("refreshes OpenCode models after projecting a changed OpenCode directory", async () => {
+    mutateAsyncMock.mockResolvedValueOnce({
+      settingsSaved: true,
+      opencodeConfigChanged: true,
+    });
+    const { result } = renderHook(() => useSettings());
+
+    await act(async () => {
+      await result.current.saveSettings({ opencodeConfigDir: "/new/opencode" });
+    });
+
+    expect(syncCurrentProvidersLiveMock).toHaveBeenCalledOnce();
+    expect(invalidateQueriesMock).toHaveBeenCalledOnce();
+    expect(invalidateQueriesMock).toHaveBeenCalledWith({
+      queryKey: ["opencode", "runtime-models"],
+    });
+    expect(
+      syncCurrentProvidersLiveMock.mock.invocationCallOrder[0],
+    ).toBeLessThan(invalidateQueriesMock.mock.invocationCallOrder[0]);
+  });
+
+  it("reports a rolled-back history switch so its follow-up action does not run", async () => {
+    mutateAsyncMock.mockResolvedValueOnce({
+      settingsSaved: true,
+      codexHistoryError: "Codex live config could not be written",
+    });
+    const { result } = renderHook(() => useSettings());
+
+    await expect(
+      act(async () => {
+        await result.current.autoSaveSettings({
+          unifyCodexSessionHistory: true,
+        });
+      }),
+    ).rejects.toThrow("Codex live config could not be written");
   });
 
   it("throws when save mutation rejects and keeps restart flag untouched", async () => {

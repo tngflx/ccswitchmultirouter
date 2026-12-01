@@ -50,6 +50,8 @@ pub struct CompiledCodexModel {
     pub api_format: String,
     pub api_format_source: String,
     #[serde(skip)]
+    pub(crate) source_index: usize,
+    #[serde(skip)]
     pub sort_index: Option<usize>,
     pub capability_summary: CodexModelCapabilitySummary,
 }
@@ -156,14 +158,28 @@ struct ModelCandidate<'a> {
 
 #[cfg(test)]
 thread_local! {
+    static ROUTER_COMPILATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ROUTE_AUTH_RESOLUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MODEL_CAPABILITY_RESOLUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn router_compilation_count() -> usize {
+    ROUTER_COMPILATIONS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn route_auth_resolution_count() -> usize {
+    ROUTE_AUTH_RESOLUTIONS.with(std::cell::Cell::get)
 }
 
 pub fn compile_v2(
     plan: &CodexRoutingConfigV2,
     providers: &HashMap<String, Provider>,
 ) -> Result<CompiledCodexRoutingPlan, CodexRoutingCompileError> {
+    #[cfg(test)]
+    ROUTER_COMPILATIONS.with(|count| count.set(count.get() + 1));
+
     let providers = providers
         .iter()
         .map(|(id, provider)| {
@@ -300,6 +316,7 @@ pub fn compile_v2(
                 route_id: candidate.route_id.to_string(),
                 api_format,
                 api_format_source,
+                source_index: 0,
                 sort_index: None,
                 capability_summary,
             };
@@ -311,6 +328,7 @@ pub fn compile_v2(
                     &mut used_visible,
                     &mut warnings,
                 );
+                model.source_index = model_catalog.len();
                 route_visible_models[candidate.route_index].push(model.visible_model.clone());
                 model_catalog.push(model);
             };
@@ -1374,6 +1392,24 @@ fn effective_reasoning_capability(
     (None, "unknown".to_string())
 }
 
+pub(crate) const REASONING_SUMMARY_PICKER_FIELDS: [[&str; 2]; 2] = [
+    ["reasoningSummaryFormat", "reasoning_summary_format"],
+    ["defaultReasoningSummary", "default_reasoning_summary"],
+];
+
+pub(crate) fn declared_reasoning_summary_field<'a>(
+    model: &'a Value,
+    fields: [&str; 2],
+) -> Option<&'a str> {
+    fields.into_iter().find_map(|field| {
+        model
+            .get(field)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    })
+}
+
 /// Preserve the Codex picker metadata that distinguishes native raw reasoning
 /// from a generated summary. Older DeepSeek provider rows predate these fields,
 /// but the official DeepSeek Responses endpoint is an authoritative source for
@@ -1383,16 +1419,9 @@ fn effective_reasoning_summary_metadata(
     api_format: &str,
     platform: Option<&str>,
 ) -> (Option<String>, Option<String>) {
-    let format = string_field(
-        model_entry,
-        &["reasoningSummaryFormat", "reasoning_summary_format"],
-    )
-    .map(ToString::to_string);
-    let default_summary = string_field(
-        model_entry,
-        &["defaultReasoningSummary", "default_reasoning_summary"],
-    )
-    .map(ToString::to_string);
+    let [format, default_summary] = REASONING_SUMMARY_PICKER_FIELDS.map(|fields| {
+        declared_reasoning_summary_field(model_entry, fields).map(ToString::to_string)
+    });
     if format.is_some() || default_summary.is_some() {
         return (format, default_summary);
     }
@@ -1411,20 +1440,30 @@ fn effective_reasoning_summary_metadata(
 }
 
 fn model_input_modalities(model_entry: &Value) -> Option<Vec<String>> {
-    if let Some(modalities) =
-        string_array_field(model_entry, &["inputModalities", "input_modalities"])
-    {
-        return Some(modalities);
+    use crate::model_capabilities::{
+        codex_catalog_capabilities_are_text_only, codex_catalog_model_capabilities,
+    };
+
+    let capabilities = codex_catalog_model_capabilities(model_entry);
+    let text_only = codex_catalog_capabilities_are_text_only(capabilities)
+        .or_else(|| codex_catalog_capabilities_are_text_only(model_entry));
+    let modality_fields = ["inputModalities", "input_modalities"];
+    let mut modalities = string_array_field(model_entry, &modality_fields)
+        .or_else(|| string_array_field(capabilities, &modality_fields));
+    if let (Some(true), Some(modalities)) = (text_only, modalities.as_mut()) {
+        // Preserve other declared modalities when the Codex image flag excludes images.
+        modalities.retain(|modality| !modality.eq_ignore_ascii_case("image"));
     }
-    if bool_field(model_entry, &["supportsImage", "supports_image", "vision"]) == Some(true) {
-        return Some(vec!["text".to_string(), "image".to_string()]);
-    }
-    if bool_field(model_entry, &["textOnly", "text_only"]) == Some(true)
-        || bool_field(model_entry, &["supportsImage", "supports_image", "vision"]) == Some(false)
-    {
-        return Some(vec!["text".to_string()]);
-    }
-    None
+
+    modalities.filter(|items| !items.is_empty()).or_else(|| {
+        text_only.map(|text_only| {
+            if text_only {
+                vec!["text".to_string()]
+            } else {
+                vec!["text".to_string(), "image".to_string()]
+            }
+        })
+    })
 }
 
 fn sanitize_capability_value(value: &Value) -> Value {

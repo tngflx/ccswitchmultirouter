@@ -1,5 +1,5 @@
 import { useTranslation } from "react-i18next";
-import { useEffect, useState, useCallback, useMemo } from "react";
+import { useEffect, useState, useCallback, useMemo, useRef } from "react";
 import { FullScreenPanel } from "@/components/common/FullScreenPanel";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
@@ -17,6 +17,7 @@ interface CommonConfigEditorProps {
   onEditClick: () => void;
   isModalOpen: boolean;
   onModalClose: () => void;
+  onFlush?: () => Promise<void>;
   onExtract?: () => void;
   isExtracting?: boolean;
 }
@@ -32,11 +33,14 @@ export function CommonConfigEditor({
   onEditClick,
   isModalOpen,
   onModalClose,
+  onFlush,
   onExtract,
   isExtracting,
 }: CommonConfigEditorProps) {
   const { t } = useTranslation();
   const [isDarkMode, setIsDarkMode] = useState(false);
+  const onSnippetChangeRef = useRef(onCommonConfigSnippetChange);
+  onSnippetChangeRef.current = onCommonConfigSnippetChange;
 
   useEffect(() => {
     setIsDarkMode(document.documentElement.classList.contains("dark"));
@@ -68,6 +72,17 @@ export function CommonConfigEditor({
     },
     [onChange],
   );
+  const handleSnippetChange = useCallback(
+    (newValue: string) => onSnippetChangeRef.current(newValue),
+    [],
+  );
+  const flushBeforeClose = useCallback(() => {
+    void (onFlush
+      ? onFlush()
+          .catch(() => undefined)
+          .finally(onModalClose)
+      : Promise.resolve().then(onModalClose));
+  }, [onFlush, onModalClose]);
 
   const toggleStates = useMemo(() => {
     try {
@@ -268,7 +283,7 @@ export function CommonConfigEditor({
         title={t("claudeConfig.editCommonConfigTitle", {
           defaultValue: "编辑通用配置片段",
         })}
-        onClose={onModalClose}
+        onClose={flushBeforeClose}
         footer={
           <>
             {onExtract && (
@@ -289,10 +304,10 @@ export function CommonConfigEditor({
                 })}
               </Button>
             )}
-            <Button type="button" variant="outline" onClick={onModalClose}>
+            <Button type="button" variant="outline" onClick={flushBeforeClose}>
               {t("common.cancel")}
             </Button>
-            <Button type="button" onClick={onModalClose} className="gap-2">
+            <Button type="button" onClick={flushBeforeClose} className="gap-2">
               <Save className="w-4 h-4" />
               {t("common.save")}
             </Button>
@@ -330,7 +345,7 @@ export function CommonConfigEditor({
           )}
           <JsonEditor
             value={commonConfigSnippet}
-            onChange={onCommonConfigSnippetChange}
+            onChange={handleSnippetChange}
             placeholder={`{
   "env": {
     "ANTHROPIC_BASE_URL": "https://your-api-endpoint.com"

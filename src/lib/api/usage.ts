@@ -7,6 +7,7 @@ import type {
   ModelStats,
   RequestLog,
   LogFilters,
+  LocalModelPricingReload,
   ModelPricing,
   ModelsDevSyncConfig,
   ModelsDevSyncState,
@@ -180,6 +181,10 @@ export const usageApi = {
     return invoke("get_model_pricing");
   },
 
+  reloadLocalModelPricing: async (): Promise<LocalModelPricingReload> => {
+    return invoke("reload_local_model_pricing");
+  },
+
   updateModelPricing: async (
     modelId: string,
     displayName: string,
@@ -231,8 +236,10 @@ export const usageApi = {
   },
 
   // Session usage sync
-  syncSessionUsage: async (): Promise<SessionSyncResult> => {
-    return invoke("sync_session_usage");
+  syncSessionUsage: async (
+    scope: "all" | "codex" = "all",
+  ): Promise<SessionSyncResult> => {
+    return invoke("sync_session_usage", { scope });
   },
 
   rebuildCodexUsage: async (): Promise<SessionSyncResult> => {

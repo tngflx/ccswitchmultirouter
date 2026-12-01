@@ -13,7 +13,13 @@ const apiMocks = vi.hoisted(() => ({
   preflightCodexProviderProtocolCompatibility: vi.fn(),
   restoreCodexProviderProtocolEvidence: vi.fn(),
   getCodexProviderEditorSnapshot: vi.fn(),
+  cancelQueries: vi.fn(),
   invalidateQueries: vi.fn(),
+  getQueryData: vi.fn(),
+  getQueryState: vi.fn(),
+  getQueryCache: vi.fn(),
+  resetQueries: vi.fn(),
+  setQueryData: vi.fn(),
 }));
 const formSubmission = vi.hoisted(() => ({
   receiptIds: [] as string[],
@@ -23,7 +29,15 @@ vi.mock("@tanstack/react-query", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@tanstack/react-query")>();
   return {
     ...actual,
-    useQueryClient: () => ({ invalidateQueries: apiMocks.invalidateQueries }),
+    useQueryClient: () => ({
+      cancelQueries: apiMocks.cancelQueries,
+      invalidateQueries: apiMocks.invalidateQueries,
+      getQueryData: apiMocks.getQueryData,
+      getQueryState: apiMocks.getQueryState,
+      getQueryCache: apiMocks.getQueryCache,
+      resetQueries: apiMocks.resetQueries,
+      setQueryData: apiMocks.setQueryData,
+    }),
   };
 });
 
@@ -183,6 +197,15 @@ describe("EditProviderDialog", () => {
       .mockResolvedValue(null);
     apiMocks.getCodexProviderEditorSnapshot.mockReset();
     apiMocks.invalidateQueries.mockReset().mockResolvedValue(undefined);
+    apiMocks.cancelQueries.mockReset().mockResolvedValue(undefined);
+    apiMocks.getQueryData.mockReset().mockReturnValue(undefined);
+    apiMocks.getQueryState.mockReset().mockReturnValue(undefined);
+    apiMocks.getQueryCache.mockReset().mockReturnValue({
+      findAll: () => [],
+      subscribe: () => () => undefined,
+    });
+    apiMocks.resetQueries.mockReset().mockResolvedValue(undefined);
+    apiMocks.setQueryData.mockReset();
     formSubmission.receiptIds = [];
   });
 
@@ -369,6 +392,48 @@ describe("EditProviderDialog", () => {
       );
       expect(settings.auth).toEqual({ OPENAI_API_KEY: "sk-db-only" });
       expect(settings.config).toContain('model = "new"');
+    });
+  });
+
+  it("promotes a valid legacy model_catalog into the canonical modelCatalog field", async () => {
+    const legacyCatalog = {
+      models: [{ model: "legacy-model", displayName: "Legacy model" }],
+    };
+    const provider: Provider = {
+      id: "legacy-catalog",
+      name: "Legacy catalog",
+      category: "custom",
+      settingsConfig: {
+        auth: { OPENAI_API_KEY: "db-key" },
+        config: 'model_provider = "custom"\n',
+        model_catalog: legacyCatalog,
+      },
+    };
+    apiMocks.getCurrent.mockResolvedValue(provider.id);
+    apiMocks.getLiveProviderSettings.mockResolvedValue({
+      auth: { OPENAI_API_KEY: "live-key" },
+      config: 'model_provider = "custom"\nmodel = "legacy-model"\n',
+    });
+    apiMocks.getCodexProviderEditorSnapshot.mockResolvedValue(
+      editorSnapshotFor(provider),
+    );
+
+    render(
+      <EditProviderDialog
+        open
+        provider={provider}
+        onOpenChange={vi.fn()}
+        onSubmit={vi.fn()}
+        appId="codex"
+      />,
+    );
+
+    await waitFor(() => {
+      expect(
+        JSON.parse(screen.getByTestId("settings-config").textContent ?? "{}"),
+      ).toMatchObject({
+        modelCatalog: legacyCatalog,
+      });
     });
   });
 

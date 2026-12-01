@@ -156,6 +156,34 @@ function mount(
   };
 }
 
+function expectProviderWriteRefresh(
+  calls: ReadonlyArray<ReadonlyArray<unknown>>,
+) {
+  expect(calls).toHaveLength(2);
+
+  const inventoryFilters = calls[0]?.[0] as
+    | {
+        queryKey?: readonly unknown[];
+        predicate?: (query: { queryKey: readonly unknown[] }) => boolean;
+      }
+    | undefined;
+  const matches = (queryKey: readonly unknown[]) => {
+    if (inventoryFilters?.queryKey) {
+      return inventoryFilters.queryKey.every(
+        (segment, index) => segment === queryKey[index],
+      );
+    }
+    return inventoryFilters?.predicate?.({ queryKey }) ?? false;
+  };
+
+  expect(matches(["providers", "codex"])).toBe(true);
+  expect(matches(["codex-provider-adaptation-summaries"])).toBe(true);
+  expect(matches(["orchestration", "projection"])).toBe(false);
+  expect(calls[1]?.[0]).toEqual({
+    queryKey: ["orchestration", "projection"],
+  });
+}
+
 async function advance(ms = 120) {
   await act(async () => {
     await vi.advanceTimersByTimeAsync(ms);
@@ -216,9 +244,7 @@ describe("Sub-Agent mutation scope", () => {
 
     expect(preference()).toHaveValue("fallback");
     expect(editor.onPersisted).not.toHaveBeenCalled();
-    expect(editor.invalidate).toHaveBeenCalledWith({
-      queryKey: ["providers", "codex"],
-    });
+    expectProviderWriteRefresh(editor.invalidate.mock.calls);
     expect(
       screen.queryByText(/configuration initialized/),
     ).not.toBeInTheDocument();
@@ -252,7 +278,7 @@ describe("Sub-Agent mutation scope", () => {
 
     expect(preference()).toHaveValue("fallback");
     expect(editor.onPersisted).not.toHaveBeenCalled();
-    expect(editor.invalidate).toHaveBeenCalledTimes(1);
+    expectProviderWriteRefresh(editor.invalidate.mock.calls);
     expect(
       screen.queryByText("Stale provider projection warning"),
     ).not.toBeInTheDocument();
@@ -305,7 +331,7 @@ describe("Sub-Agent mutation scope", () => {
 
     expect(preference()).toHaveValue("fallback");
     expect(editor.onPersisted).not.toHaveBeenCalled();
-    expect(editor.invalidate).toHaveBeenCalledTimes(1);
+    expectProviderWriteRefresh(editor.invalidate.mock.calls);
   });
 
   it("ignores an earlier generation even after switching back to the same provider ID", async () => {
@@ -326,7 +352,7 @@ describe("Sub-Agent mutation scope", () => {
 
     expect(preference()).toHaveValue("fallback");
     expect(editor.onPersisted).not.toHaveBeenCalled();
-    expect(editor.invalidate).toHaveBeenCalledTimes(1);
+    expectProviderWriteRefresh(editor.invalidate.mock.calls);
   });
 
   it("does not display a stale mutation failure on a newly selected provider", async () => {
@@ -369,7 +395,7 @@ describe("Sub-Agent mutation scope", () => {
     await act(async () => response.resolve(mutationProvider()));
 
     expect(editor.onPersisted).not.toHaveBeenCalled();
-    expect(editor.invalidate).toHaveBeenCalledTimes(1);
+    expectProviderWriteRefresh(editor.invalidate.mock.calls);
   });
 
   it("holds the shared mutation lock through unmount until the database response settles", async () => {
@@ -395,7 +421,7 @@ describe("Sub-Agent mutation scope", () => {
 
     expect(coordinator.release).toHaveBeenCalledTimes(1);
     expect(editor.onPersisted).not.toHaveBeenCalled();
-    expect(editor.invalidate).toHaveBeenCalledTimes(1);
+    expectProviderWriteRefresh(editor.invalidate.mock.calls);
   });
 
   it("releases a validation-only operation on unmount without starting its write", async () => {
@@ -512,7 +538,7 @@ describe("Sub-Agent mutation scope", () => {
 
     expect(preference()).toHaveValue("preferred");
     expect(editor.onPersisted).not.toHaveBeenCalled();
-    expect(editor.invalidate).toHaveBeenCalledTimes(1);
+    expectProviderWriteRefresh(editor.invalidate.mock.calls);
     expect(screen.getByRole("alert")).toHaveTextContent(
       "Backend returned a different provider",
     );
@@ -536,7 +562,7 @@ describe("Sub-Agent mutation scope", () => {
 
     expect(preference()).toHaveValue("fallback");
     expect(editor.onPersisted).not.toHaveBeenCalled();
-    expect(editor.invalidate).toHaveBeenCalledTimes(1);
+    expectProviderWriteRefresh(editor.invalidate.mock.calls);
     expect(
       screen.queryByText(/configuration initialized/),
     ).not.toBeInTheDocument();
@@ -559,7 +585,7 @@ describe("Sub-Agent mutation scope", () => {
 
     expect(preference()).toHaveValue("fallback");
     expect(editor.onPersisted).not.toHaveBeenCalled();
-    expect(editor.invalidate).toHaveBeenCalledTimes(1);
+    expectProviderWriteRefresh(editor.invalidate.mock.calls);
   });
 
   it("does not write after save validation when the same provider's canonical config changed", async () => {
@@ -602,7 +628,7 @@ describe("Sub-Agent mutation scope", () => {
 
     expect(preference()).toHaveValue("fallback");
     expect(editor.onPersisted).not.toHaveBeenCalled();
-    expect(editor.invalidate).toHaveBeenCalledTimes(1);
+    expectProviderWriteRefresh(editor.invalidate.mock.calls);
   });
 
   it("does not save a validation snapshot after its canonical model catalog changes", async () => {
@@ -655,7 +681,7 @@ describe("Sub-Agent mutation scope", () => {
 
     expect(preference()).toHaveValue("fallback");
     expect(editor.onPersisted).toHaveBeenCalledTimes(1);
-    expect(editor.invalidate).toHaveBeenCalledTimes(1);
+    expectProviderWriteRefresh(editor.invalidate.mock.calls);
     expect(
       screen.getByText(/V2 sub-agent capability configuration initialized/),
     ).toBeInTheDocument();

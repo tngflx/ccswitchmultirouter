@@ -110,9 +110,12 @@ pub(crate) fn map_sse_block_for_desktop(
     let mut out = String::new();
     match event_name.as_str() {
         "response.output_item.added" => {
-            let is_reasoning = mapped.pointer("/item/type").and_then(Value::as_str)
-                == Some("reasoning")
-                && mapped.pointer("/item/content").is_some();
+            // Register every reasoning item, not only items that already carry
+            // a `content` array: raw-only upstreams may announce the item with
+            // `summary: []` alone, and the first raw delta must not synthesize
+            // a duplicate `output_item.added` for the same output index.
+            let is_reasoning =
+                mapped.pointer("/item/type").and_then(Value::as_str) == Some("reasoning");
             if is_reasoning {
                 if let Some(item) = mapped.get_mut("item") {
                     map_reasoning_item_for_desktop(item);
@@ -340,6 +343,42 @@ mod tests {
         assert!(text.contains("response.reasoning_summary_text.delta"));
         assert!(!text.contains("content_index"));
         assert!(text.contains("summary_index"));
+    }
+
+    #[test]
+    fn reasoning_item_announced_without_content_does_not_duplicate_output_item_added() {
+        let mut open = HashSet::new();
+        let added = map_sse_block_for_desktop(
+            "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"status\":\"in_progress\",\"summary\":[]}}",
+            &mut open,
+        );
+        let added = String::from_utf8(added.to_vec()).unwrap();
+        assert_eq!(
+            added.matches("event: response.output_item.added").count(),
+            1
+        );
+        assert_eq!(
+            added
+                .matches("event: response.reasoning_summary_part.added")
+                .count(),
+            1
+        );
+
+        let delta = map_sse_block_for_desktop(
+            "event: response.reasoning_text.delta\ndata: {\"type\":\"response.reasoning_text.delta\",\"item_id\":\"rs_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"Inspect\"}",
+            &mut open,
+        );
+        let delta = String::from_utf8(delta.to_vec()).unwrap();
+        assert!(
+            !delta.contains("event: response.output_item.added"),
+            "the reasoning item was already announced: {delta}"
+        );
+        assert_eq!(
+            delta
+                .matches("event: response.reasoning_summary_text.delta")
+                .count(),
+            1
+        );
     }
 
     #[test]

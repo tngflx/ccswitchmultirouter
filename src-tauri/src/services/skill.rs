@@ -7,9 +7,11 @@
 
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Utc};
+use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -128,7 +130,7 @@ pub struct Skill {
 }
 
 /// 仓库配置
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SkillRepo {
     /// GitHub 用户/组织名
     pub owner: String,
@@ -221,6 +223,24 @@ pub struct SkillUpdateInfo {
     pub current_hash: Option<String>,
     /// 远程最新哈希
     pub remote_hash: String,
+}
+
+#[derive(Default, Serialize)]
+pub struct SkillBulkUpdateResult {
+    updated: Vec<InstalledSkill>,
+    failed: Vec<SkillUpdateFailure>,
+}
+
+#[derive(Serialize)]
+struct SkillUpdateFailure {
+    id: String,
+    error: String,
+}
+
+struct SkillUpdateSource {
+    archive: tempfile::TempDir,
+    used_branch: String,
+    skills: Vec<DiscoverableSkill>,
 }
 
 /// Skill 存储位置迁移结果
@@ -1327,6 +1347,74 @@ impl SkillService {
 
     /// 更新单个 Skill（重新下载并替换本地文件）
     pub async fn update_skill(&self, db: &Arc<Database>, skill_id: &str) -> Result<InstalledSkill> {
+        let (skill, repo) = Self::skill_update_target(db, skill_id)?;
+        let source = self.download_skill_update_source(repo).await?;
+        Self::apply_skill_update(db, &skill, &source)
+    }
+
+    pub async fn update_skills(
+        &self,
+        db: &Arc<Database>,
+        ids: Vec<String>,
+    ) -> SkillBulkUpdateResult {
+        self.update_skills_with(db, ids, |repo| self.download_skill_update_source(repo))
+            .await
+    }
+
+    async fn update_skills_with<Download, DownloadFuture>(
+        &self,
+        db: &Arc<Database>,
+        ids: Vec<String>,
+        download: Download,
+    ) -> SkillBulkUpdateResult
+    where
+        Download: Fn(SkillRepo) -> DownloadFuture,
+        DownloadFuture: Future<Output = Result<SkillUpdateSource>>,
+    {
+        let mut result = SkillBulkUpdateResult::default();
+        let mut groups: IndexMap<SkillRepo, Vec<InstalledSkill>> = IndexMap::new();
+
+        for id in ids.into_iter().collect::<IndexSet<_>>() {
+            match Self::skill_update_target(db, &id) {
+                Ok((skill, repo)) => groups.entry(repo).or_default().push(skill),
+                Err(error) => result.failed.push(SkillUpdateFailure {
+                    id,
+                    error: error.to_string(),
+                }),
+            }
+        }
+
+        for (repo, skills) in groups {
+            let source = match download(repo).await {
+                Ok(source) => source,
+                Err(error) => {
+                    let error = error.to_string();
+                    result
+                        .failed
+                        .extend(skills.into_iter().map(|skill| SkillUpdateFailure {
+                            id: skill.id,
+                            error: error.clone(),
+                        }));
+                    continue;
+                }
+            };
+            for skill in skills {
+                match Self::apply_skill_update(db, &skill, &source) {
+                    Ok(updated) => result.updated.push(updated),
+                    Err(error) => result.failed.push(SkillUpdateFailure {
+                        id: skill.id,
+                        error: error.to_string(),
+                    }),
+                }
+            }
+        }
+        result
+    }
+
+    fn skill_update_target(
+        db: &Arc<Database>,
+        skill_id: &str,
+    ) -> Result<(InstalledSkill, SkillRepo)> {
         let skill = db
             .get_installed_skill(skill_id)?
             .ok_or_else(|| anyhow!("Skill not found: {skill_id}"))?;
@@ -1349,16 +1437,16 @@ impl SkillService {
         };
 
         let repo = SkillRepo {
-            owner: owner.clone(),
-            name: name.clone(),
-            branch: branch.clone(),
+            owner,
+            name,
+            branch,
             enabled: true,
         };
+        Ok((skill, repo))
+    }
 
-        let ssot_dir = Self::get_ssot_dir()?;
-
-        // 下载仓库
-        let (temp_guard, used_branch) = timeout(
+    async fn download_skill_update_source(&self, repo: SkillRepo) -> Result<SkillUpdateSource> {
+        let (archive, used_branch) = timeout(
             std::time::Duration::from_secs(60),
             self.download_repo(&repo),
         )
@@ -1366,17 +1454,40 @@ impl SkillService {
         .map_err(|_| {
             anyhow!(format_skill_error(
                 "DOWNLOAD_TIMEOUT",
-                &[("owner", &owner), ("name", &name), ("timeout", "60")],
+                &[
+                    ("owner", &repo.owner),
+                    ("name", &repo.name),
+                    ("timeout", "60")
+                ],
                 Some("checkNetwork"),
             ))
         })??;
-        let temp_dir = temp_guard.path();
+        Ok(self.collect_skill_update_source(&repo, archive, used_branch))
+    }
 
-        // 在解压的仓库中查找 Skill 源目录
-        let mut remote_skills: Vec<DiscoverableSkill> = Vec::new();
-        let _ = self.scan_dir_recursive(temp_dir, temp_dir, &repo, &mut remote_skills);
+    fn collect_skill_update_source(
+        &self,
+        repo: &SkillRepo,
+        archive: tempfile::TempDir,
+        used_branch: String,
+    ) -> SkillUpdateSource {
+        let mut skills = Vec::new();
+        let _ = self.scan_dir_recursive(archive.path(), archive.path(), repo, &mut skills);
+        SkillUpdateSource {
+            archive,
+            used_branch,
+            skills,
+        }
+    }
 
-        let remote_match = remote_skills
+    fn apply_skill_update(
+        db: &Arc<Database>,
+        skill: &InstalledSkill,
+        repository: &SkillUpdateSource,
+    ) -> Result<InstalledSkill> {
+        let temp_dir = repository.archive.path();
+        let remote_match = repository
+            .skills
             .iter()
             .find(|rs| {
                 let remote_install_name = rs.directory.rsplit('/').next().unwrap_or(&rs.directory);
@@ -1420,6 +1531,7 @@ impl SkillService {
         Self::require_valid_directory(&current_skill.directory)?;
         let skill = current_skill;
 
+        let ssot_dir = Self::get_ssot_dir()?;
         let pi_dir = Self::get_distinct_app_skills_dir(&ssot_dir, &AppType::Pi)?;
         let old_source = ssot_dir.join(&skill.directory);
         let pi_destination = pi_dir.join(&skill.directory);
@@ -1460,7 +1572,12 @@ impl SkillService {
             .as_deref()
             .and_then(Self::extract_doc_path_from_url)
             .unwrap_or_else(|| format!("{}/SKILL.md", skill.directory.trim_end_matches('/')));
-        let readme_url = Self::build_skill_doc_url(&owner, &name, &used_branch, &doc_path);
+        let readme_url = Self::build_skill_doc_url(
+            &remote_match.repo_owner,
+            &remote_match.repo_name,
+            &repository.used_branch,
+            &doc_path,
+        );
 
         let updated_metadata = InstalledSkill {
             id: skill.id.clone(),
@@ -1469,7 +1586,7 @@ impl SkillService {
             directory: skill.directory.clone(),
             repo_owner: skill.repo_owner.clone(),
             repo_name: skill.repo_name.clone(),
-            repo_branch: Some(used_branch),
+            repo_branch: Some(repository.used_branch.clone()),
             readme_url,
             apps: skill.apps.clone(),
             installed_at: skill.installed_at,
@@ -1956,7 +2073,7 @@ impl SkillService {
 
             for (base, label) in &search_sources {
                 let skill_path = base.join(&dir_name);
-                if skill_path.exists() {
+                if skill_path.join("SKILL.md").is_file() {
                     if source_path.is_none() {
                         source_path = Some(skill_path);
                     }
@@ -2016,8 +2133,7 @@ impl SkillService {
                 updated_at: 0,
             };
 
-            // 保存到数据库
-            db.save_skill(&skill)?;
+            Self::persist_imported_skill(db, &skill, &ssot_dir)?;
 
             imported.push(skill);
         }
@@ -2025,6 +2141,53 @@ impl SkillService {
         log::info!("成功导入 {} 个 Skills", imported.len());
 
         Ok(imported)
+    }
+
+    fn persist_imported_skill(
+        db: &Database,
+        skill: &InstalledSkill,
+        ssot_dir: &Path,
+    ) -> Result<()> {
+        let source = ssot_dir.join(&skill.directory);
+        Self::validate_sync_source_dir(&source, &skill.directory)?;
+        let method = Self::get_sync_method();
+        let mut created = Vec::new();
+        let result = (|| -> Result<()> {
+            for app in skill.apps.enabled_apps() {
+                if matches!(app, AppType::Pi) {
+                    continue;
+                }
+                let app_dir = Self::get_distinct_app_skills_dir(ssot_dir, &app)?;
+                let destination = app_dir.join(&skill.directory);
+                match fs::symlink_metadata(&destination) {
+                    // Import adopts a usable native copy without rewriting it.
+                    Ok(_) if destination.join("SKILL.md").is_file() => continue,
+                    Ok(_) => {
+                        return Err(anyhow!(
+                            "Cannot deploy imported Skill to {app:?}: {} is already occupied",
+                            destination.display()
+                        ));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.into()),
+                }
+                Self::sync_to_new_destination(&source, &destination, method)?;
+                created.push(destination);
+            }
+            db.save_skill(skill)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            for destination in created.into_iter().rev() {
+                if let Err(error) = Self::remove_path(&destination) {
+                    log::error!(
+                        "Failed to roll back imported Skill deployment at {}: {error}",
+                        destination.display()
+                    );
+                }
+            }
+        }
+        result
     }
 
     // ========== 文件同步方法 ==========
@@ -2257,21 +2420,10 @@ impl SkillService {
                     Self::remove_path(&dest)?;
                 }
 
-                // 优先尝试 symlink
-                match Self::create_symlink(&source, &dest) {
-                    Ok(()) => {
-                        log::debug!("Skill {directory} 已通过 symlink 同步到 {app:?}");
-                        return Ok(());
-                    }
-                    Err(err) => {
-                        log::warn!(
-                            "Symlink 创建失败，将回退到文件复制: {} -> {}. 错误: {err:#}",
-                            source.display(),
-                            dest.display()
-                        );
-                    }
+                if Self::try_sync_by_symlink(&source, &dest, sync_method)? {
+                    log::debug!("Skill {directory} 已通过 symlink 同步到 {app:?}");
+                    return Ok(());
                 }
-                // Fallback 到 copy
                 Self::replace_dest_with_copy(&source, &dest, &directory)?;
                 log::debug!("Skill {directory} 已通过复制同步到 {app:?}");
             }
@@ -2288,6 +2440,57 @@ impl SkillService {
             }
         }
 
+        Ok(())
+    }
+
+    fn try_sync_by_symlink(source: &Path, destination: &Path, method: SyncMethod) -> Result<bool> {
+        if method == SyncMethod::Copy {
+            return Ok(false);
+        }
+        match Self::create_symlink(source, destination) {
+            Ok(()) => Ok(true),
+            Err(error) if method == SyncMethod::Symlink => Err(error),
+            Err(error) => {
+                log::warn!(
+                    "Symlink creation failed for {}: {error:#}. Trying a copy.",
+                    destination.display()
+                );
+                Ok(false)
+            }
+        }
+    }
+
+    /// Use the configured link/copy policy without replacing an occupied destination.
+    fn sync_to_new_destination(
+        source: &Path,
+        destination: &Path,
+        method: SyncMethod,
+    ) -> Result<()> {
+        if Self::paths_overlap(source, destination) {
+            return Err(anyhow!(
+                "Skill source overlaps destination: {} -> {}",
+                source.display(),
+                destination.display()
+            ));
+        }
+        let parent = destination
+            .parent()
+            .ok_or_else(|| anyhow!("Invalid Skill destination: {}", destination.display()))?;
+        fs::create_dir_all(parent)?;
+        if Self::try_sync_by_symlink(source, destination, method)? {
+            return Ok(());
+        }
+
+        fs::create_dir(destination)?;
+        if let Err(error) = Self::copy_dir_recursive(source, destination) {
+            if let Err(cleanup_error) = Self::remove_path(destination) {
+                log::error!(
+                    "Failed to clean up incomplete Skill copy at {}: {cleanup_error}",
+                    destination.display()
+                );
+            }
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -4877,6 +5080,109 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn bulk_update_reuses_one_archive_per_repository_ref_and_keeps_per_skill_results() {
+        use std::cell::RefCell;
+
+        let test_home = crate::config::TestHomeGuard::new();
+        let pi = TestPiDirGuard::at(&test_home.path().join("pi"));
+        let ssot = SkillService::get_ssot_dir().expect("SSOT directory");
+        let db = Arc::new(Database::memory().expect("memory db"));
+        let fixtures = [
+            ("alpha", None),
+            ("gone", Some("main")),
+            ("beta", Some("main")),
+            ("broken-one", Some("unavailable")),
+            ("broken-two", Some("unavailable")),
+            ("gamma", Some("feature")),
+        ];
+        for (id, branch) in fixtures {
+            let mut skill = poisoned_skill(id, id);
+            skill.repo_owner = Some("example".to_string());
+            skill.repo_name = Some("repo".to_string());
+            skill.repo_branch = branch.map(str::to_owned);
+            db.save_skill(&skill).expect("seed skill");
+            write_skill(&ssot.join(id), &format!("old-{id}"));
+        }
+        write_skill(&pi.skills_dir().join("alpha"), "old-alpha");
+        write_skill(&pi.skills_dir().join("beta"), "user-edited-beta");
+
+        let service = SkillService::new();
+        let downloads = RefCell::new(Vec::new());
+        let extracted_paths = RefCell::new(Vec::<PathBuf>::new());
+        let ids = fixtures.into_iter().map(|(id, _)| id.to_string()).collect();
+        let result = service
+            .update_skills_with(&db, ids, |repo: SkillRepo| {
+                let prepare = || {
+                    assert!(extracted_paths.borrow().iter().all(|path| !path.exists()));
+                    downloads.borrow_mut().push(repo.branch.clone());
+                    let children = match repo.branch.as_str() {
+                        "main" => &["alpha", "beta"][..],
+                        "feature" => &["gamma"][..],
+                        "unavailable" => anyhow::bail!("fixture download failure"),
+                        unexpected => panic!("unexpected ref {unexpected}"),
+                    };
+                    let archive = tempfile::tempdir_in(test_home.path())?;
+                    for id in children {
+                        write_skill(
+                            &archive.path().join("skills").join(id),
+                            &format!("new-{id}"),
+                        );
+                    }
+                    extracted_paths
+                        .borrow_mut()
+                        .push(archive.path().to_path_buf());
+                    Ok(service.collect_skill_update_source(&repo, archive, repo.branch.clone()))
+                };
+                std::future::ready(prepare())
+            })
+            .await;
+
+        assert_eq!(downloads.into_inner(), ["main", "unavailable", "feature"]);
+        assert!(extracted_paths
+            .into_inner()
+            .iter()
+            .all(|path| !path.exists()));
+        assert_eq!(
+            result
+                .updated
+                .iter()
+                .map(|skill| skill.id.as_str())
+                .collect::<Vec<_>>(),
+            ["alpha", "beta", "gamma"]
+        );
+        assert_eq!(
+            result
+                .failed
+                .iter()
+                .map(|failure| failure.id.as_str())
+                .collect::<Vec<_>>(),
+            ["gone", "broken-one", "broken-two"]
+        );
+        assert!(result.failed[0].error.contains("SKILL_DIR_NOT_FOUND"));
+        assert_eq!(result.failed[1].error, "fixture download failure");
+        assert_eq!(result.failed[2].error, "fixture download failure");
+        for id in ["alpha", "beta", "gamma"] {
+            let installed = db.get_installed_skill(id).unwrap().unwrap();
+            assert_eq!(installed.name, format!("new-{id}"));
+            assert!(fs::read_to_string(ssot.join(id).join("SKILL.md"))
+                .unwrap()
+                .contains(&installed.name));
+        }
+        for id in ["gone", "broken-one", "broken-two"] {
+            assert!(fs::read_to_string(ssot.join(id).join("SKILL.md"))
+                .unwrap()
+                .contains(&format!("old-{id}")));
+        }
+        assert!(fs::read_to_string(pi.skills_dir().join("alpha/SKILL.md"))
+            .unwrap()
+            .contains("new-alpha"));
+        assert!(fs::read_to_string(pi.skills_dir().join("beta/SKILL.md"))
+            .unwrap()
+            .contains("user-edited-beta"));
+    }
+
     #[test]
     #[serial_test::serial]
     fn upstream_pi_skill_state_follows_native_directory_presence() {
@@ -4894,6 +5200,39 @@ mod tests {
         assert!(SkillService::get_all_installed(&db).unwrap()[0]
             .apps
             .is_enabled_for(&AppType::Pi));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn importing_a_skill_preserves_pi_native_presence() {
+        let temp = tempdir().expect("tempdir");
+        let _home = TestHomeGuard::set(temp.path());
+        let pi = TestPiDirGuard::new();
+        let db = Arc::new(Database::memory().expect("memory db"));
+        let directory = "shared-skill";
+        let source = SkillService::get_app_skills_dir(&AppType::Claude)
+            .expect("Claude skill root")
+            .join(directory);
+        write_skill(&source, "Shared skill");
+        let native = pi.skills_dir().join(directory);
+        fs::create_dir_all(&native).expect("create existing Pi directory");
+        fs::write(native.join("native.txt"), "native content").expect("write native file");
+
+        let imported = SkillService::import_from_apps(
+            &db,
+            vec![ImportSkillSelection {
+                directory: directory.into(),
+                apps: SkillApps::only(&AppType::Claude),
+            }],
+        )
+        .expect("import skill");
+
+        assert!(imported[0].apps.pi);
+        assert!(!native.join("SKILL.md").exists());
+        assert_eq!(
+            fs::read_to_string(native.join("native.txt")).expect("read native file"),
+            "native content"
+        );
     }
 
     #[test]

@@ -14,8 +14,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
 
+use crate::database::{CloudRevision, Database};
 use crate::error::AppError;
+use crate::services::provider::{block_on_tauri_runtime, ProviderService};
 use crate::services::skill::{skill_state_read_guard, skill_state_write_guard};
+use crate::services::{model_pricing, PromptService};
+use crate::store::AppState;
+use crate::{settings, AppType};
 
 // Re-export archive functions for use by transport layers.
 pub(crate) use super::webdav_sync::archive::{
@@ -46,9 +51,9 @@ pub(crate) fn sync_mutex() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
-pub(crate) async fn run_with_sync_lock<T, Fut>(operation: Fut) -> Result<T, AppError>
+pub(crate) async fn run_with_sync_lock<T, E, Fut>(operation: Fut) -> Result<T, E>
 where
-    Fut: Future<Output = Result<T, AppError>>,
+    Fut: Future<Output = Result<T, E>>,
 {
     let _guard = sync_mutex().lock().await;
     operation.await
@@ -56,9 +61,8 @@ where
 
 /// Shared configuration tables whose mutations make a remote snapshot stale.
 pub(crate) fn should_trigger_auto_sync_for_table(table: &str) -> bool {
-    let normalized = table.trim().to_ascii_lowercase();
     matches!(
-        normalized.as_str(),
+        table,
         "providers"
             | "provider_endpoints"
             | "mcp_servers"
@@ -124,6 +128,28 @@ pub(crate) struct LocalSnapshot {
     pub preset_table: Option<Vec<u8>>,
     pub manifest_bytes: Vec<u8>,
     pub manifest_hash: String,
+    revision: CloudRevision,
+}
+
+#[derive(Default)]
+pub(crate) struct CloudPublication(Option<PublishedSnapshot>);
+
+#[derive(PartialEq, Eq)]
+struct PublishedSnapshot {
+    destination: [u8; 32],
+    database: CloudRevision,
+    preset: Option<[u8; 32]>,
+}
+
+/// The connection identity excludes status, and credentials never enter the tracker.
+pub(crate) fn upload_destination(include_keys: bool, parts: &[&str]) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update([u8::from(include_keys)]);
+    for part in parts {
+        digest.update((part.len() as u64).to_le_bytes());
+        digest.update(part.as_bytes());
+    }
+    digest.finalize().into()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,16 +167,84 @@ impl RemoteLayout {
     }
 }
 
+pub(crate) fn manifest_revision(layout: RemoteLayout, manifest_hash: &str) -> String {
+    format!("{}:{manifest_hash}", layout.as_str())
+}
+
+pub(crate) fn verify_manifest_revision(
+    expected: &str,
+    layout: RemoteLayout,
+    manifest_hash: &str,
+) -> Result<(), AppError> {
+    if expected == manifest_revision(layout, manifest_hash) {
+        return Ok(());
+    }
+    Err(localized(
+        "sync.manifest.changed",
+        "远端快照已更改，请重新打开下载确认窗口查看。",
+        "The remote snapshot changed. Open Download again to review the current snapshot.",
+    ))
+}
+
 // ─── Snapshot building ───────────────────────────────────────
 
-pub(crate) fn build_local_snapshot(
-    db: &crate::database::Database,
+/// Run under the shared sync lock. Only the revision included in a completed
+/// publication can cover a queued automatic request.
+pub(crate) async fn publish_local_snapshot<F, Fut>(
+    db: &Database,
+    destination: [u8; 32],
     include_keys: bool,
+    automatic: bool,
+    upload: F,
+) -> Result<bool, AppError>
+where
+    F: FnOnce(LocalSnapshot) -> Fut,
+    Fut: Future<Output = Result<(), AppError>>,
+{
+    let preset_table = fs::read(crate::config::get_app_config_dir().join(REMOTE_PRESET_TABLE))
+        .ok()
+        .filter(|bytes| !bytes.is_empty());
+    let preset = preset_table
+        .as_deref()
+        .map(|bytes| Sha256::digest(bytes).into());
+    let mut coverage = PublishedSnapshot {
+        destination,
+        database: db.cloud_revision()?,
+        preset,
+    };
+    if automatic && cloud_publication(db)?.0.as_ref() == Some(&coverage) {
+        return Ok(false);
+    }
+
+    let snapshot = build_local_snapshot(db, include_keys, preset_table, preset.as_ref())?;
+    coverage.database = snapshot.revision;
+    // A partially written upload can invalidate even a previous successful copy.
+    cloud_publication(db)?.0 = None;
+    upload(snapshot).await?;
+    cloud_publication(db)?.0 = Some(coverage);
+    Ok(true)
+}
+
+fn cloud_publication(
+    db: &Database,
+) -> Result<std::sync::MutexGuard<'_, CloudPublication>, AppError> {
+    db.cloud_publication
+        .lock()
+        .map_err(|error| AppError::Database(format!("Cloud publication lock failed: {error}")))
+}
+
+fn build_local_snapshot(
+    db: &Database,
+    include_keys: bool,
+    preset_table: Option<Vec<u8>>,
+    preset_hash: Option<&[u8; 32]>,
 ) -> Result<LocalSnapshot, AppError> {
+    #[cfg(test)]
+    SNAPSHOT_BUILDS.with(|builds| builds.set(builds.get() + 1));
     let _skill_state_guard = skill_state_read_guard();
 
     // Export database to SQL string
-    let sql_string = db.export_sql_string_for_sync(include_keys)?;
+    let (sql_string, revision) = db.export_cloud_snapshot(include_keys)?;
     let db_sql = sql_string.into_bytes();
 
     // Pack skills into deterministic ZIP
@@ -165,11 +259,6 @@ pub(crate) fn build_local_snapshot(
     let skills_zip_path = tmp.path().join(REMOTE_SKILLS_ZIP);
     zip_skills_ssot(&skills_zip_path)?;
     let skills_zip = fs::read(&skills_zip_path).map_err(|e| AppError::io(&skills_zip_path, e))?;
-
-    // 预设表是可选 artifact：本地存在且非空才纳入快照（缺失不报错）。
-    let preset_table = fs::read(crate::config::get_app_config_dir().join(REMOTE_PRESET_TABLE))
-        .ok()
-        .filter(|bytes| !bytes.is_empty());
 
     // Build artifact map and compute hashes
     let mut artifacts = BTreeMap::new();
@@ -187,11 +276,11 @@ pub(crate) fn build_local_snapshot(
             size: skills_zip.len() as u64,
         },
     );
-    if let Some(preset_bytes) = &preset_table {
+    if let Some((preset_bytes, hash)) = preset_table.as_ref().zip(preset_hash) {
         artifacts.insert(
             REMOTE_PRESET_TABLE.to_string(),
             ArtifactMeta {
-                sha256: sha256_hex(preset_bytes),
+                sha256: hex::encode(hash),
                 size: preset_bytes.len() as u64,
             },
         );
@@ -217,7 +306,13 @@ pub(crate) fn build_local_snapshot(
         preset_table,
         manifest_bytes,
         manifest_hash,
+        revision,
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    static SNAPSHOT_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 // ─── Manifest handling ───────────────────────────────────────
@@ -365,11 +460,115 @@ pub(crate) fn verify_artifact(
 
 // ─── Snapshot application ────────────────────────────────────
 
-pub(crate) fn apply_snapshot(
+/// Use from a blocking worker after acquiring the sync operation lock.
+pub(crate) fn replace_database_and_sync<T>(
+    state: &AppState,
+    replace: impl FnOnce() -> Result<T, AppError>,
+) -> Result<(T, Result<(), AppError>), AppError> {
+    block_on_tauri_runtime(crate::codex_config::prewarm_codex_projection_processes());
+    let (value, codex_sync) = replace_database_and_publish_codex(state, replace, || {
+        ProviderService::sync_current_codex_to_live_after_switch_lock(state)
+    })?;
+    Ok((value, finish_post_import_sync(state, codex_sync)))
+}
+
+fn replace_database_and_publish_codex<T>(
+    state: &AppState,
+    replace: impl FnOnce() -> Result<T, AppError>,
+    publish: impl FnOnce() -> Result<(), AppError>,
+) -> Result<(T, Result<(), AppError>), AppError> {
+    let _commit = state.lock_codex_provider_set_commit();
+    let _switch = block_on_tauri_runtime(
+        state
+            .proxy_service
+            .lock_switch_for_app(AppType::Codex.as_str()),
+    );
+    let value = replace()?;
+    Ok((value, publish()))
+}
+
+fn finish_post_import_sync(
+    state: &AppState,
+    codex_sync: Result<(), AppError>,
+) -> Result<(), AppError> {
+    let mut failures = Vec::new();
+
+    if let Err(error) = codex_sync {
+        failures.push(format!("Codex live configuration: {error}"));
+    }
+    if let Err(error) = ProviderService::sync_current_to_live_after_codex_projection(state) {
+        failures.push(format!("live configuration: {error}"));
+    }
+    if let Err(error) = PromptService::sync_all_to_live(state) {
+        failures.push(format!("prompts: {error}"));
+    }
+    if let Err(error) = model_pricing::sync_local_model_pricing(&state.db) {
+        failures.push(format!("model pricing: {error}"));
+    }
+    if let Err(error) = settings::reload_settings() {
+        failures.push(format!("settings cache: {error}"));
+    }
+    match state.db.get_log_config() {
+        Ok(log_config) => log::set_max_level(log_config.to_level_filter()),
+        Err(error) => {
+            log::set_max_level(log::LevelFilter::Info);
+            failures.push(format!("runtime log level: {error}"));
+        }
+    }
+    state.usage_cache.invalidate_all();
+
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(AppError::Message(format!(
+            "部分导入后同步失败: {}",
+            failures.join("; ")
+        )))
+    }
+}
+
+pub(crate) async fn apply_remote_snapshot(
+    state: &AppState,
+    db_sql: Vec<u8>,
+    skills_zip: Vec<u8>,
+    preset_table: Option<Vec<u8>>,
+) -> Result<(bool, Result<(), AppError>), AppError> {
+    let state = state.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (preset_result, sync_result) = replace_database_and_sync(&state, || {
+            apply_snapshot(&state.db, &db_sql, &skills_zip)?;
+            // A preset write failure must still refresh the replaced provider rows.
+            Ok(preset_table
+                .as_deref()
+                .map(write_preset_table_atomic)
+                .transpose())
+        })?;
+        Ok(finish_remote_snapshot(preset_result, sync_result))
+    })
+    .await
+    .map_err(|error| AppError::Message(format!("Snapshot restore failed: {error}")))?
+}
+
+fn finish_remote_snapshot(
+    preset_result: Result<Option<()>, AppError>,
+    sync_result: Result<(), AppError>,
+) -> (bool, Result<(), AppError>) {
+    match preset_result {
+        Ok(restored) => (restored.is_some(), sync_result),
+        Err(error) => {
+            let mut warning = format!("Preset table: {error}");
+            if let Err(sync_error) = sync_result {
+                warning.push_str(&format!("; {sync_error}"));
+            }
+            (false, Err(AppError::Message(warning)))
+        }
+    }
+}
+
+fn apply_snapshot(
     db: &crate::database::Database,
     db_sql: &[u8],
     skills_zip: &[u8],
-    preset_table: Option<&[u8]>,
 ) -> Result<(), AppError> {
     let sql_str = std::str::from_utf8(db_sql).map_err(|e| {
         localized(
@@ -395,12 +594,6 @@ pub(crate) fn apply_snapshot(
             ));
         }
         return Err(db_err);
-    }
-
-    // 预设表在 DB 导入成功后落地（原子写：临时文件 + rename）；远端没有该
-    // artifact 时保留本地现有文件，不删除。
-    if let Some(bytes) = preset_table {
-        write_preset_table_atomic(bytes)?;
     }
 
     Ok(())
@@ -499,6 +692,135 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn queued_auto_upload_reuses_manual_publication_and_keeps_later_edits() {
+        let _home = crate::config::TestHomeGuard::new();
+        let db = Database::memory().unwrap();
+        let destination = upload_destination(true, &["fixture-transport", "fixture-target"]);
+        let commit = |value: &str| {
+            db.conn
+                .lock()
+                .unwrap()
+                .execute("INSERT INTO settings (key, value) VALUES ('sync_fixture', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [value])
+                .unwrap();
+        };
+        commit("first-fixture");
+        let builds_before = SNAPSHOT_BUILDS.with(std::cell::Cell::get);
+
+        assert!(
+            publish_local_snapshot(&db, destination, true, false, |_| async { Ok(()) })
+                .await
+                .unwrap()
+        );
+        assert!(
+            !publish_local_snapshot(&db, destination, true, true, |_| async {
+                panic!("manual publication should cover the queued upload");
+            })
+            .await
+            .unwrap()
+        );
+        assert_eq!(
+            SNAPSHOT_BUILDS.with(std::cell::Cell::get),
+            builds_before + 1
+        );
+
+        // Unchanged explicit uploads still run. This edit commits after its
+        // snapshot is already prepared, while its manifest is in flight.
+        assert!(
+            publish_local_snapshot(&db, destination, true, false, |snapshot| async move {
+                assert!(std::str::from_utf8(&snapshot.db_sql)
+                    .unwrap()
+                    .contains("first-fixture"));
+                commit("second-fixture");
+                Ok(())
+            })
+            .await
+            .unwrap()
+        );
+        assert!(
+            publish_local_snapshot(&db, destination, true, true, |snapshot| async move {
+                assert!(std::str::from_utf8(&snapshot.db_sql)
+                    .unwrap()
+                    .contains("second-fixture"));
+                Ok(())
+            })
+            .await
+            .unwrap()
+        );
+        assert_eq!(
+            SNAPSHOT_BUILDS.with(std::cell::Cell::get),
+            builds_before + 3
+        );
+    }
+
+    #[test]
+    fn preset_write_failure_preserves_committed_download_with_warning() {
+        let (preset_restored, warning) = finish_remote_snapshot(
+            Err(AppError::Message("fixture preset error".to_string())),
+            Err(AppError::Message("fixture projection error".to_string())),
+        );
+
+        assert!(!preset_restored);
+        let warning = warning.unwrap_err().to_string();
+        assert!(warning.contains("fixture preset error"));
+        assert!(warning.contains("fixture projection error"));
+    }
+
+    #[tokio::test]
+    async fn database_replacement_holds_the_codex_switch_lock_through_publication() {
+        use std::cell::Cell;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let state = AppState::new(Arc::new(crate::database::Database::memory().unwrap()));
+        let switch = state.proxy_service.lock_switch_for_app("codex").await;
+        let (starting_tx, starting_rx) = tokio::sync::oneshot::channel();
+        let (replacing_tx, mut replacing_rx) = tokio::sync::oneshot::channel();
+        let (publishing_tx, publishing_rx) = tokio::sync::oneshot::channel();
+        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+        let worker_state = state.clone();
+        let worker = tokio::task::spawn_blocking(move || {
+            starting_tx.send(()).unwrap();
+            let replaced = Cell::new(false);
+            replace_database_and_publish_codex(
+                &worker_state,
+                || {
+                    replaced.set(true);
+                    replacing_tx.send(()).unwrap();
+                    Ok("imported")
+                },
+                || {
+                    assert!(replaced.get(), "publish after replacement");
+                    publishing_tx.send(()).unwrap();
+                    finish_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                    Ok(())
+                },
+            )
+        });
+        starting_rx.await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), &mut replacing_rx)
+                .await
+                .is_err()
+        );
+        drop(switch);
+        tokio::time::timeout(Duration::from_secs(3), publishing_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            state
+                .proxy_service
+                .is_switch_in_progress_for_app("codex")
+                .await
+        );
+        finish_tx.send(()).unwrap();
+        let (result, projection) = worker.await.unwrap().unwrap();
+        assert_eq!(result, "imported");
+        projection.unwrap();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn upstream_sync_reliability_transports_share_one_global_lock() {
         let webdav_lock = crate::services::webdav_sync::sync_mutex();
         let s3_lock = crate::services::s3_sync::sync_mutex();
@@ -514,12 +836,8 @@ mod tests {
 
     #[test]
     fn upstream_sync_reliability_profiles_trigger_both_auto_sync_transports() {
-        assert!(crate::services::webdav_auto_sync::should_trigger_for_table(
-            "profiles"
-        ));
-        assert!(crate::services::s3_auto_sync::should_trigger_for_table(
-            "profiles"
-        ));
+        // Both transports consume the same database change signal.
+        assert!(should_trigger_auto_sync_for_table("profiles"));
     }
 
     fn artifact(sha256: &str, size: u64) -> ArtifactMeta {
@@ -597,6 +915,36 @@ mod tests {
             artifacts,
             snapshot_id: "snap-1".to_string(),
         }
+    }
+
+    #[test]
+    fn manifest_revision_rejects_changed_bytes_with_the_same_snapshot_id() {
+        let mut manifest =
+            manifest_with(PROTOCOL_FORMAT, PROTOCOL_VERSION, Some(DB_COMPAT_VERSION));
+        let original = serde_json::to_vec(&manifest).expect("serialize original manifest");
+        let original_hash = sha256_hex(&original);
+        let revision = manifest_revision(RemoteLayout::Current, &original_hash);
+
+        assert!(verify_manifest_revision(&revision, RemoteLayout::Current, &original_hash).is_ok());
+
+        // Snapshot identity comes from the artifacts and survives metadata edits.
+        manifest.device_name = "Another device".to_string();
+        let changed = serde_json::to_vec(&manifest).expect("serialize edited manifest");
+        assert!(
+            verify_manifest_revision(&revision, RemoteLayout::Current, &sha256_hex(&changed))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn manifest_revision_rejects_identical_bytes_from_another_webdav_layout() {
+        let manifest = manifest_with(PROTOCOL_FORMAT, PROTOCOL_VERSION, Some(DB_COMPAT_VERSION));
+        let bytes = serde_json::to_vec(&manifest).expect("serialize manifest");
+        let hash = sha256_hex(&bytes);
+        let revision = manifest_revision(RemoteLayout::Legacy, &hash);
+
+        assert!(verify_manifest_revision(&revision, RemoteLayout::Legacy, &hash).is_ok());
+        assert!(verify_manifest_revision(&revision, RemoteLayout::Current, &hash).is_err());
     }
 
     #[test]

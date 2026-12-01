@@ -9,7 +9,8 @@ use serde_json::{json, Value};
 use toml_edit::{DocumentMut, Item, TableLike};
 
 use crate::app_config::AppType;
-use crate::codex_config::{get_codex_auth_path, get_codex_config_path};
+use crate::codex_config::{self, get_codex_auth_path, get_codex_config_path};
+use crate::codex_multirouter::projection::CodexRoutingProjectionArtifact;
 use crate::config::{delete_file, get_claude_settings_path, read_json_file, write_json_file};
 use crate::database::Database;
 use crate::error::AppError;
@@ -797,6 +798,16 @@ pub(crate) fn write_live_with_common_config(
     app_type: &AppType,
     provider: &Provider,
 ) -> Result<(), AppError> {
+    if matches!(app_type, AppType::Codex) {
+        let (effective_provider, artifact) = effective_codex_provider(db, provider)?;
+        let provider_context = codex_config::codex_provider_classification_context(db)?;
+        return write_codex_live_snapshot(
+            &effective_provider,
+            Some(&provider_context),
+            artifact.as_ref(),
+        );
+    }
+
     let mut effective_provider = provider.clone();
     effective_provider.settings_config =
         build_effective_settings_with_common_config(db, app_type, provider)?;
@@ -809,43 +820,6 @@ pub(crate) fn write_live_with_common_config(
             effective_provider.id
         );
         return Ok(());
-    }
-
-    if matches!(app_type, AppType::Codex) {
-        let provider_context = crate::codex_config::codex_provider_classification_context(db)?;
-        let is_v2_router = crate::codex_multirouter::schema::CodexRoutingDocument::parse(
-            effective_provider
-                .settings_config
-                .get("codexRouting")
-                .unwrap_or(&serde_json::Value::Null),
-        )
-        .is_ok_and(|document| {
-            matches!(
-                document,
-                crate::codex_multirouter::schema::CodexRoutingDocument::V2(_)
-            )
-        });
-        let artifact = if is_v2_router {
-            Some(
-                crate::codex_multirouter::projection::build_projection_artifact(
-                    db,
-                    &effective_provider.id,
-                )?,
-            )
-        } else {
-            None
-        };
-        if let Some(artifact) = artifact.as_ref() {
-            crate::codex_multirouter::projection::apply_projection_owned_settings(
-                &mut effective_provider.settings_config,
-                &artifact.projection_settings,
-            );
-        }
-        return write_codex_live_snapshot(
-            &effective_provider,
-            Some(&provider_context),
-            artifact.as_ref(),
-        );
     }
 
     write_live_snapshot(app_type, &effective_provider)
@@ -885,64 +859,87 @@ pub(crate) fn write_codex_config_only_with_common_config(
     db: &Database,
     provider: &Provider,
 ) -> Result<(), AppError> {
-    let config_text = build_codex_live_config_for_provider(db, provider)?;
-    let mut settings_for_live = codex_settings_for_live_projection(provider)?;
-    let artifact = provider
-        .settings_config
-        .get("codexRouting")
-        .and_then(|routing| {
-            crate::codex_multirouter::schema::CodexRoutingDocument::parse(routing).ok()
-        })
-        .filter(|document| {
-            matches!(
-                document,
-                crate::codex_multirouter::schema::CodexRoutingDocument::V2(_)
-            )
-        })
-        .map(|_| crate::codex_multirouter::projection::build_projection_artifact(db, &provider.id))
-        .transpose()?;
-    if let Some(artifact) = artifact.as_ref() {
-        crate::codex_multirouter::projection::apply_projection_owned_settings(
-            &mut settings_for_live,
-            &artifact.projection_settings,
-        );
-    }
-    let provider_context = crate::codex_config::codex_provider_classification_context(db)?;
-    let profile = crate::codex_config::CodexCatalogToolProfile::from_api_format(
-        provider
-            .meta
-            .as_ref()
-            .and_then(|meta| meta.api_format.as_deref()),
-    );
-    if let Some(artifact) = artifact.as_ref() {
-        crate::codex_config::write_codex_provider_config_only_with_catalog_and_provider_context_and_projection_artifact(
-            &settings_for_live,
-            provider.category.as_deref(),
-            Some(&config_text),
-            profile,
-            &provider_context,
-            Some(provider),
-            artifact,
-        )
-    } else {
-        crate::codex_config::write_codex_provider_config_only_with_catalog_and_provider_context(
-            &settings_for_live,
-            provider.category.as_deref(),
-            Some(&config_text),
-            profile,
-            &provider_context,
-            Some(provider),
-        )
-    }
+    let projection = CodexProviderProjectionInputs::new(db, provider)?;
+    let provider_config = projection.config_text();
+    codex_config::reconcile_codex_catalog_plan(
+        &projection.settings,
+        Some(&projection.provider_context),
+        true,
+        None,
+        |live| {
+            let merged = codex_config::merge_codex_provider_config_texts(live, provider_config)?;
+            projection.plan(&merged)
+        },
+    )
+    .map(|_| ())
 }
 
 /// Build the exact Codex `config.toml` payload used by CCSM's live writer,
 /// without touching any files. Common Config is merged before schema-v2
 /// projection so callers can compare or persist the same effective settings.
+#[cfg(test)]
 pub(crate) fn build_codex_live_config_for_provider(
     db: &Database,
     provider: &Provider,
 ) -> Result<String, AppError> {
+    Ok(prepare_codex_live_config_for_provider(db, provider, "")?
+        .config
+        .config_text)
+}
+
+pub(crate) struct PreparedCodexProviderConfig {
+    config: crate::codex_config::PreparedCodexConfig,
+    inputs: CodexProviderProjectionInputs,
+    source_live_config: String,
+}
+
+impl PreparedCodexProviderConfig {
+    pub(crate) fn config(&self) -> &codex_config::PreparedCodexConfig {
+        &self.config
+    }
+
+    pub(crate) fn replan_if_live_changed(
+        &self,
+        live_config: &str,
+    ) -> Result<Option<codex_config::PreparedCodexConfig>, AppError> {
+        if live_config == self.source_live_config {
+            Ok(None)
+        } else {
+            self.inputs.plan_direct_write(live_config).map(Some)
+        }
+    }
+
+    pub(crate) fn publish_and_commit(
+        &self,
+        replanned: Option<&codex_config::PreparedCodexConfig>,
+        commit: &mut codex_config::CommitCodexLiveConfig<'_>,
+    ) -> Result<bool, AppError> {
+        replanned.unwrap_or(&self.config).publish_and_commit(
+            &self.inputs.settings,
+            Some(&self.inputs.provider_context),
+            commit,
+        )
+    }
+}
+
+pub(crate) fn prepare_codex_live_config_for_provider(
+    db: &Database,
+    provider: &Provider,
+    live_config: &str,
+) -> Result<PreparedCodexProviderConfig, AppError> {
+    let inputs = CodexProviderProjectionInputs::new(db, provider)?;
+    let config = inputs.plan_direct_write(live_config)?;
+    Ok(PreparedCodexProviderConfig {
+        config,
+        inputs,
+        source_live_config: live_config.to_owned(),
+    })
+}
+
+fn effective_codex_provider(
+    db: &Database,
+    provider: &Provider,
+) -> Result<(Provider, Option<CodexRoutingProjectionArtifact>), AppError> {
     let mut effective_provider = provider.clone();
     effective_provider.settings_config =
         build_effective_settings_with_common_config(db, &AppType::Codex, provider)?;
@@ -976,37 +973,85 @@ pub(crate) fn build_codex_live_config_for_provider(
         );
     }
 
-    let settings_for_live = codex_settings_for_live_projection(&effective_provider)?;
-    let config_text = settings_for_live
-        .get("config")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let provider_context = crate::codex_config::codex_provider_classification_context(db)?;
-    let profile = crate::proxy::providers::resolve_codex_catalog_tool_profile(&effective_provider);
-    let prepared = if let Some(artifact) = artifact.as_ref() {
-        crate::codex_config::prepare_codex_config_text_with_model_catalog_and_projection_artifact(
-            &settings_for_live,
-            config_text,
-            profile,
-            Some(&provider_context),
+    Ok((effective_provider, artifact))
+}
+
+struct CodexProviderProjectionInputs {
+    settings: Value,
+    provider_context: codex_config::ProviderClassificationContext,
+    profile: codex_config::CodexCatalogToolProfile,
+    artifact: Option<CodexRoutingProjectionArtifact>,
+    logical_provider_id: String,
+    category: Option<String>,
+    is_official: bool,
+    unified_config: Option<String>,
+}
+
+impl CodexProviderProjectionInputs {
+    fn new(db: &Database, provider: &Provider) -> Result<Self, AppError> {
+        let (effective_provider, artifact) = effective_codex_provider(db, provider)?;
+        let settings = codex_settings_for_live_projection(&effective_provider)?;
+        let unified_config = codex_config::unified_official_codex_config(
+            effective_provider.category.as_deref(),
+            settings.get("config").and_then(Value::as_str),
+        )?;
+        Ok(Self {
+            settings,
+            provider_context: codex_config::codex_provider_classification_context(db)?,
+            profile: crate::proxy::providers::resolve_codex_catalog_tool_profile(
+                &effective_provider,
+            ),
             artifact,
-        )?
-    } else {
-        crate::codex_config::prepare_codex_config_text_with_model_catalog_and_provider_context(
-            &settings_for_live,
+            logical_provider_id: provider.id.clone(),
+            category: effective_provider.category.clone(),
+            is_official: codex_config::codex_provider_record_is_official(provider),
+            unified_config,
+        })
+    }
+
+    fn config_text(&self) -> &str {
+        self.unified_config
+            .as_deref()
+            .or_else(|| self.settings.get("config").and_then(Value::as_str))
+            .unwrap_or("")
+    }
+
+    fn plan_direct_write(
+        &self,
+        live_config: &str,
+    ) -> Result<codex_config::PreparedCodexConfig, AppError> {
+        let auth = self.settings.get("auth").unwrap_or(&Value::Null);
+        let write_auth =
+            codex_config::codex_provider_live_auth_to_write(self.category.as_deref(), auth)
+                .is_some();
+        let candidate = codex_config::prepare_codex_provider_catalog_candidate(
+            live_config,
+            self.config_text(),
+            auth,
+            write_auth,
+        )?;
+        self.plan(&candidate)
+    }
+
+    fn plan(&self, config_text: &str) -> Result<codex_config::PreparedCodexConfig, AppError> {
+        let logical_provider = self
+            .artifact
+            .as_ref()
+            .map_or(self.logical_provider_id.as_str(), |artifact| {
+                artifact.router_provider_id.as_str()
+            });
+        codex_config::plan_codex_config_with_model_catalog(
+            &self.settings,
             config_text,
-            profile,
-            &provider_context,
-        )?
-    };
-    let prepared = if effective_provider.category.as_deref() == Some("official")
-        && crate::settings::unify_codex_session_history()
-    {
-        crate::codex_config::inject_codex_unified_session_bucket(&prepared)?
-    } else {
-        prepared
-    };
-    Ok(prepared)
+            self.profile,
+            Some(&self.provider_context),
+            self.artifact.as_ref(),
+            codex_config::CodexCatalogOwner {
+                logical_provider: Some(logical_provider),
+                is_official: self.is_official,
+            },
+        )
+    }
 }
 
 pub(crate) fn strip_common_config_from_live_settings(
@@ -1631,6 +1676,7 @@ fn proxy_owns_live_config(
     app_type: &AppType,
     has_live_backup: bool,
     live_taken_over: bool,
+    switch_locked: bool,
 ) -> bool {
     if live_taken_over {
         return true;
@@ -1654,7 +1700,9 @@ fn proxy_owns_live_config(
         return true;
     }
 
-    has_live_backup
+    // The lock held by this sync cannot establish takeover ownership.
+    !switch_locked
+        && has_live_backup
         && block_on_tauri_runtime(
             state
                 .proxy_service
@@ -1662,12 +1710,34 @@ fn proxy_owns_live_config(
         )
 }
 
-fn refresh_stale_live_backup(state: &AppState, app_type: &AppType, provider: &Provider) {
-    if let Err(err) = block_on_tauri_runtime(
-        state
-            .proxy_service
-            .update_live_backup_from_provider(app_type.as_str(), provider),
-    ) {
+fn update_live_backup(
+    state: &AppState,
+    app_type: &AppType,
+    provider: &Provider,
+    switch_locked: bool,
+) -> Result<(), String> {
+    block_on_tauri_runtime(async {
+        if switch_locked {
+            state
+                .proxy_service
+                .update_live_backup_from_provider_inner(app_type.as_str(), provider)
+                .await
+        } else {
+            state
+                .proxy_service
+                .update_live_backup_from_provider(app_type.as_str(), provider)
+                .await
+        }
+    })
+}
+
+fn refresh_stale_live_backup(
+    state: &AppState,
+    app_type: &AppType,
+    provider: &Provider,
+    switch_locked: bool,
+) {
+    if let Err(err) = update_live_backup(state, app_type, provider, switch_locked) {
         log::warn!(
             "刷新 {} 残留 Live 备份失败（不影响本次 live 写入）: {err}",
             app_type.as_str()
@@ -1680,6 +1750,23 @@ pub(crate) fn sync_live_for_provider_respecting_takeover(
     app_type: &AppType,
     provider: &Provider,
 ) -> Result<LiveSyncOutcome, AppError> {
+    sync_live_for_provider_with_switch_scope(state, app_type, provider, false)
+}
+
+pub(super) fn sync_live_for_provider_after_switch_lock(
+    state: &AppState,
+    app_type: &AppType,
+    provider: &Provider,
+) -> Result<LiveSyncOutcome, AppError> {
+    sync_live_for_provider_with_switch_scope(state, app_type, provider, true)
+}
+
+fn sync_live_for_provider_with_switch_scope(
+    state: &AppState,
+    app_type: &AppType,
+    provider: &Provider,
+    switch_locked: bool,
+) -> Result<LiveSyncOutcome, AppError> {
     // Claude Desktop takeover owns its generated 3P profile, not the ordinary
     // settings file or the legacy backup row. Keep that projection direct.
     if matches!(app_type, AppType::ClaudeDesktop) {
@@ -1688,20 +1775,22 @@ pub(crate) fn sync_live_for_provider_respecting_takeover(
     }
 
     let (has_live_backup, live_taken_over) = live_takeover_evidence(state, app_type);
-    if !proxy_owns_live_config(state, app_type, has_live_backup, live_taken_over) {
+    if !proxy_owns_live_config(
+        state,
+        app_type,
+        has_live_backup,
+        live_taken_over,
+        switch_locked,
+    ) {
         if has_live_backup {
-            refresh_stale_live_backup(state, app_type, provider);
+            refresh_stale_live_backup(state, app_type, provider, switch_locked);
         }
         write_live_with_common_config(state.db.as_ref(), app_type, provider)?;
         return Ok(LiveSyncOutcome::WroteLive);
     }
 
-    block_on_tauri_runtime(
-        state
-            .proxy_service
-            .update_live_backup_from_provider(app_type.as_str(), provider),
-    )
-    .map_err(|err| AppError::Message(format!("更新 Live 备份失败: {err}")))?;
+    update_live_backup(state, app_type, provider, switch_locked)
+        .map_err(|err| AppError::Message(format!("更新 Live 备份失败: {err}")))?;
 
     if !block_on_tauri_runtime(state.proxy_service.is_running()) {
         return Ok(LiveSyncOutcome::BackupOnly);
@@ -1736,33 +1825,81 @@ pub(crate) fn sync_codex_router_provider(
     state: &AppState,
     provider: &Provider,
 ) -> Result<(), AppError> {
-    let (has_live_backup, live_taken_over) = live_takeover_evidence(state, &AppType::Codex);
-    if proxy_owns_live_config(state, &AppType::Codex, has_live_backup, live_taken_over) {
-        block_on_tauri_runtime(
-            state
-                .proxy_service
-                .update_live_backup_from_provider("codex", provider),
-        )
-        .map_err(|e| AppError::Message(format!("更新 Codex Live 备份失败: {e}")))?;
-    } else {
-        if has_live_backup {
-            refresh_stale_live_backup(state, &AppType::Codex, provider);
-        }
-        write_codex_config_only_with_common_config(state.db.as_ref(), provider)?;
-    }
+    let config = effective_codex_router_config_for_live_sync(state, provider)?;
+    publish_codex_router_provider(state, provider, config.as_deref())
+}
 
-    crate::codex_multirouter::projection::ensure_codex_multirouter_projection(
+pub(super) fn publish_codex_router_provider(
+    state: &AppState,
+    provider: &Provider,
+    config: Option<&str>,
+) -> Result<(), AppError> {
+    let projection = crate::codex_multirouter::projection::ensure_codex_multirouter_projection_with_provider_config(
         state.db.as_ref(),
         &provider.id,
         true,
+        config,
     )?;
 
+    if projection.state == crate::codex_multirouter::projection::ProjectionState::Pending {
+        return Err(AppError::Message(projection.last_error.unwrap_or_else(
+            || "Codex MultiRouter projection is pending".to_string(),
+        )));
+    }
     Ok(())
+}
+
+pub(super) fn effective_codex_router_config_for_live_sync(
+    state: &AppState,
+    provider: &Provider,
+) -> Result<Option<String>, AppError> {
+    effective_codex_router_config_with_switch_scope(state, provider, false)
+}
+
+pub(super) fn effective_codex_router_config_for_live_sync_after_switch_lock(
+    state: &AppState,
+    provider: &Provider,
+) -> Result<Option<String>, AppError> {
+    effective_codex_router_config_with_switch_scope(state, provider, true)
+}
+
+fn effective_codex_router_config_with_switch_scope(
+    state: &AppState,
+    provider: &Provider,
+    switch_locked: bool,
+) -> Result<Option<String>, AppError> {
+    let app_type = AppType::Codex;
+    let (has_live_backup, live_taken_over) = live_takeover_evidence(state, &app_type);
+    if proxy_owns_live_config(
+        state,
+        &app_type,
+        has_live_backup,
+        live_taken_over,
+        switch_locked,
+    ) {
+        update_live_backup(state, &app_type, provider, switch_locked)
+            .map_err(|e| AppError::Message(format!("更新 Codex Live 备份失败: {e}")))?;
+        return Ok(None);
+    }
+    if has_live_backup {
+        refresh_stale_live_backup(state, &app_type, provider, switch_locked);
+    }
+    let mut settings =
+        build_effective_settings_with_common_config(state.db.as_ref(), &AppType::Codex, provider)?;
+    crate::codex_config::strip_codex_mcp_servers_from_settings(&mut settings)?;
+    Ok(Some(
+        settings
+            .get("config")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+    ))
 }
 
 fn sync_current_provider_for_app_respecting_takeover(
     state: &AppState,
     app_type: &AppType,
+    switch_locked: bool,
 ) -> Result<(), AppError> {
     let current_id =
         match super::ProviderService::user_operable_current_provider_id(state, app_type)? {
@@ -1789,8 +1926,9 @@ fn sync_current_provider_for_app_respecting_takeover(
             .and_then(Value::as_u64)
             == Some(2)
     {
-        sync_codex_router_provider(state, provider)?;
-        return Ok(());
+        let config =
+            effective_codex_router_config_for_live_sync_after_switch_lock(state, provider)?;
+        return publish_codex_router_provider(state, provider, config.as_deref());
     }
 
     // 当 Codex 提供者启用了 MultiRouter 路由（codexRouting enabled + routes 非空），
@@ -1814,24 +1952,30 @@ fn sync_current_provider_for_app_respecting_takeover(
                 .is_some_and(|routes| !routes.is_empty());
         if has_enabled_routing {
             let (has_live_backup, live_taken_over) = live_takeover_evidence(state, app_type);
-            if proxy_owns_live_config(state, app_type, has_live_backup, live_taken_over) {
-                sync_live_for_provider_respecting_takeover(state, app_type, provider)?;
+            if proxy_owns_live_config(state, app_type, has_live_backup, live_taken_over, true) {
+                sync_live_for_provider_after_switch_lock(state, app_type, provider)?;
                 return Ok(());
             }
             if has_live_backup {
-                refresh_stale_live_backup(state, app_type, provider);
+                refresh_stale_live_backup(state, app_type, provider, true);
             }
             block_on_tauri_runtime(
                 state
                     .proxy_service
-                    .set_takeover_for_app(app_type.as_str(), true),
+                    .set_takeover_for_app_after_switch_lock(AppType::Codex, true),
             )
             .map_err(|e| AppError::Message(format!("启用 MultiRouter 接管失败: {e}")))?;
             return Ok(());
         }
     }
 
-    sync_live_for_provider_respecting_takeover(state, app_type, provider).map(|_| ())
+    sync_live_for_provider_with_switch_scope(state, app_type, provider, switch_locked).map(|_| ())
+}
+
+pub(super) fn sync_current_codex_to_live_after_switch_lock(
+    state: &AppState,
+) -> Result<(), AppError> {
+    sync_current_provider_for_app_respecting_takeover(state, &AppType::Codex, true)
 }
 
 /// Sync current provider to live configuration
@@ -1842,19 +1986,40 @@ fn sync_current_provider_for_app_respecting_takeover(
 ///
 /// For additive mode apps (OpenCode), all providers are synced instead of just the current one.
 pub fn sync_current_to_live(state: &AppState) -> Result<(), AppError> {
+    sync_current_to_live_inner(state, false)
+}
+
+pub(super) fn sync_current_to_live_after_codex_projection(
+    state: &AppState,
+) -> Result<(), AppError> {
+    sync_current_to_live_inner(state, true)
+}
+
+fn sync_current_to_live_inner(state: &AppState, codex_projected: bool) -> Result<(), AppError> {
     // Sync providers based on mode
     for app_type in AppType::all() {
         if app_type == AppType::Pi {
             continue;
         }
-        if app_type.is_additive_mode() {
+        if app_type == AppType::Codex {
+            if !codex_projected {
+                block_on_tauri_runtime(crate::codex_config::prewarm_codex_projection_processes());
+                let _commit = state.lock_codex_provider_set_commit();
+                let _guard = block_on_tauri_runtime(
+                    state
+                        .proxy_service
+                        .lock_switch_for_app(AppType::Codex.as_str()),
+                );
+                sync_current_codex_to_live_after_switch_lock(state)?;
+            }
+        } else if app_type.is_additive_mode() {
             // Additive mode: sync ALL providers
             sync_all_providers_to_live(state, &app_type)?;
         } else {
             // Switch mode: sync only current provider. During proxy takeover,
             // update the restore backup instead of rewriting the taken-over
             // live file.
-            sync_current_provider_for_app_respecting_takeover(state, &app_type)?;
+            sync_current_provider_for_app_respecting_takeover(state, &app_type, false)?;
         }
     }
 
@@ -1879,17 +2044,18 @@ pub fn read_live_settings(app_type: AppType) -> Result<Value, AppError> {
     match app_type {
         AppType::Codex => {
             let mut result = crate::codex_config::read_codex_live_settings()?;
-            // `modelCatalog` is a cc-switch private field that lives only in
-            // the DB SSOT plus the `cc-switch-model-catalog.json` projection
-            // file — it is never inlined into `auth.json` or `config.toml`.
-            // Reverse-parse the projection so the edit form for the active
-            // Codex provider doesn't see an empty mapping table.
-            if let Ok(Some(model_catalog)) =
-                crate::codex_config::read_codex_model_catalog_simplified_from_live()
+            // Import generated rows only when they match the exact config
+            // returned with these settings. The database catalog wins backfill.
+            if let Some(model_catalog) = result
+                .get("config")
+                .and_then(Value::as_str)
+                .and_then(|config| {
+                    crate::codex_config::read_codex_model_catalog_simplified(config)
+                        .ok()
+                        .flatten()
+                })
             {
-                if let Some(obj) = result.as_object_mut() {
-                    obj.insert("modelCatalog".to_string(), model_catalog);
-                }
+                result["modelCatalog"] = model_catalog;
             }
             Ok(result)
         }
@@ -2599,6 +2765,26 @@ mod tests {
     use serde_json::json;
     use serial_test::serial;
     use std::{cell::RefCell, env, fs, sync::Arc};
+
+    #[tokio::test]
+    async fn codex_sync_lock_alone_does_not_claim_a_stale_takeover_backup() {
+        let state = AppState::new(Arc::new(Database::memory().unwrap()));
+        let _guard = state.proxy_service.lock_switch_for_app("codex").await;
+        assert!(proxy_owns_live_config(
+            &state,
+            &AppType::Codex,
+            true,
+            false,
+            false
+        ));
+        assert!(!proxy_owns_live_config(
+            &state,
+            &AppType::Codex,
+            true,
+            false,
+            true
+        ));
+    }
 
     type ImportSnapshotHook = Box<dyn FnOnce()>;
 

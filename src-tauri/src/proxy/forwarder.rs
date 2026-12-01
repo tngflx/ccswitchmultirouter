@@ -3074,18 +3074,40 @@ impl RequestForwarder {
             super::providers::codex_request::CodexRequestTransport::Responses
         };
         let codex_request_compatibility = codex_third_party_request_policy.as_ref().map(|_| {
-            super::providers::resolve_codex_request_compatibility(
+            let transport = if codex_responses_to_chat {
+                crate::protocol_compatibility::TransportKind::OpenAiChat
+            } else {
+                crate::protocol_compatibility::TransportKind::OpenAiResponses
+            };
+            let now = chrono::Utc::now().timestamp();
+            let mut compatibility = super::providers::resolve_codex_request_compatibility(
                 provider,
                 &request_model_for_log,
                 &codex_upstream_model_for_policy,
-                if codex_responses_to_chat {
-                    crate::protocol_compatibility::TransportKind::OpenAiChat
-                } else {
-                    crate::protocol_compatibility::TransportKind::OpenAiResponses
-                },
+                transport,
                 self.router.database(),
-                chrono::Utc::now().timestamp(),
-            )
+                now,
+            );
+            // When the Desktop adapter will rewrite this upstream's raw reasoning
+            // into summary-backed items, Codex replays those summaries back. A
+            // raw-only upstream needs its native reasoning_text restored first.
+            // Other clients keep their declared replay mode and skip the lookup.
+            if self.codex_desktop_reasoning {
+                compatibility.history_replay =
+                    super::providers::resolve_codex_desktop_reasoning_history_replay(
+                        compatibility.history_replay,
+                        true,
+                        transport,
+                        super::providers::resolve_codex_native_responses_reasoning_projection(
+                            provider,
+                            &request_model_for_log,
+                            &codex_upstream_model_for_policy,
+                            self.router.database(),
+                            now,
+                        ),
+                    );
+            }
+            compatibility
         });
         // Codex → Anthropic: Claude Code emulation is off by default and only
         // enabled when the user explicitly turns it on in the UI, so requests can
@@ -3405,6 +3427,23 @@ impl RequestForwarder {
                 &provider.id,
                 super::providers::codex_provider_upstream_model(provider).as_deref(),
                 &provider.settings_config,
+            );
+        }
+
+        // Zhipu's native Responses endpoint rejects the `original` image detail
+        // Codex attaches to `view_image` results, which then fails every later
+        // turn in the thread. Normalize it on the wire like the Chat path does.
+        if matches!(app_type, AppType::Codex)
+            && !codex_responses_to_chat
+            && !codex_responses_to_anthropic
+            && super::providers::apply_zhipu_native_responses_request_compat(
+                provider,
+                &mut request_body,
+            )
+        {
+            log::debug!(
+                "[Codex] Mapped original image detail to high for Zhipu Responses upstream (provider={})",
+                provider.id
             );
         }
 
@@ -9992,7 +10031,6 @@ fn codex_realtime_multipart_field_name(headers: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[path = "../../retry_policy_tests.rs"]
     mod retry_policy_tests;
     use crate::provider::{LocalProxyRequestOverrides, ProviderMeta};
     use crate::proxy::providers::codex_oauth_auth::CodexAccountPoolEntry;
@@ -11771,6 +11809,97 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn desktop_raw_reasoning_responses_restore_reasoning_text_on_replay() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind raw-only native Responses upstream");
+        let upstream = format!("http://{}", listener.local_addr().unwrap());
+        let capture = tokio::spawn(capture_single_http_request(listener));
+        let mut target = test_provider_with_type(None);
+        target.settings_config = json!({
+            "base_url": upstream,
+            "api_key": "REDACTED_TEST_KEY",
+            "modelCatalog": {"models": [{"model": "glm-5.4"}]}
+        });
+        target.meta = Some(ProviderMeta {
+            api_format: Some("openai_responses".to_string()),
+            codex_protocol_mode: Some(crate::provider::CodexProtocolMode::Manual),
+            codex_reasoning_projection: Some("raw_reasoning_text".to_string()),
+            codex_history_replay: Some("native_only".to_string()),
+            ..Default::default()
+        });
+        let mut forwarder = test_forwarder(Duration::from_secs(5), Duration::ZERO);
+        forwarder.session_id = uuid::Uuid::new_v4().to_string();
+        forwarder.request_health_trace = uuid::Uuid::new_v4().to_string();
+        forwarder.codex_desktop_reasoning = true;
+        let body = json!({
+            "model": "glm-5.4",
+            "reasoning": {"effort": "high"},
+            "input": [
+                {
+                    "type": "reasoning",
+                    "id": "rs_1",
+                    "summary": [{"type": "summary_text", "text": "Inspect the route."}]
+                },
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Continue"}]}
+            ],
+            "tools": [],
+            "stream": false
+        });
+        let adapter = get_adapter(&AppType::Codex);
+        forwarder
+            .forward(
+                &AppType::Codex,
+                &http::Method::POST,
+                &target,
+                "/v1/responses",
+                &body,
+                &HeaderMap::new(),
+                &Extensions::new(),
+                adapter.as_ref(),
+            )
+            .await
+            .expect("Desktop raw-only Responses request must forward");
+        let (_, bytes) = capture.await.expect("captured replay request");
+        let sent: Value = serde_json::from_slice(&bytes).expect("outgoing JSON");
+        let replayed = &sent["input"][0];
+        assert_eq!(replayed["type"], "reasoning");
+        assert_eq!(replayed["content"][0]["type"], "reasoning_text");
+        assert_eq!(replayed["content"][0]["text"], "Inspect the route.");
+        assert_eq!(
+            replayed["summary"],
+            json!([]),
+            "Desktop-only summaries must not be replayed to a raw-only upstream"
+        );
+
+        // Without the Desktop adapter the declared native replay mode is untouched.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind CLI native Responses upstream");
+        let upstream = format!("http://{}", listener.local_addr().unwrap());
+        let capture = tokio::spawn(capture_single_http_request(listener));
+        target.settings_config["base_url"] = json!(upstream);
+        forwarder.codex_desktop_reasoning = false;
+        forwarder
+            .forward(
+                &AppType::Codex,
+                &http::Method::POST,
+                &target,
+                "/v1/responses",
+                &body,
+                &HeaderMap::new(),
+                &Extensions::new(),
+                adapter.as_ref(),
+            )
+            .await
+            .expect("CLI native Responses request must forward");
+        let (_, bytes) = capture.await.expect("captured CLI replay request");
+        let sent: Value = serde_json::from_slice(&bytes).expect("outgoing JSON");
+        assert_eq!(sent["input"][0]["summary"][0]["type"], "summary_text");
+        assert!(sent["input"][0].get("content").is_none());
     }
 
     #[tokio::test]

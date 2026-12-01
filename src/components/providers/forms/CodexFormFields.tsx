@@ -97,6 +97,7 @@ import {
   isCompleteCodexCatalogFetch,
   isExplicitCodexReasoningCapability,
   jsonValuesEqual,
+  pruneMissingRemoteCodexCatalogRows,
   reconcileFetchedCodexCatalogRows,
   selectOnlyCodexCatalogRowsWithReasoningEffort,
   type CodexCatalogSyncSource,
@@ -143,6 +144,7 @@ import type { AppId } from "@/lib/api";
 import { providersApi } from "@/lib/api/providers";
 import { readCodexCatalogSettings } from "@/lib/codexCatalogSchema";
 import { codexProviderPresets } from "@/config/codexProviderPresets";
+import { isCanonicalCodexOfficialProvider } from "@/utils/providerCapabilities";
 import { codexSubagentV2Api } from "@/lib/api/codexSubagentV2";
 import {
   customCodexTrafficPolicySeed,
@@ -1140,6 +1142,8 @@ export function CodexFormFields({
   onLocalProxyBodyOverrideChange,
 }: CodexFormFieldsProps) {
   const { t } = useTranslation();
+  const isOfficialCodexProvider =
+    isCanonicalOfficial || isCanonicalCodexOfficialProvider(appId, providerId);
 
   // Request inputs stay in memory only. Opaque generations avoid serializing
   // credentials and prevent A -> B -> A from reviving A's old model directory.
@@ -1161,7 +1165,7 @@ export function CodexFormFields({
       isXaiOauthPreset,
       isXaiOauthAuthenticated,
       selectedXaiAccountId,
-      isCanonicalOfficial,
+      isOfficialCodexProvider,
       officialAccountId,
       officialManagedOAuth,
     ],
@@ -1877,7 +1881,7 @@ export function CodexFormFields({
   const handleFetchModels = useCallback(() => {
     const request = beginModelFetch();
     if (!request) return;
-    if (isCanonicalOfficial) {
+    if (isOfficialCodexProvider) {
       // Bind account limits to an observed account identity. A null ID would
       // let the backend select a changing default outside this request key.
       if (officialManagedOAuth && !officialAccountId?.trim()) return;
@@ -1889,22 +1893,29 @@ export function CodexFormFields({
         .then((models) => {
           if (!request.isCurrent()) return;
           request.setModels(models);
+          const currentRows = catalogRowsRef.current;
+          const upstreamByPublicId = new Map<string, string>();
+          for (const row of currentRows) {
+            const publicId = catalogModelIdentity(row.model);
+            if (publicId && !upstreamByPublicId.has(publicId)) {
+              upstreamByPublicId.set(
+                publicId,
+                catalogModelIdentity(catalogRowUpstreamModel(row)),
+              );
+            }
+          }
           // Official account/default/max context values remain discovery-only
           // UI metadata, not persisted overrides. Refresh all other explicit
           // capability metadata through the same canonical reconciliation as
           // other provider catalogs while retaining existing inclusion choices.
           const metadataModels = models
             .filter((fetched) => {
-              const fetchedId = fetched.id.trim().toLowerCase();
+              const fetchedId = catalogModelIdentity(fetched.id);
               if (!fetchedId) return false;
               // A user-visible alias with an unrelated explicit upstream binding
               // remains the same row; do not append a second row merely because
               // the account directory also lists the visible alias as an ID.
-              const existing = catalogRowsRef.current.find(
-                (row) => row.model.trim().toLowerCase() === fetchedId,
-              );
-              if (!existing) return true;
-              const upstream = catalogRowUpstreamModel(existing).toLowerCase();
+              const upstream = upstreamByPublicId.get(fetchedId);
               if (!upstream || upstream === fetchedId) return true;
               return modelIdentityValues(fetched).includes(upstream);
             })
@@ -1913,19 +1924,30 @@ export function CodexFormFields({
               contextWindow: undefined,
             }));
           const { rows } = reconcileFetchedCodexCatalogRows(
-            catalogRowsRef.current,
+            currentRows,
             metadataModels,
             { providerId, providerName, baseUrl: codexBaseUrl, websiteUrl },
             {
               appendNew: true,
               createRow: (seed) => createCatalogRow(seed),
               existingMetadataMode: "refresh",
-              removeMissingRemote: false,
               newRowEnabled: true,
               inferContextWindow: false,
             },
           );
-          commitCatalogRows(() => rows, { repairDefault: true });
+          const completeAccountInventory =
+            officialManagedOAuth &&
+            isCompleteCodexCatalogFetch(apiKeyGroups) &&
+            models.some((model) => Boolean(catalogModelIdentity(model.id)));
+          // The full inventory still includes IDs that collided with a public
+          // alias. An existing row bound to one of those IDs can stay enabled.
+          const nextRows = completeAccountInventory
+            ? pruneMissingRemoteCodexCatalogRows(rows, models, {
+                includeUnboundRows: true,
+                markMissingDisabled: true,
+              }).rows
+            : rows;
+          commitCatalogRows(() => nextRows, { repairDefault: true });
           if (models.length === 0) {
             toast.info(t("providerForm.fetchModelsEmpty"));
           } else {
@@ -2134,7 +2156,7 @@ export function CodexFormFields({
     isXaiOauthPreset,
     isXaiOauthAuthenticated,
     selectedXaiAccountId,
-    isCanonicalOfficial,
+    isOfficialCodexProvider,
     officialAccountId,
     officialManagedOAuth,
     t,
@@ -2892,7 +2914,7 @@ export function CodexFormFields({
         />
       )}
 
-      {isCanonicalOfficial && canEditCatalog && (
+      {isOfficialCodexProvider && canEditCatalog && (
         <section className="space-y-3 border-t border-border-default pt-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="min-w-0">
@@ -2903,6 +2925,12 @@ export function CodexFormFields({
                 {officialManagedOAuth
                   ? `${t("codexConfig.officialAccountCatalog")} (${officialAccountId ?? t("codexConfig.officialDefaultAccount")})`
                   : t("codexConfig.officialPublicCatalog")}
+              </p>
+              <p className="mt-1 max-w-2xl text-xs leading-relaxed text-muted-foreground">
+                {t("codexConfig.officialCatalogDraftHint", {
+                  defaultValue:
+                    "Refreshes this unsaved provider draft from the selected official account or public directory. Save applies the draft.",
+                })}
               </p>
             </div>
             <Button
@@ -3012,7 +3040,9 @@ export function CodexFormFields({
         />
       )}
 
-      {category !== "official" && onApiKeyGroupsChange ? (
+      {!isOfficialCodexProvider &&
+      category !== "official" &&
+      onApiKeyGroupsChange ? (
         <section className="space-y-3 rounded-lg border border-border-default p-4">
           <div className="flex items-center justify-between gap-3">
             <div>
@@ -3161,7 +3191,7 @@ export function CodexFormFields({
         />
       )}
 
-      {category !== "official" && onModelChange && (
+      {!isOfficialCodexProvider && category !== "official" && onModelChange && (
         <div className="space-y-1.5">
           <FormLabel htmlFor="codexDefaultModel">
             {t("codexConfig.defaultModelLabel", {
@@ -3193,70 +3223,72 @@ export function CodexFormFields({
         </div>
       )}
 
-      {category !== "official" && canEditCatalog && (
-        <CodexProviderReadinessSection
-          models={catalogRows}
-          provider={{
-            settingsConfig: {
-              base_url: codexBaseUrl,
-              apiFormat,
-              modelCatalog: { models: catalogRows },
-            },
-            meta: {
-              apiFormat,
-              isFullUrl,
-              codexProtocolMode: protocolMode,
-              codexProtocolOverrides: protocolOverrides,
-            },
-          }}
-          defaultModel={codexModel}
-          apiFormat={apiFormat}
-          adaptation={displayedAdaptation}
-          isMaintainedPreset={isMaintainedPreset}
-          isSyncingModels={isFetchingModels}
-          isValidatingConnection={
-            isProbingProtocol && isProtocolProbeStateCurrent
-          }
-          validationSummary={
-            isProtocolProbeStateCurrent ? protocolProbeSummary : ""
-          }
-          validationTone={
-            isProtocolProbeStateCurrent ? protocolProbeTone : "muted"
-          }
-          highlightSync={shouldHighlightFetchModels}
-          syncButtonRef={fetchModelsButtonRef}
-          sectionRef={modelMappingSectionRef}
-          onSyncModels={handleFetchModels}
-          onValidateConnection={() => {
-            const hasProbeModel = catalogRowsRef.current.some(
-              (row) =>
-                row.enabled !== false &&
-                Boolean(row.model.trim() || catalogRowUpstreamModel(row)),
-            );
-            if (!hasProbeModel) {
-              revealModelCatalogFetchAction();
-              return;
+      {!isOfficialCodexProvider &&
+        category !== "official" &&
+        canEditCatalog && (
+          <CodexProviderReadinessSection
+            models={catalogRows}
+            provider={{
+              settingsConfig: {
+                base_url: codexBaseUrl,
+                apiFormat,
+                modelCatalog: { models: catalogRows },
+              },
+              meta: {
+                apiFormat,
+                isFullUrl,
+                codexProtocolMode: protocolMode,
+                codexProtocolOverrides: protocolOverrides,
+              },
+            }}
+            defaultModel={codexModel}
+            apiFormat={apiFormat}
+            adaptation={displayedAdaptation}
+            isMaintainedPreset={isMaintainedPreset}
+            isSyncingModels={isFetchingModels}
+            isValidatingConnection={
+              isProbingProtocol && isProtocolProbeStateCurrent
             }
-            bindProtocolProbeIdentity(readinessIdentity);
-            setProtocolProbeTone("muted");
-            setProtocolProbeSummary(
-              "The probe confirmation dialog is open; if you do not see it, press Esc and try again.",
-            );
-            setIsProtocolProbeConfirmOpen(true);
-          }}
-          onViewCompatibilityDetails={() => {
-            setIsProbingProtocol(false);
-            setProtocolProbeError("");
-            setProtocolProbeEvents([]);
-            setProtocolProbeExpectedModels(
-              (protocolProbeOutcome?.records ?? storedProtocolRecords).map(
-                (record) => record.target.public_model,
-              ),
-            );
-            setIsProtocolProbeProgressOpen(true);
-          }}
-        />
-      )}
+            validationSummary={
+              isProtocolProbeStateCurrent ? protocolProbeSummary : ""
+            }
+            validationTone={
+              isProtocolProbeStateCurrent ? protocolProbeTone : "muted"
+            }
+            highlightSync={shouldHighlightFetchModels}
+            syncButtonRef={fetchModelsButtonRef}
+            sectionRef={modelMappingSectionRef}
+            onSyncModels={handleFetchModels}
+            onValidateConnection={() => {
+              const hasProbeModel = catalogRowsRef.current.some(
+                (row) =>
+                  row.enabled !== false &&
+                  Boolean(row.model.trim() || catalogRowUpstreamModel(row)),
+              );
+              if (!hasProbeModel) {
+                revealModelCatalogFetchAction();
+                return;
+              }
+              bindProtocolProbeIdentity(readinessIdentity);
+              setProtocolProbeTone("muted");
+              setProtocolProbeSummary(
+                "The probe confirmation dialog is open; if you do not see it, press Esc and try again.",
+              );
+              setIsProtocolProbeConfirmOpen(true);
+            }}
+            onViewCompatibilityDetails={() => {
+              setIsProbingProtocol(false);
+              setProtocolProbeError("");
+              setProtocolProbeEvents([]);
+              setProtocolProbeExpectedModels(
+                (protocolProbeOutcome?.records ?? storedProtocolRecords).map(
+                  (record) => record.target.public_model,
+                ),
+              );
+              setIsProtocolProbeProgressOpen(true);
+            }}
+          />
+        )}
 
       {pendingCatalogSync && catalogSyncPlan && (
         <CodexCatalogSyncReview
@@ -3286,402 +3318,415 @@ export function CodexFormFields({
         />
       )}
 
-      {category !== "official" && canEditCatalog && (
-        <div ref={setCatalogMountElement} />
-      )}
+      {!isOfficialCodexProvider &&
+        category !== "official" &&
+        canEditCatalog && <div ref={setCatalogMountElement} />}
 
-      {category !== "official" && canEditCatalog && (
-        <section
-          aria-labelledby="codex-model-reasoning-title"
-          className="space-y-4 rounded-lg border border-border-default bg-muted/10 p-4"
-        >
-          <CodexFormSaveFeedback
-            catalogValidationError={catalogValidationError}
-            saveError={saveError}
-          />
-          <div className="space-y-1">
-            <h3
-              id="codex-model-reasoning-title"
-              className="text-sm font-semibold text-foreground"
-            >
-              Model reasoning capabilities
-            </h3>
-            <p className="text-xs leading-relaxed text-muted-foreground">
-              Configure each model independently. This determines which
-              reasoning efforts Codex can select and how requests are sent to
-              the provider; incomplete capabilities block provider saves and
-              identify the missing fields.
-            </p>
-          </div>
-
-          {includedCatalogViewportItems.length === 0 ? (
-            <p className="rounded-md border border-dashed p-3 text-xs text-muted-foreground">
-              {t("catalogBrowser.noIncludedModels", {
-                defaultValue: "No included models",
-              })}
-            </p>
-          ) : (
-            <div className="space-y-3">
-              <CodexCatalogViewport
-                items={includedCatalogViewportItems}
-                compact={includedCatalogViewportItems.length > 20}
-                selected={new Set()}
-                onSelect={() => undefined}
-                showSelection={false}
-                onVisibleItemsChange={handleVisibleReasoningItemsChange}
+      {!isOfficialCodexProvider &&
+        category !== "official" &&
+        canEditCatalog && (
+          <section
+            aria-labelledby="codex-model-reasoning-title"
+            className="space-y-4 rounded-lg border border-border-default bg-muted/10 p-4"
+          >
+            <CodexFormSaveFeedback
+              catalogValidationError={catalogValidationError}
+              saveError={saveError}
+            />
+            <div className="space-y-1">
+              <h3
+                id="codex-model-reasoning-title"
+                className="text-sm font-semibold text-foreground"
               >
-                {({ row, index }) => {
-                  const model = row.model.trim();
-                  const probeModel = catalogRowUpstreamModel(row) || model;
-                  const reasoningResolution = reasoningResolutions[model];
-                  const presetReasoning =
-                    presetReasoningByModel.get(model) ??
-                    presetReasoningByModel.get(catalogRowUpstreamModel(row));
-                  const isBuiltinReasoning =
-                    row.reasoning?.source === "builtin";
-                  const isUserReasoning = isExplicitCodexReasoningCapability(
-                    row.reasoning,
-                  );
-                  const isUserPresetOverride =
-                    Boolean(presetReasoning) && isUserReasoning;
-                  const reasoningSourceMode: CodexReasoningCapabilitySourceMode =
-                    isBuiltinReasoning
-                      ? "builtin"
-                      : isUserReasoning
-                        ? "manual"
-                        : "automatic";
-                  const isReasoningEditorExpanded =
-                    expandedReasoningRowId === row.rowId;
-                  const reasoningSourceLabel = isBuiltinReasoning
-                    ? "CCSM-maintained declaration"
-                    : isUserPresetOverride
-                      ? "User declaration (overrides maintained value)"
-                      : isUserReasoning
-                        ? "User declaration"
-                        : row.reasoning?.source === "detection"
-                          ? "Automatic provider metadata"
-                          : row.reasoning?.source === "library"
-                            ? "Maintained capability catalog"
-                            : row.reasoning
-                              ? "Automatic provider metadata"
-                              : reasoningResolution?.source === "detection"
-                                ? "Automatic detection"
-                                : reasoningResolution?.source === "library"
-                                  ? "Maintained capability catalog"
-                                  : "Automatic discovery or server default";
-                  const selectableEfforts =
-                    reasoningResolution?.resolved.codexSelectableEfforts ?? [];
-                  const defaultEffort =
-                    reasoningResolution?.resolved.providerDefaultEffort ??
-                    undefined;
-                  const effectiveUltra = resolveCodexCatalogUltraDisplay(
-                    row,
-                    reasoningResolution?.resolved,
-                    reasoningProviderIdentity,
-                  );
-                  const discoveredReasoning = reasoningResolution?.capability
-                    ? (reasoningResolution.capability as unknown as CodexModelReasoningCapability)
-                    : undefined;
+                Model reasoning capabilities
+              </h3>
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                Configure each model independently. This determines which
+                reasoning efforts Codex can select and how requests are sent to
+                the provider; incomplete capabilities block provider saves and
+                identify the missing fields.
+              </p>
+            </div>
 
-                  return (
-                    <article
-                      id={
-                        catalogValidationError?.model === model
-                          ? "codex-catalog-validation-row"
-                          : undefined
-                      }
-                      key={`reasoning:${row.rowId}`}
-                      className={`space-y-3 rounded-md border bg-background p-3 text-xs ${catalogValidationError?.model === model ? "border-destructive ring-1 ring-destructive" : ""}`}
-                    >
-                      <CodexModelReasoningSummary
-                        model={
-                          row.displayName?.trim() || model || "Unnamed model"
-                        }
-                        source={reasoningSourceLabel}
-                        supportKind={reasoningResolution?.resolved.supportKind}
-                        selectableEfforts={selectableEfforts}
-                        defaultEffort={defaultEffort}
-                        ultraEnabled={effectiveUltra.enabled}
-                        ultraEffort={effectiveUltra.providerEffort}
-                        ultraEffortSource={effectiveUltra.providerEffortSource}
-                        ultraEfforts={
-                          reasoningResolution?.resolved
-                            .providerAcceptedEfforts ?? []
-                        }
-                        onUltraChange={(codexUltra) =>
-                          handleUpdateCatalogRow(index, { codexUltra })
-                        }
-                        expanded={isReasoningEditorExpanded}
-                        onToggle={() =>
-                          setExpandedReasoningRowId((current) =>
-                            current === row.rowId ? null : row.rowId,
-                          )
-                        }
-                      />
+            {includedCatalogViewportItems.length === 0 ? (
+              <p className="rounded-md border border-dashed p-3 text-xs text-muted-foreground">
+                {t("catalogBrowser.noIncludedModels", {
+                  defaultValue: "No included models",
+                })}
+              </p>
+            ) : (
+              <div className="space-y-3">
+                <CodexCatalogViewport
+                  items={includedCatalogViewportItems}
+                  compact={includedCatalogViewportItems.length > 20}
+                  selected={new Set()}
+                  onSelect={() => undefined}
+                  showSelection={false}
+                  onVisibleItemsChange={handleVisibleReasoningItemsChange}
+                >
+                  {({ row, index }) => {
+                    const model = row.model.trim();
+                    const probeModel = catalogRowUpstreamModel(row) || model;
+                    const reasoningResolution = reasoningResolutions[model];
+                    const presetReasoning =
+                      presetReasoningByModel.get(model) ??
+                      presetReasoningByModel.get(catalogRowUpstreamModel(row));
+                    const isBuiltinReasoning =
+                      row.reasoning?.source === "builtin";
+                    const isUserReasoning = isExplicitCodexReasoningCapability(
+                      row.reasoning,
+                    );
+                    const isUserPresetOverride =
+                      Boolean(presetReasoning) && isUserReasoning;
+                    const reasoningSourceMode: CodexReasoningCapabilitySourceMode =
+                      isBuiltinReasoning
+                        ? "builtin"
+                        : isUserReasoning
+                          ? "manual"
+                          : "automatic";
+                    const isReasoningEditorExpanded =
+                      expandedReasoningRowId === row.rowId;
+                    const reasoningSourceLabel = isBuiltinReasoning
+                      ? "CCSM-maintained declaration"
+                      : isUserPresetOverride
+                        ? "User declaration (overrides maintained value)"
+                        : isUserReasoning
+                          ? "User declaration"
+                          : row.reasoning?.source === "detection"
+                            ? "Automatic provider metadata"
+                            : row.reasoning?.source === "library"
+                              ? "Maintained capability catalog"
+                              : row.reasoning
+                                ? "Automatic provider metadata"
+                                : reasoningResolution?.source === "detection"
+                                  ? "Automatic detection"
+                                  : reasoningResolution?.source === "library"
+                                    ? "Maintained capability catalog"
+                                    : "Automatic discovery or server default";
+                    const selectableEfforts =
+                      reasoningResolution?.resolved.codexSelectableEfforts ??
+                      [];
+                    const defaultEffort =
+                      reasoningResolution?.resolved.providerDefaultEffort ??
+                      undefined;
+                    const effectiveUltra = resolveCodexCatalogUltraDisplay(
+                      row,
+                      reasoningResolution?.resolved,
+                      reasoningProviderIdentity,
+                    );
+                    const discoveredReasoning = reasoningResolution?.capability
+                      ? (reasoningResolution.capability as unknown as CodexModelReasoningCapability)
+                      : undefined;
 
-                      {isReasoningEditorExpanded && (
-                        <>
-                          <label className="grid min-w-52 gap-1">
-                            <span className="font-medium">
-                              Capability source
-                            </span>
-                            <select
-                              className="rounded-md border bg-background px-3 py-2"
-                              value={reasoningSourceMode}
-                              aria-label={`${model || "Model"} reasoning capability source`}
-                              onChange={(event) => {
-                                const mode = event.target
-                                  .value as CodexReasoningCapabilitySourceMode;
-                                if (mode === "builtin") {
-                                  void handleRestoreBuiltinReasoning(index);
-                                  return;
-                                }
-                                handleUpdateCatalogRow(index, {
-                                  reasoning:
-                                    applyCodexReasoningCapabilitySource(
-                                      mode,
-                                      row.reasoning,
-                                      presetReasoning,
-                                      discoveredReasoning,
-                                    ),
-                                });
-                              }}
-                            >
-                              <option value="automatic">
-                                Automatic discovery
-                              </option>
-                              <option
-                                value="builtin"
-                                disabled={!presetReasoning}
-                              >
-                                Use the CCSM-maintained declaration
-                              </option>
-                              <option value="manual">Manual declaration</option>
-                            </select>
-                            {reasoningSourceMode === "automatic" ? (
-                              <span className="text-muted-foreground">
-                                Automatic discovery resolves capabilities from
-                                the current provider, model, and verified
-                                declarations; it does not write to this model
-                                configuration. Create a user override when you
-                                need to adjust efforts, mappings, or enable
-                                Ultra.
+                    return (
+                      <article
+                        id={
+                          catalogValidationError?.model === model
+                            ? "codex-catalog-validation-row"
+                            : undefined
+                        }
+                        key={`reasoning:${row.rowId}`}
+                        className={`space-y-3 rounded-md border bg-background p-3 text-xs ${catalogValidationError?.model === model ? "border-destructive ring-1 ring-destructive" : ""}`}
+                      >
+                        <CodexModelReasoningSummary
+                          model={
+                            row.displayName?.trim() || model || "Unnamed model"
+                          }
+                          source={reasoningSourceLabel}
+                          supportKind={
+                            reasoningResolution?.resolved.supportKind
+                          }
+                          selectableEfforts={selectableEfforts}
+                          defaultEffort={defaultEffort}
+                          ultraEnabled={effectiveUltra.enabled}
+                          ultraEffort={effectiveUltra.providerEffort}
+                          ultraEffortSource={
+                            effectiveUltra.providerEffortSource
+                          }
+                          ultraEfforts={
+                            reasoningResolution?.resolved
+                              .providerAcceptedEfforts ?? []
+                          }
+                          onUltraChange={(codexUltra) =>
+                            handleUpdateCatalogRow(index, { codexUltra })
+                          }
+                          expanded={isReasoningEditorExpanded}
+                          onToggle={() =>
+                            setExpandedReasoningRowId((current) =>
+                              current === row.rowId ? null : row.rowId,
+                            )
+                          }
+                        />
+
+                        {isReasoningEditorExpanded && (
+                          <>
+                            <label className="grid min-w-52 gap-1">
+                              <span className="font-medium">
+                                Capability source
                               </span>
-                            ) : null}
-                          </label>
+                              <select
+                                className="rounded-md border bg-background px-3 py-2"
+                                value={reasoningSourceMode}
+                                aria-label={`${model || "Model"} reasoning capability source`}
+                                onChange={(event) => {
+                                  const mode = event.target
+                                    .value as CodexReasoningCapabilitySourceMode;
+                                  if (mode === "builtin") {
+                                    void handleRestoreBuiltinReasoning(index);
+                                    return;
+                                  }
+                                  handleUpdateCatalogRow(index, {
+                                    reasoning:
+                                      applyCodexReasoningCapabilitySource(
+                                        mode,
+                                        row.reasoning,
+                                        presetReasoning,
+                                        discoveredReasoning,
+                                      ),
+                                  });
+                                }}
+                              >
+                                <option value="automatic">
+                                  Automatic discovery
+                                </option>
+                                <option
+                                  value="builtin"
+                                  disabled={!presetReasoning}
+                                >
+                                  Use the CCSM-maintained declaration
+                                </option>
+                                <option value="manual">
+                                  Manual declaration
+                                </option>
+                              </select>
+                              {reasoningSourceMode === "automatic" ? (
+                                <span className="text-muted-foreground">
+                                  Automatic discovery resolves capabilities from
+                                  the current provider, model, and verified
+                                  declarations; it does not write to this model
+                                  configuration. Create a user override when you
+                                  need to adjust efforts, mappings, or enable
+                                  Ultra.
+                                </span>
+                              ) : null}
+                            </label>
 
-                          {reasoningResolution ? (
-                            <CodexModelReasoningCard
-                              resolution={reasoningResolution}
-                              hasBuiltinPreset={Boolean(presetReasoning)}
-                              redetecting={redetectingReasoningModel === model}
-                              onRedetect={async () => {
-                                const requestId =
-                                  ++reasoningDetectionRequestRef.current;
-                                const context = reasoningContext;
-                                const ownsCurrentContext = () =>
-                                  requestId ===
-                                    reasoningDetectionRequestRef.current &&
-                                  jsonValuesEqual(
-                                    reasoningContextRef.current,
-                                    context,
-                                    "codexUltra",
-                                  );
-                                setRedetectingReasoningModel(model);
-                                try {
-                                  const outcome =
-                                    await codexSubagentV2Api.triggerModelReasoningDetection(
-                                      reasoningDetectionProvider,
-                                      probeModel,
+                            {reasoningResolution ? (
+                              <CodexModelReasoningCard
+                                resolution={reasoningResolution}
+                                hasBuiltinPreset={Boolean(presetReasoning)}
+                                redetecting={
+                                  redetectingReasoningModel === model
+                                }
+                                onRedetect={async () => {
+                                  const requestId =
+                                    ++reasoningDetectionRequestRef.current;
+                                  const context = reasoningContext;
+                                  const ownsCurrentContext = () =>
+                                    requestId ===
+                                      reasoningDetectionRequestRef.current &&
+                                    jsonValuesEqual(
+                                      reasoningContextRef.current,
+                                      context,
+                                      "codexUltra",
                                     );
-                                  if (!ownsCurrentContext()) return;
-                                  if (
-                                    typeof outcome === "object" &&
-                                    "found" in outcome
-                                  ) {
-                                    // A pending viewport read may predate the
-                                    // detection that just updated the cache.
-                                    await reasoningResolutionTailRef.current;
-                                    if (!ownsCurrentContext()) return;
-                                    const next =
-                                      await codexSubagentV2Api.resolveModelReasoningCapability(
-                                        reasoningSettingsConfig,
-                                        providerId ?? "codex-draft",
-                                        model,
+                                  setRedetectingReasoningModel(model);
+                                  try {
+                                    const outcome =
+                                      await codexSubagentV2Api.triggerModelReasoningDetection(
+                                        reasoningDetectionProvider,
+                                        probeModel,
                                       );
                                     if (!ownsCurrentContext()) return;
-                                    setReasoningResolutionState((current) => ({
-                                      context,
-                                      models: {
-                                        ...(jsonValuesEqual(
-                                          current.context,
+                                    if (
+                                      typeof outcome === "object" &&
+                                      "found" in outcome
+                                    ) {
+                                      // A pending viewport read may predate the
+                                      // detection that just updated the cache.
+                                      await reasoningResolutionTailRef.current;
+                                      if (!ownsCurrentContext()) return;
+                                      const next =
+                                        await codexSubagentV2Api.resolveModelReasoningCapability(
+                                          reasoningSettingsConfig,
+                                          providerId ?? "codex-draft",
+                                          model,
+                                        );
+                                      if (!ownsCurrentContext()) return;
+                                      setReasoningResolutionState(
+                                        (current) => ({
                                           context,
-                                          "codexUltra",
-                                        )
-                                          ? current.models
-                                          : {}),
-                                        [model]: next,
-                                      },
-                                    }));
-                                    toast.success(
-                                      "Updated model reasoning capability detection result",
+                                          models: {
+                                            ...(jsonValuesEqual(
+                                              current.context,
+                                              context,
+                                              "codexUltra",
+                                            )
+                                              ? current.models
+                                              : {}),
+                                            [model]: next,
+                                          },
+                                        }),
+                                      );
+                                      toast.success(
+                                        "Updated model reasoning capability detection result",
+                                      );
+                                    } else {
+                                      toast.info(
+                                        "No usable model reasoning declaration was found; continuing with the server default.",
+                                      );
+                                    }
+                                  } catch {
+                                    if (!ownsCurrentContext()) return;
+                                    console.error(
+                                      "[CodexFormFields] reasoning detection failed",
+                                      { model },
                                     );
-                                  } else {
+                                    toast.error(
+                                      "Model reasoning capability detection failed",
+                                    );
+                                  } finally {
+                                    if (ownsCurrentContext())
+                                      setRedetectingReasoningModel(null);
+                                  }
+                                }}
+                                onAdoptDetection={() => {
+                                  const detected = reasoningResolution.detection
+                                    ? capabilityFromReasoningDetection({
+                                        found: reasoningResolution.detection,
+                                      })
+                                    : undefined;
+                                  if (!detected) {
                                     toast.info(
-                                      "No usable model reasoning declaration was found; continuing with the server default.",
+                                      "The current detection result has no usable reasoning-effort declaration.",
+                                    );
+                                    return;
+                                  }
+                                  handleUpdateCatalogRow(index, {
+                                    reasoning: detected,
+                                  });
+                                  toast.success(
+                                    "Detected reasoning capabilities adopted",
+                                  );
+                                }}
+                                onManualDeclare={() =>
+                                  handleUpdateCatalogRow(index, {
+                                    reasoning:
+                                      applyCodexReasoningCapabilitySource(
+                                        "manual",
+                                        row.reasoning,
+                                        presetReasoning,
+                                        discoveredReasoning,
+                                      ),
+                                  })
+                                }
+                                onCustomizeEffective={
+                                  !row.reasoning && discoveredReasoning
+                                    ? () =>
+                                        handleUpdateCatalogRow(index, {
+                                          reasoning:
+                                            applyCodexReasoningCapabilitySource(
+                                              "manual",
+                                              row.reasoning,
+                                              presetReasoning,
+                                              discoveredReasoning,
+                                            ),
+                                        })
+                                    : undefined
+                                }
+                                onRestoreBuiltin={() => {
+                                  void handleRestoreBuiltinReasoning(index);
+                                }}
+                              />
+                            ) : (
+                              <p className="text-muted-foreground">
+                                Reading the unified reasoning capability result
+                                for this model…
+                              </p>
+                            )}
+
+                            {isUserPresetOverride ? (
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                onClick={() => {
+                                  void handleRestoreBuiltinReasoning(index);
+                                }}
+                              >
+                                Restore built-in default
+                              </Button>
+                            ) : null}
+                            {isBuiltinReasoning && row.reasoning ? (
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                onClick={() =>
+                                  handleUpdateCatalogRow(index, {
+                                    reasoning:
+                                      applyCodexReasoningCapabilitySource(
+                                        "manual",
+                                        row.reasoning,
+                                        presetReasoning,
+                                      ),
+                                  })
+                                }
+                              >
+                                Create advanced override
+                              </Button>
+                            ) : null}
+
+                            {row.reasoning ? (
+                              <CodexModelReasoningEditor
+                                model={model || "Model"}
+                                upstreamModel={probeModel}
+                                providerIdentity={reasoningProviderIdentity}
+                                capability={row.reasoning}
+                                readOnly={isBuiltinReasoning}
+                                onChange={(reasoning) =>
+                                  handleUpdateCatalogRow(index, { reasoning })
+                                }
+                              />
+                            ) : null}
+
+                            <details>
+                              <summary className="cursor-pointer text-muted-foreground">
+                                Expert JSON
+                              </summary>
+                              <Textarea
+                                key={`reasoning-json:${row.rowId}:${JSON.stringify(row.reasoning)}`}
+                                className="mt-2 min-h-28 font-mono text-xs"
+                                defaultValue={
+                                  row.reasoning
+                                    ? JSON.stringify(row.reasoning, null, 2)
+                                    : ""
+                                }
+                                onBlur={(event) => {
+                                  if (!isBuiltinReasoning) {
+                                    handleUpdateCatalogReasoningJson(
+                                      index,
+                                      event.target.value,
                                     );
                                   }
-                                } catch {
-                                  if (!ownsCurrentContext()) return;
-                                  console.error(
-                                    "[CodexFormFields] reasoning detection failed",
-                                    { model },
-                                  );
-                                  toast.error(
-                                    "Model reasoning capability detection failed",
-                                  );
-                                } finally {
-                                  if (ownsCurrentContext())
-                                    setRedetectingReasoningModel(null);
-                                }
-                              }}
-                              onAdoptDetection={() => {
-                                const detected = reasoningResolution.detection
-                                  ? capabilityFromReasoningDetection({
-                                      found: reasoningResolution.detection,
-                                    })
-                                  : undefined;
-                                if (!detected) {
-                                  toast.info(
-                                    "The current detection result has no usable reasoning-effort declaration.",
-                                  );
-                                  return;
-                                }
-                                handleUpdateCatalogRow(index, {
-                                  reasoning: detected,
-                                });
-                                toast.success(
-                                  "Detected reasoning capabilities adopted",
-                                );
-                              }}
-                              onManualDeclare={() =>
-                                handleUpdateCatalogRow(index, {
-                                  reasoning:
-                                    applyCodexReasoningCapabilitySource(
-                                      "manual",
-                                      row.reasoning,
-                                      presetReasoning,
-                                      discoveredReasoning,
-                                    ),
-                                })
-                              }
-                              onCustomizeEffective={
-                                !row.reasoning && discoveredReasoning
-                                  ? () =>
-                                      handleUpdateCatalogRow(index, {
-                                        reasoning:
-                                          applyCodexReasoningCapabilitySource(
-                                            "manual",
-                                            row.reasoning,
-                                            presetReasoning,
-                                            discoveredReasoning,
-                                          ),
-                                      })
-                                  : undefined
-                              }
-                              onRestoreBuiltin={() => {
-                                void handleRestoreBuiltinReasoning(index);
-                              }}
-                            />
-                          ) : (
-                            <p className="text-muted-foreground">
-                              Reading the unified reasoning capability result
-                              for this model…
-                            </p>
-                          )}
-
-                          {isUserPresetOverride ? (
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="sm"
-                              onClick={() => {
-                                void handleRestoreBuiltinReasoning(index);
-                              }}
-                            >
-                              Restore built-in default
-                            </Button>
-                          ) : null}
-                          {isBuiltinReasoning && row.reasoning ? (
-                            <Button
-                              type="button"
-                              variant="outline"
-                              size="sm"
-                              onClick={() =>
-                                handleUpdateCatalogRow(index, {
-                                  reasoning:
-                                    applyCodexReasoningCapabilitySource(
-                                      "manual",
-                                      row.reasoning,
-                                      presetReasoning,
-                                    ),
-                                })
-                              }
-                            >
-                              Create advanced override
-                            </Button>
-                          ) : null}
-
-                          {row.reasoning ? (
-                            <CodexModelReasoningEditor
-                              model={model || "Model"}
-                              upstreamModel={probeModel}
-                              providerIdentity={reasoningProviderIdentity}
-                              capability={row.reasoning}
-                              readOnly={isBuiltinReasoning}
-                              onChange={(reasoning) =>
-                                handleUpdateCatalogRow(index, { reasoning })
-                              }
-                            />
-                          ) : null}
-
-                          <details>
-                            <summary className="cursor-pointer text-muted-foreground">
-                              Expert JSON
-                            </summary>
-                            <Textarea
-                              key={`reasoning-json:${row.rowId}:${JSON.stringify(row.reasoning)}`}
-                              className="mt-2 min-h-28 font-mono text-xs"
-                              defaultValue={
-                                row.reasoning
-                                  ? JSON.stringify(row.reasoning, null, 2)
-                                  : ""
-                              }
-                              onBlur={(event) => {
-                                if (!isBuiltinReasoning) {
-                                  handleUpdateCatalogReasoningJson(
-                                    index,
-                                    event.target.value,
-                                  );
-                                }
-                              }}
-                              readOnly={isBuiltinReasoning}
-                              aria-label={`${model || "Model"} reasoning capability JSON`}
-                            />
-                          </details>
-                        </>
-                      )}
-                    </article>
-                  );
-                }}
-              </CodexCatalogViewport>
-            </div>
-          )}
-        </section>
-      )}
+                                }}
+                                readOnly={isBuiltinReasoning}
+                                aria-label={`${model || "Model"} reasoning capability JSON`}
+                              />
+                            </details>
+                          </>
+                        )}
+                      </article>
+                    );
+                  }}
+                </CodexCatalogViewport>
+              </div>
+            )}
+          </section>
+        )}
 
       {/* Advanced settings只Keep手动协议、请求覆盖和Model catalog details。 */}
-      {category !== "official" && (
+      {!isOfficialCodexProvider && category !== "official" && (
         <Collapsible
           open={advancedExpanded}
           onOpenChange={setAdvancedExpanded}

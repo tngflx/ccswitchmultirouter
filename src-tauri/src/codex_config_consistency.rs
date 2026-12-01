@@ -1,7 +1,11 @@
 use crate::app_config::AppType;
 use crate::codex_config;
 use crate::error::AppError;
+#[cfg(test)]
 use crate::services::provider::build_codex_live_config_for_provider;
+use crate::services::provider::{
+    prepare_codex_live_config_for_provider, PreparedCodexProviderConfig,
+};
 use crate::store::AppState;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
@@ -16,6 +20,11 @@ const LAST_ACTUAL_FINGERPRINT_KEY: &str = "codex_config_consistency:last_actual_
 const LAST_PROVIDER_ID_KEY: &str = "codex_config_consistency:last_provider_id";
 const ACKNOWLEDGEMENT_KEY: &str = "codex_config_consistency:acknowledgement_v1";
 const MANAGED_ACTIVATION_RECEIPT_FILENAME: &str = "codex-managed-config-activation.json";
+
+#[cfg(test)]
+thread_local! {
+    static RUNTIME_ACTIVATION_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -131,6 +140,9 @@ const CCSM_MANAGED_TOP_LEVEL_KEYS: &[&str] = &[
     "openai_base_url",
     "experimental_bearer_token",
 ];
+const CCSM_CATALOG_REVISION_KEY: &str = "model_catalog_json.ccswitch_revision";
+const CODEX_GLOBAL_CONTEXT_KEYS: &[&str] =
+    &["model_context_window", "model_auto_compact_token_limit"];
 
 fn active_model_provider_id(value: &toml::Value) -> Option<String> {
     value
@@ -144,6 +156,7 @@ fn active_model_provider_id(value: &toml::Value) -> Option<String> {
 fn ccsm_owned_projection(
     text: &str,
     provider_id_hint: Option<&str>,
+    owns_official_context: bool,
 ) -> Result<JsonValue, AppError> {
     let value = text.parse::<toml::Value>().map_err(|error| {
         AppError::Config(format!("Codex config.toml semantic parse failed: {error}"))
@@ -173,11 +186,12 @@ fn ccsm_owned_projection(
     let provider_id = provider_id_hint
         .map(str::to_string)
         .or_else(|| active_model_provider_id(&value));
-    if provider_id.as_deref() == Some(crate::codex_config::CC_SWITCH_CODEX_ROUTER_MODEL_PROVIDER_ID)
+    if owns_official_context
+        || provider_id.as_deref() == Some(codex_config::CC_SWITCH_CODEX_ROUTER_MODEL_PROVIDER_ID)
     {
-        for key in ["model_context_window", "model_auto_compact_token_limit"] {
-            if let Some(value) = root.get(key) {
-                managed.insert(key.to_string(), value.clone());
+        for key in CODEX_GLOBAL_CONTEXT_KEYS {
+            if let Some(value) = root.get(*key) {
+                managed.insert((*key).to_string(), value.clone());
             }
         }
     }
@@ -194,6 +208,13 @@ fn ccsm_owned_projection(
         }
     }
 
+    if let Some(revision) = codex_config::codex_model_catalog_revision_from_config(text) {
+        managed.insert(
+            CCSM_CATALOG_REVISION_KEY.to_string(),
+            toml::Value::String(revision),
+        );
+    }
+
     Ok(canonicalize_toml_value(&toml::Value::Table(managed)))
 }
 
@@ -204,8 +225,16 @@ fn fingerprint_json(value: &JsonValue) -> Result<String, AppError> {
     Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-fn managed_fingerprint(text: &str, provider_id_hint: Option<&str>) -> Result<String, AppError> {
-    fingerprint_json(&ccsm_owned_projection(text, provider_id_hint)?)
+fn managed_fingerprint(
+    text: &str,
+    provider_id_hint: Option<&str>,
+    owns_official_context: bool,
+) -> Result<String, AppError> {
+    fingerprint_json(&ccsm_owned_projection(
+        text,
+        provider_id_hint,
+        owns_official_context,
+    )?)
 }
 
 fn active_model_provider_id_from_text(text: &str) -> Result<Option<String>, AppError> {
@@ -267,22 +296,26 @@ fn changed_managed_key_paths(
     expected: &str,
     actual: &str,
     provider_id_hint: Option<&str>,
+    owns_official_context: bool,
 ) -> Result<Vec<String>, AppError> {
-    let expected = ccsm_owned_projection(expected, provider_id_hint)?;
-    let actual = ccsm_owned_projection(actual, provider_id_hint)?;
+    let expected = ccsm_owned_projection(expected, provider_id_hint, owns_official_context)?;
+    let actual = ccsm_owned_projection(actual, provider_id_hint, owns_official_context)?;
     let mut expected_paths = BTreeMap::new();
     let mut actual_paths = BTreeMap::new();
     flatten_json(&expected, "", &mut expected_paths);
     flatten_json(&actual, "", &mut actual_paths);
-    Ok(expected_paths
+    let revision_changed = expected_paths.remove(CCSM_CATALOG_REVISION_KEY)
+        != actual_paths.remove(CCSM_CATALOG_REVISION_KEY);
+    let mut changed: std::collections::BTreeSet<_> = expected_paths
         .keys()
         .chain(actual_paths.keys())
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
         .filter(|key| expected_paths.get(*key) != actual_paths.get(*key))
-        .take(64)
-        .cloned()
-        .collect())
+        .map(String::as_str)
+        .collect();
+    if revision_changed {
+        changed.insert("model_catalog_json");
+    }
+    Ok(changed.into_iter().take(64).map(str::to_owned).collect())
 }
 
 fn copy_or_remove_top_level_item(
@@ -300,7 +333,11 @@ fn copy_or_remove_top_level_item(
     }
 }
 
-fn merge_ccsm_owned_projection(current: &str, expected: &str) -> Result<String, AppError> {
+fn merge_ccsm_owned_projection(
+    current: &str,
+    expected: &str,
+    owns_official_context: bool,
+) -> Result<String, AppError> {
     let mut target = current
         .parse::<toml_edit::DocumentMut>()
         .map_err(|error| AppError::Config(format!("Invalid live Codex config.toml: {error}")))?;
@@ -343,10 +380,11 @@ fn merge_ccsm_owned_projection(current: &str, expected: &str) -> Result<String, 
         .filter(|value| !value.is_empty())
         .map(str::to_string);
 
-    if expected_provider_id.as_deref()
-        == Some(crate::codex_config::CC_SWITCH_CODEX_ROUTER_MODEL_PROVIDER_ID)
+    if owns_official_context
+        || expected_provider_id.as_deref()
+            == Some(codex_config::CC_SWITCH_CODEX_ROUTER_MODEL_PROVIDER_ID)
     {
-        for key in ["model_context_window", "model_auto_compact_token_limit"] {
+        for key in CODEX_GLOBAL_CONTEXT_KEYS {
             copy_or_remove_top_level_item(&mut target, &expected, key);
         }
     }
@@ -381,23 +419,55 @@ fn merge_ccsm_owned_projection(current: &str, expected: &str) -> Result<String, 
     Ok(target.to_string())
 }
 
-fn report(
+struct CodexConfigConsistencySnapshot {
+    state: CodexConfigConsistencyState,
+    provider_id: Option<String>,
+    expected_fingerprint: Option<String>,
+    actual_fingerprint: Option<String>,
+    changed_keys: Vec<String>,
+    reason: Option<String>,
+}
+
+impl CodexConfigConsistencySnapshot {
+    fn into_report(self) -> CodexConfigConsistencyReport {
+        let runtime_activation = if self.reason.as_deref() == Some("startup_reconciliation_pending")
+        {
+            CodexConfigRuntimeActivation {
+                state: CodexConfigRuntimeActivationState::Unknown,
+                app_server_started_at: None,
+                config_modified_at: None,
+                reason: self.reason.clone(),
+            }
+        } else {
+            runtime_activation_from_system(self.actual_fingerprint.as_deref())
+        };
+        CodexConfigConsistencyReport {
+            state: self.state,
+            provider_id: self.provider_id,
+            expected_fingerprint: self.expected_fingerprint,
+            actual_fingerprint: self.actual_fingerprint,
+            changed_keys: self.changed_keys,
+            reason: self.reason,
+            runtime_activation,
+        }
+    }
+}
+
+fn config_snapshot(
     state: CodexConfigConsistencyState,
     provider_id: Option<String>,
     expected_fingerprint: Option<String>,
     actual_fingerprint: Option<String>,
     changed_keys: Vec<String>,
     reason: Option<&str>,
-) -> CodexConfigConsistencyReport {
-    let runtime_activation = runtime_activation_from_system(actual_fingerprint.as_deref());
-    CodexConfigConsistencyReport {
+) -> CodexConfigConsistencySnapshot {
+    CodexConfigConsistencySnapshot {
         state,
         provider_id,
         expected_fingerprint,
         actual_fingerprint,
         changed_keys,
         reason: reason.map(str::to_string),
-        runtime_activation,
     }
 }
 
@@ -577,7 +647,7 @@ fn system_time_to_millis(time: SystemTime) -> Option<i64> {
     i64::try_from(duration.as_millis()).ok()
 }
 
-fn managed_activation_receipt_path() -> std::path::PathBuf {
+pub(crate) fn managed_activation_receipt_path() -> std::path::PathBuf {
     crate::config::get_app_config_dir().join(MANAGED_ACTIVATION_RECEIPT_FILENAME)
 }
 
@@ -599,7 +669,7 @@ fn read_managed_activation_receipt() -> Result<Option<CodexManagedConfigActivati
 
 pub(crate) fn record_managed_config_write(config_text: &str) -> Result<(), AppError> {
     let provider_id = active_model_provider_id_from_text(config_text)?;
-    let managed_fingerprint = managed_fingerprint(config_text, provider_id.as_deref())?;
+    let managed_fingerprint = managed_fingerprint(config_text, provider_id.as_deref(), false)?;
     if read_managed_activation_receipt()?
         .as_ref()
         .is_some_and(|receipt| receipt.managed_fingerprint == managed_fingerprint)
@@ -624,6 +694,8 @@ pub(crate) fn record_managed_config_write(config_text: &str) -> Result<(), AppEr
 fn runtime_activation_from_system(
     actual_managed_fingerprint: Option<&str>,
 ) -> CodexConfigRuntimeActivation {
+    #[cfg(test)]
+    RUNTIME_ACTIVATION_PROBES.with(|count| count.set(count.get() + 1));
     let (processes, detection_error) = crate::commands::query_codex_processes();
     let newest_app_server = processes
         .iter()
@@ -645,7 +717,7 @@ fn runtime_activation_from_system(
     let discovered_actual_fingerprint = actual_managed_fingerprint.is_none().then(|| {
         let live = fs::read_to_string(codex_config::get_codex_config_path()).ok()?;
         let provider_id = active_model_provider_id_from_text(&live).ok()?;
-        managed_fingerprint(&live, provider_id.as_deref()).ok()
+        managed_fingerprint(&live, provider_id.as_deref(), false).ok()
     });
     let discovered_actual_fingerprint = discovered_actual_fingerprint.flatten();
     let actual_managed_fingerprint =
@@ -708,26 +780,27 @@ pub(crate) async fn reconcile_after_startup(app: &tauri::AppHandle) -> Result<()
 }
 
 pub fn inspect(state: &AppState) -> Result<CodexConfigConsistencyReport, AppError> {
+    Ok(inspect_with_preparation(state, &mut None)?.into_report())
+}
+
+fn inspect_with_preparation(
+    state: &AppState,
+    prepared: &mut Option<PreparedCodexProviderConfig>,
+) -> Result<CodexConfigConsistencySnapshot, AppError> {
     if state.codex_startup_reconciliation_pending() {
-        return Ok(CodexConfigConsistencyReport {
-            state: CodexConfigConsistencyState::NotApplicable,
-            provider_id: None,
-            expected_fingerprint: None,
-            actual_fingerprint: None,
-            changed_keys: Vec::new(),
-            reason: Some("startup_reconciliation_pending".to_string()),
-            runtime_activation: CodexConfigRuntimeActivation {
-                state: CodexConfigRuntimeActivationState::Unknown,
-                app_server_started_at: None,
-                config_modified_at: None,
-                reason: Some("startup_reconciliation_pending".to_string()),
-            },
-        });
+        return Ok(config_snapshot(
+            CodexConfigConsistencyState::NotApplicable,
+            None,
+            None,
+            None,
+            Vec::new(),
+            Some("startup_reconciliation_pending"),
+        ));
     }
 
     let provider_id = crate::settings::get_effective_current_provider(&state.db, &AppType::Codex)?;
     let Some(provider_id) = provider_id else {
-        return Ok(report(
+        return Ok(config_snapshot(
             CodexConfigConsistencyState::NotApplicable,
             None,
             None,
@@ -745,7 +818,7 @@ pub fn inspect(state: &AppState) -> Result<CodexConfigConsistencyReport, AppErro
             .map(|config| config.enabled)
             .unwrap_or(false);
     if live_takeover_active {
-        return Ok(report(
+        return Ok(config_snapshot(
             CodexConfigConsistencyState::NotApplicable,
             Some(provider_id),
             None,
@@ -760,7 +833,7 @@ pub fn inspect(state: &AppState) -> Result<CodexConfigConsistencyReport, AppErro
         let actual_text = match fs::read_to_string(&live_path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(report(
+                return Ok(config_snapshot(
                     CodexConfigConsistencyState::Unavailable,
                     Some(provider_id),
                     None,
@@ -772,8 +845,9 @@ pub fn inspect(state: &AppState) -> Result<CodexConfigConsistencyReport, AppErro
             Err(error) => return Err(AppError::io(&live_path, error)),
         };
         let actual_provider_id = active_model_provider_id_from_text(&actual_text)?;
-        let actual_fingerprint = managed_fingerprint(&actual_text, actual_provider_id.as_deref())?;
-        return Ok(report(
+        let actual_fingerprint =
+            managed_fingerprint(&actual_text, actual_provider_id.as_deref(), false)?;
+        return Ok(config_snapshot(
             CodexConfigConsistencyState::ExternalDrift,
             Some(provider_id),
             None,
@@ -787,11 +861,29 @@ pub fn inspect(state: &AppState) -> Result<CodexConfigConsistencyReport, AppErro
         .db
         .get_provider_by_id(&provider_id, AppType::Codex.as_str())?
         .ok_or_else(|| AppError::Config("Codex current provider is missing".to_string()))?;
-    let expected_text = match build_codex_live_config_for_provider(&state.db, &provider) {
-        Ok(text) => text,
+    let actual_text = read_consistency_live_config()?;
+    let projection = match prepare_codex_live_config_for_provider(
+        &state.db,
+        &provider,
+        actual_text.as_deref().unwrap_or(""),
+    ) {
+        Ok(projection) => projection,
         Err(error) => {
+            if actual_text
+                .as_deref()
+                .is_some_and(|text| text.parse::<toml::Value>().is_err())
+            {
+                return Ok(config_snapshot(
+                    CodexConfigConsistencyState::Unavailable,
+                    Some(provider_id),
+                    None,
+                    None,
+                    Vec::new(),
+                    Some("invalid_toml"),
+                ));
+            }
             log::warn!("Codex config consistency expected config build failed: {error}");
-            return Ok(report(
+            return Ok(config_snapshot(
                 CodexConfigConsistencyState::Unavailable,
                 Some(provider_id),
                 None,
@@ -801,44 +893,68 @@ pub fn inspect(state: &AppState) -> Result<CodexConfigConsistencyReport, AppErro
             ));
         }
     };
-    let expected_provider_id = active_model_provider_id_from_text(&expected_text)?;
-    let expected_fingerprint =
-        managed_fingerprint(&expected_text, expected_provider_id.as_deref())?;
+    let result = inspect_direct_config(provider_id, projection.config(), actual_text.as_deref())?;
+    *prepared = Some(projection);
+    Ok(result)
+}
 
+fn read_consistency_live_config() -> Result<Option<String>, AppError> {
     let live_path = codex_config::get_codex_config_path();
-    let actual_text = match fs::read_to_string(&live_path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(report(
+    match fs::read_to_string(&live_path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(AppError::io(&live_path, error)),
+    }
+}
+
+fn inspect_direct_config(
+    provider_id: String,
+    expected: &codex_config::PreparedCodexConfig,
+    actual_text: Option<&str>,
+) -> Result<CodexConfigConsistencySnapshot, AppError> {
+    let expected_text = &expected.config_text;
+    let expected_provider_id = active_model_provider_id_from_text(expected_text)?;
+    let owns_official_context = expected.owns_official_context;
+    let expected_fingerprint = managed_fingerprint(
+        expected_text,
+        expected_provider_id.as_deref(),
+        owns_official_context,
+    )?;
+
+    let Some(actual_text) = actual_text else {
+        return Ok(config_snapshot(
+            CodexConfigConsistencyState::Unavailable,
+            Some(provider_id),
+            Some(expected_fingerprint),
+            None,
+            Vec::new(),
+            Some("live_config_missing"),
+        ));
+    };
+
+    let (actual_fingerprint, catalog_drift) = match direct_config_actual_fingerprint(
+        actual_text,
+        &expected_fingerprint,
+        expected,
+        expected_provider_id.as_deref(),
+        owns_official_context,
+    ) {
+        Ok(fingerprint) => fingerprint,
+        Err(error) => {
+            log::warn!("Codex config consistency live TOML parse failed: {error}");
+            return Ok(config_snapshot(
                 CodexConfigConsistencyState::Unavailable,
                 Some(provider_id),
                 Some(expected_fingerprint),
                 None,
                 Vec::new(),
-                Some("live_config_missing"),
+                Some("invalid_toml"),
             ));
         }
-        Err(error) => return Err(AppError::io(&live_path, error)),
     };
 
-    let actual_fingerprint =
-        match managed_fingerprint(&actual_text, expected_provider_id.as_deref()) {
-            Ok(fingerprint) => fingerprint,
-            Err(error) => {
-                log::warn!("Codex config consistency live TOML parse failed: {error}");
-                return Ok(report(
-                    CodexConfigConsistencyState::Unavailable,
-                    Some(provider_id),
-                    Some(expected_fingerprint),
-                    None,
-                    Vec::new(),
-                    Some("invalid_toml"),
-                ));
-            }
-        };
-
     if expected_fingerprint == actual_fingerprint {
-        return Ok(report(
+        return Ok(config_snapshot(
             CodexConfigConsistencyState::Consistent,
             Some(provider_id),
             Some(expected_fingerprint),
@@ -848,87 +964,71 @@ pub fn inspect(state: &AppState) -> Result<CodexConfigConsistencyReport, AppErro
         ));
     }
 
-    Ok(report(
+    let changed_keys = if catalog_drift {
+        vec!["model_catalog_json".to_owned()]
+    } else {
+        changed_managed_key_paths(
+            expected_text,
+            actual_text,
+            expected_provider_id.as_deref(),
+            owns_official_context,
+        )?
+    };
+    Ok(config_snapshot(
         CodexConfigConsistencyState::ExternalDrift,
         Some(provider_id),
         Some(expected_fingerprint),
         Some(actual_fingerprint),
-        changed_managed_key_paths(
-            &expected_text,
-            &actual_text,
-            expected_provider_id.as_deref(),
-        )?,
+        changed_keys,
         Some("live_config_changed"),
     ))
 }
 
-pub fn resolve(
-    state: &AppState,
-    expected_fingerprint: String,
-    action: CodexConfigConsistencyAction,
-) -> Result<CodexConfigConsistencyReport, AppError> {
-    let current = inspect(state)?;
-    if action == CodexConfigConsistencyAction::Later {
-        write_acknowledgement(state, &current, action)?;
-        return Ok(current);
+fn direct_config_actual_fingerprint(
+    actual_text: &str,
+    expected_fingerprint: &str,
+    expected: &codex_config::PreparedCodexConfig,
+    provider_id_hint: Option<&str>,
+    owns_official_context: bool,
+) -> Result<(String, bool), AppError> {
+    let actual_fingerprint =
+        managed_fingerprint(actual_text, provider_id_hint, owns_official_context)?;
+    // Only compare JSON when the managed TOML names the expected revision.
+    if actual_fingerprint == expected_fingerprint
+        && !expected.matches_published_catalog(actual_text)
+    {
+        let evidence = serde_json::json!({
+            "managedFingerprint": actual_fingerprint,
+            "catalogDrift": true,
+        });
+        return Ok((fingerprint_json(&evidence)?, true));
     }
+    Ok((actual_fingerprint, false))
+}
 
-    let Some(actual_fingerprint) = current.actual_fingerprint.clone() else {
+fn apply_inspected_direct_projection(
+    state: &AppState,
+    expected_fingerprint: &str,
+    current: CodexConfigConsistencySnapshot,
+    prepared: Option<PreparedCodexProviderConfig>,
+) -> Result<CodexConfigConsistencySnapshot, AppError> {
+    let Some(actual_fingerprint) = current.actual_fingerprint.as_deref() else {
         return Ok(current);
     };
-
-    match action {
-        CodexConfigConsistencyAction::KeepCodex => {
-            if current.reason.as_deref() == Some("takeover_projection_drift") {
-                return Err(AppError::InvalidInput(
-                    "cannot_keep_codex_changes_while_takeover_enabled".to_string(),
-                ));
-            }
-            write_acknowledgement(state, &current, action)?;
-            Ok(current)
-        }
-        CodexConfigConsistencyAction::ApplyCcsm => {
-            if expected_fingerprint != actual_fingerprint {
-                return Err(AppError::InvalidInput(
-                    "codex_config_consistency_stale_fingerprint".to_string(),
-                ));
-            }
-            let provider_id = current
-                .provider_id
-                .clone()
-                .ok_or_else(|| AppError::Config("Codex current provider is missing".to_string()))?;
-            let provider = state
-                .db
-                .get_provider_by_id(&provider_id, AppType::Codex.as_str())?
-                .ok_or_else(|| AppError::Config("Codex current provider is missing".to_string()))?;
-            let live_path = codex_config::get_codex_config_path();
-            let backup_path = live_path.with_file_name(format!(
-                "config.toml.ccsm-drift-{}.bak",
-                chrono::Utc::now().format("%Y%m%dT%H%M%S%.fZ")
-            ));
-            let mut backup_created = false;
-            codex_config::reconcile_codex_live_config_atomic(|before| {
-                let candidate = build_codex_live_config_for_provider(&state.db, &provider)?;
-                let provider_id_hint = active_model_provider_id_from_text(&candidate)?;
-                let observed = managed_fingerprint(before, provider_id_hint.as_deref())?;
-                if observed != expected_fingerprint {
-                    return Err(AppError::InvalidInput(
-                        "codex_config_consistency_stale_fingerprint".to_string(),
-                    ));
-                }
-                if !backup_created {
-                    fs::write(&backup_path, before.as_bytes())
-                        .map_err(|error| AppError::io(&backup_path, error))?;
-                    backup_created = true;
-                }
-                merge_ccsm_owned_projection(before, &candidate)
-            })?;
-            let result = inspect(state)?;
-            clear_acknowledgement(state)?;
-            Ok(result)
-        }
-        CodexConfigConsistencyAction::Later => Ok(current),
+    if expected_fingerprint != actual_fingerprint {
+        return Err(AppError::InvalidInput(
+            "codex_config_consistency_stale_fingerprint".to_string(),
+        ));
     }
+    let provider_id = current
+        .provider_id
+        .ok_or_else(|| AppError::Config("Codex current provider is missing".to_string()))?;
+    let prepared = prepared
+        .ok_or_else(|| AppError::Config("Codex expected config is unavailable".to_string()))?;
+    let result =
+        apply_direct_projection(provider_id, &prepared, Some(expected_fingerprint), "drift")?;
+    clear_acknowledgement(state)?;
+    Ok(result)
 }
 
 async fn resolve_for_command(
@@ -936,34 +1036,58 @@ async fn resolve_for_command(
     expected_fingerprint: String,
     action: CodexConfigConsistencyAction,
 ) -> Result<CodexConfigConsistencyReport, AppError> {
-    let current = inspect(state)?;
-    if current.reason.as_deref() != Some("takeover_projection_drift") {
-        return resolve(state, expected_fingerprint, action);
-    }
-    if action == CodexConfigConsistencyAction::Later {
+    if action != CodexConfigConsistencyAction::ApplyCcsm {
+        let current = inspect(state)?;
+        if action == CodexConfigConsistencyAction::KeepCodex
+            && current.reason.as_deref() == Some("takeover_projection_drift")
+        {
+            return Err(AppError::InvalidInput(
+                "cannot_keep_codex_changes_while_takeover_enabled".to_string(),
+            ));
+        }
         write_acknowledgement(state, &current, action)?;
         return Ok(current);
     }
-    if action == CodexConfigConsistencyAction::KeepCodex {
-        return Err(AppError::InvalidInput(
-            "cannot_keep_codex_changes_while_takeover_enabled".to_string(),
-        ));
-    }
-    let actual_fingerprint = current.actual_fingerprint.as_deref().ok_or_else(|| {
-        AppError::Config("Codex live configuration fingerprint is missing".to_string())
-    })?;
-    if actual_fingerprint != expected_fingerprint {
-        return Err(AppError::InvalidInput(
-            "codex_config_consistency_stale_fingerprint".to_string(),
-        ));
-    }
 
-    state
-        .proxy_service
-        .set_takeover_for_app(AppType::Codex.as_str(), true)
-        .await
-        .map_err(AppError::Message)?;
-    inspect(state)
+    let mut prewarmed = false;
+    loop {
+        let guard = state
+            .proxy_service
+            .lock_switch_for_app(AppType::Codex.as_str())
+            .await;
+        let mut prepared = None;
+        let current = inspect_with_preparation(state, &mut prepared)?;
+        if current.reason.as_deref() != Some("takeover_projection_drift") {
+            let applied =
+                apply_inspected_direct_projection(state, &expected_fingerprint, current, prepared)?;
+            drop(guard);
+            return Ok(applied.into_report());
+        }
+
+        let actual_fingerprint = current.actual_fingerprint.as_deref().ok_or_else(|| {
+            AppError::Config("Codex live configuration fingerprint is missing".to_string())
+        })?;
+        if actual_fingerprint != expected_fingerprint {
+            return Err(AppError::InvalidInput(
+                "codex_config_consistency_stale_fingerprint".to_string(),
+            ));
+        }
+        if prewarmed {
+            state
+                .proxy_service
+                .set_takeover_for_app_after_switch_lock(AppType::Codex, true)
+                .await
+                .map_err(AppError::Message)?;
+            let applied = inspect_with_preparation(state, &mut None)?;
+            drop(guard);
+            return Ok(applied.into_report());
+        }
+
+        // Warm the bundled catalog outside the lock, then inspect the live state again.
+        drop(guard);
+        codex_config::prewarm_codex_projection_processes().await;
+        prewarmed = true;
+    }
 }
 
 /// 在 Codex 完全退出后重新投影 CCSM 管理的配置片段。
@@ -974,44 +1098,109 @@ async fn resolve_for_command(
 pub(crate) async fn reproject_current_ccsm_config(
     state: &AppState,
 ) -> Result<CodexConfigConsistencyReport, AppError> {
-    let provider_id = crate::settings::get_effective_current_provider(&state.db, &AppType::Codex)?
-        .ok_or_else(|| AppError::Config("Codex current provider is missing".to_string()))?;
-    let takeover_expected = state
-        .db
-        .get_proxy_config_for_app(AppType::Codex.as_str())
-        .await
-        .map(|config| config.enabled)
-        .unwrap_or(false);
-
-    if takeover_expected {
-        state
+    let mut prewarmed = false;
+    loop {
+        let guard = state
             .proxy_service
-            .set_takeover_for_app(AppType::Codex.as_str(), true)
+            .lock_switch_for_app(AppType::Codex.as_str())
+            .await;
+        let provider_id =
+            crate::settings::get_effective_current_provider(&state.db, &AppType::Codex)?
+                .ok_or_else(|| AppError::Config("Codex current provider is missing".to_string()))?;
+        let takeover_expected = state
+            .db
+            .get_proxy_config_for_app(AppType::Codex.as_str())
             .await
-            .map_err(AppError::Message)?;
-        return inspect(state);
-    }
+            .map(|config| config.enabled)
+            .unwrap_or(false);
 
-    let provider = state
-        .db
-        .get_provider_by_id(&provider_id, AppType::Codex.as_str())?
-        .ok_or_else(|| AppError::Config("Codex current provider is missing".to_string()))?;
-    let live_path = codex_config::get_codex_config_path();
-    let backup_path = live_path.with_file_name(format!(
-        "config.toml.ccsm-runtime-refresh-{}.bak",
+        if !takeover_expected {
+            let provider = state
+                .db
+                .get_provider_by_id(&provider_id, AppType::Codex.as_str())?
+                .ok_or_else(|| AppError::Config("Codex current provider is missing".to_string()))?;
+            let actual = read_consistency_live_config()?;
+            let prepared = prepare_codex_live_config_for_provider(
+                &state.db,
+                &provider,
+                actual.as_deref().unwrap_or(""),
+            )?;
+            let applied = apply_direct_projection(provider_id, &prepared, None, "runtime-refresh")?;
+            drop(guard);
+            return Ok(applied.into_report());
+        }
+        if prewarmed {
+            state
+                .proxy_service
+                .set_takeover_for_app_after_switch_lock(AppType::Codex, true)
+                .await
+                .map_err(AppError::Message)?;
+            let applied = inspect_with_preparation(state, &mut None)?;
+            drop(guard);
+            return Ok(applied.into_report());
+        }
+
+        drop(guard);
+        codex_config::prewarm_codex_projection_processes().await;
+        prewarmed = true;
+    }
+}
+
+fn apply_direct_projection(
+    provider_id: String,
+    prepared: &PreparedCodexProviderConfig,
+    expected_live_fingerprint: Option<&str>,
+    backup_kind: &str,
+) -> Result<CodexConfigConsistencySnapshot, AppError> {
+    let candidate = prepared.config();
+    let owns_official_context = candidate.owns_official_context;
+    let provider_id_hint = active_model_provider_id_from_text(&candidate.config_text)?;
+    let expected_fingerprint = managed_fingerprint(
+        &candidate.config_text,
+        provider_id_hint.as_deref(),
+        owns_official_context,
+    )?;
+    let backup_path = codex_config::get_codex_config_path().with_file_name(format!(
+        "config.toml.ccsm-{backup_kind}-{}.bak",
         chrono::Utc::now().format("%Y%m%dT%H%M%S%.fZ")
     ));
-    let mut backup_created = false;
-    codex_config::reconcile_codex_live_config_atomic(|before| {
-        let candidate = build_codex_live_config_for_provider(&state.db, &provider)?;
-        if !backup_created {
+    let replanned = std::cell::RefCell::new(None);
+    codex_config::reconcile_codex_live_config_with_publication(
+        |before| {
+            if let Some(expected) = expected_live_fingerprint {
+                let (observed, _) = direct_config_actual_fingerprint(
+                    before,
+                    &expected_fingerprint,
+                    candidate,
+                    provider_id_hint.as_deref(),
+                    owns_official_context,
+                )?;
+                if observed != expected {
+                    return Err(AppError::InvalidInput(
+                        "codex_config_consistency_stale_fingerprint".to_string(),
+                    ));
+                }
+            }
+            let updated = prepared.replan_if_live_changed(before)?;
+            let latest_candidate = updated.as_ref().unwrap_or(candidate);
+            let merged = merge_ccsm_owned_projection(
+                before,
+                &latest_candidate.config_text,
+                latest_candidate.owns_official_context,
+            )?;
+            replanned.replace(updated);
+            Ok(merged)
+        },
+        |before, commit| {
             fs::write(&backup_path, before.as_bytes())
                 .map_err(|error| AppError::io(&backup_path, error))?;
-            backup_created = true;
-        }
-        merge_ccsm_owned_projection(before, &candidate)
-    })?;
-    inspect(state)
+            prepared.publish_and_commit(replanned.borrow().as_ref(), commit)
+        },
+    )?;
+    let replanned = replanned.into_inner();
+    let candidate = replanned.as_ref().unwrap_or(candidate);
+    let actual = read_consistency_live_config()?;
+    inspect_direct_config(provider_id, candidate, actual.as_deref())
 }
 
 #[tauri::command]
@@ -1292,11 +1481,16 @@ wire_api = "responses"
             .get_provider_by_id("consistency-provider", AppType::Codex.as_str())
             .expect("read provider")
             .expect("provider exists");
-        let expected = build_codex_live_config_for_provider(&state.db, &provider)
-            .expect("build expected live config");
-        let mut live = expected
+        crate::services::provider::write_live_with_common_config(
+            &state.db,
+            &AppType::Codex,
+            &provider,
+        )
+        .expect("activate provider and publish catalog");
+        let mut live = codex_config::read_codex_config_text()
+            .expect("read activated config")
             .parse::<toml_edit::DocumentMut>()
-            .expect("parse expected config");
+            .expect("parse activated config");
         live["developer_instructions"] = toml_edit::value("updated by the user");
         live["agents"]["max_threads"] = toml_edit::value(16);
         live["desktop"]["composerPlainTextMode"] = toml_edit::value(true);
@@ -1368,9 +1562,9 @@ wire_api = "responses"
         assert_eq!(result.changed_keys, vec!["model_provider"]);
     }
 
-    #[test]
+    #[tokio::test]
     #[serial]
-    fn inspect_treats_missing_live_router_as_takeover_projection_drift() {
+    async fn inspect_treats_missing_live_router_as_takeover_projection_drift() {
         let _home = TestHomeGuard::new();
         crate::settings::reload_settings().expect("reload settings");
         let (state, _) = seed_provider();
@@ -1399,7 +1593,8 @@ wire_api = "responses"
             "an aggregate takeover projection failure is not a semantic field diff"
         );
         let actual = result.actual_fingerprint.expect("actual fingerprint");
-        let error = resolve(&state, actual, CodexConfigConsistencyAction::KeepCodex)
+        let error = resolve_for_command(&state, actual, CodexConfigConsistencyAction::KeepCodex)
+            .await
             .expect_err("takeover drift cannot be accepted as an external edit");
         assert!(error
             .to_string()
@@ -1518,11 +1713,220 @@ wire_api = "responses"
         live["model_catalog_json"] = toml_edit::value(r"C:\other\catalog.json");
         codex_config::write_codex_live_config_atomic(Some(&live.to_string()))
             .expect("write changed catalog pointer");
+        let agents_dir = codex_config::get_codex_agents_dir();
+        fs::create_dir_all(&agents_dir).expect("create agents directory");
+        let artifacts = [
+            (
+                codex_config::get_codex_model_catalog_path(),
+                r#"{"models":[{"slug":"existing-model"}]}"#,
+            ),
+            (
+                codex_config::get_codex_models_cache_path(),
+                r#"{"models":[{"slug":"official-model"}]}"#,
+            ),
+            (
+                codex_config::get_codex_config_dir().join("models_cache.cc-switch-backup.json"),
+                r#"{"models":[{"slug":"backup-model"}]}"#,
+            ),
+            (
+                agents_dir.join("old-managed-role.toml"),
+                "# Managed by CCSwitchMulti. Do not edit this file by hand.\nname = \"old-managed-role\"\nmodel = \"old-model\"\nmodel_provider = \"codex_model_router\"\n",
+            ),
+        ];
+        for (path, contents) in &artifacts {
+            fs::write(path, contents).expect("seed projection artifact");
+        }
+        let publications = codex_config::codex_catalog_publication_count();
 
         let result = inspect(&state).expect("inspect config consistency");
 
         assert_eq!(result.state, CodexConfigConsistencyState::ExternalDrift);
         assert_eq!(result.changed_keys, vec!["model_catalog_json"]);
+        assert_eq!(
+            codex_config::codex_catalog_publication_count(),
+            publications
+        );
+        for (path, contents) in artifacts {
+            assert_eq!(
+                fs::read_to_string(&path).expect("read projection artifact"),
+                contents
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn apply_ccsm_restores_a_missing_catalog_revision_at_the_same_path() {
+        let _home = TestHomeGuard::new();
+        crate::settings::reload_settings().expect("reload settings");
+        let (state, provider_id) = seed_provider();
+        let provider = state
+            .db
+            .get_provider_by_id(&provider_id, AppType::Codex.as_str())
+            .expect("read provider")
+            .expect("provider exists");
+        let expected = build_codex_live_config_for_provider(&state.db, &provider)
+            .expect("build expected live config");
+        let revision = codex_config::codex_model_catalog_revision_from_config(&expected)
+            .expect("prepared catalog revision");
+        let mut live = expected
+            .parse::<toml_edit::DocumentMut>()
+            .expect("parse expected config");
+        live["model_catalog_json"]
+            .as_value_mut()
+            .expect("catalog pointer")
+            .decor_mut()
+            .set_suffix(" # user comment");
+        codex_config::write_codex_live_config_atomic(Some(&live.to_string()))
+            .expect("write config with a missing revision");
+
+        let before = inspect(&state).expect("inspect unbound catalog");
+        assert_eq!(before.state, CodexConfigConsistencyState::ExternalDrift);
+        assert_eq!(before.changed_keys, vec!["model_catalog_json"]);
+        let applied = resolve_for_command(
+            &state,
+            before.actual_fingerprint.expect("actual fingerprint"),
+            CodexConfigConsistencyAction::ApplyCcsm,
+        )
+        .await
+        .expect("repair unbound catalog");
+
+        assert_eq!(applied.state, CodexConfigConsistencyState::Consistent);
+        let committed = codex_config::read_codex_config_text().expect("read repaired config");
+        assert_eq!(
+            codex_config::codex_model_catalog_revision_from_config(&committed).as_deref(),
+            Some(revision.as_str())
+        );
+        let catalog = codex_config::read_codex_model_catalog_snapshot(&committed)
+            .expect("validate repaired catalog binding")
+            .expect("published catalog");
+        assert_eq!(catalog["models"][0]["slug"].as_str(), Some("gpt-5.5"));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn apply_ccsm_restores_catalog_rows_with_unchanged_toml_and_revision() {
+        let _home = TestHomeGuard::new();
+        crate::settings::reload_settings().expect("reload settings");
+        let (state, provider_id) = seed_provider();
+        let provider = state
+            .db
+            .get_provider_by_id(&provider_id, AppType::Codex.as_str())
+            .expect("read provider")
+            .expect("provider exists");
+        crate::services::provider::write_live_with_common_config(
+            &state.db,
+            &AppType::Codex,
+            &provider,
+        )
+        .expect("activate provider and publish catalog");
+        let live = codex_config::read_codex_config_text().expect("read activated config");
+        let original = codex_config::read_codex_model_catalog_snapshot(&live)
+            .expect("validate catalog binding")
+            .expect("published catalog");
+        assert_eq!(original["models"][0]["slug"].as_str(), Some("gpt-5.5"));
+        let mut altered = original.clone();
+        altered["models"] = json!([]);
+        let catalog_path = codex_config::get_codex_model_catalog_path();
+        fs::write(&catalog_path, altered.to_string()).expect("replace catalog rows only");
+
+        let report = inspect(&state).expect("inspect altered catalog");
+        assert_eq!(report.state, CodexConfigConsistencyState::ExternalDrift);
+        assert_eq!(report.changed_keys, vec!["model_catalog_json"]);
+        let fingerprint = report
+            .actual_fingerprint
+            .expect("catalog drift fingerprint");
+
+        fs::write(&catalog_path, original.to_string()).expect("restore catalog externally");
+        let stale = resolve_for_command(
+            &state,
+            fingerprint.clone(),
+            CodexConfigConsistencyAction::ApplyCcsm,
+        )
+        .await
+        .expect_err("recheck must reject already resolved drift");
+        assert!(stale.to_string().contains("stale_fingerprint"));
+
+        fs::write(&catalog_path, altered.to_string()).expect("recreate catalog drift");
+        let applied =
+            resolve_for_command(&state, fingerprint, CodexConfigConsistencyAction::ApplyCcsm)
+                .await
+                .expect("repair catalog rows");
+        assert_eq!(applied.state, CodexConfigConsistencyState::Consistent);
+        let repaired = codex_config::read_codex_model_catalog_snapshot(&live)
+            .expect("validate repaired catalog against original TOML")
+            .expect("published repaired catalog");
+        assert_eq!(repaired, original);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn direct_repair_removes_global_context_overrides_for_official_catalog() {
+        let _home = TestHomeGuard::new();
+        crate::settings::reload_settings().expect("reload settings");
+        let (state, provider_id) = seed_provider();
+        let mut provider = state
+            .db
+            .get_provider_by_id(&provider_id, AppType::Codex.as_str())
+            .expect("read provider")
+            .expect("provider exists");
+        provider.category = Some("official".to_owned());
+        provider.settings_config["config"] = json!("model = \"unpinned-context-test\"\n");
+        provider.settings_config["modelCatalog"]["models"][0]["model"] =
+            json!("unpinned-context-test");
+        state
+            .db
+            .save_provider(AppType::Codex.as_str(), &provider)
+            .expect("save official catalog provider");
+        crate::services::provider::write_live_with_common_config(
+            &state.db,
+            &AppType::Codex,
+            &provider,
+        )
+        .expect("activate official catalog provider");
+        let live = codex_config::read_codex_config_text().expect("read activated config");
+        let original = codex_config::read_codex_model_catalog_snapshot(&live)
+            .expect("validate official catalog binding")
+            .expect("published official catalog");
+        assert_eq!(original["models"][0]["context_window"], 128_000);
+        let mut drifted = live
+            .parse::<toml_edit::DocumentMut>()
+            .expect("parse activated config");
+        drifted["model_context_window"] = toml_edit::value(8192);
+        drifted["model_auto_compact_token_limit"] = toml_edit::value(4096);
+        codex_config::write_codex_live_config_atomic(Some(&drifted.to_string()))
+            .expect("write stale global overrides");
+
+        let report = inspect(&state).expect("inspect stale official context");
+        assert_eq!(report.state, CodexConfigConsistencyState::ExternalDrift);
+        assert_eq!(
+            report.changed_keys,
+            vec!["model_auto_compact_token_limit", "model_context_window"]
+        );
+        let applied = resolve_for_command(
+            &state,
+            report
+                .actual_fingerprint
+                .expect("context drift fingerprint"),
+            CodexConfigConsistencyAction::ApplyCcsm,
+        )
+        .await
+        .expect("remove official global overrides");
+        assert_eq!(applied.state, CodexConfigConsistencyState::Consistent);
+        let committed = codex_config::read_codex_config_text().expect("read repaired config");
+        let repaired = committed
+            .parse::<toml_edit::DocumentMut>()
+            .expect("parse repaired config");
+        for key in CODEX_GLOBAL_CONTEXT_KEYS {
+            assert!(repaired.get(key).is_none());
+        }
+        let catalog = codex_config::read_codex_model_catalog_snapshot(&committed)
+            .expect("validate repaired official catalog binding")
+            .expect("published repaired catalog");
+        assert_eq!(
+            catalog, original,
+            "stale globals must never enter the catalog"
+        );
     }
 
     #[test]
@@ -1542,6 +1946,84 @@ wire_api = "responses"
         assert_eq!(result.state, CodexConfigConsistencyState::Unavailable);
         assert_eq!(result.reason.as_deref(), Some("invalid_toml"));
         assert!(result.actual_fingerprint.is_none());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn direct_repair_preserves_migrated_provider_catalog_and_bearer() {
+        let _home = TestHomeGuard::new();
+        crate::settings::reload_settings().expect("reload settings");
+        let (state, provider_id) = seed_provider();
+        let mut provider = state
+            .db
+            .get_provider_by_id(&provider_id, AppType::Codex.as_str())
+            .expect("read provider")
+            .expect("provider exists");
+        provider.settings_config["config"] = json!(
+            "model = \"gpt-5.5\"\nmodel_provider = \"openai\"\n\n[model_providers.openai]\nname = \"Custom\"\nbase_url = \"https://example.test/v1\"\nwire_api = \"responses\"\n"
+        );
+        provider.settings_config["auth"]["OPENAI_API_KEY"] = json!("<redacted>");
+        state
+            .db
+            .save_provider(AppType::Codex.as_str(), &provider)
+            .expect("save legacy reserved provider");
+        let native_auth = json!({"auth_mode":"chatgpt","tokens":{"access_token":"<redacted>"}});
+        codex_config::write_codex_live_atomic(&native_auth, None).expect("seed native login");
+        crate::services::provider::write_live_with_common_config(
+            &state.db,
+            &AppType::Codex,
+            &provider,
+        )
+        .expect("activate reserved provider");
+
+        let configured = codex_config::read_codex_config_text().expect("read activated config");
+        let provider_alias = active_model_provider_id_from_text(&configured)
+            .expect("parse configured provider")
+            .expect("migrated provider alias");
+        assert_ne!(provider_alias, "openai");
+        assert_eq!(
+            inspect(&state).expect("inspect activated provider").state,
+            CodexConfigConsistencyState::Consistent
+        );
+
+        let mut drifted = configured
+            .parse::<toml_edit::DocumentMut>()
+            .expect("parse activated config");
+        drifted["model_providers"][provider_alias.as_str()]["base_url"] =
+            toml_edit::value("https://foreign.example.test/v1");
+        codex_config::write_codex_live_config_atomic(Some(&drifted.to_string()))
+            .expect("write endpoint drift");
+        let report = inspect(&state).expect("inspect endpoint drift");
+        assert_eq!(report.state, CodexConfigConsistencyState::ExternalDrift);
+        assert_eq!(
+            report.changed_keys,
+            vec![format!("model_providers.{provider_alias}.base_url")]
+        );
+
+        let applied = resolve_for_command(
+            &state,
+            report.actual_fingerprint.expect("actual fingerprint"),
+            CodexConfigConsistencyAction::ApplyCcsm,
+        )
+        .await
+        .expect("repair endpoint drift");
+        assert_eq!(applied.state, CodexConfigConsistencyState::Consistent);
+        let repaired = codex_config::read_codex_config_text().expect("read repaired config");
+        assert_eq!(
+            codex_config::extract_codex_experimental_bearer_token(&repaired).as_deref(),
+            Some("<redacted>")
+        );
+        let catalog = codex_config::read_codex_model_catalog_snapshot(&repaired)
+            .expect("validate repaired catalog binding")
+            .expect("published catalog");
+        assert_eq!(
+            catalog["ccSwitchModelProvider"].as_str(),
+            Some(provider_alias.as_str())
+        );
+        let observed_auth: serde_json::Value =
+            crate::config::read_json_file(&codex_config::get_codex_auth_path())
+                .expect("read preserved native login");
+        assert_eq!(observed_auth, native_auth);
     }
 
     fn seed_drifted_state() -> (TestHomeGuard, crate::store::AppState, String) {
@@ -1564,9 +2046,9 @@ wire_api = "responses"
         (home, state, provider_id)
     }
 
-    #[test]
+    #[tokio::test]
     #[serial]
-    fn keep_codex_records_the_full_evidence_acknowledgement() {
+    async fn keep_codex_records_the_full_evidence_acknowledgement() {
         let (_home, state, provider_id) = seed_drifted_state();
         let before = inspect(&state).expect("inspect drift");
         let actual = before
@@ -1574,11 +2056,12 @@ wire_api = "responses"
             .clone()
             .expect("actual fingerprint");
 
-        let after = resolve(
+        let after = resolve_for_command(
             &state,
             actual.clone(),
             CodexConfigConsistencyAction::KeepCodex,
         )
+        .await
         .expect("keep Codex changes");
 
         assert_eq!(after.state, CodexConfigConsistencyState::ExternalDrift);
@@ -1599,9 +2082,9 @@ wire_api = "responses"
         );
     }
 
-    #[test]
+    #[tokio::test]
     #[serial]
-    fn later_persists_an_acknowledgement_for_the_same_evidence() {
+    async fn later_persists_an_acknowledgement_for_the_same_evidence() {
         let (_home, state, _) = seed_drifted_state();
         let before = inspect(&state).expect("inspect drift");
         let actual = before
@@ -1609,7 +2092,9 @@ wire_api = "responses"
             .clone()
             .expect("actual fingerprint");
 
-        resolve(&state, actual, CodexConfigConsistencyAction::Later).expect("defer Codex changes");
+        resolve_for_command(&state, actual, CodexConfigConsistencyAction::Later)
+            .await
+            .expect("defer Codex changes");
 
         let acknowledgement = read_acknowledgement(&state)
             .expect("read acknowledgement")
@@ -1622,12 +2107,13 @@ wire_api = "responses"
         assert_eq!(acknowledgement.provider_id, before.provider_id);
     }
 
-    #[test]
+    #[tokio::test]
     #[serial]
-    fn acknowledged_evidence_is_hidden_from_automatic_inspection_but_manual_check_can_show_it() {
+    async fn acknowledged_evidence_is_hidden_from_automatic_inspection_but_manual_check_can_show_it(
+    ) {
         let (_home, state, _) = seed_drifted_state();
         let before = inspect(&state).expect("inspect drift");
-        resolve(
+        resolve_for_command(
             &state,
             before
                 .actual_fingerprint
@@ -1635,6 +2121,7 @@ wire_api = "responses"
                 .expect("actual fingerprint"),
             CodexConfigConsistencyAction::Later,
         )
+        .await
         .expect("defer Codex changes");
 
         let hidden = suppress_acknowledged_report(&state, inspect(&state).expect("inspect"), false)
@@ -1662,9 +2149,9 @@ wire_api = "responses"
         assert_ne!(changed.reason.as_deref(), Some("acknowledged"));
     }
 
-    #[test]
+    #[tokio::test]
     #[serial]
-    fn apply_ccsm_uses_compare_and_swap_and_creates_a_drift_backup() {
+    async fn apply_ccsm_uses_compare_and_swap_and_creates_a_drift_backup() {
         let (_home, state, _) = seed_drifted_state();
         let live_path = codex_config::get_codex_config_path();
         let mut live = fs::read_to_string(&live_path)
@@ -1684,10 +2171,18 @@ wire_api = "responses"
             .clone()
             .expect("actual fingerprint");
 
-        let after = resolve(&state, actual, CodexConfigConsistencyAction::ApplyCcsm)
+        let publications = codex_config::codex_catalog_publication_count();
+        let activation_probes = RUNTIME_ACTIVATION_PROBES.get();
+        let after = resolve_for_command(&state, actual, CodexConfigConsistencyAction::ApplyCcsm)
+            .await
             .expect("apply CCSM config");
 
         assert_eq!(after.state, CodexConfigConsistencyState::Consistent);
+        assert_eq!(RUNTIME_ACTIVATION_PROBES.get(), activation_probes + 1);
+        assert_eq!(
+            codex_config::codex_catalog_publication_count(),
+            publications + 1
+        );
         let applied = fs::read_to_string(&live_path)
             .expect("read applied live config")
             .parse::<toml::Value>()
@@ -1786,20 +2281,159 @@ wire_api = "responses"
         );
     }
 
-    #[test]
+    #[tokio::test]
     #[serial]
-    fn apply_ccsm_rejects_a_stale_live_fingerprint_before_writing() {
+    async fn runtime_refresh_reprojects_the_provider_selected_by_a_concurrent_switch() {
+        let (_home, state, original_id) = seed_drifted_state();
+        let app_type = AppType::Codex.as_str();
+        let mut next_provider = state
+            .db
+            .get_provider_by_id(&original_id, app_type)
+            .expect("read current provider")
+            .expect("current provider exists");
+        next_provider.id = "next-consistency-provider".to_string();
+        let next_config = next_provider.settings_config["config"]
+            .as_str()
+            .expect("provider config")
+            .replace("https://example.test/v1", "https://next.example.test/v1");
+        next_provider.settings_config["config"] = json!(next_config);
+        state
+            .db
+            .save_provider(app_type, &next_provider)
+            .expect("save next provider");
+
+        let switch_guard = state.proxy_service.lock_switch_for_app(app_type).await;
+        let mut refresh = std::pin::pin!(reproject_current_ccsm_config(&state));
+        assert!(futures::poll!(refresh.as_mut()).is_pending());
+        state
+            .db
+            .set_current_provider(app_type, &next_provider.id)
+            .expect("switch selected provider");
+        crate::settings::set_current_provider(&AppType::Codex, Some(&next_provider.id))
+            .expect("switch locally selected provider");
+        drop(switch_guard);
+
+        let report = refresh.await.expect("reproject after provider switch");
+        assert_eq!(
+            report.provider_id.as_deref(),
+            Some(next_provider.id.as_str())
+        );
+        let live = fs::read_to_string(codex_config::get_codex_config_path())
+            .expect("read reprojected config")
+            .parse::<toml_edit::DocumentMut>()
+            .expect("parse reprojected config");
+        assert_eq!(
+            live["model_providers"]["ccsm-provider"]["base_url"].as_str(),
+            Some("https://next.example.test/v1")
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn apply_ccsm_rechecks_the_fingerprint_after_a_concurrent_switch() {
         let (_home, state, _) = seed_drifted_state();
-        let error = resolve(
+        let actual = inspect(&state)
+            .expect("inspect drift")
+            .actual_fingerprint
+            .expect("actual fingerprint");
+        let switch_guard = state
+            .proxy_service
+            .lock_switch_for_app(AppType::Codex.as_str())
+            .await;
+        let mut apply = std::pin::pin!(resolve_for_command(
+            &state,
+            actual,
+            CodexConfigConsistencyAction::ApplyCcsm,
+        ));
+        let publications = codex_config::codex_catalog_publication_count();
+        assert!(futures::poll!(apply.as_mut()).is_pending());
+        let live_path = codex_config::get_codex_config_path();
+        let mut switched = fs::read_to_string(&live_path)
+            .expect("read drifted config")
+            .parse::<toml_edit::DocumentMut>()
+            .expect("parse drifted config");
+        switched["model"] = toml_edit::value("switched-model");
+        let switched = switched.to_string();
+        codex_config::write_codex_live_config_atomic(Some(&switched))
+            .expect("write switched provider config");
+        drop(switch_guard);
+
+        let error = apply.await.expect_err("the switch invalidated the preview");
+        assert!(error
+            .to_string()
+            .contains("codex_config_consistency_stale_fingerprint"));
+        assert_eq!(
+            codex_config::codex_catalog_publication_count(),
+            publications
+        );
+        assert_eq!(
+            fs::read_to_string(live_path).expect("read live config"),
+            switched
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn apply_ccsm_rejects_a_stale_live_fingerprint_before_writing() {
+        let (_home, state, _) = seed_drifted_state();
+        let publications = codex_config::codex_catalog_publication_count();
+        let error = resolve_for_command(
             &state,
             "stale-fingerprint".to_string(),
             CodexConfigConsistencyAction::ApplyCcsm,
         )
+        .await
         .expect_err("stale fingerprint must not overwrite Codex changes");
 
         assert!(error
             .to_string()
             .contains("codex_config_consistency_stale_fingerprint"));
+        assert_eq!(
+            codex_config::codex_catalog_publication_count(),
+            publications
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn apply_ccsm_rechecks_live_config_before_publishing_catalog() {
+        let (_home, state, _) = seed_drifted_state();
+        let actual = inspect(&state)
+            .expect("inspect drift")
+            .actual_fingerprint
+            .expect("actual fingerprint");
+        let live_path = codex_config::get_codex_config_path();
+        let mut changed = fs::read_to_string(&live_path)
+            .expect("read drifted config")
+            .parse::<toml_edit::DocumentMut>()
+            .expect("parse drifted config");
+        changed["model"] = toml_edit::value("external-model");
+        let changed = changed.to_string();
+        let publications = codex_config::codex_catalog_publication_count();
+        codex_config::set_test_codex_reconcile_mutations(vec![changed.as_bytes().to_vec()]);
+
+        let error = resolve_for_command(&state, actual, CodexConfigConsistencyAction::ApplyCcsm)
+            .await
+            .expect_err("concurrent live edit must invalidate the preview");
+
+        assert!(error
+            .to_string()
+            .contains("codex_config_consistency_stale_fingerprint"));
+        assert_eq!(
+            codex_config::codex_catalog_publication_count(),
+            publications
+        );
+        assert_eq!(
+            fs::read_to_string(live_path).expect("read live config"),
+            changed
+        );
+        assert!(!fs::read_dir(codex_config::get_codex_config_dir())
+            .expect("read Codex config directory")
+            .flatten()
+            .any(|entry| entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("config.toml.ccsm-drift-")));
     }
 
     #[test]

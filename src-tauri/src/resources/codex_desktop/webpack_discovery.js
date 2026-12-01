@@ -42,10 +42,102 @@ const codexWebpackExportRecord = (value) => {
     return false;
   }
 };
+const codexWebpackInitializedExports = (module, id) => {
+  if (codexWebpackOwnData(module, "id") !== id) return undefined;
+  const error = Object.getOwnPropertyDescriptor(module, "error");
+  if (error && (!("value" in error) || error.value !== undefined))
+    return undefined;
+  return codexWebpackOwnData(module, "exports");
+};
+const codexWebpackNativeVisibilityProvider = (runtime, cache, scope) => {
+  const factories = codexWebpackOwnData(runtime, "m");
+  const visibilityFactory = codexWebpackOwnData(factories, "Q3tq");
+  const providerFactory = codexWebpackOwnData(factories, "Q840");
+  const providerModule = codexWebpackOwnData(cache, "Q840");
+  try {
+    const visibilitySource =
+      typeof visibilityFactory === "function"
+        ? Function.prototype.toString.call(visibilityFactory)
+        : "";
+    const scopeModule = codexWebpackOwnData(cache, "OWtl");
+    if (
+      !visibilitySource.includes('"Q840"') &&
+      !providerModule &&
+      !providerFactory &&
+      !scopeModule
+    )
+      return undefined;
+    if (
+      !visibilitySource.startsWith('function(e,t,n){var r=n("Q840"),') ||
+      !visibilitySource.includes('c=n("OWtl")') ||
+      !visibilitySource.includes("_=(0,r.un)(c.u,") ||
+      !visibilitySource.includes("pN:_") ||
+      typeof providerFactory !== "function"
+    )
+      return null;
+
+    const scopeExports = codexWebpackInitializedExports(scopeModule, "OWtl");
+    if (!codexWebpackExportRecord(scopeExports)) return null;
+    const token = Object.getOwnPropertyDescriptor(scopeExports, "u");
+    const parent = Object.getOwnPropertyDescriptor(scope, "parent");
+    if (
+      token?.value !== scope ||
+      token.configurable !== false ||
+      token.enumerable !== true ||
+      token.writable !== false ||
+      codexWebpackOwnData(scope, "__scopeBrand") !== "AppScope" ||
+      typeof codexWebpackOwnData(scope, "id") !== "symbol" ||
+      !parent ||
+      !("value" in parent) ||
+      parent.value !== undefined
+    )
+      return null;
+
+    const exports = codexWebpackInitializedExports(providerModule, "Q840");
+    if (!codexWebpackExportRecord(exports)) return null;
+    const providerSource = Function.prototype.toString.call(providerFactory);
+    const exportPrefix = "function(e,t,n){n.d(t,{FU:()=>K,Ui:()=>en";
+    const declaration =
+      "function en({children:e,pendingRetainedScopes:t,scope:n,value:i}){let r=(0,G.useContext)(B),o=(0,G.useContext)(H),a=null==n.parent?void 0:r.get(n.parent.id)";
+    if (
+      !providerSource.startsWith(`${exportPrefix},`) ||
+      !providerSource.includes(declaration)
+    )
+      return null;
+    // Rspack d installs the emitted lexical getter as an immutable descriptor.
+    // Only this initialized export, verified against its own module factory,
+    // may be read. Discovery never requires a module or calls the provider.
+    const field = Object.getOwnPropertyDescriptor(exports, "Ui");
+    if (
+      field?.enumerable !== true ||
+      field.configurable !== false ||
+      field.set !== undefined ||
+      typeof field.get !== "function" ||
+      Function.prototype.toString.call(field.get) !== "()=>en"
+    )
+      return null;
+    const provider = Reflect.apply(field.get, undefined, []);
+    if (typeof provider !== "function") return null;
+    const initializedSource = Function.prototype.toString.call(provider);
+    return initializedSource.startsWith(declaration) &&
+      initializedSource.includes(
+        "let A=$(n),T=(0,X.jsx)(A,{value:c.current.chain,children:e})",
+      ) &&
+      initializedSource.endsWith(
+        "return(0,X.jsx)(B.Provider,{value:c.current.chain,children:T})}",
+      ) &&
+      providerSource.includes(initializedSource)
+      ? provider
+      : null;
+  } catch {
+    return null;
+  }
+};
 const codexInitializedWebpackPickerCandidates = (namespaces) => {
   const result = {
     nativeReasoningVisibilityRequired: false,
     nativeReasoningVisibilityAtoms: [],
+    nativeReasoningVisibilityProviders: new Map(),
     queryClients: [],
     queryObserverPrototypes: [],
     scopes: [],
@@ -57,11 +149,15 @@ const codexInitializedWebpackPickerCandidates = (namespaces) => {
     truncated: false,
   };
   // Bounds are shared across every entry/cache in one scan, including invalid
-  // entries. Never walk arbitrary browser objects or invoke export accessors;
-  // getter-only ESM exports remain undiscovered rather than executing them.
+  // entries. The generic walk accepts only data fields on bounded records.
   const limits = {
     namespaces: 8,
-    modules: 16384,
+    // The generic candidate queue remains capped at 32,768 values. Keep the
+    // initialized-module pass at that same bound so a capability exported by
+    // a later numeric module cannot be hidden solely by the former 16,384
+    // module cutoff. Registry inspection is data-only and shares the existing
+    // field and depth bounds below.
+    modules: 32768,
     candidates: 32768,
     properties: 128,
     fields: 65536,
@@ -79,9 +175,11 @@ const codexInitializedWebpackPickerCandidates = (namespaces) => {
   const registries = new Set();
   const appServerStatusAtoms = new Set();
   const appServerStatusBindings = [];
-  const visibilityAtoms = new Set();
+  const inspectedRegistryObjects = new Set();
+  const visibilityBindings = new Map();
   let inspectedModules = 0;
   let inspectedFields = 0;
+  let inspectedRegistryFields = 0;
   const enqueue = (value, depth) => {
     if (!codexWebpackObject(value) || value === globalThis || queued.has(value))
       return;
@@ -111,6 +209,36 @@ const codexInitializedWebpackPickerCandidates = (namespaces) => {
           registries.add(field.value);
       }
     } catch {}
+  };
+  const inspectRegistryGraph = (value, depth) => {
+    if (
+      !codexWebpackObject(value) ||
+      value === globalThis ||
+      inspectedRegistryObjects.has(value)
+    )
+      return;
+    inspectedRegistryObjects.add(value);
+    inspectRegistryExport(value);
+    if (depth >= limits.depth || !codexWebpackExportRecord(value)) return;
+    let keys;
+    try {
+      keys = Object.getOwnPropertyNames(value);
+    } catch {
+      return;
+    }
+    if (keys.length > limits.properties) result.truncated = true;
+    for (
+      let field = 0;
+      field < Math.min(keys.length, limits.properties);
+      field += 1
+    ) {
+      if (inspectedRegistryFields >= limits.fields) {
+        result.truncated = true;
+        return;
+      }
+      inspectedRegistryFields += 1;
+      inspectRegistryGraph(codexWebpackOwnData(value, keys[field]), depth + 1);
+    }
   };
   const inspectAppServerStatusAtom = (runtime, moduleKey, exports) => {
     if (!codexWebpackExportRecord(exports)) return;
@@ -213,12 +341,14 @@ const codexInitializedWebpackPickerCandidates = (namespaces) => {
       // Inspect every initialized module export before the bounded object graph
       // walk so a large Rspack cache cannot hide the local registry behind the
       // candidate cap.
-      inspectRegistryExport(fields.value);
+      // Registry classes can be nested in an initialized module export after
+      // the generic picker queue has reached its candidate cap. Keep this
+      // separate, bounded data-only walk so queue admission cannot hide them.
+      inspectRegistryGraph(fields.value, 0);
       inspectAppServerStatusAtom(runtime, key, fields.value);
       // This is a read-only token for the separately guarded scope.get boundary,
       // not permission to execute an arbitrary export or resolve the atom here.
-      // The current Q3tq factory uses Rspack's data-export argument for pN;
-      // getter exports and similarly shaped objects in other modules are not it.
+      // The current Q3tq factory uses Rspack's data-export argument for pN.
       if (key === "Q3tq") {
         const atom = codexWebpackOwnData(fields.value, "pN");
         const scope = codexWebpackOwnData(atom, "scope");
@@ -228,8 +358,17 @@ const codexInitializedWebpackPickerCandidates = (namespaces) => {
           codexWebpackObject(scope) &&
           scope !== globalThis &&
           typeof codexWebpackOwnData(atom, "resolve") === "function"
-        )
-          visibilityAtoms.add(atom);
+        ) {
+          const provider = codexWebpackNativeVisibilityProvider(
+            runtime,
+            cache,
+            scope,
+          );
+          const ambiguous =
+            visibilityBindings.has(atom) &&
+            visibilityBindings.get(atom) !== provider;
+          visibilityBindings.set(atom, ambiguous ? null : provider);
+        }
       }
       enqueue(fields.value, 0);
     }
@@ -237,7 +376,7 @@ const codexInitializedWebpackPickerCandidates = (namespaces) => {
   for (let index = 0; index < candidates.length; index += 1) {
     const { value, depth } = candidates[index];
     result.candidateCount += 1;
-    if (visibilityAtoms.has(value)) continue;
+    if (visibilityBindings.has(value)) continue;
     const isClient = ["getQueryCache", "getQueryData", "setQueryData"].every(
       (name) => codexDeclaredMethod(value, name),
     );
@@ -283,7 +422,11 @@ const codexInitializedWebpackPickerCandidates = (namespaces) => {
       enqueue(codexWebpackOwnData(value, keys[field]), depth + 1);
     }
   }
-  result.nativeReasoningVisibilityAtoms = Array.from(visibilityAtoms);
+  result.nativeReasoningVisibilityAtoms = Array.from(visibilityBindings.keys());
+  for (const [atom, provider] of visibilityBindings) {
+    if (provider !== undefined)
+      result.nativeReasoningVisibilityProviders.set(atom, provider);
+  }
   // Numeric runtime entries are only architecture evidence. Require the
   // downstream visibility proof when the initialized native atom itself has
   // been validated. The caller keeps an unresolved import fail-closed while a

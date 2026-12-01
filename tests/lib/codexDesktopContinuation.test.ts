@@ -125,6 +125,7 @@ const createHarness = (
   }));
   const failedThread: {
     id: string;
+    source: string;
     model: string | null;
     modelProvider?: string;
     status?: unknown;
@@ -142,6 +143,7 @@ const createHarness = (
     pendingOperations?: unknown;
   } = {
     id: "exact-thread",
+    source: "appServer",
     model: "request-model",
     turns: [
       {
@@ -2485,6 +2487,105 @@ describe("Codex usage-limit continuation", () => {
   };
   const dailyUsageMessage =
     "Daily usage limit exceeded. The upstream provider's daily Codex allowance is exhausted.";
+
+  it.each([
+    { source: { subAgent: "review" } },
+    { source: { sub_agent: "review" }, threadSource: "user" },
+    {
+      source: { thread_spawn: { parent_thread_id: "main-thread" } },
+      threadSource: "user",
+    },
+    { source: "appServer", thread_source: "subagent" },
+    { source: "appServer", threadSource: "user", thread_source: "subagent" },
+    { source: "appServer", threadSource: "user", isSubagent: true },
+    { source: "appServer", threadSource: "user", isSubAgent: true },
+    { source: "appServer", threadSource: "user", is_subagent: true },
+    { source: "appServer", threadSource: "user", isSubagent: "true" },
+    { source: "subagent", threadSource: "user" },
+    { source: "subAgent", threadSource: "user" },
+    { source: "sub_agent", threadSource: "user" },
+    { source: "subAgentReview", threadSource: "user" },
+    { source: "subAgentCompact", threadSource: "user" },
+    { source: "subAgentThreadSpawn", threadSource: "user" },
+    { source: "subagent_review", threadSource: "user" },
+    { source: "subagent_compact", threadSource: "user" },
+    { source: "subagent_thread_spawn_main-thread_d1", threadSource: "user" },
+    { source: { type: "worker" }, threadSource: "user" },
+    { source: { kind: "subagent" }, threadSource: "user" },
+    { source: { type: "unknown" }, threadSource: "user" },
+    { source: "appServer", archived: true },
+    { source: "appServer", archived: "true" },
+    { source: "appServer", ephemeral: true },
+    { source: "appServer", ephemeral: "true" },
+    { source: "appServer", parentThreadId: "main-thread" },
+    { source: "appServer", parent_thread_id: "main-thread" },
+    { source: "appServer", agentRole: "worker" },
+    { source: "appServer", agent_role: "worker" },
+    { source: "appServer", attachedToThreadId: "main-thread" },
+    { source: "appServer", attached_to_thread_id: "main-thread" },
+  ])(
+    "rechecks main-chat ownership on the final usage-limit confirmation: %j",
+    async (nonMainMetadata) => {
+      const harness = createHarness(false, usageError, "failed", {
+        pauseCommitRead: true,
+      });
+      harness.failedThread.status = { type: "idle" };
+      Object.assign(harness.failedThread, { source: "appServer" });
+      prepareUsageLimit(harness);
+      await flushJobs();
+      expect(harness.job().status).toBe("prepared");
+
+      harness.state.confirmCodexContinuation("recovery-id");
+      await flushJobs();
+      expect(harness.job().status).toBe("confirming");
+      expect(harness.readCount()).toBe(3);
+      Object.assign(harness.failedThread, nonMainMetadata);
+      harness.releaseCommitRead();
+      await flushJobs();
+      expect(harness.job()).toMatchObject({
+        status: "completed",
+        submitted: false,
+        mutationAttempted: false,
+      });
+      expect(
+        harness.state.commitCodexContinuation("recovery-id"),
+      ).toMatchObject({ started: false });
+      expect(harness.startTurn).not.toHaveBeenCalled();
+      expect(harness.api.readCodexContinuationMarkers()).toEqual({});
+    },
+  );
+
+  it.each(["forkedFromId", "forked_from_id"])(
+    "submits usage-limit continuation for a main chat with user fork lineage: %s",
+    async (forkField) => {
+      const harness = createHarness(false, usageError);
+      Object.assign(harness.failedThread, {
+        status: { type: "idle" },
+        threadSource: "user",
+        isSubAgent: false,
+        [forkField]: "original-main-thread",
+      });
+      expect(prepareUsageLimit(harness)).toMatchObject({ started: true });
+      await flushJobs();
+      expect(harness.job().status).toBe("prepared");
+      harness.state.confirmCodexContinuation("recovery-id");
+      await flushJobs();
+      expect(harness.job().status).toBe("confirmed");
+      harness.state.commitCodexContinuation("recovery-id");
+      await flushJobs();
+
+      expect(harness.job()).toMatchObject({
+        status: "completed",
+        submitted: true,
+      });
+      expect(harness.startTurn).toHaveBeenCalledOnce();
+      expect(harness.startTurn).toHaveBeenCalledWith({
+        threadId: "exact-thread",
+        input: [{ type: "text", text: "continue" }],
+      });
+    },
+  );
+
   it("submits literal continue when the bounded turn page omits its optional cursor", async () => {
     const harness = createHarness(false, usageError, "failed", {
       boundedHistoryPage: {
@@ -3116,6 +3217,50 @@ describe("Codex usage-limit continuation", () => {
     });
     expect(harness.job()).not.toHaveProperty("usageLimitReadUnavailable");
     expect(harness.startTurn).not.toHaveBeenCalled();
+  });
+
+  it("reports an initial notLoaded proxy read as unavailable", async () => {
+    const harness = createHarness(false, usageError);
+    harness.failedThread.status = { type: "notLoaded" };
+    prepareUsageLimit(harness);
+    await flushJobs();
+
+    expect(harness.job()).toMatchObject({
+      status: "completed",
+      submitted: false,
+      mutationAttempted: false,
+      usageLimitDeferred: true,
+      usageLimitReadUnavailable: true,
+    });
+    expect(harness.startTurn).not.toHaveBeenCalled();
+  });
+
+  it("continues a main chat on a verified peer after notLoaded initial read", async () => {
+    const harness = createHarness(false, usageError);
+    const peer = createHarness(false, usageError);
+    harness.failedThread.status = { type: "notLoaded" };
+    peer.failedThread.status = { type: "idle" };
+    harness.state.appServerClients.push(...peer.state.appServerClients);
+
+    expect(prepareUsageLimit(harness)).toMatchObject({ started: true });
+    await flushJobs();
+    expect(harness.job().status).toBe("prepared");
+    harness.state.confirmCodexContinuation("recovery-id");
+    await flushJobs();
+    harness.state.commitCodexContinuation("recovery-id");
+    await flushJobs();
+
+    expect(harness.job()).toMatchObject({
+      status: "completed",
+      submitted: true,
+      mutationAttempted: true,
+    });
+    expect(harness.startTurn).not.toHaveBeenCalled();
+    expect(peer.startTurn).toHaveBeenCalledOnce();
+    expect(peer.startTurn).toHaveBeenCalledWith({
+      threadId: "exact-thread",
+      input: [{ type: "text", text: "continue" }],
+    });
   });
 
   it.each([

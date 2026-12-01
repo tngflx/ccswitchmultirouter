@@ -157,7 +157,7 @@ describe("Codex Desktop picker observer diagnostics", () => {
     }
   });
 
-  it("proves current scope ownership once per diagnostics sample across managed caches", () => {
+  it("reports the scope proof from each observer sample independently of reconciliation", () => {
     const first = harness((value) => ({ models: value.data }));
     const second = harness((value) => ({ models: value.data }));
     try {
@@ -167,10 +167,20 @@ describe("Codex Desktop picker observer diagnostics", () => {
       );
       const root = { current: {} };
       const enabled = new Set(efforts);
+      const reconciliation = Object.freeze({
+        status: "unverified",
+        ownerScopeCount: 9,
+        canonicalOwnerRefusalReason: "hints_incomplete",
+      });
       const state = {
         ...first.state,
         nativeReasoningVisibilityRequired: true,
         nativeReasoningVisibilityAtoms: [{ scope: {}, resolve: vi.fn() }],
+        nativeReasoningVisibilityReconciliation: reconciliation,
+        scopedAppServerScopeHintScan: {
+          status: "capped",
+          reason: "object_limit",
+        },
         scopedAppServerScopeCandidates: new Set(
           clients.map((queryClient) => ({
             chain: {},
@@ -200,18 +210,36 @@ describe("Codex Desktop picker observer diagnostics", () => {
           ${native}
         `,
       );
-      expect(read()).toMatchObject({
+      expect(read({ includeModelObservations: true })).toMatchObject({
         status: "ready",
         successObserverCount: 2,
+        modelObservations: { queryRowsVerified: true },
+        ownerInspection: {
+          status: "verified",
+          ownerScopeCount: 2,
+          canonicalOwnerRefusalReason: null,
+        },
       });
       for (const resolveCache of resolveCaches)
         expect(resolveCache).toHaveBeenCalledTimes(1);
 
       root.current = {};
-      expect(read()).toMatchObject({
+      expect(read({ includeModelObservations: true })).toMatchObject({
         status: "unverified",
         nativeVisibilityUnverifiedObserverCount: 2,
+        modelObservations: { queryRowsVerified: false },
+        ownerInspection: {
+          status: "unverified",
+          ownerScopeCount: 0,
+          canonicalOwnerCounts: {
+            hintScanStatus: "unknown",
+            hintScanReason: null,
+          },
+        },
       });
+      expect(state.nativeReasoningVisibilityReconciliation).toBe(
+        reconciliation,
+      );
     } finally {
       second.dispose();
       first.dispose();

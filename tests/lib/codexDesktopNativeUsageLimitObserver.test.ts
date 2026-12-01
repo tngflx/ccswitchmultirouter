@@ -47,6 +47,7 @@ const session = (id: string, status = "active", turnStatus = "inProgress") => ({
   readState: undefined as unknown,
   thread: {
     id,
+    source: "appServer",
     status: {
       type: status,
       ...(status === "active" ? { activeFlags: [] } : {}),
@@ -63,7 +64,6 @@ const session = (id: string, status = "active", turnStatus = "inProgress") => ({
     error: null as Record<string, unknown> | null,
   },
 });
-
 type Session = ReturnType<typeof session>;
 type Candidate = {
   threadId: string;
@@ -78,7 +78,15 @@ type ProxyTurn = Pick<Candidate, "threadId" | "turnId" | "observedAtMs">;
 type Scan = {
   candidates: Candidate[];
   complete: boolean;
+  scanInProgress?: boolean;
   staleProxyTurns?: ProxyTurn[];
+  completedProxyTurns?: ProxyTurn[];
+  unlistedProxyTurns?: ProxyTurn[];
+  mainChatProxyTurns?: (ProxyTurn & { model: string })[];
+  conflictingThreadIds?: string[];
+  unreadyTurns?: (Pick<Candidate, "threadId" | "turnId"> & {
+    readAtMs: number;
+  })[];
 };
 
 const incompleteScan = (candidates: unknown[] = []) => ({
@@ -118,6 +126,7 @@ const harness = (...sessions: Session[]) => {
     appServerClients: object[];
     collectCodexNativeUsageLimitCandidates: (
       proxyTurns?: ProxyTurn[],
+      scanId?: string | null,
     ) => Promise<Scan | null>;
     getCodexNativeUsageLimitCandidate: (
       threadId: string,
@@ -301,6 +310,63 @@ describe("native Codex usage-limit observation", () => {
     ]);
   });
 
+  it("discovers failed Codex Desktop main chats exposed as vscode sessions", async () => {
+    const target = session("vscode-main");
+    target.thread.source = "vscode";
+    target.readState = {
+      firstUnread: { type: "turn", turnId: target.turn.id },
+      revision: "vscode-main-revision",
+    };
+    const { state, request } = harness(target);
+    const original = request.getMockImplementation()!;
+    request.mockImplementation(async (method, params) => {
+      if (method === "thread/loaded/list")
+        return { data: [], nextCursor: null };
+      if (method === "thread/list") {
+        const sourceKinds = Array.isArray(params.sourceKinds)
+          ? params.sourceKinds
+          : [];
+        if (!sourceKinds.includes("vscode"))
+          return { data: [], readStates: {}, nextCursor: null };
+        return {
+          data: [structuredClone(target.thread)],
+          readStates: {
+            [target.thread.id]: structuredClone(target.readState),
+          },
+          nextCursor: null,
+        };
+      }
+      return original(method, params);
+    });
+
+    expectCompleteScan(
+      await state.collectCodexNativeUsageLimitCandidates(),
+    ).toEqual([]);
+    fail(target);
+    expectCompleteScan(
+      await state.collectCodexNativeUsageLimitCandidates(),
+    ).toEqual([
+      expect.objectContaining({
+        threadId: target.thread.id,
+        turnId: target.turn.id,
+      }),
+    ]);
+    const persistedListCalls = request.mock.calls.filter(
+      ([method]) => method === "thread/list",
+    );
+    expect(persistedListCalls.length).toBeGreaterThan(0);
+    expect(persistedListCalls).toEqual(
+      expect.arrayContaining([
+        [
+          "thread/list",
+          expect.objectContaining({
+            sourceKinds: ["vscode", "appServer"],
+          }),
+        ],
+      ]),
+    );
+  });
+
   it("accepts a terminal loaded-session page when its cursor is omitted", async () => {
     const target = session("loaded-cursorless");
     const { state, request } = harness(target);
@@ -317,6 +383,44 @@ describe("native Codex usage-limit observation", () => {
     expectCompleteScan(
       await state.collectCodexNativeUsageLimitCandidates(),
     ).toEqual([
+      expect.objectContaining({
+        threadId: target.thread.id,
+        turnId: target.turn.id,
+      }),
+    ]);
+  });
+
+  it("does not complete persisted discovery when a non-empty page omits its cursor", async () => {
+    const target = session("persisted-cursorless", "idle");
+    target.readState = {
+      firstUnread: { type: "turn", turnId: target.turn.id },
+      revision: "persisted-delivery",
+    };
+    const earlier = Array.from({ length: 32 }, (_, index) =>
+      session(`persisted-earlier-${index}`, "idle"),
+    );
+    const { state, request } = harness(...earlier, target);
+    const original = request.getMockImplementation()!;
+    let omitCursor = true;
+    request.mockImplementation(async (method, params) => {
+      const response = await original(method, params);
+      if (method === "thread/list" && params.cursor == null && omitCursor) {
+        omitCursor = false;
+        const { nextCursor: _nextCursor, ...cursorless } = response as Record<
+          string,
+          unknown
+        >;
+        return cursorless;
+      }
+      return response;
+    });
+
+    fail(target);
+    const first = await state.collectCodexNativeUsageLimitCandidates();
+    expect(first?.complete).toBe(false);
+
+    const retry = await state.collectCodexNativeUsageLimitCandidates();
+    expectCompleteScan(retry).toEqual([
       expect.objectContaining({
         threadId: target.thread.id,
         turnId: target.turn.id,
@@ -351,7 +455,19 @@ describe("native Codex usage-limit observation", () => {
         ).toEqual({
           candidates: [],
           complete: true,
-          staleProxyTurns: turnStatus === "completed" ? [old, same] : [old],
+          staleProxyTurns: [old],
+          ...(turnStatus === "completed"
+            ? { completedProxyTurns: [same] }
+            : {
+                unreadyTurns: [
+                  {
+                    threadId: same.threadId,
+                    turnId: same.turnId,
+                    readAtMs: expect.any(Number),
+                  },
+                ],
+              }),
+          unlistedProxyTurns: [omitted],
         });
         expect(
           request.mock.calls.filter(
@@ -369,6 +485,323 @@ describe("native Codex usage-limit observation", () => {
             },
           ],
         ]);
+      }
+    },
+  );
+
+  it.each([
+    ["typed usage limit", true, 1],
+    ["generic Desktop failure", true, 1],
+    ["a long-running request", true, 1],
+    ["model on the turn only", true, 1],
+    ["model omitted from both", false, 1],
+    ["attached chat", false, 0],
+    ["worker chat", false, 0],
+    ["a newer turn", false, 1],
+    ["a future proxy epoch", false, 1],
+    ["pending approval", false, 1],
+    ["pending user input", false, 1],
+    ["another client reports a worker", false, 1],
+    ["another client reports a different model", false, 2],
+  ] as const)(
+    "verifies the exact proxy ticket for a settled main chat (%s)",
+    async (scenario, recoverable, headReads) => {
+      const target = session("proxy-main-chat");
+      fail(target);
+      const { state, request, makeClient } = harness(target);
+      const original = request.getMockImplementation()!;
+      const proxy = {
+        threadId: target.thread.id,
+        turnId: target.turn.id,
+        observedAtMs:
+          Date.now() +
+          (scenario === "a long-running request" ? -300_000 : 0) +
+          (scenario === "a future proxy epoch" ? 300_000 : 0),
+      };
+      const metadata = {
+        ...target.thread,
+        ...(scenario === "attached chat"
+          ? { attachedToThreadId: "parent" }
+          : {}),
+        ...(scenario === "worker chat" ? { agentRole: "worker" } : {}),
+        ...(scenario === "pending approval" ? { pendingApproval: true } : {}),
+        ...(scenario === "pending user input"
+          ? { waitingOnUserInput: true }
+          : {}),
+        ...(scenario.startsWith("model ") ? { model: undefined } : {}),
+      };
+      const turn = {
+        ...target.turn,
+        ...(scenario === "a newer turn" ? { id: "replacement" } : {}),
+        ...(scenario === "model on the turn only"
+          ? { model: target.thread.model }
+          : {}),
+        ...(scenario === "generic Desktop failure"
+          ? {
+              error: {
+                message: "Something went wrong.",
+                codexErrorInfo: "other",
+                additionalDetails: null,
+              },
+            }
+          : {}),
+      };
+      const read = async (method: string, params: Record<string, unknown>) => {
+        if (method === "thread/read") return { thread: metadata };
+        if (method === "thread/turns/list")
+          return { data: [turn], nextCursor: null };
+        return original(method, params);
+      };
+      request.mockImplementation(read);
+      const peer = vi.fn(read);
+      if (scenario.startsWith("another client")) {
+        peer.mockImplementation(async (method, params) => {
+          if (method === "thread/read")
+            return {
+              thread: {
+                ...metadata,
+                ...(scenario === "another client reports a worker"
+                  ? { parentThreadId: "parent" }
+                  : { model: "other-model" }),
+              },
+            };
+          return read(method, params);
+        });
+        state.appServerClients.push(makeClient("local", peer));
+      }
+      const scan = await state.collectCodexNativeUsageLimitCandidates([proxy]);
+      expectCompleteScan(scan).toEqual([]);
+      expect(scan?.mainChatProxyTurns ?? []).toEqual(
+        recoverable ? [{ ...proxy, model: target.thread.model }] : [],
+      );
+      expect(scan?.conflictingThreadIds ?? []).toEqual(
+        scenario === "attached chat" || scenario.includes("worker")
+          ? [target.thread.id]
+          : [],
+      );
+      expect(
+        [...request.mock.calls, ...peer.mock.calls].filter(
+          ([method]) => method === "thread/turns/list",
+        ),
+      ).toHaveLength(headReads);
+    },
+  );
+
+  it("withdraws a prior candidate that belongs to a child chat even during a partial scan", async () => {
+    const target = session("ownership-changed");
+    const unrelated = session("unrelated-read");
+    const { state, request } = harness(target, unrelated);
+    expectCompleteScan(
+      await state.collectCodexNativeUsageLimitCandidates(),
+    ).toEqual([]);
+    fail(target);
+    expectCompleteScan(
+      await state.collectCodexNativeUsageLimitCandidates(),
+    ).toEqual([expect.objectContaining({ threadId: target.thread.id })]);
+    const original = request.getMockImplementation()!;
+    request.mockImplementation(async (method, params) => {
+      if (method === "thread/read") {
+        if (params.threadId === unrelated.thread.id) throw new Error("Busy");
+        return { thread: { ...target.thread, parentThreadId: "parent" } };
+      }
+      return original(method, params);
+    });
+    expect(await state.collectCodexNativeUsageLimitCandidates()).toEqual({
+      ...incompleteScan(),
+      conflictingThreadIds: [target.thread.id],
+    });
+    expect(
+      state.getCodexNativeUsageLimitCandidate(target.thread.id, target.turn.id),
+    ).toBeNull();
+  });
+
+  it("reports an exact worker exclusion from a peer with no prior candidate or proxy failure", async () => {
+    const mainChats = ["main-one", "main-two", "main-three"].map((id) =>
+      session(id),
+    );
+    const childIds = ["worker", "attached-chat"];
+    const legacyCopies = childIds.map((id) => session(id));
+    const reportingRenderer = harness(...mainChats, ...legacyCopies);
+    await reportingRenderer.state.collectCodexNativeUsageLimitCandidates();
+    for (const target of [...mainChats, ...legacyCopies]) fail(target);
+    const reported =
+      await reportingRenderer.state.collectCodexNativeUsageLimitCandidates();
+    expectCompleteScan(reported).toHaveLength(5);
+
+    const worker = session(childIds[0]);
+    Object.assign(worker.thread, { parentThreadId: "parent" });
+    const attached = session(childIds[1]);
+    Object.assign(attached.thread, { attachedToThreadId: "parent" });
+    const unknown = session("unknown");
+    Object.assign(unknown.thread, { source: undefined });
+    const unreadable = session("unrelated-unreadable");
+    const { state, request } = harness(worker, attached, unknown, unreadable);
+    const original = request.getMockImplementation()!;
+    request.mockImplementation(async (method, params) => {
+      if (method === "thread/read" && params.threadId === unreadable.thread.id)
+        throw new Error("Unrelated thread read failed");
+      return original(method, params);
+    });
+
+    const peer = await state.collectCodexNativeUsageLimitCandidates();
+    expect(peer).toEqual({
+      ...incompleteScan(),
+      conflictingThreadIds: childIds,
+    });
+    expect(
+      request.mock.calls.some(([method]) => method === "thread/turns/list"),
+    ).toBe(false);
+  });
+
+  it("keeps worker exclusions while reusing a completed listing without extra thread reads", async () => {
+    const worker = session("worker");
+    Object.assign(worker.thread, { agentRole: "worker" });
+    const { state, request } = harness(worker);
+    const scanId = "worker-exclusion-scan";
+
+    for (let poll = 0; poll < 3; poll++) {
+      expect(
+        await state.collectCodexNativeUsageLimitCandidates([], scanId),
+      ).toEqual({
+        complete: true,
+        candidates: [],
+        conflictingThreadIds: [worker.thread.id],
+      });
+    }
+    expect(
+      request.mock.calls.filter(([method]) => method === "thread/read"),
+    ).toEqual([
+      ["thread/read", { threadId: worker.thread.id, includeTurns: false }],
+    ]);
+  });
+
+  it.each([
+    ["native", "active"],
+    ["native", "pending approval"],
+    ["native", "pending requests"],
+    ["native", "malformed pending state"],
+    ["proxy", "active"],
+    ["proxy", "pending approval"],
+    ["proxy", "pending requests"],
+    ["proxy", "malformed pending state"],
+    ["proxy", "unreadable peer"],
+    ["proxy", "peer disagrees"],
+    ["proxy", "future ticket"],
+  ] as const)(
+    "reconciles a previously eligible %s main chat during a partial scan (%s)",
+    async (kind, transition) => {
+      vi.useFakeTimers();
+      try {
+        const target = session("recovery-head");
+        const unrelated = session("unrelated");
+        const { state, request, makeClient } = harness(target, unrelated);
+        const original = request.getMockImplementation()!;
+        const failedProxy = {
+          threadId: target.thread.id,
+          turnId: target.turn.id,
+          observedAtMs: Date.now(),
+        };
+        const proxy = kind === "proxy" ? [failedProxy] : [];
+        if (kind === "native")
+          await state.collectCodexNativeUsageLimitCandidates();
+        fail(target);
+        const expectEligible = (scan: Scan | null) => {
+          if (kind === "native")
+            expect(scan?.candidates).toEqual([
+              expect.objectContaining({
+                threadId: target.thread.id,
+                turnId: target.turn.id,
+              }),
+            ]);
+          else
+            expect(scan?.mainChatProxyTurns).toEqual([
+              { ...failedProxy, model: target.thread.model },
+            ]);
+        };
+        expectEligible(
+          await state.collectCodexNativeUsageLimitCandidates(proxy),
+        );
+
+        await vi.advanceTimersByTimeAsync(1);
+        const peerDisagrees = transition === "peer disagrees";
+        const peerUnreadable = transition === "unreadable peer";
+        let blocked = true;
+        const read = async (
+          method: string,
+          params: Record<string, unknown>,
+          isPeer: boolean,
+        ) => {
+          if (
+            method === "thread/read" &&
+            params.threadId === unrelated.thread.id
+          )
+            throw new Error("Unrelated read made the scan partial");
+          if (blocked && params.threadId === target.thread.id) {
+            if (isPeer && peerUnreadable)
+              throw new Error("Owning peer cannot read this chat");
+            if (!isPeer || !peerDisagrees) {
+              if (method === "thread/read") {
+                const thread = { ...target.thread };
+                if (transition === "active")
+                  return { thread: { ...thread, status: { type: "active" } } };
+                if (transition === "malformed pending state")
+                  return { thread: { ...thread, pendingApproval: "unknown" } };
+                if (transition === "pending requests")
+                  return {
+                    thread: { ...thread, pendingRequests: [{ id: "request" }] },
+                  };
+                return { thread: { ...thread, pendingApproval: true } };
+              }
+              if (method === "thread/turns/list" && transition === "active")
+                return {
+                  data: [{ ...target.turn, status: "inProgress" }],
+                  nextCursor: null,
+                };
+            }
+          }
+          return original(method, params);
+        };
+        request.mockImplementation((method, params) =>
+          read(method, params, false),
+        );
+        if (peerDisagrees || peerUnreadable)
+          state.appServerClients.push(
+            makeClient(
+              "local",
+              vi.fn((method, params) => read(method, params, true)),
+            ),
+          );
+        const currentProxy =
+          transition === "future ticket"
+            ? [{ ...failedProxy, observedAtMs: Date.now() + 1 }]
+            : proxy;
+        const expectedUnready =
+          transition === "active" ||
+          transition === "pending approval" ||
+          transition === "pending requests";
+        expect(
+          await state.collectCodexNativeUsageLimitCandidates(currentProxy),
+        ).toEqual({
+          ...incompleteScan(),
+          ...(expectedUnready
+            ? {
+                unreadyTurns: [
+                  {
+                    threadId: target.thread.id,
+                    turnId: target.turn.id,
+                    readAtMs: Date.now(),
+                  },
+                ],
+              }
+            : {}),
+        });
+
+        blocked = false;
+        expectEligible(
+          await state.collectCodexNativeUsageLimitCandidates(proxy),
+        );
+      } finally {
+        vi.useRealTimers();
       }
     },
   );
@@ -424,7 +857,7 @@ describe("native Codex usage-limit observation", () => {
       ).toEqual({
         candidates: [],
         complete: peerStatus !== "unreadable",
-        ...(peerStatus === "completed" ? { staleProxyTurns: [proxy] } : {}),
+        ...(peerStatus === "completed" ? { completedProxyTurns: [proxy] } : {}),
       });
     },
   );
@@ -467,7 +900,11 @@ describe("native Codex usage-limit observation", () => {
       rememberAction("turn/interrupt", { threadId: proxy.threadId });
       expect(
         await state.collectCodexNativeUsageLimitCandidates([proxy]),
-      ).toEqual({ candidates: [], complete: true });
+      ).toEqual({
+        candidates: [],
+        complete: true,
+        mainChatProxyTurns: [{ ...proxy, model: stopped.thread.model }],
+      });
       await vi.advanceTimersByTimeAsync(1);
       rememberAction("turn/interrupt", { threadId: proxy.threadId });
       expect(
@@ -504,7 +941,7 @@ describe("native Codex usage-limit observation", () => {
     },
   );
 
-  it("defers proxy-only latest reads when the scan outlasts the bridge wait", async () => {
+  it("harvests a proxy-only latest read after returning at the bridge deadline", async () => {
     vi.useFakeTimers();
     try {
       const stalled = Array.from({ length: 16 }, (_, index) =>
@@ -518,7 +955,7 @@ describe("native Codex usage-limit observation", () => {
           method === "thread/read" &&
           params.threadId !== replacement.thread.id
         )
-          return new Promise(() => {});
+          await new Promise((resolve) => setTimeout(resolve, 2_000));
         return original(method, params);
       });
       const old = {
@@ -529,9 +966,17 @@ describe("native Codex usage-limit observation", () => {
       const scan = state.collectCodexNativeUsageLimitCandidates([old]);
       await vi.advanceTimersByTimeAsync(3_000);
       expect(await scan).toEqual(incompleteScan());
+      expect(
+        request.mock.calls.filter(([method]) => method === "thread/turns/list"),
+      ).toHaveLength(0);
+
       const pending = state.collectCodexNativeUsageLimitCandidates([old]);
-      await vi.advanceTimersByTimeAsync(2_000);
-      expect(await pending).toEqual(incompleteScan());
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(await pending).toEqual({
+        candidates: [],
+        complete: true,
+        staleProxyTurns: [old],
+      });
       expect(
         request.mock.calls.filter(
           ([method]) => method === "thread/loaded/list",
@@ -539,11 +984,12 @@ describe("native Codex usage-limit observation", () => {
       ).toHaveLength(1);
       expect(
         request.mock.calls.filter(([method]) => method === "thread/turns/list"),
-      ).toHaveLength(0);
-      request.mockImplementation(original);
-      expect(await state.collectCodexNativeUsageLimitCandidates([old])).toEqual(
-        { candidates: [], complete: true, staleProxyTurns: [old] },
-      );
+      ).toEqual([
+        [
+          "thread/turns/list",
+          expect.objectContaining({ threadId: old.threadId }),
+        ],
+      ]);
     } finally {
       vi.useRealTimers();
     }
@@ -592,6 +1038,7 @@ describe("native Codex usage-limit observation", () => {
       ).toEqual({
         candidates: [expect.objectContaining({ threadId: head.thread.id })],
         complete: true,
+        mainChatProxyTurns: [{ ...proxy, model: head.thread.model }],
       });
     } finally {
       vi.useRealTimers();
@@ -652,7 +1099,11 @@ describe("native Codex usage-limit observation", () => {
         request.mockImplementation(original);
         expect(
           await state.collectCodexNativeUsageLimitCandidates([updated]),
-        ).toEqual({ candidates: [], complete: true });
+        ).toEqual({
+          candidates: [],
+          complete: true,
+          mainChatProxyTurns: [{ ...updated, model: head.thread.model }],
+        });
         expect(
           request.mock.calls.filter(
             ([method]) => method === "thread/turns/list",
@@ -1651,6 +2102,120 @@ describe("native Codex usage-limit observation", () => {
   );
 
   it.each([
+    `unexpected status 429 Too Many Requests: ${JSON.stringify({
+      error: {
+        message:
+          "Daily usage limit exceeded. The upstream provider's daily Codex allowance is exhausted.",
+      },
+    })}, url: http://localhost/responses`,
+    "exceeded retry limit, last status: 429 Too Many Requests",
+  ])(
+    "corroborates a wrapped usage limit only with the proxy's exact observation: %s",
+    async (message) => {
+      // Codex Desktop wraps a provider's HTTP limit inside its transport
+      // message without a typed usage-limit code. On its own the scan must
+      // keep withholding it; once the proxy observed this exact turn fail,
+      // the scan must count it instead of rejecting the proxy's evidence.
+      for (const withProxy of [false, true]) {
+        const target = session(withProxy ? "corroborated" : "uncorroborated");
+        const { state, rememberAction, captureTurnStart } = harness(target);
+        const params = {
+          threadId: target.thread.id,
+          model: target.thread.model,
+        };
+        rememberAction("turn/start", params);
+        captureTurnStart(
+          state.appServerClients[0],
+          "turn/start",
+          params,
+        )?.({
+          turn: structuredClone(target.turn),
+        });
+        fail(target, { codexErrorInfo: "other", message });
+        const proxy = [
+          {
+            threadId: target.thread.id,
+            turnId: target.turn.id,
+            observedAtMs: Date.now(),
+          },
+        ];
+
+        const scan = await state.collectCodexNativeUsageLimitCandidates(
+          withProxy ? proxy : [],
+        );
+
+        expect(scan?.complete).toBe(true);
+        expect(scan?.candidates).toEqual([]);
+        expect(scan?.mainChatProxyTurns ?? []).toEqual(
+          withProxy ? [{ ...proxy[0], model: target.thread.model }] : [],
+        );
+      }
+    },
+  );
+
+  it("rejects an untyped period limit when proxy evidence names another turn on the same thread", async () => {
+    const target = session("mismatched-proxy-turn");
+    const { state, rememberAction, captureTurnStart } = harness(target);
+    const params = {
+      threadId: target.thread.id,
+      model: target.thread.model,
+    };
+    rememberAction("turn/start", params);
+    captureTurnStart(
+      state.appServerClients[0],
+      "turn/start",
+      params,
+    )?.({
+      turn: structuredClone(target.turn),
+    });
+    fail(target, {
+      codexErrorInfo: "other",
+      message: "exceeded retry limit, last status: 429 Too Many Requests",
+    });
+
+    const scan = await state.collectCodexNativeUsageLimitCandidates([
+      {
+        threadId: target.thread.id,
+        turnId: "different-turn-on-the-same-thread",
+        observedAtMs: Date.now(),
+      },
+    ]);
+
+    expectCompleteScan(scan).toEqual([]);
+  });
+
+  it("rejects stale proxy corroboration even when the proxy names the exact failed turn", async () => {
+    const target = session("stale-proxy-turn");
+    const { state, rememberAction, captureTurnStart } = harness(target);
+    const params = {
+      threadId: target.thread.id,
+      model: target.thread.model,
+    };
+    rememberAction("turn/start", params);
+    captureTurnStart(
+      state.appServerClients[0],
+      "turn/start",
+      params,
+    )?.({
+      turn: structuredClone(target.turn),
+    });
+    fail(target, {
+      codexErrorInfo: "other",
+      message: "exceeded retry limit, last status: 429 Too Many Requests",
+    });
+
+    const scan = await state.collectCodexNativeUsageLimitCandidates([
+      {
+        threadId: target.thread.id,
+        turnId: target.turn.id,
+        observedAtMs: Date.now() - 30_001,
+      },
+    ]);
+
+    expectCompleteScan(scan).toEqual([]);
+  });
+
+  it.each([
     { message: dailyUsageLimit.message },
     {
       codexErrorInfo: "other",
@@ -1785,6 +2350,204 @@ describe("native Codex usage-limit observation", () => {
     ).toEqual([expect.objectContaining({ threadId: target.thread.id })]);
   });
 
+  it("uses the persisted unread receipt through continuation when thread/read omits readState", async () => {
+    const target = session("resume-without-thread-read-state");
+    target.readState = {
+      firstUnread: { type: "turn", turnId: target.turn.id },
+      revision: "persisted-revision",
+    };
+    fail(target);
+    const { state, request, startTurn } = harness(target);
+    const original = request.getMockImplementation();
+    request.mockImplementation(async (method, params) => {
+      const response = await original?.(method, params);
+      if (method !== "thread/read" || params.includeTurns !== false)
+        return response;
+      const withoutReadState = { ...(response as Record<string, unknown>) };
+      delete withoutReadState.readState;
+      return withoutReadState;
+    });
+    startTurn.mockResolvedValue({
+      turn: { id: "continued-turn", status: "inProgress" },
+    });
+
+    const scan = await state.collectCodexNativeUsageLimitCandidates();
+    expectCompleteScan(scan).toHaveLength(1);
+    const candidate = scan!.candidates[0];
+    const { started, jobId } = state.startCodexUsageLimitContinuation(
+      candidate.threadId,
+      "resume-without-thread-read-state",
+      candidate.model,
+      candidate.observedAtMs,
+      candidate.turnId,
+      true,
+    );
+    expect(started).toBe(true);
+    await vi.waitFor(() =>
+      expect(state.readCodexContinuationJob(jobId)).toMatchObject({
+        status: "prepared",
+      }),
+    );
+    expect(state.confirmCodexContinuation(jobId).started).toBe(true);
+    await vi.waitFor(() =>
+      expect(state.readCodexContinuationJob(jobId)).toMatchObject({
+        status: "confirmed",
+      }),
+    );
+    expect(state.commitCodexContinuation(jobId).started).toBe(true);
+    await vi.waitFor(() =>
+      expect(state.readCodexContinuationJob(jobId)).toMatchObject({
+        status: "completed",
+        submitted: true,
+      }),
+    );
+    expect(startTurn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        threadId: candidate.threadId,
+        input: [{ type: "text", text: "continue" }],
+      }),
+    );
+  });
+
+  it("drops a usage-limit candidate when thread/read marks it read", async () => {
+    const target = session("unread-then-marked-read");
+    target.readState = {
+      firstUnread: { type: "turn", turnId: target.turn.id },
+      revision: "persisted-revision",
+    };
+    fail(target);
+    const { state } = harness(target);
+
+    expectCompleteScan(
+      await state.collectCodexNativeUsageLimitCandidates(),
+    ).toEqual([expect.objectContaining({ threadId: target.thread.id })]);
+
+    target.readState = null;
+    const secondScan = await state.collectCodexNativeUsageLimitCandidates();
+    expectCompleteScan(secondScan).toEqual([]);
+    expect(secondScan).toEqual(
+      expect.objectContaining({
+        conflictingThreadIds: [target.thread.id],
+      }),
+    );
+    expect(
+      state.getCodexNativeUsageLimitCandidate(target.thread.id, target.turn.id),
+    ).toBeNull();
+  });
+
+  it("drops a running-proof candidate when a later scan clears its read receipt", async () => {
+    const target = session("running-proof-marked-read");
+    target.readState = {
+      firstUnread: { type: "turn", turnId: target.turn.id },
+      revision: "persisted-revision",
+    };
+    const history = Array.from({ length: 256 }, (_, index) =>
+      session(`running-proof-row-${index}`),
+    );
+    const { state, request, rememberAction, captureTurnStart } = harness(
+      target,
+      ...history,
+    );
+    const original = request.getMockImplementation()!;
+    request.mockImplementation(async (method, params) => {
+      if (method === "thread/loaded/list")
+        return { data: [target.thread.id], nextCursor: null };
+      return original(method, params);
+    });
+    const action = {
+      threadId: target.thread.id,
+      model: target.thread.model,
+    };
+    rememberAction("turn/start", action);
+    captureTurnStart(
+      state.appServerClients[0],
+      "turn/start",
+      action,
+    )?.({
+      turn: structuredClone(target.turn),
+    });
+    fail(target, dailyUsageLimit);
+    const proxy = [
+      {
+        threadId: target.thread.id,
+        turnId: target.turn.id,
+        observedAtMs: Date.now(),
+      },
+    ];
+
+    expect(await state.collectCodexNativeUsageLimitCandidates(proxy)).toEqual(
+      incompleteScan([expect.objectContaining({ threadId: target.thread.id })]),
+    );
+    target.readState = null;
+    expectCompleteScan(
+      await state.collectCodexNativeUsageLimitCandidates(),
+    ).toEqual([]);
+    expect(
+      state.getCodexNativeUsageLimitCandidate(target.thread.id, target.turn.id),
+    ).toBeNull();
+  });
+
+  it("drops a running-proof candidate when a later complete scan omits its read receipt", async () => {
+    const target = session("running-proof-omitted-read");
+    target.readState = {
+      firstUnread: { type: "turn", turnId: target.turn.id },
+      revision: "persisted-revision",
+    };
+    fail(target, dailyUsageLimit);
+    const { state, request, rememberAction, captureTurnStart } =
+      harness(target);
+    const action = {
+      threadId: target.thread.id,
+      model: target.thread.model,
+    };
+    rememberAction("turn/start", action);
+    captureTurnStart(
+      state.appServerClients[0],
+      "turn/start",
+      action,
+    )?.({
+      turn: {
+        ...structuredClone(target.turn),
+        status: "inProgress",
+        error: null,
+      },
+    });
+    const proxy = [
+      {
+        threadId: target.thread.id,
+        turnId: target.turn.id,
+        observedAtMs: Date.now(),
+      },
+    ];
+
+    expectCompleteScan(
+      await state.collectCodexNativeUsageLimitCandidates(proxy),
+    ).toEqual([expect.objectContaining({ threadId: target.thread.id })]);
+
+    target.readState = undefined;
+    const original = request.getMockImplementation()!;
+    request.mockImplementation(async (method, params) => {
+      const response = await original(method, params);
+      if (method !== "thread/read" || params.includeTurns !== false)
+        return response;
+      const withoutReadState = { ...(response as Record<string, unknown>) };
+      delete withoutReadState.readState;
+      return withoutReadState;
+    });
+
+    const secondScan =
+      await state.collectCodexNativeUsageLimitCandidates(proxy);
+    expectCompleteScan(secondScan).toEqual([]);
+    expect(secondScan).toEqual(
+      expect.objectContaining({
+        conflictingThreadIds: [target.thread.id],
+      }),
+    );
+    expect(
+      state.getCodexNativeUsageLimitCandidate(target.thread.id, target.turn.id),
+    ).toBeNull();
+  });
+
   it.each([
     { interruption: "page limit", pageReads: 8, eligible: true },
     { interruption: "later read failure", pageReads: 2, eligible: true },
@@ -1890,6 +2653,1132 @@ describe("native Codex usage-limit observation", () => {
     expectCompleteScan(
       await state.collectCodexNativeUsageLimitCandidates(),
     ).toEqual([candidate]);
+  });
+
+  it("resumes bounded persisted pagination and finds an unread row beyond the first window", async () => {
+    const target = session("persisted-beyond-window");
+    fail(target);
+    target.readState = {
+      firstUnread: { type: "turn", turnId: target.turn.id },
+      revision: "persisted-delivery",
+    };
+    const history = Array.from({ length: 256 }, (_, index) =>
+      session(`window-row-${index}`),
+    );
+    const { state, request } = harness(...history, target);
+    const original = request.getMockImplementation()!;
+    request.mockImplementation(async (method, params) => {
+      if (method === "thread/loaded/list")
+        return { data: [], nextCursor: null };
+      return original(method, params);
+    });
+
+    expect(await state.collectCodexNativeUsageLimitCandidates()).toEqual(
+      incompleteScan(),
+    );
+    expect(
+      request.mock.calls
+        .filter(([method]) => method === "thread/list")
+        .map(([, params]) => params.cursor),
+    ).toEqual([null, "32", "64", "96", "128", "160", "192", "224"]);
+
+    expectCompleteScan(
+      await state.collectCodexNativeUsageLimitCandidates(),
+    ).toEqual([expect.objectContaining({ threadId: target.thread.id })]);
+    expect(
+      request.mock.calls
+        .filter(([method]) => method === "thread/list")
+        .map(([, params]) => params.cursor),
+    ).toEqual([null, "32", "64", "96", "128", "160", "192", "224", "256"]);
+  });
+
+  it.each([
+    { readState: "unchanged", ready: true },
+    { readState: "cleared", ready: false },
+    { readState: "omitted", ready: false },
+  ])(
+    "rechecks a persisted-only candidate from an earlier page when readState is $readState",
+    async ({ readState, ready }) => {
+      const target = session("persisted-only-early-candidate");
+      fail(target);
+      target.readState = {
+        firstUnread: { type: "turn", turnId: target.turn.id },
+        revision: "persisted-delivery",
+      };
+      const history = Array.from({ length: 512 }, (_, index) =>
+        session(`persisted-only-history-${index}`, "idle", "completed"),
+      );
+      const { state, request } = harness(target, ...history);
+      const original = request.getMockImplementation()!;
+      request.mockImplementation(async (method, params) => {
+        if (method === "thread/loaded/list")
+          return { data: [], nextCursor: null };
+        return original(method, params);
+      });
+
+      const scanId = "persisted-only-pagination";
+      const first = await state.collectCodexNativeUsageLimitCandidates(
+        [],
+        scanId,
+      );
+      expect(first).toEqual({
+        ...incompleteScan([
+          expect.objectContaining({
+            threadId: target.thread.id,
+            turnId: target.turn.id,
+          }),
+        ]),
+        scanInProgress: true,
+      });
+      if (readState === "cleared") target.readState = null;
+      if (readState === "omitted") target.readState = undefined;
+      request.mockClear();
+
+      const candidates = ready ? first!.candidates : [];
+      const resumed = await state.collectCodexNativeUsageLimitCandidates(
+        [],
+        scanId,
+      );
+      expect(resumed).toEqual({
+        ...incompleteScan(candidates),
+        scanInProgress: true,
+        ...(!ready ? { conflictingThreadIds: [target.thread.id] } : {}),
+      });
+      expect(
+        request.mock.calls
+          .filter(
+            ([method]) =>
+              method === "thread/read" || method === "thread/turns/list",
+          )
+          .map(([method, params]) => [method, params.threadId]),
+      ).toEqual([
+        ["thread/read", target.thread.id],
+        ["thread/turns/list", target.thread.id],
+      ]);
+
+      expectCompleteScan(
+        await state.collectCodexNativeUsageLimitCandidates([], scanId),
+      ).toEqual(candidates);
+      expect(
+        request.mock.calls
+          .filter(([method]) => method === "thread/list")
+          .map(([, params]) => params.cursor),
+      ).toEqual([
+        "256",
+        "288",
+        "320",
+        "352",
+        "384",
+        "416",
+        "448",
+        "480",
+        "512",
+      ]);
+    },
+  );
+
+  it("invalidates an early candidate when a capped scan cannot reread its receipt", async () => {
+    const target = session("persisted-early-candidate");
+    fail(target, dailyUsageLimit);
+    const receipt = {
+      firstUnread: { type: "turn", turnId: target.turn.id },
+      revision: "persisted-delivery",
+    };
+    target.readState = receipt;
+    const history = Array.from({ length: 256 }, (_, index) =>
+      session(`persisted-early-row-${index}`),
+    );
+    const { state, request } = harness(target, ...history);
+    const original = request.getMockImplementation()!;
+    const loadedSessions = [...history, target];
+    request.mockImplementation(async (method, params) => {
+      if (method !== "thread/loaded/list") return original(method, params);
+      const start = Number(params.cursor ?? 0);
+      const end = start + Number(params.limit);
+      return {
+        data: loadedSessions.slice(start, end).map(({ thread }) => thread.id),
+        nextCursor: end < loadedSessions.length ? String(end) : null,
+      };
+    });
+
+    const first = await state.collectCodexNativeUsageLimitCandidates();
+    expect(first).toEqual(
+      incompleteScan([
+        expect.objectContaining({
+          threadId: target.thread.id,
+          turnId: target.turn.id,
+        }),
+      ]),
+    );
+
+    target.readState = { ...receipt, revision: "revised-delivery" };
+    const resumedOriginal = request.getMockImplementation()!;
+    request.mockImplementation(async (method, params) => {
+      const response = await resumedOriginal(method, params);
+      if (method !== "thread/read" || params.includeTurns !== false)
+        return response;
+      const withoutReadState = { ...(response as Record<string, unknown>) };
+      delete withoutReadState.readState;
+      return withoutReadState;
+    });
+
+    const resumed = await state.collectCodexNativeUsageLimitCandidates();
+    expectCompleteScan(resumed).toEqual([]);
+    expect(resumed).toEqual(
+      expect.objectContaining({
+        conflictingThreadIds: [target.thread.id],
+      }),
+    );
+    expect(
+      state.getCodexNativeUsageLimitCandidate(target.thread.id, target.turn.id),
+    ).toBeNull();
+  });
+
+  it("invalidates a carried running-proof candidate when its read receipt is omitted", async () => {
+    const target = session("persisted-early-running-proof");
+    const receipt = {
+      firstUnread: { type: "turn", turnId: target.turn.id },
+      revision: "persisted-delivery",
+    };
+    target.readState = receipt;
+    const history = Array.from({ length: 256 }, (_, index) =>
+      session(`persisted-running-proof-row-${index}`),
+    );
+    const { state, request, rememberAction, captureTurnStart } = harness(
+      target,
+      ...history,
+    );
+    const original = request.getMockImplementation()!;
+    request.mockImplementation(async (method, params) => {
+      if (method === "thread/loaded/list")
+        return { data: [target.thread.id], nextCursor: null };
+      return original(method, params);
+    });
+    const action = {
+      threadId: target.thread.id,
+      model: target.thread.model,
+    };
+    rememberAction("turn/start", action);
+    captureTurnStart(
+      state.appServerClients[0],
+      "turn/start",
+      action,
+    )?.({
+      turn: structuredClone(target.turn),
+    });
+    fail(target, dailyUsageLimit);
+    const proxy = [
+      {
+        threadId: target.thread.id,
+        turnId: target.turn.id,
+        observedAtMs: Date.now(),
+      },
+    ];
+
+    expect(await state.collectCodexNativeUsageLimitCandidates(proxy)).toEqual(
+      incompleteScan([
+        expect.objectContaining({
+          threadId: target.thread.id,
+          turnId: target.turn.id,
+        }),
+      ]),
+    );
+
+    target.readState = null;
+    const resumedOriginal = request.getMockImplementation()!;
+    request.mockImplementation(async (method, params) => {
+      const response = await resumedOriginal(method, params);
+      if (method !== "thread/read" || params.includeTurns !== false)
+        return response;
+      const withoutReadState = { ...(response as Record<string, unknown>) };
+      delete withoutReadState.readState;
+      return withoutReadState;
+    });
+
+    const resumed = await state.collectCodexNativeUsageLimitCandidates(proxy);
+    expectCompleteScan(resumed).toEqual([]);
+    expect(resumed).toEqual(
+      expect.objectContaining({
+        conflictingThreadIds: [target.thread.id],
+      }),
+    );
+    expect(
+      state.getCodexNativeUsageLimitCandidate(target.thread.id, target.turn.id),
+    ).toBeNull();
+  });
+
+  it("resets persisted pagination when the guarded source is replaced", async () => {
+    const target = session("persisted-source-replaced");
+    fail(target);
+    target.readState = {
+      firstUnread: { type: "turn", turnId: target.turn.id },
+      revision: "persisted-delivery",
+    };
+    const history = Array.from({ length: 256 }, (_, index) =>
+      session(`source-row-${index}`),
+    );
+    const { state, request, makeClient } = harness(...history, target);
+    const original = request.getMockImplementation()!;
+    request.mockImplementation(async (method, params) => {
+      if (method === "thread/loaded/list")
+        return { data: [], nextCursor: null };
+      return original(method, params);
+    });
+
+    await state.collectCodexNativeUsageLimitCandidates();
+    const replacement = makeClient();
+    state.appServerClients = [replacement];
+    await state.collectCodexNativeUsageLimitCandidates();
+    const threadListCalls = request.mock.calls.filter(
+      ([method]) => method === "thread/list",
+    );
+    expect(threadListCalls.at(-8)?.[1].cursor).toBeNull();
+  });
+
+  it("bounds loaded-session pagination at the discovery page limit", async () => {
+    const loaded = Array.from({ length: 8 }, (_, index) =>
+      session(`loaded-page-${index}`),
+    );
+    const { state, request } = harness(...loaded);
+    const original = request.getMockImplementation()!;
+    request.mockImplementation(async (method, params) => {
+      if (method === "thread/loaded/list") {
+        const page = Number(params.cursor ?? 0);
+        return {
+          data: [loaded[page]?.thread.id ?? `unbound-${page}`],
+          nextCursor: String(page + 1),
+        };
+      }
+      return original(method, params);
+    });
+
+    const scan = await state.collectCodexNativeUsageLimitCandidates();
+    expect(scan?.complete).toBe(false);
+    expect(
+      request.mock.calls.filter(([method]) => method === "thread/loaded/list"),
+    ).toHaveLength(8);
+  });
+
+  it("accepts a terminal loaded-session page with exactly the page size and no cursor", async () => {
+    const loaded = Array.from({ length: 32 }, (_, index) =>
+      session(`loaded-cursorless-full-${index}`),
+    );
+    const target = loaded.at(-1)!;
+    const { state, request } = harness(...loaded);
+    const original = request.getMockImplementation()!;
+    request.mockImplementation(async (method, params) => {
+      if (method === "thread/loaded/list")
+        return {
+          data: loaded.map(({ thread }) => thread.id),
+        };
+      return original(method, params);
+    });
+
+    expectCompleteScan(
+      await state.collectCodexNativeUsageLimitCandidates(),
+    ).toEqual([]);
+    fail(target);
+    expectCompleteScan(
+      await state.collectCodexNativeUsageLimitCandidates(),
+    ).toEqual([
+      expect.objectContaining({
+        threadId: target.thread.id,
+        turnId: target.turn.id,
+      }),
+    ]);
+    expect(
+      request.mock.calls.filter(([method]) => method === "thread/loaded/list"),
+    ).toHaveLength(2);
+  });
+
+  it("resumes loaded-session pagination and finds a row beyond the first window", async () => {
+    const history = Array.from({ length: 256 }, (_, index) =>
+      session(`loaded-window-row-${index}`),
+    );
+    const target = session("loaded-beyond-window");
+    fail(target);
+    target.readState = {
+      firstUnread: { type: "turn", turnId: target.turn.id },
+      revision: "loaded-delivery",
+    };
+    const { state, request } = harness(...history, target);
+
+    expect(await state.collectCodexNativeUsageLimitCandidates()).toEqual(
+      incompleteScan(),
+    );
+    expect(
+      request.mock.calls
+        .filter(([method]) => method === "thread/loaded/list")
+        .map(([, params]) => params.cursor),
+    ).toEqual([null, "32", "64", "96", "128", "160", "192", "224"]);
+
+    expectCompleteScan(
+      await state.collectCodexNativeUsageLimitCandidates(),
+    ).toEqual([
+      expect.objectContaining({
+        threadId: target.thread.id,
+        turnId: target.turn.id,
+      }),
+    ]);
+    expect(
+      request.mock.calls
+        .filter(([method]) => method === "thread/loaded/list")
+        .map(([, params]) => params.cursor),
+    ).toEqual([null, "32", "64", "96", "128", "160", "192", "224", "256"]);
+  });
+
+  it.each([
+    {
+      scenario: "the persisted listing has more pages",
+      persistedCount: 513,
+      failFirstPersistedRead: false,
+      persistedReads: [8, 8, 1],
+    },
+    {
+      scenario: "the first persisted read fails",
+      persistedCount: 257,
+      failFirstPersistedRead: true,
+      persistedReads: [1, 8, 1],
+    },
+  ])(
+    "completes without replaying the loaded listing when $scenario",
+    async ({ persistedCount, failFirstPersistedRead, persistedReads }) => {
+      const sessions = Array.from({ length: persistedCount }, (_, index) =>
+        session(`independent-pagination-${index}`, "idle", "completed"),
+      );
+      const { state, request, makeClient } = harness(...sessions);
+      const original = request.getMockImplementation()!;
+      let rejectPersistedRead = failFirstPersistedRead;
+      request.mockImplementation(async (method, params) => {
+        if (method === "thread/loaded/list") {
+          const start = Number(params.cursor ?? 0);
+          const end = Math.min(start + Number(params.limit), 257);
+          return {
+            data: sessions.slice(start, end).map(({ thread }) => thread.id),
+            nextCursor: end < 257 ? String(end) : null,
+          };
+        }
+        if (method === "thread/list" && rejectPersistedRead) {
+          rejectPersistedRead = false;
+          throw new Error("Transient persisted listing failure");
+        }
+        return original(method, params);
+      });
+      state.appServerClients = [
+        makeClient("local", request, { usePersistedFixtureOnError: false }),
+      ];
+
+      const unlisted = {
+        threadId: "outside-resumed-listings",
+        turnId: "unlisted-turn",
+        observedAtMs: Date.now(),
+      };
+      for (const [index, loadedReads] of [8, 1, 0].entries()) {
+        request.mockClear();
+        expect(
+          await state.collectCodexNativeUsageLimitCandidates([unlisted]),
+        ).toEqual({
+          candidates: [],
+          complete: index === 2,
+        });
+        expect(
+          request.mock.calls.filter(
+            ([method]) => method === "thread/loaded/list",
+          ),
+        ).toHaveLength(loadedReads);
+        expect(
+          request.mock.calls.filter(([method]) => method === "thread/list"),
+        ).toHaveLength(persistedReads[index]);
+      }
+    },
+  );
+
+  it.each(["completed", "pending approval", "active"])(
+    "withholds proxy evidence for a $0 turn when an earlier client listing can no longer rule out a conflict",
+    async (outcome) => {
+      const target = session("shared-proxy-target");
+      fail(target);
+      const history = Array.from({ length: 512 }, (_, index) =>
+        session(`paginated-client-${index}`, "idle", "completed"),
+      );
+      const { state, request, makeClient } = harness(...history, target);
+      const original = request.getMockImplementation()!;
+      let paginating = false;
+      let pendingApproval = false;
+      request.mockImplementation(async (method, params) => {
+        if (!paginating) {
+          if (method === "thread/loaded/list")
+            return { data: [target.thread.id] };
+          if (method === "thread/list")
+            return { data: [target.thread], readStates: {}, nextCursor: null };
+        }
+        if (
+          pendingApproval &&
+          method === "thread/read" &&
+          params.threadId === target.thread.id
+        )
+          return { thread: { ...target.thread, pendingApproval: true } };
+        return original(method, params);
+      });
+      const proxy = {
+        threadId: target.thread.id,
+        turnId: target.turn.id,
+        observedAtMs: Date.now(),
+      };
+      const eligible = await state.collectCodexNativeUsageLimitCandidates([
+        proxy,
+      ]);
+      expect(eligible?.mainChatProxyTurns).toEqual([
+        { ...proxy, model: target.thread.model },
+      ]);
+      paginating = true;
+      const peerHistory = Array.from({ length: 257 }, (_, index) =>
+        session(`paginated-peer-${index}`, "idle", "completed"),
+      );
+      let peerLoadedTarget = false;
+      const peerRequest = vi.fn(
+        async (method: string, params: Record<string, unknown>) => {
+          if (method === "thread/loaded/list" || method === "thread/list") {
+            const sessions = peerLoadedTarget
+              ? [target, ...peerHistory]
+              : peerHistory;
+            const start = Number(params.cursor ?? 0);
+            const end = start + Number(params.limit);
+            const page = sessions.slice(start, end);
+            return {
+              data: page.map(({ thread }) =>
+                method === "thread/loaded/list" ? thread.id : thread,
+              ),
+              readStates: {},
+              nextCursor: end < sessions.length ? String(end) : null,
+            };
+          }
+          if (peerLoadedTarget && params.threadId === target.thread.id) {
+            if (method === "thread/read")
+              return {
+                thread: {
+                  ...target.thread,
+                  status: { type: "active", activeFlags: [] },
+                },
+              };
+            if (method === "thread/turns/list")
+              return {
+                data: [
+                  {
+                    ...target.turn,
+                    id: "peer-turn",
+                    status: "inProgress",
+                    error: null,
+                  },
+                ],
+              };
+          }
+          if (method === "thread/read")
+            return {
+              thread: peerHistory.find(
+                ({ thread }) => thread.id === params.threadId,
+              )?.thread,
+            };
+          throw new Error("Unexpected peer request");
+        },
+      );
+      state.appServerClients.push(
+        makeClient("local", peerRequest, { usePersistedFixtureOnError: false }),
+      );
+      const unlisted = { ...proxy, threadId: "outside-cached-listings" };
+      const scanId = "16477cd8-57da-49cd-9b7d-0d6a7a4c406a";
+      const poll = () =>
+        state.collectCodexNativeUsageLimitCandidates([proxy, unlisted], scanId);
+      expect(await poll()).toEqual({
+        ...incompleteScan(),
+        scanInProgress: true,
+      });
+      peerRequest.mockClear();
+      expect(await poll()).toEqual({
+        ...incompleteScan(),
+        scanInProgress: true,
+      });
+      for (const method of ["thread/loaded/list", "thread/list"])
+        expect(
+          peerRequest.mock.calls.filter(([name]) => name === method),
+        ).toEqual([[method, expect.objectContaining({ cursor: "256" })]]);
+
+      peerLoadedTarget = true;
+      if (outcome === "pending approval") pendingApproval = true;
+      else {
+        target.thread.status =
+          outcome === "active"
+            ? { type: "active", activeFlags: [] }
+            : { type: "idle" };
+        target.turn.status = outcome === "active" ? "inProgress" : "completed";
+        target.turn.error = null;
+      }
+      peerRequest.mockClear();
+      request.mockClear();
+      expect(await poll()).toEqual({ candidates: [], complete: true });
+      expect(request.mock.calls).toContainEqual([
+        "thread/turns/list",
+        expect.objectContaining({ threadId: target.thread.id, limit: 1 }),
+      ]);
+      expect(
+        peerRequest.mock.calls.filter(([method]) =>
+          ["thread/loaded/list", "thread/list"].includes(method),
+        ),
+      ).toHaveLength(0);
+    },
+  );
+
+  it("keeps renderer listings complete until the guardian starts a new scan", async () => {
+    const target = session("first-renderer-failure");
+    fail(target);
+    target.readState = {
+      firstUnread: { type: "turn", turnId: target.turn.id },
+      revision: "first-renderer-delivery",
+    };
+    const first = harness(
+      ...Array.from({ length: 256 }, (_, index) =>
+        session(`first-renderer-${index}`, "idle", "completed"),
+      ),
+      target,
+    );
+    const second = harness(
+      ...Array.from({ length: 513 }, (_, index) =>
+        session(`second-renderer-${index}`, "idle", "completed"),
+      ),
+    );
+    const original = first.request.getMockImplementation()!;
+    first.request.mockImplementation(async (method, params) => {
+      if (method === "thread/read" && params.threadId === target.thread.id)
+        return { thread: structuredClone(target.thread) };
+      return original(method, params);
+    });
+    const scanId = "16477cd8-57da-49cd-9b7d-0d6a7a4c406a";
+    const poll = () =>
+      Promise.all([
+        first.state.collectCodexNativeUsageLimitCandidates([], scanId),
+        second.state.collectCodexNativeUsageLimitCandidates([], scanId),
+      ]);
+
+    const opening = await poll();
+    for (const scan of opening)
+      expect(scan).toMatchObject({ complete: false, scanInProgress: true });
+    const [firstComplete, secondPartial] = await poll();
+    expectCompleteScan(firstComplete).toEqual([
+      expect.objectContaining({
+        threadId: target.thread.id,
+        turnId: target.turn.id,
+      }),
+    ]);
+    expect(firstComplete?.scanInProgress).not.toBe(true);
+    expect(secondPartial).toMatchObject({
+      complete: false,
+      scanInProgress: true,
+    });
+
+    target.readState = null;
+    first.request.mockClear();
+    const [firstStillComplete, secondComplete] = await poll();
+    expectCompleteScan(firstStillComplete).toEqual([]);
+    expectCompleteScan(secondComplete).toEqual([]);
+    expect(firstStillComplete?.scanInProgress).not.toBe(true);
+    expect(first.request.mock.calls).toContainEqual([
+      "thread/turns/list",
+      expect.objectContaining({ threadId: target.thread.id, limit: 1 }),
+    ]);
+    expect(
+      first.request.mock.calls.filter(([method]) =>
+        ["thread/loaded/list", "thread/list"].includes(method),
+      ),
+    ).toHaveLength(0);
+
+    first.request.mockClear();
+    const newScan = await first.state.collectCodexNativeUsageLimitCandidates(
+      [],
+      "a2cf73c9-1d0b-43ab-b0a7-942dbb854a78",
+    );
+    expect(newScan).toMatchObject({ complete: false, scanInProgress: true });
+    for (const method of ["thread/loaded/list", "thread/list"])
+      expect(
+        first.request.mock.calls.find(([name]) => name === method),
+      ).toEqual([method, expect.objectContaining({ cursor: null })]);
+  });
+
+  it("does not starve later renderer sources behind a slow listing source", async () => {
+    const target = session("later-source-after-slow-listing");
+    fail(target);
+    target.readState = {
+      firstUnread: { type: "turn", turnId: target.turn.id },
+      revision: "later-source-unread",
+    };
+    const { state, request, makeClient } = harness(target);
+    const emptyRequest = vi.fn(
+      async (method: string, params: Record<string, unknown>) => {
+        if (method === "thread/loaded/list")
+          return { data: [], nextCursor: null };
+        if (method === "thread/list")
+          return { data: [], readStates: {}, nextCursor: null };
+        return request(method, params);
+      },
+    );
+    let releaseSlowListing!: () => void;
+    const slowListing = new Promise<void>((resolve) => {
+      releaseSlowListing = resolve;
+    });
+    const slowRequest = vi.fn(
+      async (method: string, params: Record<string, unknown>) => {
+        await slowListing;
+        return emptyRequest(method, params);
+      },
+    );
+    const laterRequest = vi.fn(request);
+    state.appServerClients = [
+      makeClient("local", slowRequest),
+      ...Array.from({ length: 7 }, () => makeClient("local", emptyRequest)),
+      makeClient("local", laterRequest),
+    ];
+
+    vi.useFakeTimers();
+    try {
+      const scan = state.collectCodexNativeUsageLimitCandidates(
+        [],
+        "later-source-fairness",
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(slowRequest).toHaveBeenCalledWith(
+        "thread/list",
+        expect.any(Object),
+      );
+      expect(laterRequest).toHaveBeenCalledWith(
+        "thread/list",
+        expect.any(Object),
+      );
+      releaseSlowListing();
+      expectCompleteScan(await scan).toEqual([
+        expect.objectContaining({
+          threadId: target.thread.id,
+          turnId: target.turn.id,
+        }),
+      ]);
+    } finally {
+      releaseSlowListing();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps completed renderer evidence while another renderer finishes the same guardian scan", async () => {
+    vi.useFakeTimers();
+    try {
+      const target = session("staggered-proxy-turn", "idle", "completed");
+      const renderer = (idleCount: number) => {
+        const idle = Array.from({ length: idleCount }, (_, index) =>
+          session(`staggered-idle-${index}`, "idle", "completed"),
+        );
+        const view = harness(...idle, target);
+        const original = view.request.getMockImplementation()!;
+        view.request.mockImplementation(async (method, params) => {
+          if (method === "thread/read" && params.threadId !== target.thread.id)
+            await new Promise((resolve) => setTimeout(resolve, 2_000));
+          return original(method, params);
+        });
+        return view;
+      };
+      const first = renderer(16);
+      const second = renderer(32);
+      const proxy = {
+        threadId: target.thread.id,
+        turnId: target.turn.id,
+        observedAtMs: Date.now(),
+      };
+      const scanId = "16477cd8-57da-49cd-9b7d-0d6a7a4c406a";
+      const poll = () =>
+        Promise.all([
+          first.state.collectCodexNativeUsageLimitCandidates([proxy], scanId),
+          second.state.collectCodexNativeUsageLimitCandidates([proxy], scanId),
+        ]);
+      const progressing = { ...incompleteScan(), scanInProgress: true };
+      const complete = {
+        candidates: [],
+        complete: true,
+        completedProxyTurns: [proxy],
+      };
+
+      const opening = poll();
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(await opening).toEqual([progressing, progressing]);
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      const staggered = poll();
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(await staggered).toEqual([complete, progressing]);
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      first.request.mockClear();
+      second.request.mockClear();
+      const settled = poll();
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(await settled).toEqual([complete, complete]);
+      expect(first.request).not.toHaveBeenCalled();
+      expect(second.request).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["action", "proxy ticket"] as const)(
+    "converges with staggered candidate head reads and rechecks a changed %s",
+    async (changedEvidence) => {
+      vi.useFakeTimers();
+      try {
+        const renderer = (id: string, idleCount: number) => {
+          const target = session(id);
+          fail(target);
+          target.readState = {
+            firstUnread: { type: "turn", turnId: target.turn.id },
+            revision: `${id}-unread`,
+          };
+          const idle = Array.from({ length: idleCount }, (_, index) =>
+            session(`${id}-idle-${index}`, "idle", "completed"),
+          );
+          const view = harness(...idle, target);
+          const original = view.request.getMockImplementation()!;
+          view.request.mockImplementation(async (method, params) => {
+            if (method === "thread/read" || method === "thread/turns/list")
+              await new Promise((resolve) => setTimeout(resolve, 2_000));
+            return original(method, params);
+          });
+          return { ...view, target };
+        };
+        const first = renderer("first-slow-candidate", 0);
+        const second = renderer("second-slow-candidate", 24);
+        const scanId = "16477cd8-57da-49cd-9b7d-0d6a7a4c406a";
+        let now = Date.now();
+        const poll = async () => {
+          await vi.advanceTimersByTimeAsync(Math.max(0, now - Date.now()));
+          now += 6_000;
+          const scans = Promise.all([
+            first.state.collectCodexNativeUsageLimitCandidates([], scanId),
+            second.state.collectCodexNativeUsageLimitCandidates([], scanId),
+          ]);
+          await vi.advanceTimersByTimeAsync(3_000);
+          return scans;
+        };
+        const candidate = (target: Session) =>
+          expect.objectContaining({
+            threadId: target.thread.id,
+            turnId: target.turn.id,
+          });
+        const progressing = expect.objectContaining({
+          complete: false,
+          scanInProgress: true,
+        });
+        const firstComplete = expect.objectContaining({
+          complete: true,
+          candidates: [candidate(first.target)],
+        });
+        const secondComplete = expect.objectContaining({
+          complete: true,
+          candidates: [candidate(second.target)],
+        });
+
+        expect(await poll()).toEqual([progressing, progressing]);
+        expect(await poll()).toEqual([firstComplete, progressing]);
+        expect(await poll()).toEqual([progressing, secondComplete]);
+        expect(await poll()).toEqual([firstComplete, progressing]);
+        first.request.mockClear();
+        expect(await poll()).toEqual([firstComplete, secondComplete]);
+        expect(first.request).not.toHaveBeenCalled();
+
+        const ticket = {
+          threadId: first.target.thread.id,
+          turnId: first.target.turn.id,
+          observedAtMs: Date.now(),
+        };
+        if (changedEvidence === "action")
+          first.rememberAction("turn/interrupt", { threadId: ticket.threadId });
+        const changed = first.state.collectCodexNativeUsageLimitCandidates(
+          changedEvidence === "proxy ticket" ? [ticket] : [],
+          scanId,
+        );
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(await changed).toEqual(progressing);
+        expect(first.request).toHaveBeenCalledWith("thread/read", {
+          threadId: ticket.threadId,
+          includeTurns: false,
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("reads a newer proxy observation after completing the same guardian scan", async () => {
+    const target = session("changed-proxy-observation", "idle", "completed");
+    const { state, request } = harness(target);
+    const scanId = "16477cd8-57da-49cd-9b7d-0d6a7a4c406a";
+    const initial = {
+      threadId: target.thread.id,
+      turnId: target.turn.id,
+      observedAtMs: Date.now() - 100,
+    };
+    // Both observations predate the first head read, but only one was sampled.
+    const updated = { ...initial, observedAtMs: initial.observedAtMs + 1 };
+    expect(
+      await state.collectCodexNativeUsageLimitCandidates([initial], scanId),
+    ).toEqual({
+      candidates: [],
+      complete: true,
+      completedProxyTurns: [initial],
+    });
+
+    fail(target);
+    request.mockClear();
+    expect(
+      await state.collectCodexNativeUsageLimitCandidates([updated], scanId),
+    ).toEqual({
+      candidates: [],
+      complete: true,
+      mainChatProxyTurns: [{ ...updated, model: target.thread.model }],
+    });
+    expect(request.mock.calls).toContainEqual([
+      "thread/turns/list",
+      expect.objectContaining({ threadId: target.thread.id, limit: 1 }),
+    ]);
+  });
+
+  it.each([
+    { listing: "thread/loaded/list", latePage: "resolves" },
+    { listing: "thread/loaded/list", latePage: "rejects" },
+    { listing: "thread/list", latePage: "resolves" },
+    { listing: "thread/list", latePage: "rejects" },
+  ])(
+    "keeps the new $listing prefix when a superseded request $latePage",
+    async ({ listing, latePage }) => {
+      const target = session("replacement-scan-candidate");
+      fail(target);
+      target.readState = {
+        firstUnread: { type: "turn", turnId: target.turn.id },
+        revision: "replacement-scan-delivery",
+      };
+      const { state, request, makeClient } = harness(target);
+      const terminalPage = { data: [], readStates: {}, nextCursor: null };
+      let releaseSuperseded!: () => void;
+      let releaseTail!: () => void;
+      const supersededPage = new Promise<void>((resolve) => {
+        releaseSuperseded = resolve;
+      });
+      const tailPage = new Promise<void>((resolve) => {
+        releaseTail = resolve;
+      });
+      let listingReads = 0;
+      let tailRequested = false;
+      const original = request.getMockImplementation()!;
+      request.mockImplementation(async (method, params) => {
+        if (method === listing) {
+          listingReads += 1;
+          if (listingReads === 1) {
+            await supersededPage;
+            if (latePage === "rejects") throw new Error("Old read failed");
+            return terminalPage;
+          }
+          if (params.cursor === "tail") {
+            tailRequested = true;
+            await tailPage;
+            return terminalPage;
+          }
+          return {
+            data: [
+              listing === "thread/list" ? target.thread : target.thread.id,
+            ],
+            readStates: { [target.thread.id]: target.readState },
+            nextCursor: "tail",
+          };
+        }
+        if (method === "thread/list" || method === "thread/loaded/list")
+          return terminalPage;
+        return original(method, params);
+      });
+      const client = makeClient("local", request, {
+        usePersistedFixtureOnError: false,
+      });
+      const peer = makeClient(
+        "local",
+        vi.fn(async () => terminalPage),
+      );
+      state.appServerClients = [client, peer];
+
+      const superseded = state.collectCodexNativeUsageLimitCandidates();
+      expect(listingReads).toBe(1);
+      state.appServerClients = [client];
+      expect(await state.collectCodexNativeUsageLimitCandidates()).toBeNull();
+
+      const replacement = state.collectCodexNativeUsageLimitCandidates();
+      try {
+        await vi.waitFor(() => expect(tailRequested).toBe(true));
+        releaseSuperseded();
+        expect(await superseded).toBeNull();
+      } finally {
+        releaseSuperseded();
+        releaseTail();
+      }
+      expectCompleteScan(await replacement).toEqual([
+        expect.objectContaining({
+          threadId: target.thread.id,
+          turnId: target.turn.id,
+        }),
+      ]);
+      expect(listingReads).toBe(3);
+    },
+  );
+
+  it.each(["thread/loaded/list", "thread/list"])(
+    "restarts %s after a malformed resumed page",
+    async (listing) => {
+      const sessions = Array.from({ length: 8 }, (_, index) =>
+        session(`invalidated-prefix-${index}`),
+      );
+      const { state, request } = harness(...sessions);
+      const original = request.getMockImplementation()!;
+      const emptyPage = { data: [], readStates: {}, nextCursor: null };
+      let cursorInvalidated = false;
+      request.mockImplementation(async (method, params) => {
+        if (method !== listing) {
+          if (method === "thread/list" || method === "thread/loaded/list")
+            return emptyPage;
+          return original(method, params);
+        }
+        const cursor = params.cursor as string | null;
+        if (cursor === "8") {
+          cursorInvalidated = true;
+          return { ...emptyPage, nextCursor: false };
+        }
+        if (cursor === null && cursorInvalidated) return emptyPage;
+        const index = Number(cursor);
+        const { thread } = sessions[index];
+        return {
+          ...emptyPage,
+          data: [listing === "thread/list" ? thread : thread.id],
+          nextCursor: String(index + 1),
+        };
+      });
+
+      const id = "705cf654-b70e-426c-a3d9-e64862c86dd7";
+      expect(
+        await state.collectCodexNativeUsageLimitCandidates([], id),
+      ).toEqual({ ...incompleteScan(), scanInProgress: true });
+      expect(
+        await state.collectCodexNativeUsageLimitCandidates([], id),
+      ).toEqual(incompleteScan());
+
+      request.mockClear();
+      expectCompleteScan(
+        await state.collectCodexNativeUsageLimitCandidates([], id),
+      ).toEqual([]);
+      expect(
+        request.mock.calls.filter(([method]) => method === listing),
+      ).toEqual([[listing, expect.objectContaining({ cursor: null })]]);
+    },
+  );
+
+  it("does not confuse a loaded cursor token with a previously seen thread ID", async () => {
+    const cursorThread = session("loaded-cursor-token");
+    const prefix = Array.from({ length: 7 }, (_, index) =>
+      session(`loaded-cursor-prefix-${index}`),
+    );
+    const resumed = session("loaded-cursor-resumed");
+    const terminal = session("loaded-cursor-terminal");
+    const sessions = [cursorThread, ...prefix, resumed, terminal];
+    const { state, request } = harness(...sessions);
+    const loadedPages = new Map<
+      string | null,
+      {
+        data: string[];
+        nextCursor: string | null;
+      }
+    >([
+      [null, { data: [cursorThread.thread.id], nextCursor: "prefix-1" }],
+      ...prefix.map(
+        (
+          target,
+          index,
+        ): [string, { data: string[]; nextCursor: string | null }] => [
+          `prefix-${index + 1}`,
+          {
+            data: [target.thread.id],
+            nextCursor: `prefix-${index + 2}`,
+          },
+        ],
+      ),
+      [
+        "prefix-8",
+        { data: [resumed.thread.id], nextCursor: cursorThread.thread.id },
+      ],
+      [
+        cursorThread.thread.id,
+        { data: [terminal.thread.id], nextCursor: null },
+      ],
+    ]);
+    const original = request.getMockImplementation()!;
+    request.mockImplementation(async (method, params) => {
+      if (method === "thread/loaded/list")
+        return loadedPages.get((params.cursor as string | null) ?? null);
+      if (method === "thread/list")
+        return { data: [], readStates: {}, nextCursor: null };
+      return original(method, params);
+    });
+
+    expect(await state.collectCodexNativeUsageLimitCandidates()).toEqual(
+      incompleteScan(),
+    );
+    expectCompleteScan(
+      await state.collectCodexNativeUsageLimitCandidates(),
+    ).toEqual([]);
+    expect(
+      request.mock.calls
+        .filter(([method]) => method === "thread/loaded/list")
+        .map(([, params]) => params.cursor),
+    ).toEqual([
+      null,
+      "prefix-1",
+      "prefix-2",
+      "prefix-3",
+      "prefix-4",
+      "prefix-5",
+      "prefix-6",
+      "prefix-7",
+      "prefix-8",
+      cursorThread.thread.id,
+    ]);
+  });
+
+  it("retains a loaded candidate discovered in an early prefix after resuming", async () => {
+    const target = session("loaded-early-prefix");
+    fail(target);
+    target.readState = {
+      firstUnread: { type: "turn", turnId: target.turn.id },
+      revision: "loaded-delivery",
+    };
+    const history = Array.from({ length: 256 }, (_, index) =>
+      session(`loaded-prefix-row-${index}`),
+    );
+    const { state } = harness(target, ...history);
+
+    expect(await state.collectCodexNativeUsageLimitCandidates()).toEqual(
+      incompleteScan([
+        expect.objectContaining({
+          threadId: target.thread.id,
+          turnId: target.turn.id,
+        }),
+      ]),
+    );
+
+    expectCompleteScan(
+      await state.collectCodexNativeUsageLimitCandidates(),
+    ).toEqual([
+      expect.objectContaining({
+        threadId: target.thread.id,
+        turnId: target.turn.id,
+      }),
+    ]);
   });
 
   it.each([
@@ -2268,6 +4157,122 @@ describe("native Codex usage-limit observation", () => {
     ).toEqual([]);
   });
 
+  it("counts and continues only three main chats among five interrupted loaded threads", async () => {
+    const main = session("main");
+    const fork = session("main-fork");
+    const classified = session("classified-main");
+    const worker = session("worker");
+    const taggedWorker = session("tagged-worker");
+    Object.assign(main.thread, { source: "appServer", isSubagent: false });
+    Object.assign(fork.thread, {
+      source: "appServer",
+      forkedFromId: main.thread.id,
+    });
+    Object.assign(classified.thread, {
+      source: undefined,
+      threadSource: "user",
+    });
+    Object.assign(worker.thread, {
+      source: "subagent",
+      threadSource: "user",
+    });
+    Object.assign(taggedWorker.thread, {
+      source: "subAgentThreadSpawn",
+      threadSource: "user",
+    });
+    const sessions = [main, fork, classified, worker, taggedWorker];
+    const { state, startTurn } = harness(...sessions);
+    expectCompleteScan(
+      await state.collectCodexNativeUsageLimitCandidates(),
+    ).toEqual([]);
+
+    for (const target of sessions) fail(target);
+    const scan = await state.collectCodexNativeUsageLimitCandidates();
+    const mainChats = [main, fork, classified].map(({ thread }) => thread.id);
+    expect(scan?.complete).toBe(true);
+    expect(scan?.candidates.map(({ threadId }) => threadId)).toEqual(mainChats);
+    expect(scan?.conflictingThreadIds).toEqual([
+      worker.thread.id,
+      taggedWorker.thread.id,
+    ]);
+
+    startTurn.mockImplementation(async ({ threadId }) => ({
+      turn: { id: `${threadId}-continued`, status: "inProgress" },
+    }));
+    for (const candidate of scan!.candidates) {
+      const { started, jobId } = state.startCodexUsageLimitContinuation(
+        candidate.threadId,
+        `recover-${candidate.threadId}`,
+        candidate.model,
+        candidate.observedAtMs,
+        candidate.turnId,
+        true,
+      );
+      expect(started).toBe(true);
+      await vi.waitFor(() =>
+        expect(state.readCodexContinuationJob(jobId)).toMatchObject({
+          status: "prepared",
+        }),
+      );
+      expect(state.confirmCodexContinuation(jobId).started).toBe(true);
+      await vi.waitFor(() =>
+        expect(state.readCodexContinuationJob(jobId)).toMatchObject({
+          status: "confirmed",
+        }),
+      );
+      expect(state.commitCodexContinuation(jobId).started).toBe(true);
+      await vi.waitFor(() =>
+        expect(state.readCodexContinuationJob(jobId)).toMatchObject({
+          status: "completed",
+          submitted: true,
+        }),
+      );
+    }
+    expect(startTurn.mock.calls).toEqual(
+      mainChats.map((threadId) => [
+        { threadId, input: [{ type: "text", text: "continue" }] },
+      ]),
+    );
+  });
+
+  it.each([
+    "subAgentReview",
+    "subAgentCompact",
+    "subAgentThreadSpawn",
+    "subagent_review",
+    "subagent_compact",
+    "subagent_thread_spawn_main-thread_d1",
+  ])(
+    "excludes the App Server %s source from usage-limit candidates",
+    async (source) => {
+      const target = session(`worker-${source}`);
+      Object.assign(target.thread, { source, threadSource: "user" });
+      const { state } = harness(target);
+      fail(target);
+
+      const scan = await state.collectCodexNativeUsageLimitCandidates();
+
+      expect(scan?.complete).toBe(true);
+      expect(scan?.candidates).toEqual([]);
+      expect(scan?.conflictingThreadIds).toEqual([target.thread.id]);
+    },
+  );
+
+  it.each(["archived", "ephemeral"])(
+    "does not count a failed chat with malformed %s metadata",
+    async (flag) => {
+      const target = session("malformed-ownership-chat");
+      const { state } = harness(target);
+      await state.collectCodexNativeUsageLimitCandidates();
+      fail(target);
+      Object.assign(target.thread, { [flag]: "true" });
+
+      expectCompleteScan(
+        await state.collectCodexNativeUsageLimitCandidates(),
+      ).toEqual([]);
+    },
+  );
+
   it("invalidates prior evidence immediately on user action or a durable attempt", async () => {
     const stopped = session("stopped");
     const submitted = session("submitted");
@@ -2530,7 +4535,7 @@ describe("native Codex usage-limit observation", () => {
           sortKey: "updated_at",
           sortDirection: "desc",
           archived: false,
-          sourceKinds: ["appServer"],
+          sourceKinds: ["vscode", "appServer"],
           modelProviders: [],
         },
       ],
@@ -2543,7 +4548,7 @@ describe("native Codex usage-limit observation", () => {
           sortKey: "updated_at",
           sortDirection: "desc",
           archived: false,
-          sourceKinds: ["appServer"],
+          sourceKinds: ["vscode", "appServer"],
           modelProviders: [],
         },
       ],
@@ -2767,7 +4772,7 @@ describe("native Codex usage-limit observation", () => {
           sortKey: "updated_at",
           sortDirection: "desc",
           archived: false,
-          sourceKinds: ["appServer"],
+          sourceKinds: ["vscode", "appServer"],
           modelProviders: [],
         },
       ],
@@ -2962,14 +4967,21 @@ describe("native Codex usage-limit observation", () => {
       const firstPoll = state.collectCodexNativeUsageLimitCandidates();
       await vi.advanceTimersByTimeAsync(3_000);
       expect(await firstPoll).toEqual(incompleteScan(candidates));
-      await vi.advanceTimersByTimeAsync(25_000);
+      await vi.advanceTimersByTimeAsync(30_000);
       const overduePoll = state.collectCodexNativeUsageLimitCandidates();
-      await vi.advanceTimersByTimeAsync(3_000);
       expect(await overduePoll).toEqual(incompleteScan());
+
+      const resumedPoll = state.collectCodexNativeUsageLimitCandidates();
       await vi.advanceTimersByTimeAsync(3_000);
-      expectCompleteScan(
-        await state.collectCodexNativeUsageLimitCandidates(),
-      ).toEqual([]);
+      expect(await resumedPoll).toEqual(incompleteScan());
+      await vi.runAllTimersAsync();
+      expect(await state.collectCodexNativeUsageLimitCandidates()).toEqual(
+        incompleteScan(),
+      );
+
+      const terminalPoll = state.collectCodexNativeUsageLimitCandidates();
+      await vi.runAllTimersAsync();
+      expectCompleteScan(await terminalPoll).toEqual([]);
     } finally {
       vi.useRealTimers();
     }

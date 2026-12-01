@@ -112,4 +112,19 @@ describe("ImportExportSection Component", () => {
     expect(screen.getByText("settings.importFailed")).toBeInTheDocument();
     expect(screen.getByText("Parse failed")).toBeInTheDocument();
   });
+
+  it("displays the sync warning when the database was imported", () => {
+    render(
+      <ImportExportSection
+        {...baseProps}
+        status="partial-success"
+        errorMessage="Unable to update live configuration"
+      />,
+    );
+
+    expect(screen.getByText("settings.importSuccess")).toBeInTheDocument();
+    expect(
+      screen.getByText("Unable to update live configuration"),
+    ).toBeInTheDocument();
+  });
 });

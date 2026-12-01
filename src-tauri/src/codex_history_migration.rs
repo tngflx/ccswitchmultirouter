@@ -24,16 +24,16 @@ use crate::settings::{
     CodexThirdPartyHistoryProviderBucketMigration,
 };
 use chrono::{Local, SecondsFormat, TimeZone, Utc};
-use rusqlite::{backup::Backup, params_from_iter, Connection};
+use rusqlite::{backup::Backup, params_from_iter, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::hash::{Hash, Hasher};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use toml_edit::DocumentMut;
 
@@ -786,31 +786,13 @@ pub fn list_codex_history_sessions(
         };
         let session_index_titles =
             session_index_thread_titles(&read_jsonl_lines(&codex_dir.join("session_index.jsonl"))?);
-        let existing_ids: HashSet<String> = rows.iter().map(|row| row.id.clone()).collect();
-        let _thread_rows_to_insert = rollout_metadata
-            .iter()
-            .filter(|metadata| !existing_ids.contains(&metadata.id))
-            .count();
-        let mut metadata_repairs = Vec::new();
-        for metadata in &mut rollout_metadata {
-            if let Some(row) = rows.iter_mut().find(|row| row.id == metadata.id) {
-                let effective = rollout_metadata_preserving_persisted_title(
-                    metadata,
-                    Some(row),
-                    session_index_titles.get(&metadata.id).map(String::as_str),
-                );
-                if apply_rollout_metadata_to_thread_row(row, &effective) {
-                    metadata_repairs.push(effective);
-                }
-            } else {
-                *metadata = rollout_metadata_preserving_persisted_title(
-                    metadata,
-                    None,
-                    session_index_titles.get(&metadata.id).map(String::as_str),
-                );
-                rows.push(thread_history_row_from_rollout(metadata));
-            }
-        }
+        let row_positions = index_thread_history_rows(&rows);
+        reconcile_rollout_metadata(
+            &mut rows,
+            &row_positions,
+            &mut rollout_metadata,
+            &session_index_titles,
+        );
     } else {
         log::debug!("[codex-history] lightweight list: skip rollout metadata scan");
     }
@@ -946,36 +928,8 @@ pub fn read_codex_history_session(
 
     let conn = Connection::open(&active_db.path)
         .map_err(|e| AppError::Database(format!("open Codex active state DB failed: {e}")))?;
-    let mut rows = load_codex_thread_history_rows(&conn)?;
-    let mut rollout_metadata = scan_rollout_thread_metadata(&codex_dir)?;
-    let session_index_titles =
-        session_index_thread_titles(&read_jsonl_lines(&codex_dir.join("session_index.jsonl"))?);
-    let existing_ids: HashSet<String> = rows.iter().map(|row| row.id.clone()).collect();
-    let _thread_rows_to_insert = rollout_metadata
-        .iter()
-        .filter(|metadata| !existing_ids.contains(&metadata.id))
-        .count();
-    let mut metadata_repairs = Vec::new();
-    for metadata in &mut rollout_metadata {
-        if let Some(row) = rows.iter_mut().find(|row| row.id == metadata.id) {
-            let effective = rollout_metadata_preserving_persisted_title(
-                metadata,
-                Some(row),
-                session_index_titles.get(&metadata.id).map(String::as_str),
-            );
-            if apply_rollout_metadata_to_thread_row(row, &effective) {
-                metadata_repairs.push(effective);
-            }
-        } else {
-            *metadata = rollout_metadata_preserving_persisted_title(
-                metadata,
-                None,
-                session_index_titles.get(&metadata.id).map(String::as_str),
-            );
-            rows.push(thread_history_row_from_rollout(metadata));
-        }
-    }
-    let Some(row) = rows.iter().find(|row| row.id == session_id) else {
+    let (row, path) = resolve_history_session(&conn, &codex_dir, session_id)?;
+    let Some(row) = row else {
         return Ok(CodexHistorySessionDetailOutcome {
             codex_home: codex_dir.to_string_lossy().to_string(),
             state_db_path: Some(active_db.path.to_string_lossy().to_string()),
@@ -985,9 +939,9 @@ pub fn read_codex_history_session(
         });
     };
 
-    let summary = codex_history_summary_from_row(row);
+    let summary = codex_history_summary_from_row(&row);
     let rollout_path = summary.rollout_path.clone();
-    let Some(path) = resolve_history_path(row.rollout_path.as_deref()) else {
+    let Some(path) = path else {
         return Ok(CodexHistorySessionDetailOutcome {
             codex_home: codex_dir.to_string_lossy().to_string(),
             state_db_path: Some(active_db.path.to_string_lossy().to_string()),
@@ -1010,6 +964,43 @@ pub fn read_codex_history_session(
         rollout_path,
         skipped_reason: None,
     })
+}
+
+fn resolve_history_session(
+    conn: &Connection,
+    codex_dir: &Path,
+    session_id: &str,
+) -> Result<(Option<ThreadHistoryRow>, Option<PathBuf>), AppError> {
+    let mut row = load_codex_thread_history_row(conn, session_id)?;
+    let persisted_path = row
+        .as_ref()
+        .and_then(|row| resolve_history_path(row.rollout_path.as_deref()))
+        .filter(|path| rollout_header_matches_session(path, session_id));
+    if persisted_path.is_some() && !rollout_has_known_path_conflict(codex_dir, session_id) {
+        return Ok((row, persisted_path));
+    }
+
+    // Missing or conflicting index entries still use the archive's declared
+    // identity and snapshot ordering. Only overlay metadata for this thread.
+    let Some(metadata) = scan_rollout_thread_metadata(codex_dir)?
+        .into_iter()
+        .find(|metadata| metadata.id == session_id)
+    else {
+        return Ok((row, persisted_path));
+    };
+    let titles =
+        session_index_thread_titles(&read_jsonl_lines(&codex_dir.join("session_index.jsonl"))?);
+    let effective = rollout_metadata_preserving_persisted_title(
+        &metadata,
+        row.as_ref(),
+        titles.get(session_id).map(String::as_str),
+    );
+    if let Some(row) = &mut row {
+        apply_rollout_metadata_to_thread_row(row, &effective);
+    } else {
+        row = Some(thread_history_row_from_rollout(&effective));
+    }
+    Ok((row, Some(metadata.rollout_path)))
 }
 
 /// 执行不依赖 CC Switch 数据库的 Codex Desktop 历史可见性修复。
@@ -1240,7 +1231,7 @@ fn repair_codex_history_visibility_at(
     }
 
     let mut rows = load_codex_thread_history_rows(&conn)?;
-    let existing_ids: HashSet<String> = rows.iter().map(|row| row.id.clone()).collect();
+    let row_positions = index_thread_history_rows(&rows);
     let index_path = codex_dir.join("session_index.jsonl");
     let session_index_lines = read_jsonl_lines(&index_path)?;
     let session_index_ids = session_index_thread_ids(&session_index_lines);
@@ -1250,30 +1241,16 @@ fn repair_codex_history_visibility_at(
     let mut rollout_metadata: Vec<_> = scan_rollout_thread_metadata_force(codex_dir)?
         .into_iter()
         .filter(|metadata| {
-            existing_ids.contains(&metadata.id) || session_index_ids.contains(&metadata.id)
+            row_positions.contains_key(&metadata.id) || session_index_ids.contains(&metadata.id)
         })
         .collect();
-    let mut metadata_repairs = Vec::new();
     let session_index_titles = session_index_thread_titles(&session_index_lines);
-    for metadata in &mut rollout_metadata {
-        if let Some(row) = rows.iter_mut().find(|row| row.id == metadata.id) {
-            let effective = rollout_metadata_preserving_persisted_title(
-                metadata,
-                Some(row),
-                session_index_titles.get(&metadata.id).map(String::as_str),
-            );
-            if apply_rollout_metadata_to_thread_row(row, &effective) {
-                metadata_repairs.push(effective);
-            }
-        } else {
-            *metadata = rollout_metadata_preserving_persisted_title(
-                metadata,
-                None,
-                session_index_titles.get(&metadata.id).map(String::as_str),
-            );
-            rows.push(thread_history_row_from_rollout(metadata));
-        }
-    }
+    let mut metadata_repairs = reconcile_rollout_metadata(
+        &mut rows,
+        &row_positions,
+        &mut rollout_metadata,
+        &session_index_titles,
+    );
     let prefix_duplicate_ids = plan_prefix_duplicate_thread_removals(&rows);
     let internal_transcript_ids = plan_internal_transcript_thread_removals(&rows);
     let cleanup_ids: BTreeSet<_> = prefix_duplicate_ids
@@ -1285,7 +1262,7 @@ fn repair_codex_history_visibility_at(
     metadata_repairs.retain(|metadata| !cleanup_ids.contains(&metadata.id));
     let thread_rows_to_insert = rollout_metadata
         .iter()
-        .filter(|metadata| !existing_ids.contains(&metadata.id))
+        .filter(|metadata| !row_positions.contains_key(&metadata.id))
         .count();
     let mut effective_source_provider_ids = source_provider_ids;
     // 页面修复的目标是“当前 Codex 历史页能看到全部会话”。历史库里可能存在
@@ -1791,6 +1768,59 @@ fn load_codex_thread_history_rows(conn: &Connection) -> Result<Vec<ThreadHistory
     Ok(output)
 }
 
+fn load_codex_thread_history_row(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<ThreadHistoryRow>, AppError> {
+    if !Database::has_column(conn, "threads", "id")? {
+        return Ok(None);
+    }
+    let mut stmt = conn
+        .prepare("SELECT * FROM threads WHERE id = ?1 COLLATE BINARY LIMIT 1")
+        .map_err(|e| AppError::Database(format!("读取 Codex threads 表失败: {e}")))?;
+    let columns: Vec<String> = stmt
+        .column_names()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    stmt.query_row([id], |row| thread_history_row_from_sql(row, &columns))
+        .optional()
+        .map_err(|e| AppError::Database(format!("查询 Codex thread 行失败: {e}")))
+}
+
+fn index_thread_history_rows(rows: &[ThreadHistoryRow]) -> HashMap<String, usize> {
+    let mut positions = HashMap::with_capacity(rows.len());
+    for (position, row) in rows.iter().enumerate() {
+        positions.entry(row.id.clone()).or_insert(position);
+    }
+    positions
+}
+
+fn reconcile_rollout_metadata(
+    rows: &mut Vec<ThreadHistoryRow>,
+    row_positions: &HashMap<String, usize>,
+    rollouts: &mut [RolloutThreadMetadata],
+    titles: &HashMap<String, String>,
+) -> Vec<RolloutThreadMetadata> {
+    let mut repairs = Vec::new();
+    for metadata in rollouts {
+        #[cfg(test)]
+        HISTORY_WORK.with(|work| work.borrow_mut().row_lookups += 1);
+        let title = titles.get(&metadata.id).map(String::as_str);
+        if let Some(&position) = row_positions.get(&metadata.id) {
+            let row = &mut rows[position];
+            let effective = rollout_metadata_preserving_persisted_title(metadata, Some(row), title);
+            if apply_rollout_metadata_to_thread_row(row, &effective) {
+                repairs.push(effective);
+            }
+        } else {
+            *metadata = rollout_metadata_preserving_persisted_title(metadata, None, title);
+            rows.push(thread_history_row_from_rollout(metadata));
+        }
+    }
+    repairs
+}
+
 /// 将 SQLite 历史行转换成前端可展示的会话摘要。
 fn codex_history_summary_from_row(row: &ThreadHistoryRow) -> CodexHistorySessionSummary {
     let updated_at_ms = row_updated_ms(row);
@@ -1866,6 +1896,8 @@ fn thread_history_row_from_sql(
     row: &rusqlite::Row<'_>,
     columns: &[String],
 ) -> rusqlite::Result<ThreadHistoryRow> {
+    #[cfg(test)]
+    HISTORY_WORK.with(|work| work.borrow_mut().sqlite_rows_decoded += 1);
     Ok(ThreadHistoryRow {
         id: sqlite_optional_string(row, columns, "id")?.unwrap_or_default(),
         rollout_path: sqlite_optional_string(row, columns, "rollout_path")?,
@@ -2039,6 +2071,20 @@ fn plan_prefix_duplicate_thread_removals(rows: &[ThreadHistoryRow]) -> BTreeSet<
 /// 缓存被无限信任；到期后会重新 stat，并在签名变化时重新解析。
 const ROLLOUT_METADATA_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
+#[cfg(test)]
+#[derive(Default)]
+struct HistoryWork {
+    sqlite_rows_decoded: usize,
+    rollout_files_inventoried: usize,
+    header_bytes_read: usize,
+    row_lookups: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static HISTORY_WORK: std::cell::RefCell<HistoryWork> = std::cell::RefCell::new(HistoryWork::default());
+}
+
 #[derive(Debug, Clone)]
 struct CachedRolloutMetadata {
     modified: Option<SystemTime>,
@@ -2047,13 +2093,61 @@ struct CachedRolloutMetadata {
     metadata: Option<RolloutThreadMetadata>,
 }
 
-static ROLLOUT_METADATA_CACHE: OnceLock<
-    Mutex<HashMap<PathBuf, HashMap<PathBuf, CachedRolloutMetadata>>>,
-> = OnceLock::new();
+#[derive(Default)]
+struct RolloutMetadataCache {
+    files: Mutex<HashMap<PathBuf, CachedRolloutMetadata>>,
+    conflicting_ids: RwLock<HashSet<String>>,
+}
 
-fn rollout_metadata_cache(
-) -> &'static Mutex<HashMap<PathBuf, HashMap<PathBuf, CachedRolloutMetadata>>> {
+static ROLLOUT_METADATA_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<RolloutMetadataCache>>>> =
+    OnceLock::new();
+
+fn rollout_metadata_cache() -> &'static Mutex<HashMap<PathBuf, Arc<RolloutMetadataCache>>> {
     ROLLOUT_METADATA_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn rollout_has_known_path_conflict(codex_dir: &Path, id: &str) -> bool {
+    let home_cache = rollout_metadata_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(codex_dir)
+        .cloned();
+    home_cache.is_some_and(|cache| {
+        cache
+            .conflicting_ids
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(id)
+    })
+}
+
+fn rollout_header_matches_session(path: &Path, id: &str) -> bool {
+    const MAX_HEADER_BYTES: u64 = 64 * 1024;
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut header = Vec::new();
+    if BufReader::new(file)
+        .take(MAX_HEADER_BYTES)
+        .read_until(b'\n', &mut header)
+        .is_err()
+    {
+        return false;
+    }
+    #[cfg(test)]
+    HISTORY_WORK.with(|work| work.borrow_mut().header_bytes_read += header.len());
+    let Ok(value) = serde_json::from_slice::<Value>(&header) else {
+        return false;
+    };
+    value.get("type").and_then(Value::as_str) == Some("session_meta")
+        && value
+            .pointer("/payload/id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            == Some(id)
 }
 
 /// 递归读取当前 Codex home 下的 rollout；只接受含 session_meta 且有可发现 preview 的
@@ -2082,10 +2176,16 @@ fn scan_rollout_thread_metadata_with_cache(
     }
 
     let now = SystemTime::now();
-    let mut cache = rollout_metadata_cache()
+    let home_cache = rollout_metadata_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entry(codex_dir.to_path_buf())
+        .or_default()
+        .clone();
+    let mut codex_cache = home_cache
+        .files
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let codex_cache = cache.entry(codex_dir.to_path_buf()).or_default();
     let mut active_paths = HashSet::new();
     let mut metadata_rows = Vec::new();
 
@@ -2141,7 +2241,6 @@ fn scan_rollout_thread_metadata_with_cache(
     }
 
     codex_cache.retain(|path, _| active_paths.contains(path));
-    drop(cache);
 
     // Desktop assigns every "Continue in a new task" branch a fresh session_meta.id
     // and records its ancestry in event_msg.payload.forked_from_id.  The copied first
@@ -2149,6 +2248,7 @@ fn scan_rollout_thread_metadata_with_cache(
     // session_meta.id as the only thread-store key. If a damaged export contains two
     // physical files declaring one ID, retain the most complete/latest copy instead
     // of inventing synthetic filename-based tasks in the sidebar.
+    let mut conflicting_ids = HashSet::new();
     let mut by_id = BTreeMap::new();
     for metadata in metadata_rows {
         match by_id.entry(metadata.id.clone()) {
@@ -2156,6 +2256,7 @@ fn scan_rollout_thread_metadata_with_cache(
                 entry.insert(metadata);
             }
             std::collections::btree_map::Entry::Occupied(mut entry) => {
+                conflicting_ids.insert(metadata.id.clone());
                 let current = entry.get();
                 let replacement_is_better = (metadata.has_user_event as u8, metadata.updated_at_ms)
                     > (current.has_user_event as u8, current.updated_at_ms);
@@ -2165,6 +2266,12 @@ fn scan_rollout_thread_metadata_with_cache(
             }
         }
     }
+    // Publish the conflicts once the inventory is complete so canonical detail
+    // reads never wait for rollout parsing.
+    *home_cache
+        .conflicting_ids
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = conflicting_ids;
     Ok(by_id.into_values().collect())
 }
 
@@ -2182,6 +2289,8 @@ fn collect_rollout_jsonl_files(
         if path.is_dir() {
             collect_rollout_jsonl_files(&path, output)?;
         } else if path.extension().and_then(|value| value.to_str()) == Some("jsonl") {
+            #[cfg(test)]
+            HISTORY_WORK.with(|work| work.borrow_mut().rollout_files_inventoried += 1);
             output.push((path, archived));
         }
     }
@@ -6002,6 +6111,146 @@ mod tests {
         assert_eq!(result.messages[0].content, "hello detail");
         assert_eq!(result.messages[1].role, "assistant");
         assert_eq!(result.messages[1].content, "done detail");
+    }
+
+    #[test]
+    fn history_detail_read_work_is_independent_of_archive_size() {
+        for unrelated_count in [1, 256] {
+            let dir = tempdir().expect("tempdir");
+            let sessions = dir.path().join("sessions");
+            fs::create_dir(&sessions).expect("create sessions");
+            let db_path = dir.path().join(CODEX_STATE_DB_FILENAME);
+            let conn = Connection::open(&db_path).expect("open state db");
+            create_history_test_threads_table(&conn);
+            let selected = sessions.join("selected.jsonl");
+            let header = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"selected\"}}\n";
+            fs::write(
+                &selected,
+                format!("{header}{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"message\":\"selected request\"}}}}\n"),
+            )
+            .expect("write selected thread");
+            conn.execute(
+                "INSERT INTO threads (id, rollout_path, title) VALUES ('selected', ?1, 'Selected title')",
+                [selected.to_string_lossy().as_ref()],
+            )
+            .expect("index selected thread");
+            for index in 0..unrelated_count {
+                let id = format!("other-{index}");
+                let rollout = sessions.join(format!("{id}.jsonl"));
+                fs::write(&rollout, "{}\n").expect("write unrelated rollout");
+                conn.execute(
+                    "INSERT INTO threads (id, rollout_path) VALUES (?1, ?2)",
+                    [id.as_str(), rollout.to_string_lossy().as_ref()],
+                )
+                .expect("index unrelated thread");
+            }
+            HISTORY_WORK.with(|work| *work.borrow_mut() = HistoryWork::default());
+            for _ in 0..3 {
+                let detail = read_codex_history_session(CodexHistorySessionDetailOptions {
+                    codex_home: Some(dir.path().to_string_lossy().into_owned()),
+                    state_db_path: Some(db_path.to_string_lossy().into_owned()),
+                    session_id: "selected".to_string(),
+                })
+                .expect("read selected thread detail");
+                assert_eq!(detail.session.expect("summary").title, "Selected title");
+                assert_eq!(detail.messages[0].content, "selected request");
+            }
+            HISTORY_WORK.with(|work| {
+                let work = work.borrow();
+                assert_eq!(work.sqlite_rows_decoded, 3);
+                assert_eq!(work.rollout_files_inventoried, 0);
+                assert_eq!(work.header_bytes_read, 3 * header.len());
+            });
+        }
+    }
+
+    #[test]
+    fn history_detail_recovers_missing_wrong_and_known_conflicting_rollout_paths() {
+        let dir = tempdir().expect("tempdir");
+        let sessions = dir.path().join("sessions");
+        fs::create_dir(&sessions).expect("create sessions");
+        let conn = Connection::open_in_memory().expect("open state db");
+        create_history_test_threads_table(&conn);
+        let old = sessions.join("old.jsonl");
+        let latest = sessions.join("imported-copy.jsonl");
+        let other = sessions.join("other.jsonl");
+        for (path, id, minute) in [
+            (&old, "selected", 1),
+            (&latest, "selected", 2),
+            (&other, "other", 3),
+        ] {
+            fs::write(path, format!(
+                "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\"}}}}\n{{\"timestamp\":\"2026-07-25T00:0{minute}:00Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"message\":\"message {minute}\"}}}}\n"
+            )).expect("write test rollout");
+        }
+        let (recovered, path) =
+            resolve_history_session(&conn, dir.path(), "selected").expect("recover missing row");
+        assert_eq!(
+            recovered.expect("derived row").preview.as_deref(),
+            Some("message 2")
+        );
+        assert_eq!(path.as_deref(), Some(latest.as_path()));
+
+        for stale_path in [&other, &old, &sessions.join("missing.jsonl")] {
+            conn.execute(
+                "INSERT OR REPLACE INTO threads (id, rollout_path, title, first_user_message) VALUES ('selected', ?1, 'Renamed session', 'message 1')",
+                [stale_path.to_string_lossy().as_ref()],
+            )
+            .expect("index stale path");
+            let (recovered, path) = resolve_history_session(&conn, dir.path(), "selected")
+                .expect("resolve selected rollout");
+            assert_eq!(
+                recovered.expect("reconciled row").title.as_deref(),
+                Some("Renamed session")
+            );
+            assert_eq!(path.as_deref(), Some(latest.as_path()));
+        }
+
+        conn.execute(
+            "INSERT INTO threads (id, rollout_path) VALUES ('unrecoverable', ?1)",
+            [other.to_string_lossy().as_ref()],
+        )
+        .expect("index unrelated path");
+        let (row, path) = resolve_history_session(&conn, dir.path(), "unrecoverable")
+            .expect("fail closed on wrong thread identity");
+        assert!(row.is_some());
+        assert!(path.is_none());
+    }
+
+    #[test]
+    fn rollout_reconciliation_looks_up_each_incoming_id_once() {
+        for count in [4, 256] {
+            let mut rows: Vec<_> = (0..count)
+                .map(|index| ThreadHistoryRow {
+                    id: format!("thread-{index}"),
+                    ..Default::default()
+                })
+                .collect();
+            let mut metadata: Vec<_> = (1..=count)
+                .rev()
+                .map(|index| RolloutThreadMetadata {
+                    id: format!("thread-{index}"),
+                    title: Some(format!("title-{index}")),
+                    ..Default::default()
+                })
+                .collect();
+            let row_positions = index_thread_history_rows(&rows);
+            HISTORY_WORK.with(|work| *work.borrow_mut() = HistoryWork::default());
+            let repairs = reconcile_rollout_metadata(
+                &mut rows,
+                &row_positions,
+                &mut metadata,
+                &HashMap::new(),
+            );
+            HISTORY_WORK.with(|work| assert_eq!(work.borrow().row_lookups, count));
+            assert_eq!(repairs.len(), count - 1);
+            assert_eq!(rows.len(), count + 1);
+            assert_eq!(rows[1].title.as_deref(), Some("title-1"));
+            assert_eq!(
+                rows.last().expect("missing row restored").id,
+                format!("thread-{count}")
+            );
+        }
     }
 
     #[test]

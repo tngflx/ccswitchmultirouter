@@ -129,11 +129,7 @@ fn merge_sync_step(
 pub fn sync_all_unlocked(db: &Database) -> SessionSyncResult {
     let mut result = SessionSyncResult::default();
     merge_sync_step(&mut result, "Claude", sync_claude_session_logs(db));
-    merge_sync_step(
-        &mut result,
-        "Codex",
-        crate::services::session_usage_codex::sync_codex_usage(db),
-    );
+    result.merge(sync_codex_unlocked(db));
     merge_sync_step(
         &mut result,
         "Gemini",
@@ -154,7 +150,17 @@ pub fn sync_all_unlocked(db: &Database) -> SessionSyncResult {
         "Pi",
         crate::services::session_usage_pi::sync_pi_usage(db),
     );
-    notify_sync_result(&result);
+    result
+}
+
+/// The Codex-only pass shares the same collector and global sync mutex.
+pub(super) fn sync_codex_unlocked(db: &Database) -> SessionSyncResult {
+    let mut result = SessionSyncResult::default();
+    merge_sync_step(
+        &mut result,
+        "Codex",
+        crate::services::session_usage_codex::sync_codex_usage(db),
+    );
     result
 }
 
@@ -1176,8 +1182,8 @@ mod tests {
 
     #[test]
     fn collect_jsonl_files_reuses_unchanged_directory_listings() {
-        let tmp = std::env::temp_dir().join(format!("cc-switch-test-{}", uuid::Uuid::new_v4()));
-        let project = tmp.join("project");
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
         let session_dir = project.join("session");
         let subagents_dir = session_dir.join("subagents");
         let workflow_dir = subagents_dir.join("workflows").join("wf_test");
@@ -1187,26 +1193,25 @@ mod tests {
         fs::write(workflow_dir.join("agent.jsonl"), "{}\n").unwrap();
 
         CLAUDE_DIRECTORY_READS.with(|count| count.set(0));
-        let first = collect_jsonl_files(&tmp);
+        let first = collect_jsonl_files(tmp.path());
         let first_reads = CLAUDE_DIRECTORY_READS.with(std::cell::Cell::get);
-        let second = collect_jsonl_files(&tmp);
+        let second = collect_jsonl_files(tmp.path());
         let second_reads = CLAUDE_DIRECTORY_READS.with(std::cell::Cell::get) - first_reads;
 
         assert_eq!(first.len(), 3);
         assert_eq!(second, first);
-        assert_eq!(first_reads, 6);
+        // The session directory is traversed directly via its known subagents path.
+        assert_eq!(first_reads, 5);
         assert_eq!(second_reads, 0);
 
         fs::write(project.join("new-session.jsonl"), "{}\n").unwrap();
-        let third = collect_jsonl_files(&tmp);
+        let third = collect_jsonl_files(tmp.path());
         assert_eq!(
             third.len(),
             4,
             "new files must invalidate the directory cache"
         );
         assert!(third.iter().any(|path| path.ends_with("new-session.jsonl")));
-
-        fs::remove_dir_all(&tmp).ok();
     }
 
     #[test]

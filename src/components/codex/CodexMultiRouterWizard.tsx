@@ -37,14 +37,13 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { providersApi } from "@/lib/api/providers";
+import { refreshProviderInventory } from "@/lib/query/queries";
+import { refreshCodexProviderWriteViews } from "@/lib/query/orchestration";
 import { codexSubagentV2Api } from "@/lib/api/codexSubagentV2";
 import { restoreCodexProviderProtocolEvidence } from "@/lib/api/protocol-compatibility";
 import type { CodexMultiRouterMigrationPreview } from "@/lib/api/providers";
-import {
-  fetchCodexOfficialFallbackModels,
-  fetchCodexOauthModels,
-  fetchModelsForConfig,
-} from "@/lib/api/model-fetch";
+import { fetchModelsForConfig } from "@/lib/api/model-fetch";
+import { discoverCodexOfficialModels } from "@/lib/codexOfficialModelDiscovery";
 import {
   type CodexProviderProtocolPreflightOutcome,
   type CodexProviderSetBatchPreview,
@@ -206,9 +205,9 @@ const ALL_STEPS: WizardStep[] = [
   },
   {
     key: "catalog",
-    title: "Sync model catalogs",
+    title: "Review source catalogs",
     description:
-      "Read each source catalog and show changes; results stay in this draft until final confirmation.",
+      "Review the current catalogs or refresh the draft from the selected sources. Changes take effect when you save the wizard.",
     icon: RefreshCw,
   },
   {
@@ -1455,7 +1454,10 @@ export function CodexMultiRouterWizard({
         migrationPreview.expectedRevision,
         migrationPreview.planToken,
       );
-      const refreshed = await providersApi.getAll("codex");
+      const { providers: refreshed } = await refreshProviderInventory(
+        queryClient,
+        "codex",
+      );
       const migrated = refreshed[storedExistingPlan.id];
       if (migrated?.settingsConfig?.codexRouting?.schemaVersion !== 2) {
         throw new Error("migration_readback_failed");
@@ -1463,7 +1465,6 @@ export function CodexMultiRouterWizard({
       initializedOpenRef.current = false;
       setMigratedPlanOverride(migrated);
       setMigrationPreview(null);
-      await queryClient.invalidateQueries({ queryKey: ["providers", "codex"] });
     } catch (error) {
       setMigrationError(formatWizardError(error));
     } finally {
@@ -2003,7 +2004,7 @@ export function CodexMultiRouterWizard({
         return;
       case "catalog":
         if (availableCatalogModels.length === 0) {
-          toast.error("Sync at least one usable model first.", {
+          toast.error("Refresh the draft to load at least one usable model.", {
             closeButton: true,
           });
           return;
@@ -2170,80 +2171,20 @@ export function CodexMultiRouterWizard({
               modelCount: beforeModels.length,
             },
           }));
-          try {
-            const fetchedModels = await fetchCodexOauthModels(
-              readWizardCodexOAuthAccountId(provider),
-            );
-            if (!isCurrent()) return;
-            if (fetchedModels.length === 0) {
-              throw new Error(
-                "The ChatGPT OAuth model endpoint returned an empty list",
-              );
-            }
-            // OAuth 上游会持续发布新模型，因此成功响应必须追加新条目；已有别名、能力和子 Agent 选择仍由合并函数保留。
-            const nextProvider = mergeFetchedModelsIntoWizardProvider(
-              provider,
-              fetchedModels,
-            );
-            const afterModels = readWizardModelCatalog(nextProvider);
-            const diff = diffWizardModelCatalog(beforeModels, afterModels);
-            const hasDiff = hasModelFetchDiff(diff);
-            nextSources.push(nextProvider);
-            successCount += 1;
-            setModelFetchCards((current) => ({
-              ...current,
-              [provider.id]: {
-                status: hasDiff ? "updated" : "unchanged",
-                message: hasDiff
-                  ? `OAuth catalog read succeeded; loaded ${afterModels.length} models into the draft.`
-                  : `OAuth catalog read succeeded with no model-list changes; still ${afterModels.length} models.`,
-                modelCount: afterModels.length,
-                diff,
-              },
-            }));
-          } catch (error) {
-            if (!isCurrent()) return;
-            const message = formatWizardError(error);
-            let cacheFailureMessage: string | null = null;
-            try {
-              const fallbackModels = await fetchCodexOfficialFallbackModels();
-              if (!isCurrent()) return;
-              if (fallbackModels.length > 0) {
-                // OAuth 不可用时使用无需 OAuth 的可信官方目录，避免新建 official 源被写成 0 模型。
-                const nextProvider = mergeFetchedModelsIntoWizardProvider(
-                  provider,
-                  fallbackModels,
-                );
-                const afterModels = readWizardModelCatalog(nextProvider);
-                const diff = diffWizardModelCatalog(beforeModels, afterModels);
-                const hasDiff = hasModelFetchDiff(diff);
-                nextSources.push(nextProvider);
-                successCount += 1;
-                recordWizardIssue({
-                  stage: "catalog",
-                  severity: "warning",
-                  title:
-                    "OAuth online model-list fetch failed; used the fallback official catalog",
-                  detail: `The ChatGPT OAuth online model list is temporarily unavailable; restored ${afterModels.length} models from the fallback official catalog. Online error: ${message}`,
-                  canContinue: true,
-                  providerName: provider.name,
-                });
-                setModelFetchCards((current) => ({
-                  ...current,
-                  [provider.id]: {
-                    status: hasDiff ? "updated" : "unchanged",
-                    message: hasDiff
-                      ? `OAuth online read failed; loaded ${afterModels.length} models from the fallback official catalog.`
-                      : `OAuth online read failed; used the fallback official catalog with no model-list changes, still ${afterModels.length} models.`,
-                    modelCount: afterModels.length,
-                    diff,
-                  },
-                }));
-                continue;
-              }
-            } catch (cacheError) {
-              cacheFailureMessage = formatWizardError(cacheError);
-            }
+          const discovery = await discoverCodexOfficialModels(
+            readWizardCodexOAuthAccountId(provider),
+            isCurrent,
+          );
+          if (!discovery || !isCurrent()) return;
+          if (
+            discovery.source === "unavailable" ||
+            (discovery.source === "public" && discovery.models.length === 0)
+          ) {
+            const message = formatWizardError(discovery.onlineError);
+            const fallbackFailureMessage =
+              discovery.source === "unavailable"
+                ? formatWizardError(discovery.fallbackError)
+                : null;
             failedCount += 1;
             nextSources.push(provider);
             recordWizardIssue({
@@ -2251,8 +2192,8 @@ export function CodexMultiRouterWizard({
               severity: "warning",
               title: "OAuth model-list fetch failed",
               detail: `Failed to fetch the ChatGPT OAuth model list; kept the existing catalog: ${message}${
-                cacheFailureMessage
-                  ? `; fallback official catalog read also failed: ${cacheFailureMessage}`
+                fallbackFailureMessage
+                  ? `; fallback official catalog read also failed: ${fallbackFailureMessage}`
                   : "; the fallback official catalog had no models to restore"
               }`,
               canContinue: true,
@@ -2270,7 +2211,47 @@ export function CodexMultiRouterWizard({
                 modelCount: beforeModels.length,
               },
             }));
+            continue;
           }
+
+          const usedFallback = discovery.source === "public";
+          const nextProvider = mergeFetchedModelsIntoWizardProvider(
+            provider,
+            discovery.models,
+            { completeRemoteCatalog: !usedFallback },
+          );
+          const afterModels = readWizardModelCatalog(nextProvider);
+          const diff = diffWizardModelCatalog(beforeModels, afterModels);
+          const hasDiff = hasModelFetchDiff(diff);
+          nextSources.push(nextProvider);
+          successCount += 1;
+          let message = hasDiff
+            ? `OAuth catalog read succeeded; loaded ${afterModels.length} models into the draft.`
+            : `OAuth catalog read succeeded with no model-list changes; still ${afterModels.length} models.`;
+          if (usedFallback) {
+            const onlineError = formatWizardError(discovery.onlineError);
+            recordWizardIssue({
+              stage: "catalog",
+              severity: "warning",
+              title:
+                "OAuth online model-list fetch failed; used the fallback official catalog",
+              detail: `The ChatGPT OAuth online model list is temporarily unavailable. The public catalog was merged into the draft and existing selections were kept. Online error: ${onlineError}`,
+              canContinue: true,
+              providerName: provider.name,
+            });
+            message = hasDiff
+              ? `OAuth online read failed. The draft has ${afterModels.length} models after merging the public catalog.`
+              : `OAuth online read failed; used the fallback official catalog with no model-list changes, still ${afterModels.length} models.`;
+          }
+          setModelFetchCards((current) => ({
+            ...current,
+            [provider.id]: {
+              status: hasDiff ? "updated" : "unchanged",
+              message,
+              modelCount: afterModels.length,
+              diff,
+            },
+          }));
           continue;
         }
         if (isCatalogOnlyPlan) {
@@ -2767,15 +2748,12 @@ export function CodexMultiRouterWizard({
           ]),
         );
         setDraftSources(committedSources);
-        await queryClient.invalidateQueries({
-          queryKey: ["providers", "codex"],
-        });
+        await refreshCodexProviderWriteViews(queryClient, outcome.projections);
         if (targetGeneration !== targetGenerationRef.current) return;
         if (outcome.status === "committed_with_projection_error") {
-          toast.warning(
-            "The model source and MultiRouter were saved atomically, but the Codex projection refresh failed; reactivate it from the status page.",
-            { closeButton: true },
-          );
+          toast.warning(t("codexRouterWorkspace.wizardProjectionPending"), {
+            closeButton: true,
+          });
         } else {
           toast.success(
             "Model source and MultiRouter saved in one operation.",
@@ -3619,13 +3597,10 @@ export function CodexMultiRouterWizard({
                           isRefreshingModels ? "animate-spin" : ""
                         }`}
                       />
-                      Fetch model lists automatically
+                      {isRefreshingModels
+                        ? "Refreshing draft model lists…"
+                        : "Refresh draft model lists"}
                     </Button>
-                  </div>
-                  <div className="rounded-lg border bg-muted/30 p-3 text-sm text-muted-foreground">
-                    This step only syncs and compares catalogs. Results stay in
-                    this draft; it does not rewrite protocols or enable the
-                    current configuration.
                   </div>
                   <div className="grid gap-3 md:grid-cols-2">
                     {draftSources.map((provider) => {

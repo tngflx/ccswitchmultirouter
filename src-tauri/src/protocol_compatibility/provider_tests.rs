@@ -2,6 +2,7 @@ use serde_json::json;
 use std::collections::HashMap;
 
 use crate::{
+    codex_multirouter::compiler::router_compilation_count,
     provider::{LocalProxyRequestOverrides, Provider, ProviderMeta},
     proxy::providers::codex_request::{
         CodexRequestOptions, CodexRequestTransport, CodexThirdPartyRequestPolicy,
@@ -102,6 +103,24 @@ wire_api = "responses"
     assert!(candidates
         .iter()
         .all(|candidate| candidate.provider_id.as_deref() == Some("qwen-provider")));
+}
+
+#[test]
+fn singleton_probe_rejects_a_configured_model_disabled_in_the_catalog() {
+    let mut provider = codex_provider(
+        r#"model = "qwen-visible"
+model_provider = "qwen"
+[model_providers.qwen]
+base_url = "https://vllm.example/v1"
+wire_api = "responses"
+"#,
+        "openai_responses",
+    );
+    provider.settings_config["modelCatalog"]["models"][0]["enabled"] = json!(false);
+
+    let error = compile_provider_probe_candidate(&provider)
+        .expect_err("a disabled catalog row must not produce a probe candidate");
+    assert!(error.contains("disabled in its catalog"));
 }
 
 #[test]
@@ -297,10 +316,12 @@ wire_api = "chat"
         }),
         None,
     );
-    let providers = HashMap::from([(target.id.clone(), target)]);
+    let mut providers = HashMap::from([(target.id.clone(), target)]);
 
+    let before = router_compilation_count();
     let candidates =
         compile_codex_router_probe_candidates(&router, &providers).expect("compile candidates");
+    assert_eq!(router_compilation_count() - before, 1);
 
     assert_eq!(candidates.len(), 2);
     assert!(candidates.iter().all(|candidate| {
@@ -312,4 +333,27 @@ wire_api = "chat"
     assert_eq!(candidates[0].upstream_model, "Qwen/Qwen3.8");
     assert_eq!(candidates[1].public_model, "qwen-coder");
     assert_eq!(candidates[1].upstream_model, "Qwen/Qwen3-Coder");
+
+    let target = providers.get_mut("qwen-target").unwrap();
+    let models = target.settings_config["modelCatalog"]["models"]
+        .as_array_mut()
+        .unwrap();
+    models.extend((0..126).map(|index| {
+        json!({
+            "model": format!("qwen-model-{index}"),
+            "upstreamModel": format!("Qwen/Model-{index}")
+        })
+    }));
+    models.push(json!({"model": "qwen-disabled", "enabled": false}));
+
+    let before = router_compilation_count();
+    let candidates = compile_codex_router_probe_candidates(&router, &providers)
+        .expect("compile candidates for a larger catalog");
+    assert_eq!(router_compilation_count() - before, 1);
+    assert_eq!(candidates.len(), 128);
+    assert!(candidates.iter().any(|candidate| {
+        candidate.public_model == "qwen-model-125"
+            && candidate.upstream_model == "Qwen/Model-125"
+            && candidate.route_id.as_deref() == Some("qwen-route")
+    }));
 }

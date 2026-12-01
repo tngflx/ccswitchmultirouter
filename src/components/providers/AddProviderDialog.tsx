@@ -35,6 +35,7 @@ interface AddProviderDialogProps {
   onOpenChange: (open: boolean) => void;
   appId: AppId;
   panelZIndexClassName?: string;
+  onCodexProviderSaved?: (providerId: string) => void;
   onSubmit: (
     provider: Omit<Provider, "id"> & {
       providerKey?: string;
@@ -44,7 +45,7 @@ interface AddProviderDialogProps {
       ensureCodexOfficialSeed?: boolean;
       ensureGrokBuildOfficialSeed?: boolean;
     },
-  ) => Promise<void> | void;
+  ) => Promise<Provider | void> | Provider | void;
 }
 
 export function AddProviderDialog({
@@ -52,6 +53,7 @@ export function AddProviderDialog({
   onOpenChange,
   appId,
   panelZIndexClassName,
+  onCodexProviderSaved,
   onSubmit,
 }: AddProviderDialogProps) {
   const { t } = useTranslation();
@@ -74,7 +76,7 @@ export function AddProviderDialog({
     persistUniversalProviderSet,
     retryProjection,
     dialogs: universalProviderSetDialogs,
-  } = useUniversalProviderSetSave();
+  } = useUniversalProviderSetSave({ onCodexProviderSaved });
   const { persistCodexProviderSet, dialogs: codexProviderSetDialogs } =
     useCodexProviderSetSave();
   const codexDraftProviderIdRef = useRef<string | null>(null);
@@ -101,7 +103,7 @@ export function AddProviderDialog({
           toast.warning(
             t("providerSet.universalProjectionPending", {
               defaultValue:
-                "The universal provider was saved, but the current Codex configuration needs refreshing. Other apps are unaffected.",
+                "The universal provider was saved, but one or more connected apps could not be synced.",
             }),
             hasRetryTarget
               ? {
@@ -398,19 +400,30 @@ export function AddProviderDialog({
           createdAt: Date.now(),
         };
         codexDraftProviderIdRef.current = provider.id;
-        await persistCodexProviderSet(
+        const outcome = await persistCodexProviderSet(
           provider,
           values.protocolProbeReceiptIds ?? [],
           { allowUnverifiedSave: true },
         );
+        onCodexProviderSaved?.(outcome.snapshot.logicalProvider.id);
         onOpenChange(false);
         return;
       }
 
-      await onSubmit(providerData);
+      const savedProvider = await onSubmit(providerData);
+      if (appId === "codex" && savedProvider) {
+        onCodexProviderSaved?.(savedProvider.id);
+      }
       onOpenChange(false);
     },
-    [appId, onSubmit, onOpenChange, persistCodexProviderSet, t],
+    [
+      appId,
+      onCodexProviderSaved,
+      onSubmit,
+      onOpenChange,
+      persistCodexProviderSet,
+      t,
+    ],
   );
 
   const footer =
@@ -543,6 +556,7 @@ export function AddProviderDialog({
           <TabsContent value="universal" className="mt-0">
             <UniversalProviderPanel
               context={isCodexRouterEntry ? "codex-router-source" : "default"}
+              onCodexProviderSaved={onCodexProviderSaved}
             />
           </TabsContent>
         </Tabs>

@@ -38,6 +38,7 @@ interface UseCodexCommonConfigProps {
   };
   initialEnabled?: boolean;
   selectedPresetId?: string;
+  enabled?: boolean;
 }
 
 /**
@@ -50,6 +51,7 @@ export function useCodexCommonConfig({
   initialData,
   initialEnabled,
   selectedPresetId,
+  enabled = true,
 }: UseCodexCommonConfigProps) {
   const { t } = useTranslation();
   const [useCommonConfig, setUseCommonConfig] = useState(false);
@@ -91,7 +93,7 @@ export function useCodexCommonConfig({
   useEffect(() => {
     hasInitializedNewMode.current = false;
     hasInitializedEditMode.current = false;
-  }, [selectedPresetId, initialEnabled]);
+  }, [selectedPresetId, initialEnabled, enabled]);
 
   const parseCommonConfigSnippet = useCallback((snippetString: string) => {
     const trimmed = snippetString.trim();
@@ -119,17 +121,20 @@ export function useCodexCommonConfig({
 
   // 初始化：从 config.json 加载，支持从 localStorage 迁移
   useEffect(() => {
+    if (!enabled) {
+      setIsLoading(true);
+      return;
+    }
     let mounted = true;
 
     const loadSnippet = async () => {
       try {
         // 使用统一 API 加载
         const snippet = await configApi.getCommonConfigSnippet("codex");
+        if (!mounted) return;
 
         if (snippet && snippet.trim()) {
-          if (mounted) {
-            setCommonConfigSnippetState(snippet);
-          }
+          setCommonConfigSnippetState(snippet);
         } else {
           // 如果 config.json 中没有，尝试从 localStorage 迁移
           if (typeof window !== "undefined") {
@@ -167,11 +172,12 @@ export function useCodexCommonConfig({
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [enabled]);
 
   // 初始化时检查通用配置片段（编辑模式）
   useEffect(() => {
     if (
+      !enabled ||
       !initialData?.settingsConfig ||
       isLoading ||
       hasInitializedEditMode.current
@@ -241,6 +247,7 @@ export function useCodexCommonConfig({
   }, [
     codexConfig,
     commonConfigSnippet,
+    enabled,
     initialData,
     initialEnabled,
     isLoading,
@@ -251,6 +258,7 @@ export function useCodexCommonConfig({
 
   // 新建模式：如果通用配置片段存在且有效，默认启用
   useEffect(() => {
+    if (!enabled) return;
     if (initialData || isLoading || hasInitializedNewMode.current) {
       return;
     }
@@ -298,6 +306,7 @@ export function useCodexCommonConfig({
       cancelled = true;
     };
   }, [
+    enabled,
     initialData,
     commonConfigSnippet,
     isLoading,
@@ -484,7 +493,7 @@ export function useCodexCommonConfig({
 
   // 当配置变化时检查是否包含通用配置（但避免在通过通用配置更新时检查）
   useEffect(() => {
-    if (isUpdatingFromCommonConfig.current || isLoading) {
+    if (!enabled || isUpdatingFromCommonConfig.current || isLoading) {
       return;
     }
     const parsedSnippet = parseCommonConfigSnippet(commonConfigSnippet);
@@ -497,7 +506,13 @@ export function useCodexCommonConfig({
       commonConfigSnippet,
     );
     setUseCommonConfig(hasCommon);
-  }, [codexConfig, commonConfigSnippet, isLoading, parseCommonConfigSnippet]);
+  }, [
+    enabled,
+    codexConfig,
+    commonConfigSnippet,
+    isLoading,
+    parseCommonConfigSnippet,
+  ]);
 
   // 从编辑器当前内容提取通用配置片段
   const handleExtract = useCallback(async () => {
@@ -536,10 +551,10 @@ export function useCodexCommonConfig({
   }, []);
 
   return {
-    useCommonConfig,
+    useCommonConfig: enabled && useCommonConfig,
     commonConfigSnippet,
     commonConfigError,
-    isLoading,
+    isLoading: enabled && isLoading,
     isExtracting,
     handleCommonConfigToggle,
     handleCommonConfigSnippetChange,

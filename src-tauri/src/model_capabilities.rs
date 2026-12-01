@@ -59,6 +59,42 @@ pub(crate) fn image_input_capability_from_modalities(
     resolve_image_input_capability(model, declared_support, true)
 }
 
+pub(crate) fn codex_catalog_model_capabilities(entry: &Value) -> &Value {
+    entry.get("capabilities").unwrap_or(entry)
+}
+
+pub(crate) fn codex_catalog_capabilities_are_text_only(capabilities: &Value) -> Option<bool> {
+    if let Some(text_only) = capabilities
+        .get("textOnly")
+        .or_else(|| capabilities.get("text_only"))
+        .and_then(Value::as_bool)
+    {
+        return Some(text_only);
+    }
+
+    if let Some(supports_image) = capabilities
+        .get("supportsImage")
+        .or_else(|| capabilities.get("supports_image"))
+        .or_else(|| capabilities.get("vision"))
+        .or_else(|| capabilities.get("supportsImageDetailOriginal"))
+        .or_else(|| capabilities.get("supports_image_detail_original"))
+        .and_then(Value::as_bool)
+    {
+        return Some(!supports_image);
+    }
+
+    capabilities
+        .get("inputModalities")
+        .or_else(|| capabilities.get("input_modalities"))
+        .and_then(Value::as_array)
+        .map(|modalities| {
+            !modalities
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|modality| modality.trim().eq_ignore_ascii_case("image"))
+        })
+}
+
 /// Models that CC Switch is willing to advertise to clients as text-only.
 ///
 /// This registry is deliberately exact and fail-open. A new suffix is not

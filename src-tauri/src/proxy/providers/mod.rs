@@ -82,13 +82,15 @@ pub(crate) use codex::CodexV2RouteIndex;
 pub(crate) use codex::CODEX_MODEL_RESOLUTION_INPUT;
 pub(crate) use codex::{
     adapt_codex_reasoning_projection_for_desktop, apply_codex_native_chat_reasoning,
-    apply_detected_codex_transport_to_effective_provider, codex_provider_remote_compaction_enabled,
+    apply_detected_codex_transport_to_effective_provider,
+    apply_zhipu_native_responses_request_compat, codex_provider_remote_compaction_enabled,
     codex_route_auth_source, codex_route_supports_responses_compaction,
     codex_route_target_provider_id_from_route, codex_route_uses_official_agent_backend,
     is_codex_desktop_reasoning_client, is_codex_remote_compact_endpoint,
     is_codex_responses_endpoint, materialize_codex_v2_auth_context,
     prepare_codex_native_responses_model, provider_uses_native_codex_auth,
     resolve_codex_chat_protocol_target, resolve_codex_chat_reasoning_projection,
+    resolve_codex_desktop_reasoning_history_replay,
     resolve_codex_native_responses_reasoning_projection, resolve_codex_primary_route_from_settings,
     resolve_codex_request_compatibility, strip_legacy_codex_official_auth,
     validate_codex_catalog_request_model, validate_codex_provider_api_capability,

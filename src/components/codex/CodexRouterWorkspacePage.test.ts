@@ -1,4 +1,11 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  matchQuery,
+  onlineManager,
+  QueryClient,
+  QueryClientProvider,
+  type QueryKey,
+  useQuery,
+} from "@tanstack/react-query";
 import {
   act,
   fireEvent,
@@ -9,6 +16,7 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import React from "react";
+import { I18nextProvider } from "react-i18next";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { providersApi } from "@/lib/api";
@@ -16,17 +24,33 @@ import {
   codexSubagentV2Api,
   type CodexSubagentV2MutationProvider,
 } from "@/lib/api/codexSubagentV2";
-import { readIncludedCodexModelCatalog } from "@/utils/codexSpawnAgentCandidates";
+import {
+  readCodexModelCatalog,
+  readIncludedCodexModelCatalog,
+} from "@/utils/codexSpawnAgentCandidates";
 import {
   fetchCodexOfficialFallbackModels,
   fetchCodexOauthModels,
   fetchModelsForConfig,
   refreshCodexOfficialModelCatalog,
+  type CodexOfficialCatalogRefreshResult,
   type FetchedModel,
 } from "@/lib/api/model-fetch";
-import type { CodexRoutingProjectionStatus } from "@/lib/api/providers";
+import type {
+  CodexMultiRouterModelCatalog,
+  CodexRoutingProjectionStatus,
+} from "@/lib/api/providers";
+import {
+  buildCodexModelReferenceIndex,
+  resolveCodexRouteModelReference,
+} from "@/lib/codexConfigSanitizer";
 import { proxyApi } from "@/lib/api/proxy";
 import { usageApi } from "@/lib/api/usage";
+import { orchestrationProjectionQuery } from "@/lib/query/orchestration";
+import {
+  codexMultiRouterProjectionQueryKey,
+  useProvidersQuery,
+} from "@/lib/query/queries";
 import type {
   CodexCatalogModel,
   CodexReasoningEffort,
@@ -39,6 +63,7 @@ import type {
   RequestHealthSnapshot,
 } from "@/types/proxy";
 import type { CodexModelReasoningResolution } from "@/types/codexSubagentV2";
+import { createLocalizedTestI18n } from "../../../tests/utils/localizedTestI18n";
 import {
   applyMultiRouterSettingsDraft,
   buildMultiRouterRuntimeStatus,
@@ -74,6 +99,7 @@ const requestLogsFixture = vi.hoisted(() => ({
     isLoading: boolean;
   },
 }));
+const useRequestLogsMock = vi.hoisted(() => vi.fn());
 
 vi.mock("sonner", () => ({
   toast: {
@@ -126,7 +152,7 @@ vi.mock("@/lib/query/usage", () => ({
     },
     error: null,
   }),
-  useRequestLogs: () => requestLogsFixture.value,
+  useRequestLogs: useRequestLogsMock,
 }));
 
 vi.mock("@/lib/api/usage", () => ({
@@ -143,7 +169,9 @@ vi.mock("@/lib/api", () => ({
     updateCodexRouterIfUnchanged: vi.fn(),
     updateCodexSubagentPolicy: vi.fn(),
     getAll: vi.fn(),
+    getCodexMultiRouterModelCatalog: vi.fn(),
     inspectCodexMultiRouterProjection: vi.fn(),
+    inspectActiveCodexMultiRouterProjection: vi.fn(),
     retryCodexMultiRouterProjection: vi.fn(),
     getCodexMultiRouterRevision: vi.fn(),
     previewCodexMultiRouterMigration: vi.fn(),
@@ -358,23 +386,205 @@ function withEnabledProviderRoute(
   };
 }
 
+function savedRouterCatalog(
+  routerProviderId: string,
+  routes: Array<{
+    visibleModel: string;
+    routeId: string;
+    targetProviderId: string;
+    routeLabel?: string;
+    canonicalModel?: string;
+    upstreamModel?: string;
+  }> = [],
+): CodexMultiRouterModelCatalog {
+  return {
+    routerProviderId,
+    modelCatalog: {
+      models: routes.map(
+        ({ visibleModel, targetProviderId, upstreamModel }) => ({
+          model: visibleModel,
+          targetProviderId,
+          upstreamModel: upstreamModel ?? visibleModel,
+        }),
+      ),
+      spawnAgentModels: [],
+      displayNameStyle: "model",
+    },
+    sourceModelOrder: routes.map(({ visibleModel }) => visibleModel),
+    routes: routes.map((route) => ({
+      canonicalModel: route.visibleModel,
+      upstreamModel: route.visibleModel,
+      targetProviderName: route.targetProviderId,
+      apiFormat: "openai_responses",
+      apiFormatSource: "provider",
+      authOwner: "provider_config",
+      capabilitySources: {
+        contextWindow: "provider",
+        inputModalities: "provider",
+        reasoning: "provider",
+        codexCache: "provider",
+      },
+      ...route,
+    })),
+  };
+}
+
+let savedProviders: Provider[];
+
+function savedCatalogFixture(providerId: string): CodexMultiRouterModelCatalog {
+  const providersById = new Map(
+    savedProviders.map((provider) => [provider.id, provider]),
+  );
+  const router = providersById.get(providerId) ?? null;
+  const catalog = projectCodexModelCatalog(router, providersById);
+  const routes = readCodexRouting(router)?.routes ?? [];
+  const sourceCatalog = router?.settingsConfig.codexRouting?.modelOrder
+    ? projectCodexModelCatalog(
+        {
+          ...router,
+          settingsConfig: {
+            ...router.settingsConfig,
+            codexRouting: {
+              ...router.settingsConfig.codexRouting,
+              modelOrder: undefined,
+            },
+          },
+        },
+        providersById,
+      )
+    : catalog;
+  const result = savedRouterCatalog(
+    providerId,
+    catalog.models.flatMap((model) => {
+      const source = providersById.get(model.targetProviderId ?? "");
+      const route = routes.find(
+        (entry) =>
+          entry.enabled !== false && entry.targetProviderId === source?.id,
+      );
+      if (!source || !route?.id) return [];
+      const index = buildCodexModelReferenceIndex(
+        readCodexModelCatalog(source).models,
+      );
+      return [
+        {
+          routeId: route.id,
+          routeLabel: route.label,
+          targetProviderId: source.id,
+          visibleModel: model.model,
+          canonicalModel:
+            resolveCodexRouteModelReference(
+              model.model,
+              index,
+              route.aliases,
+            ) ?? model.model,
+          upstreamModel:
+            model.upstreamModel ?? model.upstream_model ?? model.model,
+        },
+      ];
+    }),
+  );
+  return {
+    ...result,
+    modelCatalog: { ...result.modelCatalog, ...catalog },
+    sourceModelOrder: sourceCatalog.models.map(({ model }) => model),
+  };
+}
+
+function setSavedProviders(ui: React.ReactElement) {
+  if (ui.type === CodexRouterWorkspacePage) {
+    savedProviders = (ui.props as { providers: Provider[] }).providers;
+  }
+}
+
 function renderWorkspace(ui: React.ReactElement) {
+  setSavedProviders(ui);
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   const result = render(
     React.createElement(QueryClientProvider, { client: queryClient }, ui),
   );
+  const rerenderWorkspace = (nextUi: React.ReactElement) => {
+    setSavedProviders(nextUi);
+    result.rerender(
+      React.createElement(QueryClientProvider, { client: queryClient }, nextUi),
+    );
+  };
   return {
     ...result,
     queryClient,
-    rerenderWorkspace: (nextUi: React.ReactElement) =>
-      result.rerender(
-        React.createElement(
-          QueryClientProvider,
-          { client: queryClient },
-          nextUi,
-        ),
+    rerenderWorkspace,
+    rerenderSavedCatalogWorkspace: (nextUi: React.ReactElement) =>
+      act(async () => {
+        rerenderWorkspace(nextUi);
+      }),
+  };
+}
+
+function expectInvalidatedQueryRoots(
+  queryClient: QueryClient,
+  invalidate: { mock: { calls: unknown[][] } },
+  expectedRoots: readonly QueryKey[],
+) {
+  type QueryFilter = {
+    queryKey?: QueryKey;
+    predicate?: (query: Parameters<typeof matchQuery>[1]) => boolean;
+  };
+
+  const coveredRoots = expectedRoots.filter((queryKey) =>
+    invalidate.mock.calls.some(([rawFilter]) => {
+      if (!rawFilter || typeof rawFilter !== "object") return false;
+      const filter = rawFilter as QueryFilter;
+      const query = queryClient
+        .getQueryCache()
+        .build(queryClient, { queryKey });
+      if (filter.predicate?.(query)) return true;
+      return filter.queryKey
+        ? matchQuery({ queryKey: filter.queryKey }, query)
+        : false;
+    }),
+  );
+
+  expect(coveredRoots).toEqual(expectedRoots);
+}
+
+async function renderSavedCatalogWorkspace(ui: React.ReactElement) {
+  let view!: ReturnType<typeof renderWorkspace>;
+  await act(async () => {
+    view = renderWorkspace(ui);
+  });
+  return view;
+}
+
+async function renderOfficialCatalogStatus(
+  source: Provider,
+  plan: Provider,
+  isCodexTakeoverActive = true,
+  activeProviderId = isCodexTakeoverActive ? plan.id : undefined,
+) {
+  const i18n = await createLocalizedTestI18n();
+  const workspaceWithActiveProvider = (providerId?: string) =>
+    React.createElement(
+      I18nextProvider,
+      { i18n },
+      React.createElement(CodexRouterWorkspacePage, {
+        providers: [source, plan],
+        isProxyRunning: isCodexTakeoverActive,
+        isCodexTakeoverActive,
+        activeProviderId: providerId,
+        initialProviderId: plan.id,
+        initialTab: "status",
+        onEditProvider: vi.fn(),
+        onDeletePlan: vi.fn(),
+        onCreateProvider: vi.fn(),
+      }),
+    );
+  const view = renderWorkspace(workspaceWithActiveProvider(activeProviderId));
+  return {
+    ...view,
+    switchActiveProvider: (providerId: string) =>
+      view.rerenderSavedCatalogWorkspace(
+        workspaceWithActiveProvider(providerId),
       ),
   };
 }
@@ -551,7 +761,14 @@ function createCodexProxyLog(overrides: Partial<RequestLog> = {}): RequestLog {
 }
 
 beforeEach(() => {
+  savedProviders = [];
+  vi.mocked(providersApi.getCodexMultiRouterModelCatalog)
+    .mockReset()
+    .mockImplementation(async (providerId) => savedCatalogFixture(providerId));
   requestLogsFixture.value = { data: [], isLoading: false };
+  useRequestLogsMock
+    .mockClear()
+    .mockImplementation(() => requestLogsFixture.value);
   vi.mocked(proxyApi.getCodexGuardianStatus).mockReset().mockResolvedValue({
     active: false,
     codexRunning: false,
@@ -591,6 +808,7 @@ beforeEach(() => {
   vi.mocked(fetchCodexOfficialFallbackModels).mockReset();
   vi.mocked(fetchCodexOauthModels).mockReset();
   vi.mocked(fetchModelsForConfig).mockReset();
+  vi.mocked(refreshCodexOfficialModelCatalog).mockReset();
   vi.mocked(proxyApi.unlockCodexModelPicker).mockReset();
   vi.mocked(proxyApi.getRequestHealthDiagnostics).mockReset();
   vi.mocked(proxyApi.getRequestHealthDiagnostics).mockResolvedValue({
@@ -610,7 +828,9 @@ beforeEach(() => {
   } satisfies RequestHealthSnapshot);
   vi.mocked(providersApi.add).mockResolvedValue(true);
   vi.mocked(providersApi.update).mockResolvedValue(true);
-  vi.mocked(providersApi.updateCodexRouterIfUnchanged).mockResolvedValue(true);
+  vi.mocked(providersApi.updateCodexRouterIfUnchanged).mockResolvedValue(
+    undefined,
+  );
   vi.mocked(providersApi.getAll).mockResolvedValue({});
   vi.mocked(providersApi.inspectCodexMultiRouterProjection).mockResolvedValue({
     schemaVersion: 1,
@@ -716,7 +936,7 @@ describe("Model order real drag sensors", () => {
       .map((handle) => handle.getAttribute("aria-label")?.slice(5));
   }
 
-  function renderModelOrder(
+  async function renderModelOrder(
     options: {
       models?: CodexCatalogModel[];
       routing?: Record<string, unknown>;
@@ -795,19 +1015,112 @@ describe("Model order real drag sensors", () => {
       snapshot,
       elementFor,
       initialElement,
-      rendered: renderWorkspace(initialElement),
+      rendered: await renderSavedCatalogWorkspace(initialElement),
     };
   }
 
   describe("Model order save ownership", () => {
+    it.each(["ready", "pending", "not_required", null, undefined] as const)(
+      "reconciles mounted projection queries from a model-order save returning %s",
+      async (state) => {
+        const { plan, rendered } = await renderModelOrder();
+        const { queryClient } = rendered;
+        const inactive = state === "not_required" || state === null;
+        const activeRouterId = inactive ? "different-active-router" : plan.id;
+        const active: CodexRoutingProjectionStatus = {
+          schemaVersion: 2,
+          routerProviderId: activeRouterId,
+          state: "ready",
+          dependencyFingerprint: "before-save",
+          generatedAt: "2026-01-01T00:00:00Z",
+          warnings: [],
+          routes: [],
+        };
+        const selected = inactive
+          ? {
+              ...active,
+              routerProviderId: plan.id,
+              state: "not_required" as const,
+            }
+          : active;
+        const saved =
+          state == null
+            ? state
+            : { ...selected, state, dependencyFingerprint: "order-saved" };
+        const readActive = vi.mocked(
+          providersApi.inspectActiveCodexMultiRouterProjection,
+        );
+        const readRouter = vi.mocked(
+          providersApi.inspectCodexMultiRouterProjection,
+        );
+        readActive.mockResolvedValue(active);
+        readRouter.mockResolvedValue(selected);
+        vi.mocked(
+          providersApi.updateCodexRouterIfUnchanged,
+        ).mockResolvedValueOnce(saved);
+        const activeKey = orchestrationProjectionQuery.queryKey;
+        const routerKey = codexMultiRouterProjectionQueryKey(plan.id);
+        function ProjectionQueries() {
+          useQuery(orchestrationProjectionQuery);
+          useQuery({
+            queryKey: routerKey,
+            queryFn: () =>
+              providersApi.inspectCodexMultiRouterProjection(plan.id),
+          });
+          return null;
+        }
+        render(
+          React.createElement(
+            QueryClientProvider,
+            { client: queryClient },
+            React.createElement(ProjectionQueries),
+          ),
+        );
+        await waitFor(() => {
+          expect(queryClient.getQueryData(activeKey)).toEqual(active);
+          expect(queryClient.getQueryData(routerKey)).toEqual(selected);
+        });
+        const activeReadsBeforeSave = readActive.mock.calls.length;
+        const routerReadsBeforeSave = readRouter.mock.calls.length;
+        await userEvent.selectOptions(
+          screen.getByRole("combobox", { name: "Model display" }),
+          "model",
+        );
+        await userEvent.click(
+          screen.getByRole("button", { name: "Save order" }),
+        );
+        await waitFor(() =>
+          expect(
+            screen.getByRole("combobox", { name: "Model display" }),
+          ).toBeEnabled(),
+        );
+
+        expect(
+          providersApi.updateCodexRouterIfUnchanged,
+        ).toHaveBeenCalledOnce();
+        expect(readActive).toHaveBeenCalledTimes(
+          activeReadsBeforeSave + (state === undefined ? 1 : 0),
+        );
+        expect(readRouter).toHaveBeenCalledTimes(
+          routerReadsBeforeSave + (state == null ? 1 : 0),
+        );
+        expect(queryClient.getQueryData(activeKey)).toEqual(
+          inactive ? active : (saved ?? active),
+        );
+        expect(queryClient.getQueryData(routerKey)).toEqual(saved ?? selected);
+      },
+    );
+
     it.each(["resolve", "reject"] as const)(
       "isolates an old plan save %s from the current plan and its draft",
       async (outcome) => {
-        const saving = createDeferred<boolean>();
+        const saving = createDeferred<
+          CodexRoutingProjectionStatus | null | undefined
+        >();
         vi.mocked(
           providersApi.updateCodexRouterIfUnchanged,
         ).mockReturnValueOnce(saving.promise);
-        const { source, plan, elementFor, rendered } = renderModelOrder();
+        const { source, plan, elementFor, rendered } = await renderModelOrder();
         await userEvent.selectOptions(
           screen.getByRole("combobox", { name: "Model display" }),
           "model",
@@ -832,7 +1145,9 @@ describe("Model order real drag sensors", () => {
             },
           },
         };
-        rendered.rerenderWorkspace(elementFor([source, nextPlan]));
+        await rendered.rerenderSavedCatalogWorkspace(
+          elementFor([source, nextPlan]),
+        );
         await waitFor(() =>
           expect(modelOrder()).toEqual(["order-c", "order-b", "order-a"]),
         );
@@ -844,7 +1159,7 @@ describe("Model order real drag sensors", () => {
           "model-provider",
         );
         await act(async () => {
-          if (outcome === "resolve") saving.resolve(true);
+          if (outcome === "resolve") saving.resolve(undefined);
           else saving.reject(new Error("old ordering save failed"));
           await saving.promise.catch(() => undefined);
         });
@@ -875,7 +1190,7 @@ describe("Model order real drag sensors", () => {
       vi.mocked(
         codexSubagentV2Api.resolveModelReasoningCapability,
       ).mockReturnValue(reasoning.promise);
-      const { source, plan, elementFor, rendered } = renderModelOrder();
+      const { source, plan, elementFor, rendered } = await renderModelOrder();
       await waitFor(() =>
         expect(
           codexSubagentV2Api.resolveModelReasoningCapability,
@@ -899,7 +1214,9 @@ describe("Model order real drag sensors", () => {
           },
         },
       };
-      rendered.rerenderWorkspace(elementFor([source, replacement]));
+      await rendered.rerenderSavedCatalogWorkspace(
+        elementFor([source, replacement]),
+      );
       await waitFor(() =>
         expect(
           screen.getByRole("combobox", { name: "Model display" }),
@@ -930,7 +1247,7 @@ describe("Model order real drag sensors", () => {
         vi.spyOn(window, "confirm").mockReturnValue(true);
         const saving = createDeferred<boolean>();
         vi.mocked(providersApi.update).mockReturnValueOnce(saving.promise);
-        const { source, plan, elementFor, rendered } = renderModelOrder({
+        const { source, plan, elementFor, rendered } = await renderModelOrder({
           models: [
             { model: "order-a" },
             {
@@ -955,7 +1272,9 @@ describe("Model order real drag sensors", () => {
           id: "next-order-plan",
           name: "Next ordering plan",
         };
-        rendered.rerenderWorkspace(elementFor([source, nextPlan]));
+        await rendered.rerenderSavedCatalogWorkspace(
+          elementFor([source, nextPlan]),
+        );
         await act(async () => {
           saving.resolve(true);
           await saving.promise;
@@ -982,7 +1301,7 @@ describe("Model order real drag sensors", () => {
     it.each([0, 32_768])(
       "preserves the draft across equivalent provider refreshes without serializing %i extra catalog bytes",
       async (extraBytes) => {
-        const { source, plan, elementFor, rendered } = renderModelOrder({
+        const { source, plan, elementFor, rendered } = await renderModelOrder({
           sourceSettings: { extra: "x".repeat(extraBytes) },
         });
         await waitFor(() =>
@@ -998,7 +1317,7 @@ describe("Model order real drag sensors", () => {
             }),
           );
           for (let index = 0; index < 3; index += 1) {
-            rendered.rerenderWorkspace(
+            await rendered.rerenderSavedCatalogWorkspace(
               elementFor([
                 { ...source, settingsConfig: { ...source.settingsConfig } },
                 { ...plan, settingsConfig: { ...plan.settingsConfig } },
@@ -1024,7 +1343,7 @@ describe("Model order real drag sensors", () => {
     );
 
     it("uses the canonical provider snapshot as a compare-and-set precondition", async () => {
-      const { plan } = renderModelOrder();
+      const { plan } = await renderModelOrder();
       await userEvent.selectOptions(
         screen.getByRole("combobox", { name: "Model display" }),
         "model",
@@ -1039,11 +1358,7 @@ describe("Model order real drag sensors", () => {
     });
 
     it("keeps completed save feedback after the same router reloads from storage", async () => {
-      const { source, elementFor, rendered } = renderModelOrder();
-      const projection = createDeferred<CodexRoutingProjectionStatus>();
-      vi.mocked(
-        providersApi.inspectCodexMultiRouterProjection,
-      ).mockReturnValueOnce(projection.promise);
+      const { source, elementFor, rendered } = await renderModelOrder();
       await userEvent.click(
         screen.getByRole("button", { name: "Make order-c the favorite model" }),
       );
@@ -1056,15 +1371,11 @@ describe("Model order real drag sensors", () => {
       ).toEqual([savedMessage]);
       expect(
         providersApi.inspectCodexMultiRouterProjection,
-      ).toHaveBeenCalledOnce();
+      ).not.toHaveBeenCalled();
 
       const [[saved]] = vi.mocked(providersApi.updateCodexRouterIfUnchanged)
         .mock.calls;
-      rendered.rerenderWorkspace(elementFor([source, saved]));
-      await act(async () => {
-        projection.reject(new Error("stale_projection_check"));
-        await projection.promise.catch(() => undefined);
-      });
+      await rendered.rerenderSavedCatalogWorkspace(elementFor([source, saved]));
 
       expect(modelOrder()).toEqual(["order-c", "order-a", "order-b"]);
       expect(screen.getByRole("button", { name: "Save order" })).toBeDisabled();
@@ -1074,15 +1385,14 @@ describe("Model order real drag sensors", () => {
     });
 
     it("uses a newer saved router for ordering after an optimistic settings edit", async () => {
-      const { source, plan, elementFor, rendered } = renderModelOrder();
+      const { source, plan, elementFor, rendered } = await renderModelOrder();
       const user = userEvent.setup();
       await user.click(screen.getByRole("tab", { name: "Route rules" }));
       await user.click(screen.getByRole("button", { name: "Rename" }));
       const name = screen.getByPlaceholderText(
         "For example: Codex MultiRouter",
       );
-      await user.clear(name);
-      await user.type(name, "Renamed order plan");
+      fireEvent.change(name, { target: { value: "Renamed order plan" } });
       await user.click(screen.getByRole("button", { name: "Save settings" }));
       await screen.findByText(/Multi-route settings saved/);
 
@@ -1109,7 +1419,9 @@ describe("Model order real drag sensors", () => {
         },
       };
       expect(persisted.id).toBe(plan.id);
-      rendered.rerenderWorkspace(elementFor([source, persisted]));
+      await rendered.rerenderSavedCatalogWorkspace(
+        elementFor([source, persisted]),
+      );
 
       await user.click(screen.getByRole("tab", { name: "Model order" }));
       expect(modelOrder()).toEqual(["order-c", "order-b", "order-a"]);
@@ -1132,12 +1444,16 @@ describe("Model order real drag sensors", () => {
     });
 
     it("does not finish a newer plan mutation when the old save completes", async () => {
-      const first = createDeferred<boolean>();
-      const second = createDeferred<boolean>();
+      const first = createDeferred<
+        CodexRoutingProjectionStatus | null | undefined
+      >();
+      const second = createDeferred<
+        CodexRoutingProjectionStatus | null | undefined
+      >();
       vi.mocked(providersApi.updateCodexRouterIfUnchanged)
         .mockReturnValueOnce(first.promise)
         .mockReturnValueOnce(second.promise);
-      const { source, plan, elementFor, rendered } = renderModelOrder();
+      const { source, plan, elementFor, rendered } = await renderModelOrder();
       await userEvent.selectOptions(
         screen.getByRole("combobox", { name: "Model display" }),
         "model",
@@ -1153,7 +1469,9 @@ describe("Model order real drag sensors", () => {
         id: "next-order-plan",
         name: "Next ordering plan",
       };
-      rendered.rerenderWorkspace(elementFor([source, nextPlan]));
+      await rendered.rerenderSavedCatalogWorkspace(
+        elementFor([source, nextPlan]),
+      );
       await waitFor(() =>
         expect(
           screen.getByRole("combobox", { name: "Model display" }),
@@ -1170,7 +1488,7 @@ describe("Model order real drag sensors", () => {
         ),
       );
       await act(async () => {
-        first.resolve(true);
+        first.resolve(undefined);
         await first.promise;
       });
       expect(screen.getByRole("button", { name: "Save order" })).toBeDisabled();
@@ -1181,7 +1499,7 @@ describe("Model order real drag sensors", () => {
         screen.queryByText(/Saved the display order/),
       ).not.toBeInTheDocument();
       await act(async () => {
-        second.resolve(true);
+        second.resolve(undefined);
         await second.promise;
       });
       await screen.findByText(/Saved the display order for 3 models/);
@@ -1192,7 +1510,7 @@ describe("Model order real drag sensors", () => {
   });
 
   it("top-aligns all model-order controls independently of the wrapped effort hint", async () => {
-    renderModelOrder({
+    await renderModelOrder({
       models: [
         {
           model: "gpt-6.1-sol-sublyx-with-a-long-provider-alias",
@@ -1249,7 +1567,8 @@ describe("Model order real drag sensors", () => {
   }
 
   it("reorders by pointer, saves only router preferences and reloads the saved order", async () => {
-    const { source, plan, snapshot, elementFor, rendered } = renderModelOrder();
+    const { source, plan, snapshot, elementFor, rendered } =
+      await renderModelOrder();
     const handle = await pointerMoveFirstToSecond();
     expect(modelOrder()).toEqual(["order-a", "order-b", "order-c"]);
     expect(providersApi.updateCodexRouterIfUnchanged).not.toHaveBeenCalled();
@@ -1291,7 +1610,7 @@ describe("Model order real drag sensors", () => {
     expect(expected.settingsConfig.modelCatalog).toBeUndefined();
     expect(JSON.stringify({ source, plan })).toBe(snapshot);
     expect(
-      screen.getByText(/Saved the display order for 3 models/),
+      await screen.findByText(/Saved the display order for 3 models/),
     ).toBeInTheDocument();
     vi.mocked(providersApi.getAll).mockResolvedValue({
       [source.id]: source,
@@ -1299,7 +1618,7 @@ describe("Model order real drag sensors", () => {
     });
     const reloaded = await providersApi.getAll("codex");
     rendered.unmount();
-    renderWorkspace(elementFor(Object.values(reloaded)));
+    await renderSavedCatalogWorkspace(elementFor(Object.values(reloaded)));
     await waitFor(() =>
       expect(modelOrder()).toEqual(["order-b", "order-a", "order-c"]),
     );
@@ -1308,7 +1627,7 @@ describe("Model order real drag sensors", () => {
   });
 
   it("reorders through the real keyboard sensor without saving until requested", async () => {
-    renderModelOrder();
+    await renderModelOrder();
     const user = userEvent.setup();
     const handle = await screen.findByRole("button", {
       name: "Drag order-a",
@@ -1367,7 +1686,7 @@ describe("Model order real drag sensors", () => {
         },
       },
     };
-    renderWorkspace(
+    await renderSavedCatalogWorkspace(
       React.createElement(CodexRouterWorkspacePage, {
         providers: [first, second, plan],
         isProxyRunning: true,
@@ -1409,7 +1728,7 @@ describe("Model order real drag sensors", () => {
   });
 
   it("reconciles stale route references when saving model order after catalog changes", async () => {
-    const { source, plan } = renderModelOrder({
+    const { source, plan } = await renderModelOrder({
       models: [{ model: "order-a" }, { model: "order-b" }],
       routing: {
         routes: [
@@ -1464,7 +1783,7 @@ describe("Model order real drag sensors", () => {
   it.each(["pointer", "keyboard"] as const)(
     "cancels an active %s drag without changing the draft or source",
     async (sensor) => {
-      const { source, plan, snapshot } = renderModelOrder();
+      const { source, plan, snapshot } = await renderModelOrder();
       const user = userEvent.setup();
       let handle: HTMLElement;
       if (sensor === "pointer") {
@@ -1495,7 +1814,7 @@ describe("Model order real drag sensors", () => {
   it.each(["pointer", "keyboard"] as const)(
     "keeps Save disabled after a same-position %s drop",
     async (sensor) => {
-      renderModelOrder();
+      await renderModelOrder();
       const handle = await screen.findByRole("button", {
         name: "Drag order-a",
       });
@@ -1530,7 +1849,7 @@ describe("Model order real drag sensors", () => {
   );
 
   it("retains a pointer-reordered draft after Save fails and retries the same order", async () => {
-    const { source, plan, snapshot } = renderModelOrder();
+    const { source, plan, snapshot } = await renderModelOrder();
     vi.mocked(providersApi.updateCodexRouterIfUnchanged).mockRejectedValueOnce(
       new Error("test_source_save_rejected"),
     );
@@ -1570,7 +1889,7 @@ describe("Model order real drag sensors", () => {
   });
 
   it("moves the last model to the first position through repeated keyboard moves", async () => {
-    renderModelOrder();
+    await renderModelOrder();
     const user = userEvent.setup();
     const handle = await screen.findByRole("button", {
       name: "Drag order-c",
@@ -1601,7 +1920,7 @@ describe("Model order real drag sensors", () => {
   it.each(["pointer", "keyboard"] as const)(
     "moves an available model into the ranked column through the real %s sensor",
     async (sensor) => {
-      renderModelOrder({ models: tenModels() });
+      await renderModelOrder({ models: tenModels() });
       expect(
         within(
           screen.getByRole("region", { name: "Ranked models" }),
@@ -1665,7 +1984,7 @@ describe("Model order real drag sensors", () => {
   );
 
   it("keeps ranks global under search and supports exact ranks and favorite without writing sources", async () => {
-    const { source, plan, snapshot } = renderModelOrder({
+    const { source, plan, snapshot } = await renderModelOrder({
       models: tenModels(),
     });
     const user = userEvent.setup();
@@ -1711,7 +2030,7 @@ describe("Model order real drag sensors", () => {
   });
 
   it("commits a typed rank before Save order runs", async () => {
-    const { plan } = renderModelOrder({ models: tenModels() });
+    const { plan } = await renderModelOrder({ models: tenModels() });
     const user = userEvent.setup();
     const save = screen.getByRole("button", { name: "Save order" });
     const rank = screen.getByRole("spinbutton", { name: "Rank for order-j" });
@@ -1740,7 +2059,7 @@ describe("Model order real drag sensors", () => {
   });
 
   it("switches an alphabetical sort to custom when a model is moved manually", async () => {
-    renderModelOrder({
+    await renderModelOrder({
       models: [
         { model: "order-c" },
         { model: "order-a" },
@@ -1770,7 +2089,7 @@ describe("Model order real drag sensors", () => {
       officialAuth: { mode: "managed", accountId: "test-account" },
       customExtension: { keep: true },
     };
-    const { source, plan, snapshot } = renderModelOrder({
+    const { source, plan, snapshot } = await renderModelOrder({
       routing,
       config: 'model = "order-a"\nmodel_reasoning_effort = "low"\n',
     });
@@ -1831,9 +2150,10 @@ describe("Model order real drag sensors", () => {
       modelUsage(model.model, index + 1),
     );
     vi.mocked(usageApi.getModelStats).mockResolvedValue(stats);
-    const { source, plan, snapshot, elementFor, rendered } = renderModelOrder({
-      models: tenModels(),
-    });
+    const { source, plan, snapshot, elementFor, rendered } =
+      await renderModelOrder({
+        models: tenModels(),
+      });
     const user = userEvent.setup();
     expect(usageApi.getModelStats).not.toHaveBeenCalled();
     await user.click(
@@ -1875,7 +2195,7 @@ describe("Model order real drag sensors", () => {
     expect(saved.settingsConfig.codexRouting.modelOrder).toEqual(expectedOrder);
     expect(JSON.stringify({ source, plan })).toBe(snapshot);
     rendered.unmount();
-    renderWorkspace(elementFor([source, saved]));
+    await renderSavedCatalogWorkspace(elementFor([source, saved]));
     expect(modelOrder()).toEqual(expectedOrder);
   });
 
@@ -1889,7 +2209,7 @@ describe("Model order real drag sensors", () => {
               { ...modelUsage("order-b", 5), totalCost: "100" },
             ],
     );
-    renderModelOrder();
+    await renderModelOrder();
     const user = userEvent.setup();
     await user.click(
       screen.getByRole("button", { name: "Apply recommendations" }),
@@ -1915,7 +2235,7 @@ describe("Model order real drag sensors", () => {
     vi.mocked(usageApi.getModelStats).mockRejectedValue(
       new Error("usage database unavailable"),
     );
-    renderModelOrder();
+    await renderModelOrder();
     await userEvent.click(
       screen.getByRole("button", { name: "Apply recommendations" }),
     );
@@ -1940,7 +2260,7 @@ describe("Model order real drag sensors", () => {
         return [modelUsage("order-c", 40)];
       },
     );
-    renderModelOrder();
+    await renderModelOrder();
     await userEvent.click(
       screen.getByRole("button", { name: "Apply recommendations" }),
     );
@@ -1954,7 +2274,7 @@ describe("Model order real drag sensors", () => {
   it("ignores a recommendation response after leaving the ordering page", async () => {
     const history = createDeferred<ModelStats[]>();
     vi.mocked(usageApi.getModelStats).mockReturnValue(history.promise);
-    const { rendered } = renderModelOrder();
+    const { rendered } = await renderModelOrder();
     await userEvent.click(
       screen.getByRole("button", { name: "Apply recommendations" }),
     );
@@ -1962,7 +2282,7 @@ describe("Model order real drag sensors", () => {
       expect(usageApi.getModelStats).toHaveBeenCalledTimes(2),
     );
     rendered.unmount();
-    renderModelOrder({
+    await renderModelOrder({
       models: [{ model: "order-new" }, { model: "order-other" }],
     });
     await act(async () => history.resolve([modelUsage("order-c", 100)]));
@@ -1980,10 +2300,11 @@ describe("Model order real drag sensors", () => {
       { model: "gpt-6-astra-sublyx", upstreamModel: "gpt-6-astra" },
       { model: "gpt-6.1-sol-sublyx", upstreamModel: "gpt-6.1-sol" },
     ];
-    const { source, plan, snapshot, elementFor, rendered } = renderModelOrder({
-      models,
-      config: 'model = "gpt-5.6-luna-sublyx"\n',
-    });
+    const { source, plan, snapshot, elementFor, rendered } =
+      await renderModelOrder({
+        models,
+        config: 'model = "gpt-5.6-luna-sublyx"\n',
+      });
     expect(
       screen.getByRole("button", { name: "Restore default" }),
     ).toBeEnabled();
@@ -2003,12 +2324,13 @@ describe("Model order real drag sensors", () => {
     expect(saved.settingsConfig.codexRouting.routes).toEqual(
       plan.settingsConfig.codexRouting.routes,
     );
-    expect(providersApi.inspectCodexMultiRouterProjection).toHaveBeenCalledWith(
-      plan.id,
-    );
+    expect(providersApi.updateCodexRouterIfUnchanged).toHaveBeenCalledOnce();
+    expect(
+      providersApi.inspectCodexMultiRouterProjection,
+    ).not.toHaveBeenCalled();
     expect(JSON.stringify({ source, plan })).toBe(snapshot);
     rendered.unmount();
-    renderWorkspace(elementFor([source, saved]));
+    await renderSavedCatalogWorkspace(elementFor([source, saved]));
     expect(
       screen
         .getAllByRole("button", { name: /^Drag / })
@@ -2026,7 +2348,7 @@ describe("Model order real drag sensors", () => {
     ).mockImplementation(async (_settings, _provider, model) =>
       modelReasoningResolution(model, ["medium", "high", "xhigh"]),
     );
-    renderModelOrder({
+    await renderModelOrder({
       models: [
         { model: "gpt-5.6-luna-sublyx", upstreamModel: "gpt-5.6-luna" },
         { model: "gpt-6-astra-sublyx", upstreamModel: "gpt-6-astra" },
@@ -2065,7 +2387,7 @@ describe("Model order real drag sensors", () => {
   });
 
   it("leaves alphabetical view mode when restoring newest-first defaults", async () => {
-    renderModelOrder({
+    await renderModelOrder({
       models: [
         { model: "gpt-5.6-luna-sublyx", upstreamModel: "gpt-5.6-luna" },
         { model: "gpt-6.1-sol-sublyx", upstreamModel: "gpt-6.1-sol" },
@@ -2090,7 +2412,7 @@ describe("Model order real drag sensors", () => {
     ).mockImplementation(async (_settings, _provider, model) =>
       modelReasoningResolution(model, ["medium", "high", "xhigh"]),
     );
-    const { source, elementFor, rendered } = renderModelOrder({
+    const { source, elementFor, rendered } = await renderModelOrder({
       models: [
         { model: "gpt-5.6-luna", upstreamModel: "gpt-5.6-luna" },
         { model: "gpt-6.1-sol", upstreamModel: "gpt-6.1-sol" },
@@ -2117,7 +2439,7 @@ describe("Model order real drag sensors", () => {
       defaultReasoningEffort: "xhigh",
     });
     rendered.unmount();
-    renderWorkspace(elementFor([source, saved]));
+    await renderSavedCatalogWorkspace(elementFor([source, saved]));
     await waitFor(() =>
       expect(
         screen.getByRole("combobox", { name: "Top model default effort" }),
@@ -2138,11 +2460,12 @@ describe("Model order real drag sensors", () => {
           }
         : {}),
     }));
-    const { source, plan, snapshot, elementFor, rendered } = renderModelOrder({
-      models,
-      routing: { customExtension: { keep: true } },
-      config: 'model = "order-a"\nmodel_reasoning_effort = "high"\n',
-    });
+    const { source, plan, snapshot, elementFor, rendered } =
+      await renderModelOrder({
+        models,
+        routing: { customExtension: { keep: true } },
+        config: 'model = "order-a"\nmodel_reasoning_effort = "high"\n',
+      });
     const user = userEvent.setup();
     await user.click(
       screen.getByRole("button", { name: "Apply recommendations" }),
@@ -2185,7 +2508,7 @@ describe("Model order real drag sensors", () => {
     expect(saved.settingsConfig.modelCatalog).toBeUndefined();
     expect(JSON.stringify({ source, plan })).toBe(snapshot);
     rendered.unmount();
-    renderWorkspace(elementFor([source, saved]));
+    await renderSavedCatalogWorkspace(elementFor([source, saved]));
     expect(modelOrder()).toEqual(expectedOrder);
     await waitFor(() =>
       expect(
@@ -2210,7 +2533,7 @@ describe("Model order real drag sensors", () => {
         resolved: { ...resolution.resolved, source: "sublyx" },
       };
     });
-    renderModelOrder({
+    await renderModelOrder({
       models: [{ model: "non-gpt-model" }],
       config: 'model = "non-gpt-model"\n',
     });
@@ -2228,7 +2551,7 @@ describe("Model order real drag sensors", () => {
   });
 
   it("offers only declared effort tiers and resets to the newly first models declared default", async () => {
-    const { plan, elementFor, rendered, source } = renderModelOrder({
+    const { plan, elementFor, rendered, source } = await renderModelOrder({
       models: [
         { model: "order-a", reasoning: reasoning(["low", "high"], "low") },
         { model: "order-b", reasoning: reasoning(["high"], "high") },
@@ -2266,7 +2589,7 @@ describe("Model order real drag sensors", () => {
       /^model_reasoning_effort\s*=/m,
     );
     rendered.unmount();
-    renderWorkspace(elementFor([source, saved]));
+    await renderSavedCatalogWorkspace(elementFor([source, saved]));
     await waitFor(() =>
       expect(
         screen.getByRole("combobox", { name: "Top model default effort" }),
@@ -2276,7 +2599,7 @@ describe("Model order real drag sensors", () => {
   });
 
   it("persists a declared effort-only change without reordering or rewriting the config default", async () => {
-    const { plan } = renderModelOrder({
+    const { plan } = await renderModelOrder({
       models: [
         { model: "order-a", reasoning: reasoning(["low", "high"], "low") },
       ],
@@ -2317,10 +2640,11 @@ describe("Model order real drag sensors", () => {
         resolved: { ...resolution.resolved, providerDefaultEffort: null },
       };
     });
-    const { source, plan, snapshot, elementFor, rendered } = renderModelOrder({
-      models: [{ model: "order-a" }],
-      config: 'model = "order-a"\nmodel_reasoning_effort = "max"\n',
-    });
+    const { source, plan, snapshot, elementFor, rendered } =
+      await renderModelOrder({
+        models: [{ model: "order-a" }],
+        config: 'model = "order-a"\nmodel_reasoning_effort = "max"\n',
+      });
     await waitFor(() =>
       expect(
         screen.getByRole("combobox", { name: "Top model default effort" }),
@@ -2339,12 +2663,12 @@ describe("Model order real drag sensors", () => {
     expect(saved.settingsConfig.codexRouting.modelOrder).toBeUndefined();
     expect(saved.settingsConfig.config).toBe(plan.settingsConfig.config);
     expect(saved.settingsConfig.modelCatalog).toBeUndefined();
-    expect(providersApi.inspectCodexMultiRouterProjection).toHaveBeenCalledWith(
-      plan.id,
-    );
+    expect(
+      providersApi.inspectCodexMultiRouterProjection,
+    ).not.toHaveBeenCalled();
     expect(JSON.stringify({ source, plan })).toBe(snapshot);
     rendered.unmount();
-    renderWorkspace(elementFor([source, saved]));
+    await renderSavedCatalogWorkspace(elementFor([source, saved]));
     await waitFor(() =>
       expect(
         screen.getByRole("combobox", { name: "Top model default effort" }),
@@ -2397,15 +2721,14 @@ describe("Model order real drag sensors", () => {
           },
         };
       });
-      const { source, plan, snapshot, elementFor, rendered } = renderModelOrder(
-        {
+      const { source, plan, snapshot, elementFor, rendered } =
+        await renderModelOrder({
           models: [{ model: "order-a" }, { model: "order-b" }],
           routing: savedDefault
             ? { defaultReasoningEffort: savedDefault }
             : undefined,
           config: 'model = "order-a"\nmodel_reasoning_effort = "max"\n',
-        },
-      );
+        });
       const effort = screen.getByRole("combobox", {
         name: "Top model default effort",
       });
@@ -2432,7 +2755,7 @@ describe("Model order real drag sensors", () => {
       expect(saved.settingsConfig.modelCatalog).toBeUndefined();
       expect(JSON.stringify({ source, plan })).toBe(snapshot);
       rendered.unmount();
-      renderWorkspace(elementFor([source, saved]));
+      await renderSavedCatalogWorkspace(elementFor([source, saved]));
       await waitFor(() =>
         expect(
           screen.getByRole("combobox", { name: "Top model default effort" }),
@@ -2485,8 +2808,8 @@ describe("Model order real drag sensors", () => {
           },
         };
       });
-      const { source, plan, snapshot, rendered, elementFor } = renderModelOrder(
-        {
+      const { source, plan, snapshot, rendered, elementFor } =
+        await renderModelOrder({
           models: [
             {
               model: "order-a",
@@ -2503,8 +2826,7 @@ describe("Model order real drag sensors", () => {
           ],
           routing: { defaultReasoningEffort: "high" },
           config: 'model = "order-a"\n',
-        },
-      );
+        });
       const effort = screen.getByRole("combobox", {
         name: "Top model default effort",
       });
@@ -2539,7 +2861,7 @@ describe("Model order real drag sensors", () => {
       expect(saved.settingsConfig.modelCatalog).toBeUndefined();
       expect(JSON.stringify({ source, plan })).toBe(snapshot);
       rendered.unmount();
-      renderWorkspace(elementFor([source, saved]));
+      await renderSavedCatalogWorkspace(elementFor([source, saved]));
       await waitFor(() =>
         expect(
           screen.getByRole("combobox", { name: "Top model default effort" }),
@@ -2567,7 +2889,7 @@ describe("Model order real drag sensors", () => {
         },
       };
     });
-    const { source, plan, rendered, elementFor } = renderModelOrder({
+    const { source, plan, rendered, elementFor } = await renderModelOrder({
       models: [
         {
           model: "order-a",
@@ -2599,7 +2921,7 @@ describe("Model order real drag sensors", () => {
     );
     expect(saved.settingsConfig.config).toBe(plan.settingsConfig.config);
     rendered.unmount();
-    renderWorkspace(elementFor([source, saved]));
+    await renderSavedCatalogWorkspace(elementFor([source, saved]));
     await waitFor(() =>
       expect(
         screen.getByRole("combobox", { name: "Top model default effort" }),
@@ -2634,7 +2956,7 @@ describe("Model order real drag sensors", () => {
           },
         };
       });
-      renderModelOrder({ models: [{ model: "order-a" }] });
+      await renderModelOrder({ models: [{ model: "order-a" }] });
       const effort = screen.getByRole("combobox", {
         name: "Top model default effort",
       });
@@ -2651,7 +2973,7 @@ describe("Model order real drag sensors", () => {
     ).mockImplementation(async (_settings, _provider, model) =>
       modelReasoningResolution(model, ["high", "max", "ultra"], "high"),
     );
-    const { source, plan, rendered, elementFor } = renderModelOrder({
+    const { source, plan, rendered, elementFor } = await renderModelOrder({
       models: [
         {
           model: "order-a",
@@ -2680,10 +3002,14 @@ describe("Model order real drag sensors", () => {
         },
       },
     };
-    rendered.rerenderWorkspace(elementFor([source, nextPlan]));
+    await rendered.rerenderSavedCatalogWorkspace(
+      elementFor([source, nextPlan]),
+    );
     await waitFor(() =>
       expect(
-        within(effort).queryByRole("option", { name: "ultra" }),
+        within(
+          screen.getByRole("combobox", { name: "Top model default effort" }),
+        ).queryByRole("option", { name: "ultra" }),
       ).toBeInTheDocument(),
     );
     expect(
@@ -2704,7 +3030,7 @@ describe("Model order real drag sensors", () => {
         "high",
       );
     });
-    const { source, plan, rendered, elementFor } = renderModelOrder({
+    const { source, plan, rendered, elementFor } = await renderModelOrder({
       models: [
         {
           model: "order-a",
@@ -2735,10 +3061,14 @@ describe("Model order real drag sensors", () => {
         },
       },
     };
-    rendered.rerenderWorkspace(elementFor([nextSource, plan]));
+    await rendered.rerenderSavedCatalogWorkspace(
+      elementFor([nextSource, plan]),
+    );
     await waitFor(() =>
       expect(
-        within(effort).queryByRole("option", { name: "ultra" }),
+        within(
+          screen.getByRole("combobox", { name: "Top model default effort" }),
+        ).queryByRole("option", { name: "ultra" }),
       ).toBeInTheDocument(),
     );
     expect(
@@ -2763,15 +3093,23 @@ describe("Model order real drag sensors", () => {
         },
       },
     };
-    rendered.rerenderWorkspace(elementFor([disabledSource, plan]));
+    await rendered.rerenderSavedCatalogWorkspace(
+      elementFor([disabledSource, plan]),
+    );
+    // A saved catalog refresh temporarily unmounts the previous controls.
+    // Wait for the replacement options before asserting which efforts it exposes.
     await waitFor(() =>
       expect(
-        within(effort).queryByRole("option", { name: "ultra" }),
-      ).not.toBeInTheDocument(),
+        within(
+          screen.getByRole("combobox", { name: "Top model default effort" }),
+        ).getByRole("option", { name: "max" }),
+      ).toBeInTheDocument(),
     );
     expect(
-      within(effort).getByRole("option", { name: "max" }),
-    ).toBeInTheDocument();
+      within(
+        screen.getByRole("combobox", { name: "Top model default effort" }),
+      ).queryByRole("option", { name: "ultra" }),
+    ).not.toBeInTheDocument();
   });
 
   it("uses the route's canonical public source row instead of borrowing a shared wire identity from an earlier provider", async () => {
@@ -2837,7 +3175,7 @@ describe("Model order real drag sensors", () => {
         providerId === second.id && model === "public-sol" ? "high" : "low",
       ),
     );
-    renderWorkspace(
+    await renderSavedCatalogWorkspace(
       React.createElement(CodexRouterWorkspacePage, {
         providers: [...providers, plan],
         isProxyRunning: true,
@@ -2878,7 +3216,7 @@ describe("Model order real drag sensors", () => {
       ...modelReasoningResolution(model, ["high", "max"], "high"),
       source: "provider",
     }));
-    const { source } = renderModelOrder({
+    const { source } = await renderModelOrder({
       models: [{ model: "custom-model" }],
       sourceSettings: { reasoning: reasoning(["high", "max"], "high") },
     });
@@ -2906,7 +3244,7 @@ describe("Model order real drag sensors", () => {
     ).mockImplementation(async (_settings, _provider, model) =>
       modelReasoningResolution(model),
     );
-    renderModelOrder({
+    await renderModelOrder({
       models: [
         { model: "order-a", reasoning: reasoning(["high", "max"], "high") },
       ],
@@ -2934,7 +3272,7 @@ describe("Model order real drag sensors", () => {
     ).mockImplementation(async (_settings, _provider, model) =>
       modelReasoningResolution(model, ["high"], "high"),
     );
-    renderModelOrder({
+    await renderModelOrder({
       models: [
         {
           model: "order-a",
@@ -2966,10 +3304,11 @@ describe("Model order real drag sensors", () => {
         settings.providerName === "OpenRouter" ? "medium" : "max",
       ),
     );
-    const { source, plan, snapshot, rendered, elementFor } = renderModelOrder({
-      sourceName: "OpenRouter",
-      models: [{ model: "gpt-6.1-sol" }],
-    });
+    const { source, plan, snapshot, rendered, elementFor } =
+      await renderModelOrder({
+        sourceName: "OpenRouter",
+        models: [{ model: "gpt-6.1-sol" }],
+      });
     const effort = screen.getByRole("combobox", {
       name: "Top model default effort",
     });
@@ -2986,8 +3325,14 @@ describe("Model order real drag sensors", () => {
     ).not.toBeInTheDocument();
     expect(JSON.stringify({ source, plan })).toBe(snapshot);
     const renamedSource = { ...source, name: "Unknown Platform" };
-    rendered.rerenderWorkspace(elementFor([renamedSource, plan]));
-    await waitFor(() => expect(effort).toHaveValue("max"));
+    await rendered.rerenderSavedCatalogWorkspace(
+      elementFor([renamedSource, plan]),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole("combobox", { name: "Top model default effort" }),
+      ).toHaveValue("max"),
+    );
     expect(
       codexSubagentV2Api.resolveModelReasoningCapability,
     ).toHaveBeenLastCalledWith(
@@ -3010,7 +3355,7 @@ describe("Model order real drag sensors", () => {
       ).mockImplementation(async (_settings, _provider, model) =>
         modelReasoningResolution(model, expectedEfforts, "medium"),
       );
-      renderModelOrder({
+      await renderModelOrder({
         models: [{ model: "custom-model" }],
         sourceSettings:
           kind === "inherited negative fallback"
@@ -3048,7 +3393,7 @@ describe("Model order real drag sensors", () => {
   );
 
   it("shows a selected placeholder instead of a blank value for unknown reasoning", async () => {
-    renderModelOrder({ models: [{ model: "order-a" }] });
+    await renderModelOrder({ models: [{ model: "order-a" }] });
     const effort = screen.getByRole("combobox", {
       name: "Top model default effort",
     });
@@ -3076,16 +3421,17 @@ describe("Model order real drag sensors", () => {
           ])
         : modelReasoningResolution(model),
     );
-    const { source, plan, snapshot, elementFor, rendered } = renderModelOrder({
-      models: [
-        {
-          model: "gpt-6.1-sol-sublyx",
-          upstreamModel: "gpt-6.1-sol",
-          displayName: "[Subly] gpt-6.1-sol",
-        },
-      ],
-      config: 'model = "gpt-6.1-sol-sublyx"\n',
-    });
+    const { source, plan, snapshot, elementFor, rendered } =
+      await renderModelOrder({
+        models: [
+          {
+            model: "gpt-6.1-sol-sublyx",
+            upstreamModel: "gpt-6.1-sol",
+            displayName: "[Subly] gpt-6.1-sol",
+          },
+        ],
+        config: 'model = "gpt-6.1-sol-sublyx"\n',
+      });
     const effort = screen.getByRole("combobox", {
       name: "Top model default effort",
     });
@@ -3116,7 +3462,7 @@ describe("Model order real drag sensors", () => {
     expect(saved.settingsConfig.modelCatalog).toBeUndefined();
     expect(JSON.stringify({ source, plan })).toBe(snapshot);
     rendered.unmount();
-    renderWorkspace(elementFor([source, saved]));
+    await renderSavedCatalogWorkspace(elementFor([source, saved]));
     await waitFor(() =>
       expect(
         screen.getByRole("combobox", { name: "Top model default effort" }),
@@ -3133,7 +3479,7 @@ describe("Model order real drag sensors", () => {
         ? modelReasoningResolution(model, ["low", "medium", "high", "xhigh"])
         : modelReasoningResolution(model),
     );
-    renderModelOrder({
+    await renderModelOrder({
       models: [
         { model: "gpt-5.6-luna-sublyx", upstreamModel: "gpt-5.6-luna" },
         { model: "gpt-6.1-sol-sublyx", upstreamModel: "gpt-6.1-sol" },
@@ -3170,7 +3516,7 @@ describe("Model order real drag sensors", () => {
     ).mockImplementation(async (_settings, _provider, model) =>
       model === "gpt-6.1-sol" ? sol.promise : modelReasoningResolution(model),
     );
-    renderModelOrder({
+    await renderModelOrder({
       models: [{ model: "gpt-6.1-sol" }, { model: "order-b" }],
       routing: { defaultReasoningEffort: "xhigh" },
     });
@@ -3205,7 +3551,7 @@ describe("Model order real drag sensors", () => {
       ).mockImplementation(async (_settings, _provider, model) =>
         modelReasoningResolution(model, ["medium", "high"], "high"),
       );
-      renderModelOrder({
+      await renderModelOrder({
         models: [
           {
             model: "automatic-model",
@@ -3263,7 +3609,7 @@ describe("Model order real drag sensors", () => {
   ] as const)(
     "explains %s reasoning with %s support instead of displaying unknown metadata",
     async (controlKind, supportStatus, disableAllowed, label) => {
-      renderModelOrder({
+      await renderModelOrder({
         models: [
           {
             model: "xiaomi/mimo-v2.6-flash",
@@ -3313,7 +3659,7 @@ describe("Model order real drag sensors", () => {
         disableAllowed: true,
       },
     }));
-    renderModelOrder({ models: [{ model: "xiaomi/mimo-v2.6-flash" }] });
+    await renderModelOrder({ models: [{ model: "xiaomi/mimo-v2.6-flash" }] });
     const effort = screen.getByRole("combobox", {
       name: "Top model default effort",
     });
@@ -3340,7 +3686,7 @@ describe("Model order real drag sensors", () => {
             ? { controlKind: "boolean" as const }
             : { supportedEfforts: [] }),
       };
-      renderModelOrder({
+      await renderModelOrder({
         models: [{ model: "gpt-6.1-sol", reasoning: declared }],
       });
       const effort = screen.getByRole("combobox", {
@@ -3355,7 +3701,7 @@ describe("Model order real drag sensors", () => {
   );
 
   it("clears an old preference when reordering to a model with unknown reasoning instead of inventing tiers", async () => {
-    renderModelOrder({
+    await renderModelOrder({
       models: [
         { model: "order-a", reasoning: reasoning(["low", "high"], "low") },
         { model: "order-b" },
@@ -3388,33 +3734,25 @@ describe("Model order real drag sensors", () => {
     );
   });
 
-  it.each(["pending", "not_required", "error"] as const)(
-    "distinguishes a saved router order from a %s live projection",
+  it.each(["ready", "pending", "not_required", null] as const)(
+    "reports the %s live projection returned by the order save",
     async (state) => {
-      renderModelOrder();
-      if (state === "error") {
-        vi.mocked(
-          providersApi.inspectCodexMultiRouterProjection,
-        ).mockRejectedValue(new Error("projection_write_failed"));
-      } else {
-        const status = {
-          schemaVersion: 1 as const,
-          routerProviderId: "codex-multirouter",
-          state,
-          warnings: [],
-          routes: [],
-          lastError: null,
-          lastErrorCode: null,
-          dependencyFingerprint: "test-fingerprint",
-          generatedAt: "2026-10-06T00:00:00Z",
-        };
-        vi.mocked(
-          providersApi.inspectCodexMultiRouterProjection,
-        ).mockResolvedValue(status);
-        vi.mocked(
-          providersApi.retryCodexMultiRouterProjection,
-        ).mockResolvedValue(status);
-      }
+      await renderModelOrder();
+      vi.mocked(providersApi.updateCodexRouterIfUnchanged).mockResolvedValue(
+        state === null
+          ? null
+          : {
+              schemaVersion: 1 as const,
+              routerProviderId: "codex-multirouter",
+              state,
+              warnings: [],
+              routes: [],
+              lastError: null,
+              lastErrorCode: null,
+              dependencyFingerprint: "test-fingerprint",
+              generatedAt: "2026-10-06T00:00:00Z",
+            },
+      );
       const user = userEvent.setup();
       await user.click(
         screen.getByRole("button", { name: "Make order-b the favorite model" }),
@@ -3422,16 +3760,16 @@ describe("Model order real drag sensors", () => {
       await user.click(screen.getByRole("button", { name: "Save order" }));
       const expected =
         state === "pending"
-          ? "Order saved, but live projection is still pending. Retry projection from Status."
-          : state === "not_required"
+          ? "Order saved. Use Force refresh official model catalog in Status to repair the pending live catalog."
+          : state === "not_required" || state === null
             ? "Order saved for this router. It will be projected when this router is activated."
-            : /Order saved, but projection is pending:/;
+            : /Saved the display order for 3 models/;
       const notice = await screen.findByText(expected);
       const successCalls = vi.mocked(toast.success).mock;
       const saveToastId = successCalls.results[0]?.value;
       expect(saveToastId).toBeDefined();
       expect(toast.error).not.toHaveBeenCalled();
-      if (state === "not_required") {
+      if (state !== "pending") {
         expect(successCalls.lastCall?.[0]).toBe(notice.textContent);
         expect(toast.warning).not.toHaveBeenCalled();
       } else {
@@ -3453,7 +3791,7 @@ describe("Model order real drag sensors", () => {
       ).not.toBeInTheDocument();
       expect(
         providersApi.inspectCodexMultiRouterProjection,
-      ).toHaveBeenCalledOnce();
+      ).not.toHaveBeenCalled();
       expect(
         providersApi.retryCodexMultiRouterProjection,
       ).not.toHaveBeenCalled();
@@ -3789,6 +4127,15 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
         },
       },
     };
+    vi.mocked(providersApi.getCodexMultiRouterModelCatalog).mockResolvedValue(
+      savedRouterCatalog(plan.id, [
+        {
+          visibleModel: "gpt-5.6-sol",
+          routeId: "official-route",
+          targetProviderId: official.id,
+        },
+      ]),
+    );
 
     renderWorkspace(
       React.createElement(CodexRouterWorkspacePage, {
@@ -3853,6 +4200,18 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
         },
       },
     };
+    vi.mocked(providersApi.getCodexMultiRouterModelCatalog).mockImplementation(
+      async (providerId) =>
+        providerId === selectedPlan.id
+          ? savedRouterCatalog(selectedPlan.id)
+          : savedRouterCatalog(otherPlan.id, [
+              {
+                visibleModel: "shared-model",
+                routeId: "other-route",
+                targetProviderId: source.id,
+              },
+            ]),
+    );
 
     renderWorkspace(
       React.createElement(CodexRouterWorkspacePage, {
@@ -3882,6 +4241,12 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
     expect(
       screen.queryByRole("button", { name: "shared-model" }),
     ).not.toBeInTheDocument();
+    expect(providersApi.getCodexMultiRouterModelCatalog).toHaveBeenCalledWith(
+      selectedPlan.id,
+    );
+    expect(
+      providersApi.getCodexMultiRouterModelCatalog,
+    ).not.toHaveBeenCalledWith(otherPlan.id);
   });
 
   it.each(["exact", "prefix", "alias"] as const)(
@@ -3930,6 +4295,15 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
           },
         },
       };
+      vi.mocked(providersApi.getCodexMultiRouterModelCatalog).mockResolvedValue(
+        savedRouterCatalog(plan.id, [
+          {
+            visibleModel: "kept-model",
+            routeId: "curated-route",
+            targetProviderId: source.id,
+          },
+        ]),
+      );
       renderWorkspace(
         React.createElement(CodexRouterWorkspacePage, {
           providers: [source, plan],
@@ -3943,7 +4317,9 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
           onCreateProvider: vi.fn(),
         }),
       );
-      expect(screen.getByRole("button", { name: "kept-model" })).toBeVisible();
+      expect(
+        await screen.findByRole("button", { name: "kept-model" }),
+      ).toBeVisible();
       expect(
         screen.queryByRole("button", { name: requestedModel }),
       ).not.toBeInTheDocument();
@@ -4288,25 +4664,20 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
     await user.click(
       screen.getByLabelText("Select upstream models qwen3.8-coder"),
     );
-    await user.clear(screen.getByLabelText("Match prefixes: Qwen Policy"));
-    await user.type(
-      screen.getByLabelText("Match prefixes: Qwen Policy"),
-      "qwen, qw",
-    );
-    await user.clear(
+    fireEvent.change(screen.getByLabelText("Match prefixes: Qwen Policy"), {
+      target: { value: "qwen, qw" },
+    });
+    fireEvent.change(
       screen.getByLabelText("Visible alias mapping: Qwen Policy"),
-    );
-    await user.type(
-      screen.getByLabelText("Visible alias mapping: Qwen Policy"),
-      "Qwen Latest=qwen-visible",
+      { target: { value: "Qwen Latest=qwen-visible" } },
     );
     await user.selectOptions(
       screen.getByLabelText("authentication policy: Qwen Policy"),
       "managed_codex_oauth",
     );
-    await user.type(
+    fireEvent.change(
       screen.getByLabelText("Managed OAuth account ID: Qwen Policy"),
-      "oauth-account-1",
+      { target: { value: "oauth-account-1" } },
     );
 
     expect(screen.queryByLabelText(/Base URL/i)).not.toBeInTheDocument();
@@ -4561,7 +4932,7 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
     expect(providersApi.update).not.toHaveBeenCalled();
   });
 
-  it("shows a redacted migration preview before editing a schema v1 plan", async () => {
+  it("shows a redacted migration preview and shares one fresh provider read", async () => {
     const source: Provider = {
       id: "qwen",
       name: "Qwen",
@@ -4618,9 +4989,30 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
       ],
     });
 
-    renderWorkspace(
-      React.createElement(CodexRouterWorkspacePage, {
-        providers: [source, legacyPlan],
+    const oldInventory = { [source.id]: source, [legacyPlan.id]: legacyPlan };
+    const newInventory = {
+      ...oldInventory,
+      [legacyPlan.id]: {
+        ...createDraftRoutingPlan([source], [source]),
+        id: legacyPlan.id,
+        name: legacyPlan.name,
+      },
+    };
+    const pendingOldRead = createDeferred<Record<string, Provider>>();
+    vi.mocked(providersApi.getAll)
+      .mockReturnValueOnce(pendingOldRead.promise)
+      .mockResolvedValue(newInventory);
+    vi.mocked(providersApi.applyCodexMultiRouterMigration).mockResolvedValue({
+      providerId: legacyPlan.id,
+      revision: "revision-2",
+      createdProviderIds: [],
+      alreadyApplied: false,
+    });
+
+    function ObservedWorkspace() {
+      const { data } = useProvidersQuery("codex");
+      return React.createElement(CodexRouterWorkspacePage, {
+        providers: Object.values(data?.providers ?? oldInventory),
         isProxyRunning: true,
         isCodexTakeoverActive: true,
         activeProviderId: legacyPlan.id,
@@ -4629,12 +5021,15 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
         onEditProvider: vi.fn(),
         onDeletePlan: vi.fn(),
         onCreateProvider: vi.fn(),
-      }),
+      });
+    }
+    const { queryClient } = renderWorkspace(
+      React.createElement(ObservedWorkspace),
     );
-
-    await userEvent
-      .setup()
-      .click(screen.getByRole("button", { name: "Edit matching rules" }));
+    const user = userEvent.setup();
+    await user.click(
+      screen.getByRole("button", { name: "Edit matching rules" }),
+    );
 
     expect(
       await screen.findByRole("heading", {
@@ -4646,6 +5041,21 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
     expect(screen.queryByText("legacy-secret")).not.toBeInTheDocument();
     expect(screen.queryByText("must-not-render")).not.toBeInTheDocument();
     expect(providersApi.update).not.toHaveBeenCalled();
+    expect(providersApi.getAll).toHaveBeenCalledTimes(1);
+
+    await user.click(
+      screen.getByRole("button", { name: "Apply migration and continue" }),
+    );
+    expect(
+      await screen.findByText(
+        "The legacy plan was migrated to schema v2; review it before saving rules.",
+      ),
+    ).toBeInTheDocument();
+    await act(async () => pendingOldRead.resolve(oldInventory));
+    expect(providersApi.getAll).toHaveBeenCalledTimes(2);
+    expect(queryClient.getQueryData(["providers", "codex"])).toEqual({
+      providers: newInventory,
+    });
   });
 
   it("normalizes missing and invalid subagent versions to V2 while preserving V1", () => {
@@ -5134,7 +5544,102 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
     ).toBe(false);
   });
 
-  it("finishes later provider refreshes after an earlier refresh rerenders the routes page", async () => {
+  it.each([
+    { scenario: "a current catalog", normalize: false },
+    {
+      scenario: "legacy settings and a stale protocol override",
+      normalize: true,
+    },
+  ])(
+    "refreshes matching Routes model rows with $scenario",
+    async ({ normalize }) => {
+      const refresh = createDeferred<FetchedModel[]>();
+      const models = [{ id: "saved-model", ownedBy: null }];
+      vi.mocked(fetchModelsForConfig).mockReturnValueOnce(refresh.promise);
+      const canonical = providerWithFetchedModelCatalog(
+        {
+          id: "unchanged-refresh-source",
+          name: "Saved Source",
+          category: "custom",
+          settingsConfig: {
+            baseUrl: "https://source.example.invalid/v1",
+            auth: { OPENAI_API_KEY: "redacted-test-credential" },
+            modelCatalog: { models: [] },
+          },
+        },
+        models,
+      );
+      const source: Provider = normalize
+        ? {
+            ...canonical,
+            settingsConfig: {
+              ...canonical.settingsConfig,
+              model_catalog: { models: [{ model: "legacy-model" }] },
+            },
+            meta: {
+              codexProtocolOverrides: { "removed-model": "openai_chat" },
+            },
+          }
+        : canonical;
+      const plan = withEnabledProviderRoute(
+        createDraftRoutingPlan([source], [source]),
+        source,
+      );
+      const { queryClient } = renderWorkspace(
+        React.createElement(CodexRouterWorkspacePage, {
+          providers: [source, plan],
+          isProxyRunning: true,
+          isCodexTakeoverActive: true,
+          activeProviderId: plan.id,
+          initialProviderId: plan.id,
+          initialTab: "routes",
+          onEditProvider: vi.fn(),
+          onDeletePlan: vi.fn(),
+          onCreateProvider: vi.fn(),
+        }),
+      );
+      const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+      const setQueryData = vi.spyOn(queryClient, "setQueryData");
+      await waitFor(() => expect(fetchModelsForConfig).toHaveBeenCalledOnce());
+
+      await act(async () => {
+        refresh.resolve(models);
+      });
+
+      if (normalize) {
+        expect(
+          screen.getByText("Read and updated 1 models."),
+        ).toBeInTheDocument();
+        expect(providersApi.update).toHaveBeenCalledOnce();
+        expect(providersApi.update).toHaveBeenCalledWith(
+          { ...canonical, meta: { codexProtocolOverrides: {} } },
+          "codex",
+          undefined,
+          source,
+        );
+        expectInvalidatedQueryRoots(queryClient, invalidate, [
+          ["providers", "codex"],
+          ["codex-provider-adaptation-summaries"],
+          ["orchestration", "projection"],
+        ]);
+        return;
+      }
+
+      expect(
+        screen.getByText("The saved model catalog is already current."),
+      ).toBeInTheDocument();
+      expect(providersApi.update).not.toHaveBeenCalled();
+      expect(invalidate).not.toHaveBeenCalledWith({
+        queryKey: ["providers", "codex"],
+      });
+      expect(setQueryData).not.toHaveBeenCalledWith(
+        ["providers", "codex"],
+        expect.anything(),
+      );
+    },
+  );
+
+  it("reports each overlapping refresh and reconciles the provider inventory once", async () => {
     const firstRefresh = createDeferred<FetchedModel[]>();
     const secondRefresh = createDeferred<FetchedModel[]>();
     vi.mocked(fetchModelsForConfig)
@@ -5197,7 +5702,7 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
       },
     };
 
-    renderWorkspace(
+    const { queryClient } = renderWorkspace(
       React.createElement(CodexRouterWorkspacePage, {
         providers: [providerA, providerB, routedPlan],
         isProxyRunning: true,
@@ -5211,6 +5716,7 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
       }),
     );
 
+    const invalidate = vi.spyOn(queryClient, "invalidateQueries");
     await waitFor(() => expect(fetchModelsForConfig).toHaveBeenCalledTimes(2));
 
     firstRefresh.resolve([{ id: "model-a", ownedBy: null }]);
@@ -5221,6 +5727,11 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
           .mock.calls.some(([provider]) => provider.id === providerA.id),
       ).toBe(true),
     );
+
+    expect(
+      await screen.findByText("Read and updated 0 models."),
+    ).toBeInTheDocument();
+    expect(invalidate).not.toHaveBeenCalled();
 
     secondRefresh.resolve([{ id: "model-b", ownedBy: null }]);
     await waitFor(() =>
@@ -5233,9 +5744,14 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
     await waitFor(() =>
       expect(screen.getAllByText("Read and updated 0 models.")).toHaveLength(2),
     );
+    expectInvalidatedQueryRoots(queryClient, invalidate, [
+      ["providers", "codex"],
+      ["codex-provider-adaptation-summaries"],
+      ["orchestration", "projection"],
+    ]);
   });
 
-  it("reports a later provider refresh error after an earlier refresh rerenders the routes page", async () => {
+  it("reports a later refresh error and reconciles the earlier save once", async () => {
     const firstRefresh = createDeferred<FetchedModel[]>();
     const secondRefresh = createDeferred<FetchedModel[]>();
     vi.mocked(fetchModelsForConfig)
@@ -5298,7 +5814,7 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
       },
     };
 
-    renderWorkspace(
+    const { queryClient } = renderWorkspace(
       React.createElement(CodexRouterWorkspacePage, {
         providers: [providerA, providerB, routedPlan],
         isProxyRunning: true,
@@ -5312,6 +5828,7 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
       }),
     );
 
+    const invalidate = vi.spyOn(queryClient, "invalidateQueries");
     await waitFor(() => expect(fetchModelsForConfig).toHaveBeenCalledTimes(2));
 
     firstRefresh.resolve([{ id: "model-a", ownedBy: null }]);
@@ -5331,6 +5848,11 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
         ),
       ).toBeInTheDocument(),
     );
+    expectInvalidatedQueryRoots(queryClient, invalidate, [
+      ["providers", "codex"],
+      ["codex-provider-adaptation-summaries"],
+      ["orchestration", "projection"],
+    ]);
   });
 
   it("reconciles an in-flight refresh against the latest same-key provider without reverting saved edits", async () => {
@@ -5907,7 +6429,7 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
     ).toBeInTheDocument();
   });
 
-  it("settles a provider refresh when saving fetched models never returns", async () => {
+  it("settles timed-out provider saves and reconciles a later commit", async () => {
     vi.useFakeTimers();
     const saveRefresh = createDeferred<boolean>();
     vi.mocked(fetchModelsForConfig).mockResolvedValueOnce([
@@ -5929,7 +6451,7 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
       provider,
     );
 
-    renderWorkspace(
+    const { queryClient } = renderWorkspace(
       React.createElement(CodexRouterWorkspacePage, {
         providers: [provider, plan],
         isProxyRunning: true,
@@ -5943,6 +6465,7 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
       }),
     );
 
+    const invalidate = vi.spyOn(queryClient, "invalidateQueries");
     await act(async () => {
       await vi.advanceTimersByTimeAsync(0);
       await Promise.resolve();
@@ -5967,6 +6490,7 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
       ),
     ).toBeInTheDocument();
 
+    expect(invalidate).not.toHaveBeenCalled();
     saveRefresh.resolve(true);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(0);
@@ -5974,6 +6498,11 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
     expect(
       screen.queryByText("Read and updated 1 models."),
     ).not.toBeInTheDocument();
+    expectInvalidatedQueryRoots(queryClient, invalidate, [
+      ["providers", "codex"],
+      ["codex-provider-adaptation-summaries"],
+      ["orchestration", "projection"],
+    ]);
   });
 
   it("refreshes visible route picker candidates after provider catalog save without parent refetch", async () => {
@@ -6145,6 +6674,150 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
     expect(providersApi.update).not.toHaveBeenCalled();
     expect(JSON.stringify(source)).toBe(snapshot);
   });
+
+  it("skips public fallback when an OAuth catalog read times out before rejecting", async () => {
+    vi.useFakeTimers();
+    const oauthRead = createDeferred<FetchedModel[]>();
+    vi.mocked(fetchCodexOauthModels).mockReturnValueOnce(oauthRead.promise);
+    vi.mocked(fetchCodexOfficialFallbackModels).mockResolvedValueOnce([
+      { id: "public-model", ownedBy: "openai" },
+    ]);
+    const source: Provider = {
+      id: "timed-out-oauth-source",
+      name: "Timed Out OAuth Source",
+      category: "official",
+      meta: { providerType: "codex_oauth" },
+      settingsConfig: { modelCatalog: { models: [{ model: "saved-model" }] } },
+    };
+    const plan = withEnabledProviderRoute(
+      createDraftRoutingPlan([source], [source]),
+      source,
+    );
+    renderWorkspace(
+      React.createElement(CodexRouterWorkspacePage, {
+        providers: [source, plan],
+        isProxyRunning: true,
+        isCodexTakeoverActive: true,
+        activeProviderId: plan.id,
+        initialProviderId: plan.id,
+        initialTab: "routes",
+        onEditProvider: vi.fn(),
+        onDeletePlan: vi.fn(),
+        onCreateProvider: vi.fn(),
+      }),
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(fetchCodexOauthModels).toHaveBeenCalledOnce();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(
+      screen.getByText(/Model catalog read or write did not complete/),
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      oauthRead.reject(new Error("offline"));
+    });
+    expect(fetchCodexOfficialFallbackModels).not.toHaveBeenCalled();
+    expect(providersApi.update).not.toHaveBeenCalled();
+  });
+
+  it.each(["failed", "empty"] as const)(
+    "preserves authenticated models after a %s OAuth refresh uses public fallback",
+    async (outcome) => {
+      if (outcome === "failed") {
+        vi.mocked(fetchCodexOauthModels).mockRejectedValueOnce(
+          new Error("offline"),
+        );
+      } else {
+        vi.mocked(fetchCodexOauthModels).mockResolvedValueOnce([]);
+      }
+      const authenticatedReasoning = {
+        schemaVersion: 2 as const,
+        supportStatus: "confirmed_supported" as const,
+        controlKind: "graded" as const,
+        supportedEfforts: ["high", "max"] as CodexReasoningEffort[],
+        defaultEffort: "max" as const,
+        disableAllowed: false,
+        upstream: {
+          format: "string" as const,
+          parameter: "reasoning_effort" as const,
+        },
+        source: "provider" as const,
+      };
+      vi.mocked(fetchCodexOfficialFallbackModels).mockResolvedValueOnce([
+        {
+          id: "shared-model",
+          ownedBy: null,
+          reasoning: {
+            ...authenticatedReasoning,
+            supportedEfforts: ["high"],
+            defaultEffort: "high",
+            source: "official",
+          },
+        },
+        { id: "public-model", ownedBy: null },
+      ]);
+      const source: Provider = {
+        id: "oauth-fallback-source",
+        name: "OAuth fallback source",
+        category: "official",
+        meta: { providerType: "codex_oauth" },
+        settingsConfig: {
+          config: 'model = "account-only-model"\n',
+          modelCatalog: {
+            models: [
+              { model: "account-only-model" },
+              { model: "shared-model", reasoning: authenticatedReasoning },
+            ],
+            spawnAgentModels: ["account-only-model"],
+          },
+        },
+      };
+      const plan = withEnabledProviderRoute(
+        createDraftRoutingPlan([source], [source]),
+        source,
+      );
+      renderWorkspace(
+        React.createElement(CodexRouterWorkspacePage, {
+          providers: [source, plan],
+          isProxyRunning: true,
+          isCodexTakeoverActive: true,
+          activeProviderId: plan.id,
+          initialProviderId: plan.id,
+          initialTab: "routes",
+          onEditProvider: vi.fn(),
+          onDeletePlan: vi.fn(),
+          onCreateProvider: vi.fn(),
+        }),
+      );
+
+      await waitFor(() => expect(providersApi.update).toHaveBeenCalledOnce());
+      const saved = vi.mocked(providersApi.update).mock.calls[0][0];
+      expect(fetchCodexOfficialFallbackModels).toHaveBeenCalledOnce();
+      expect(
+        readIncludedCodexModelCatalog(saved).models.map((row) => row.model),
+      ).toEqual(["account-only-model", "shared-model"]);
+      expect(saved.settingsConfig.modelCatalog.models).toContainEqual(
+        expect.objectContaining({
+          model: "shared-model",
+          reasoning: authenticatedReasoning,
+        }),
+      );
+      expect(saved.settingsConfig.modelCatalog.models).toContainEqual(
+        expect.objectContaining({ model: "public-model", enabled: false }),
+      );
+      expect(saved.settingsConfig.modelCatalog.spawnAgentModels).toEqual([
+        "account-only-model",
+      ]);
+      expect(saved.settingsConfig.config).toContain(
+        'model = "account-only-model"',
+      );
+    },
+  );
 
   it("repairs a removed source default during successful refresh without selecting an excluded model", () => {
     const source: Provider = {
@@ -6919,9 +7592,7 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
       plan.settingsConfig.codexRouting.subagentVersion = version;
       delete plan.settingsConfig.codexRouting.subagentReasoningEffort;
       const original = JSON.stringify(plan);
-      await act(async () => {
-        renderWorkspace(subagentWorkspaceElement(source, plan));
-      });
+      await renderSavedCatalogWorkspace(subagentWorkspaceElement(source, plan));
       expect(
         screen.getByRole("combobox", {
           name: "All Sub-Agent reasoning effort",
@@ -6939,9 +7610,7 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
       Object.assign(plan.settingsConfig.codexRouting, {
         subagentReasoningEffort: malformed,
       });
-      await act(async () => {
-        renderWorkspace(subagentWorkspaceElement(source, plan));
-      });
+      await renderSavedCatalogWorkspace(subagentWorkspaceElement(source, plan));
       const effort = screen.getByRole("combobox", {
         name: "All Sub-Agent reasoning effort",
       });
@@ -6952,10 +7621,10 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
 
   it.each(["v1", "v2"] as const)(
     "exposes only Max and High as new Sub-Agent effort choices in %s",
-    (version) => {
+    async (version) => {
       const { source, plan } = createSubagentWorkspaceFixture();
       plan.settingsConfig.codexRouting.subagentVersion = version;
-      renderWorkspace(subagentWorkspaceElement(source, plan));
+      await renderSavedCatalogWorkspace(subagentWorkspaceElement(source, plan));
       const effort = screen.getByRole("combobox", {
         name: "All Sub-Agent reasoning effort",
       });
@@ -6975,7 +7644,7 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
       const { source, plan } = createSubagentWorkspaceFixture();
       plan.settingsConfig.codexRouting.subagentReasoningEffort = legacyEffort;
       const original = JSON.stringify(plan);
-      renderWorkspace(subagentWorkspaceElement(source, plan));
+      await renderSavedCatalogWorkspace(subagentWorkspaceElement(source, plan));
       const effort = screen.getByRole("combobox", {
         name: "All Sub-Agent reasoning effort",
       });
@@ -7006,7 +7675,7 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
         defaultReasoningEffort: "xhigh",
       };
       const original = JSON.stringify(plan);
-      renderWorkspace(subagentWorkspaceElement(source, plan));
+      await renderSavedCatalogWorkspace(subagentWorkspaceElement(source, plan));
       const user = userEvent.setup();
       const effort = screen.getByRole("combobox", {
         name: "All Sub-Agent reasoning effort",
@@ -7066,17 +7735,19 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
 
   it.each(["profile", "high", "max"] as const)(
     "reloads the explicit saved all-Sub-Agent %s choice after remount",
-    (effort) => {
+    async (effort) => {
       const { source, plan } = createSubagentWorkspaceFixture();
       plan.settingsConfig.codexRouting.subagentReasoningEffort = effort;
-      const view = renderWorkspace(subagentWorkspaceElement(source, plan));
+      const view = await renderSavedCatalogWorkspace(
+        subagentWorkspaceElement(source, plan),
+      );
       expect(
         screen.getByRole("combobox", {
           name: "All Sub-Agent reasoning effort",
         }),
       ).toHaveValue(effort);
       view.unmount();
-      renderWorkspace(subagentWorkspaceElement(source, plan));
+      await renderSavedCatalogWorkspace(subagentWorkspaceElement(source, plan));
       expect(
         screen.getByRole("combobox", {
           name: "All Sub-Agent reasoning effort",
@@ -7094,7 +7765,9 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
       vi.mocked(providersApi.updateCodexSubagentPolicy).mockReturnValueOnce(
         saving.promise,
       );
-      const view = renderWorkspace(subagentWorkspaceElement(source, plan));
+      const view = await renderSavedCatalogWorkspace(
+        subagentWorkspaceElement(source, plan),
+      );
       await userEvent.selectOptions(
         screen.getByRole("combobox", {
           name: "All Sub-Agent reasoning effort",
@@ -7122,7 +7795,9 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
           },
         },
       };
-      view.rerenderWorkspace(subagentWorkspaceElement(source, nextPlan));
+      await view.rerenderSavedCatalogWorkspace(
+        subagentWorkspaceElement(source, nextPlan),
+      );
       await act(async () => {
         if (outcome === "resolve")
           saving.resolve(
@@ -7165,7 +7840,7 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
     vi.mocked(providersApi.updateCodexSubagentPolicy).mockResolvedValueOnce(
       confirmedSubagentMutation(plan),
     );
-    renderWorkspace(subagentWorkspaceElement(source, plan));
+    await renderSavedCatalogWorkspace(subagentWorkspaceElement(source, plan));
     await userEvent.selectOptions(
       screen.getByRole("combobox", { name: "All Sub-Agent reasoning effort" }),
       "max",
@@ -7187,7 +7862,9 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
     vi.mocked(providersApi.updateCodexSubagentPolicy).mockReturnValueOnce(
       saving.promise,
     );
-    const view = renderWorkspace(subagentWorkspaceElement(source, plan));
+    const view = await renderSavedCatalogWorkspace(
+      subagentWorkspaceElement(source, plan),
+    );
     await userEvent.selectOptions(
       screen.getByRole("combobox", { name: "All Sub-Agent reasoning effort" }),
       "max",
@@ -7202,7 +7879,9 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
         },
       },
     };
-    view.rerenderWorkspace(subagentWorkspaceElement(source, updatedPlan));
+    await view.rerenderSavedCatalogWorkspace(
+      subagentWorkspaceElement(source, updatedPlan),
+    );
     await act(async () => {
       saving.resolve(
         confirmedSubagentMutation({
@@ -7233,7 +7912,7 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
     vi.mocked(providersApi.updateCodexSubagentPolicy).mockReturnValueOnce(
       saving.promise,
     );
-    renderWorkspace(subagentWorkspaceElement(source, plan));
+    await renderSavedCatalogWorkspace(subagentWorkspaceElement(source, plan));
     await userEvent.selectOptions(
       screen.getByRole("combobox", { name: "All Sub-Agent reasoning effort" }),
       "max",
@@ -7489,10 +8168,14 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
         switching.promise,
       );
       const invalidation = vi.spyOn(QueryClient.prototype, "invalidateQueries");
-      const view = renderWorkspace(subagentWorkspaceElement(source, plan));
+      const view = await renderSavedCatalogWorkspace(
+        subagentWorkspaceElement(source, plan),
+      );
       await userEvent.click(screen.getByRole("button", { name: "Enable V1" }));
       const nextPlan = { ...plan, id: `${plan.id}-next`, name: "Next router" };
-      view.rerenderWorkspace(subagentWorkspaceElement(source, nextPlan));
+      await view.rerenderSavedCatalogWorkspace(
+        subagentWorkspaceElement(source, nextPlan),
+      );
 
       expect(screen.getByRole("button", { name: "Enable V1" })).toBeEnabled();
       await act(async () => {
@@ -7507,9 +8190,9 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
       ).not.toBeInTheDocument();
       expect(screen.queryByText(/Switch failed:/)).not.toBeInTheDocument();
       if (outcome === "resolve") {
-        expect(invalidation).toHaveBeenCalledWith({
-          queryKey: ["providers", "codex"],
-        });
+        expectInvalidatedQueryRoots(view.queryClient, invalidation, [
+          ["providers", "codex"],
+        ]);
       }
       invalidation.mockRestore();
     },
@@ -7521,7 +8204,9 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
     vi.mocked(providersApi.updateCodexSubagentPolicy).mockReturnValueOnce(
       saving.promise,
     );
-    const view = renderWorkspace(subagentWorkspaceElement(source, plan));
+    const view = await renderSavedCatalogWorkspace(
+      subagentWorkspaceElement(source, plan),
+    );
     await userEvent.click(
       screen.getByRole("button", { name: /deepseek-v4-flash Top five #2/i }),
     );
@@ -7539,7 +8224,9 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
         },
       },
     };
-    view.rerenderWorkspace(subagentWorkspaceElement(source, nextPlan));
+    await view.rerenderSavedCatalogWorkspace(
+      subagentWorkspaceElement(source, nextPlan),
+    );
     await act(async () => {
       saving.resolve(confirmedSubagentMutation(plan));
       await saving.promise;
@@ -7563,12 +8250,16 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
     vi.mocked(proxyApi.diagnoseCodexMultiRouter).mockReturnValueOnce(
       validating.promise,
     );
-    const view = renderWorkspace(subagentWorkspaceElement(source, plan));
+    const view = await renderSavedCatalogWorkspace(
+      subagentWorkspaceElement(source, plan),
+    );
     await userEvent.click(
       screen.getByRole("button", { name: "Validate candidates" }),
     );
     const nextPlan = { ...plan, id: `${plan.id}-next` };
-    view.rerenderWorkspace(subagentWorkspaceElement(source, nextPlan));
+    await view.rerenderSavedCatalogWorkspace(
+      subagentWorkspaceElement(source, nextPlan),
+    );
     expect(
       screen.getByRole("button", { name: "Validate candidates" }),
     ).toBeEnabled();
@@ -7608,7 +8299,7 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
       vi.mocked(providersApi.updateCodexSubagentPolicy).mockResolvedValueOnce(
         result,
       );
-      renderWorkspace(subagentWorkspaceElement(source, plan));
+      await renderSavedCatalogWorkspace(subagentWorkspaceElement(source, plan));
       await userEvent.click(screen.getByRole("button", { name: "Enable V1" }));
       const notice = await screen.findByText(
         status === "pending_retry"
@@ -7634,7 +8325,9 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
       plan,
     );
     const invalidation = vi.spyOn(QueryClient.prototype, "invalidateQueries");
-    renderWorkspace(subagentWorkspaceElement(source, plan));
+    const view = await renderSavedCatalogWorkspace(
+      subagentWorkspaceElement(source, plan),
+    );
     await userEvent.click(
       screen.getByRole("button", { name: /deepseek-v4-flash Top five #2/i }),
     );
@@ -7652,9 +8345,9 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
     expect(
       screen.queryByRole("button", { name: /deepseek-v4-flash Top five #2/i }),
     ).not.toBeInTheDocument();
-    expect(invalidation).toHaveBeenCalledWith({
-      queryKey: ["providers", "codex"],
-    });
+    expectInvalidatedQueryRoots(view.queryClient, invalidation, [
+      ["providers", "codex"],
+    ]);
     invalidation.mockRestore();
   });
 
@@ -7665,14 +8358,16 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
         modelCatalogFirstModels: ["deepseek-v4-pro", "deepseek-v4-flash"],
       }),
     );
-    const view = renderWorkspace(subagentWorkspaceElement(source, plan));
+    const view = await renderSavedCatalogWorkspace(
+      subagentWorkspaceElement(source, plan),
+    );
     await userEvent.click(
       screen.getByRole("button", { name: "Validate candidates" }),
     );
     expect(
       await screen.findByText("Source: Diagnostic observation"),
     ).toBeInTheDocument();
-    view.rerenderWorkspace(
+    await view.rerenderSavedCatalogWorkspace(
       subagentWorkspaceElement(source, {
         ...plan,
         settingsConfig: {
@@ -7699,7 +8394,9 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
     vi.mocked(proxyApi.diagnoseCodexMultiRouter).mockReturnValueOnce(
       validating.promise,
     );
-    const view = renderWorkspace(subagentWorkspaceElement(source, plan));
+    const view = await renderSavedCatalogWorkspace(
+      subagentWorkspaceElement(source, plan),
+    );
     await userEvent.click(
       screen.getByRole("button", { name: "Validate candidates" }),
     );
@@ -7713,7 +8410,9 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
         },
       },
     };
-    view.rerenderWorkspace(subagentWorkspaceElement(source, updatedPlan));
+    await view.rerenderSavedCatalogWorkspace(
+      subagentWorkspaceElement(source, updatedPlan),
+    );
     await act(async () => {
       validating.resolve(
         candidateDiagnostics({
@@ -7739,7 +8438,9 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
     vi.mocked(providersApi.updateCodexSubagentPolicy).mockReturnValueOnce(
       saving.promise,
     );
-    const view = renderWorkspace(subagentWorkspaceElement(source, plan));
+    const view = await renderSavedCatalogWorkspace(
+      subagentWorkspaceElement(source, plan),
+    );
     await userEvent.click(
       screen.getByRole("button", { name: /deepseek-v4-flash Top five #2/i }),
     );
@@ -7766,7 +8467,9 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
         },
       },
     };
-    view.rerenderWorkspace(subagentWorkspaceElement(source, newerPlan));
+    await view.rerenderSavedCatalogWorkspace(
+      subagentWorkspaceElement(source, newerPlan),
+    );
     await act(async () => {
       saving.resolve(confirmedSubagentMutation(savedPlan));
       await saving.promise;
@@ -7795,7 +8498,9 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
     vi.mocked(codexSubagentV2Api.initializeProviderConfig).mockReturnValueOnce(
       initializing.promise,
     );
-    renderWorkspace(subagentWorkspaceElement(source, uninitializedPlan));
+    await renderSavedCatalogWorkspace(
+      subagentWorkspaceElement(source, uninitializedPlan),
+    );
     await userEvent.click(
       screen.getByRole("button", { name: /deepseek-v4-flash Top five #2/i }),
     );
@@ -7831,7 +8536,7 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
     vi.mocked(providersApi.updateCodexSubagentPolicy).mockReturnValueOnce(
       saving.promise,
     );
-    renderWorkspace(subagentWorkspaceElement(source, plan));
+    await renderSavedCatalogWorkspace(subagentWorkspaceElement(source, plan));
     await userEvent.click(
       screen.getByRole("button", { name: /deepseek-v4-flash Top five #2/i }),
     );
@@ -7865,7 +8570,7 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
     vi.mocked(proxyApi.diagnoseCodexMultiRouter).mockReturnValueOnce(
       validating.promise,
     );
-    renderWorkspace(subagentWorkspaceElement(source, plan));
+    await renderSavedCatalogWorkspace(subagentWorkspaceElement(source, plan));
     await userEvent.click(
       screen.getByRole("button", { name: "Validate candidates" }),
     );
@@ -9560,7 +10265,306 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
     });
   });
 
-  describe("route preview identity ownership", () => {
+  describe("saved Router catalog identity ownership", () => {
+    function createQualifiedCatalogFixture() {
+      const primary: Provider = {
+        id: "primary-source",
+        name: "Primary Source",
+        settingsConfig: { modelCatalog: { models: [{ model: "shared" }] } },
+      };
+      const secondary: Provider = {
+        id: "secondary-source",
+        name: "Secondary Source",
+        settingsConfig: {
+          baseUrl: "https://secondary.invalid",
+          modelCatalog: {
+            models: [
+              { model: "secondary-only" },
+              { model: "shared", upstreamModel: "wire-secondary-shared" },
+            ],
+          },
+        },
+      };
+      const draft = createDraftRoutingPlan([], []);
+      const plan: Provider = {
+        ...draft,
+        settingsConfig: {
+          ...draft.settingsConfig,
+          codexRouting: {
+            schemaVersion: 2,
+            enabled: true,
+            spawnAgentModels: ["shared"],
+            routes: [primary, secondary].map((source) => ({
+              id: source.id,
+              label: source.name,
+              enabled: true,
+              targetProviderId: source.id,
+              modelSelection: { mode: "all" },
+            })),
+          },
+        },
+      };
+      const catalog = savedRouterCatalog(plan.id, [
+        {
+          visibleModel: "shared",
+          routeId: primary.id,
+          targetProviderId: primary.id,
+        },
+        {
+          visibleModel: "secondary-only",
+          routeId: secondary.id,
+          targetProviderId: secondary.id,
+          routeLabel: secondary.name,
+        },
+        {
+          visibleModel: "shared-secondary-source",
+          canonicalModel: "shared",
+          upstreamModel: "wire-secondary-shared",
+          routeId: secondary.id,
+          targetProviderId: secondary.id,
+          routeLabel: secondary.name,
+        },
+      ]);
+      catalog.modelCatalog.spawnAgentModels = ["shared"];
+      vi.mocked(providersApi.getCodexMultiRouterModelCatalog).mockResolvedValue(
+        catalog,
+      );
+      const workspace = (initialTab: "test" | "model-order" | "subagents") =>
+        React.createElement(CodexRouterWorkspacePage, {
+          providers: [primary, secondary, plan],
+          activeProviderId: plan.id,
+          initialProviderId: plan.id,
+          initialTab,
+          isProxyRunning: true,
+          isCodexTakeoverActive: true,
+          onEditProvider: vi.fn(),
+          onDeletePlan: vi.fn(),
+          onCreateProvider: vi.fn(),
+        });
+      return { plan, workspace };
+    }
+
+    it("suggests compiler-qualified model names and matches their owned routes", async () => {
+      const { workspace } = createQualifiedCatalogFixture();
+      renderWorkspace(workspace("test"));
+      await userEvent.click(
+        await screen.findByRole("button", { name: "shared-secondary-source" }),
+      );
+      await userEvent.click(
+        screen.getByRole("button", { name: "Preview match" }),
+      );
+      expect(
+        screen.getByText(/shared-secondary-source matches “Secondary Source”/),
+      ).toBeVisible();
+    });
+
+    it("preserves compiler-qualified IDs when saving a model reorder", async () => {
+      const { plan, workspace } = createQualifiedCatalogFixture();
+      await renderSavedCatalogWorkspace(workspace("model-order"));
+
+      expect(screen.getByRole("button", { name: "Drag shared" })).toBeVisible();
+      await userEvent.click(
+        screen.getByRole("button", {
+          name: "Make shared-secondary-source the favorite model",
+        }),
+      );
+      await userEvent.click(screen.getByRole("button", { name: "Save order" }));
+
+      await waitFor(() =>
+        expect(providersApi.updateCodexRouterIfUnchanged).toHaveBeenCalledWith(
+          expect.objectContaining({
+            id: plan.id,
+            settingsConfig: expect.objectContaining({
+              codexRouting: expect.objectContaining({
+                modelOrder: [
+                  "shared",
+                  "shared-secondary-source",
+                  "secondary-only",
+                ],
+              }),
+            }),
+          }),
+          plan,
+        ),
+      );
+    });
+
+    it("adds a compiler-qualified routed model to the saved Sub-Agent order", async () => {
+      const { plan, workspace } = createQualifiedCatalogFixture();
+      vi.mocked(providersApi.updateCodexSubagentPolicy).mockResolvedValueOnce(
+        confirmedSubagentMutation({
+          ...plan,
+          settingsConfig: {
+            ...plan.settingsConfig,
+            codexRouting: {
+              ...plan.settingsConfig.codexRouting,
+              spawnAgentModels: ["shared", "shared-secondary-source"],
+            },
+          },
+        }),
+      );
+      await renderSavedCatalogWorkspace(workspace("subagents"));
+
+      await userEvent.click(screen.getByRole("tab", { name: "Routed" }));
+      await userEvent.click(
+        screen.getByRole("button", { name: "shared-secondary-source Add" }),
+      );
+      await userEvent.click(
+        screen.getByRole("button", { name: "Save ordering" }),
+      );
+
+      await waitFor(() =>
+        expect(providersApi.updateCodexSubagentPolicy).toHaveBeenCalledWith(
+          plan.id,
+          { spawnAgentModels: ["shared", "shared-secondary-source"] },
+        ),
+      );
+    });
+
+    it("drops previous matches and ignores superseded reads after provider catalog edits", async () => {
+      const source: Provider = {
+        id: "preview-refresh-source",
+        name: "Preview refresh source",
+        settingsConfig: {
+          modelCatalog: { models: [{ model: "original-model" }] },
+        },
+      };
+      const plan = withEnabledProviderRoute(
+        createDraftRoutingPlan([source], [source]),
+        source,
+      );
+      const routeId = plan.settingsConfig.codexRouting.routes[0].id;
+      const catalogFor = (visibleModel: string) =>
+        savedRouterCatalog(plan.id, [
+          { visibleModel, routeId, targetProviderId: source.id },
+        ]);
+      const obsolete = createDeferred<CodexMultiRouterModelCatalog>();
+      const fresh = createDeferred<CodexMultiRouterModelCatalog>();
+      vi.mocked(providersApi.getCodexMultiRouterModelCatalog)
+        .mockResolvedValueOnce(catalogFor("original-model"))
+        .mockReturnValueOnce(obsolete.promise)
+        .mockReturnValueOnce(fresh.promise);
+      const workspace = (target: Provider) =>
+        React.createElement(CodexRouterWorkspacePage, {
+          providers: [target, plan],
+          activeProviderId: plan.id,
+          initialProviderId: plan.id,
+          initialTab: "test",
+          isProxyRunning: true,
+          isCodexTakeoverActive: true,
+          onEditProvider: vi.fn(),
+          onDeletePlan: vi.fn(),
+          onCreateProvider: vi.fn(),
+        });
+      const editedSource = (model: string) => ({
+        ...source,
+        settingsConfig: { modelCatalog: { models: [{ model }] } },
+      });
+      const view = renderWorkspace(workspace(source));
+      await userEvent.click(
+        await screen.findByRole("button", { name: "original-model" }),
+      );
+      await userEvent.click(
+        screen.getByRole("button", { name: "Preview match" }),
+      );
+      expect(screen.getByText(/original-model matches/)).toBeVisible();
+
+      view.rerenderWorkspace(workspace(editedSource("obsolete-model")));
+      expect(
+        screen.queryByText(/original-model matches/),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: "original-model" }),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: "Preview match" }),
+      ).toBeDisabled();
+      expect(
+        providersApi.getCodexMultiRouterModelCatalog,
+      ).toHaveBeenCalledTimes(2);
+      view.rerenderWorkspace(workspace(editedSource("fresh-model")));
+      expect(
+        providersApi.getCodexMultiRouterModelCatalog,
+      ).toHaveBeenCalledTimes(3);
+      await act(async () => fresh.resolve(catalogFor("fresh-model")));
+      await act(async () => obsolete.resolve(catalogFor("obsolete-model")));
+
+      expect(screen.getByRole("button", { name: "fresh-model" })).toBeVisible();
+      expect(
+        screen.queryByRole("button", { name: "obsolete-model" }),
+      ).not.toBeInTheDocument();
+    });
+
+    it("withholds suggestions and manual matches when another enabled route has ambiguous ownership", async () => {
+      const conflicting: Provider = {
+        id: "preview-conflict",
+        name: "Preview conflict",
+        settingsConfig: {
+          modelCatalog: {
+            models: [
+              { model: "conflicting-model" },
+              { model: "CONFLICTING-MODEL", enabled: false },
+            ],
+          },
+        },
+      };
+      const valid: Provider = {
+        id: "preview-valid",
+        name: "Preview valid",
+        settingsConfig: { modelCatalog: { models: [{ model: "safe-model" }] } },
+      };
+      const draft = createDraftRoutingPlan([], []);
+      const plan: Provider = {
+        ...draft,
+        settingsConfig: {
+          ...draft.settingsConfig,
+          codexRouting: {
+            schemaVersion: 2,
+            enabled: true,
+            routes: [valid, conflicting].map((source) => ({
+              id: source.id,
+              enabled: true,
+              targetProviderId: source.id,
+              modelSelection: { mode: "all" },
+            })),
+          },
+        },
+      };
+      vi.mocked(providersApi.getCodexMultiRouterModelCatalog)
+        .mockRejectedValueOnce(new Error("ambiguous_model_identity"))
+        .mockResolvedValueOnce(savedRouterCatalog(plan.id));
+      renderWorkspace(
+        React.createElement(CodexRouterWorkspacePage, {
+          providers: [conflicting, valid, plan],
+          activeProviderId: plan.id,
+          initialProviderId: plan.id,
+          initialTab: "test",
+          isProxyRunning: true,
+          isCodexTakeoverActive: true,
+          onEditProvider: vi.fn(),
+          onDeletePlan: vi.fn(),
+          onCreateProvider: vi.fn(),
+        }),
+      );
+      expect(
+        await screen.findByText("Could not load the saved routing plan."),
+      ).toBeVisible();
+      expect(
+        screen.getByRole("button", { name: "Preview match" }),
+      ).toBeDisabled();
+      expect(
+        screen.queryByRole("button", { name: "safe-model" }),
+      ).not.toBeInTheDocument();
+      await userEvent.click(
+        screen.getByRole("button", { name: "Retry preview" }),
+      );
+      await waitFor(() =>
+        expect(
+          screen.getByRole("button", { name: "Preview match" }),
+        ).toBeEnabled(),
+      );
+    });
+
     it.each(
       ["include", "all"].flatMap((mode) =>
         [false, true].map((reverse) => ({ mode, reverse })),
@@ -9601,6 +10605,22 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
             },
           },
         };
+        vi.mocked(
+          providersApi.getCodexMultiRouterModelCatalog,
+        ).mockResolvedValue(
+          savedRouterCatalog(
+            plan.id,
+            mode === "all"
+              ? [
+                  {
+                    visibleModel: "sibling",
+                    routeId: "owned-preview",
+                    targetProviderId: source.id,
+                  },
+                ]
+              : [],
+          ),
+        );
         renderWorkspace(
           React.createElement(CodexRouterWorkspacePage, {
             providers: [source, plan],
@@ -9629,7 +10649,7 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
       },
     );
 
-    it("accepts a visible alias only through its selected enabled canonical owner", async () => {
+    it("matches the projected alias and rejects the replaced source and wire IDs", async () => {
       const source: Provider = {
         id: "preview-alias-owner",
         name: "Preview alias owner",
@@ -9659,6 +10679,15 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
           },
         },
       };
+      vi.mocked(providersApi.getCodexMultiRouterModelCatalog).mockResolvedValue(
+        savedRouterCatalog(plan.id, [
+          {
+            visibleModel: "fast",
+            routeId: "owned-preview",
+            targetProviderId: source.id,
+          },
+        ]),
+      );
       renderWorkspace(
         React.createElement(CodexRouterWorkspacePage, {
           providers: [source, plan],
@@ -9674,12 +10703,25 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
       );
       await userEvent.type(
         screen.getByPlaceholderText(/gpt-5\.4-mini/),
-        "fast",
+        "FAST",
       );
       await userEvent.click(
         screen.getByRole("button", { name: "Preview match" }),
       );
-      expect(screen.getByText(/fast matches/)).toBeVisible();
+      expect(screen.getByText(/FAST matches/)).toBeVisible();
+      const modelInput = screen.getByPlaceholderText(/gpt-5.4-mini/);
+      for (const model of ["public", "wire-public"]) {
+        await userEvent.clear(modelInput);
+        await userEvent.type(modelInput, model);
+        await userEvent.click(
+          screen.getByRole("button", { name: "Preview match" }),
+        );
+        expect(
+          screen.getByText(
+            `${model} cannot be routed: it did not match any enabled model rule in the current plan.`,
+          ),
+        ).toBeVisible();
+      }
     });
   });
 
@@ -9782,6 +10824,92 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
         catalog,
         providers,
       ),
+    ).toEqual(["fast"]);
+  });
+
+  it("rejects a v2 follow-all projection with an ambiguous public ID and keeps unrelated closed selections", () => {
+    const source: Provider = {
+      id: "ambiguous-target",
+      name: "Ambiguous Target",
+      category: "custom",
+      settingsConfig: {
+        modelCatalog: {
+          models: [
+            { model: "conflicting-model" },
+            { model: "CONFLICTING-MODEL", enabled: false },
+            { model: "unique-model" },
+          ],
+        },
+      },
+    };
+    const plan = createDraftRoutingPlan([], []);
+    const route = {
+      id: "ambiguous-target-route",
+      targetProviderId: source.id,
+      modelSelection: { mode: "all" as const },
+    };
+
+    const providers = new Map([[source.id, source]]);
+    const closed = {
+      ...route,
+      modelSelection: { mode: "include" as const, models: ["unique-model"] },
+    };
+    expect(buildModelCatalogForRoutes(plan, [route], providers).models).toEqual(
+      [],
+    );
+    expect(
+      buildModelCatalogForRoutes(plan, [closed], providers).models.map(
+        (row) => row.model,
+      ),
+    ).toEqual(["unique-model"]);
+  });
+
+  it("rejects a v2 projection with an ambiguous include or selected alias owner", () => {
+    const source: Provider = {
+      id: "shared-wire-source",
+      name: "Shared wire source",
+      settingsConfig: {
+        modelCatalog: {
+          models: [
+            { model: "first", upstreamModel: "shared-wire" },
+            { model: "second", upstreamModel: "shared-wire" },
+            { model: "unrelated" },
+          ],
+        },
+      },
+    };
+    const plan = createDraftRoutingPlan([], []);
+    const providers = new Map([[source.id, source]]);
+    const route = {
+      id: "shared-wire-route",
+      targetProviderId: source.id,
+      modelSelection: {
+        mode: "include" as const,
+        models: ["unrelated", "shared-wire"],
+      },
+    };
+    expect(buildModelCatalogForRoutes(plan, [route], providers).models).toEqual(
+      [],
+    );
+    const withAlias = {
+      ...route,
+      modelSelection: { mode: "all" as const },
+      aliases: { fast: "shared-wire" },
+    };
+    expect(
+      buildModelCatalogForRoutes(plan, [withAlias], providers).models,
+    ).toEqual([]);
+    expect(
+      buildModelCatalogForRoutes(
+        plan,
+        [
+          {
+            ...withAlias,
+            modelSelection: { mode: "include", models: ["first"] },
+          },
+        ],
+        providers,
+      ).models.map((row) => row.model),
     ).toEqual(["fast"]);
   });
 
@@ -10071,7 +11199,7 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
       ).models.map((model) => model.model),
     ).toEqual(["model-b", "model-a"]);
 
-    renderWorkspace(
+    await renderSavedCatalogWorkspace(
       React.createElement(CodexRouterWorkspacePage, {
         providers: [source, routedPlan],
         isProxyRunning: true,
@@ -10151,7 +11279,7 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
       const snapshot = JSON.stringify(source);
       vi.spyOn(window, "confirm").mockReturnValue(true);
 
-      renderWorkspace(
+      await renderSavedCatalogWorkspace(
         React.createElement(CodexRouterWorkspacePage, {
           providers: [source, plan],
           isProxyRunning: true,
@@ -10307,7 +11435,7 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
       },
     };
     vi.spyOn(window, "confirm").mockReturnValue(true);
-    renderWorkspace(
+    await renderSavedCatalogWorkspace(
       React.createElement(CodexRouterWorkspacePage, {
         providers: [source, plan],
         isProxyRunning: true,
@@ -10358,6 +11486,60 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
       }),
     );
   });
+
+  it.each([
+    {
+      label: "absent",
+      configured: {},
+      expected: undefined,
+      effective: ["unselected-model", "preferred-model"],
+    },
+    {
+      label: "explicitly empty",
+      configured: { spawnAgentModels: [] },
+      expected: [],
+      effective: ["unselected-model", "preferred-model"],
+    },
+    {
+      label: "configured with a legacy alias and a removed model",
+      configured: { spawn_agent_models: ["OLD-PREFERRED", "removed-model"] },
+      expected: ["preferred-model"],
+      effective: ["preferred-model", "unselected-model"],
+    },
+  ])(
+    "preserves $label preferences separately from effective Sub-Agent defaults on catalog refresh",
+    ({ configured, expected, effective }) => {
+      const source: Provider = {
+        id: "refresh-preferred-source",
+        name: "Refresh Preferred Source",
+        settingsConfig: {
+          modelCatalog: {
+            models: [
+              { model: "unselected-model" },
+              { model: "preferred-model", aliases: ["old-preferred"] },
+              { model: "removed-model" },
+            ],
+            ...configured,
+          },
+        },
+      };
+
+      const refreshed = providerWithFetchedModelCatalog(source, [
+        { id: "unselected-model", ownedBy: null },
+        { id: "preferred-model", ownedBy: null },
+      ]);
+
+      const catalog = refreshed.settingsConfig.modelCatalog;
+      expect(catalog.spawnAgentModels).toEqual(expected);
+      expect(catalog).not.toHaveProperty("spawn_agent_models");
+      if (expected === undefined) {
+        expect(catalog).not.toHaveProperty("spawnAgentModels");
+      }
+      expect(readIncludedCodexModelCatalog(refreshed).spawnAgentModels).toEqual(
+        effective,
+      );
+    },
+  );
 
   it("disables a previously enabled model omitted by the refreshed upstream catalog", () => {
     const source: Provider = {
@@ -10551,7 +11733,7 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
         source,
       );
 
-      renderWorkspace(
+      await renderSavedCatalogWorkspace(
         React.createElement(CodexRouterWorkspacePage, {
           providers: [source, plan],
           isProxyRunning: true,
@@ -11035,29 +12217,107 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
       () => new Promise<CodexRoutingProjectionStatus>(() => {}),
     );
 
-    renderWorkspace(
-      React.createElement(CodexRouterWorkspacePage, {
-        providers: [source, plan],
-        isProxyRunning: true,
-        isCodexTakeoverActive: true,
-        activeProviderId: plan.id,
-        initialProviderId: plan.id,
-        initialTab: "status",
-        onEditProvider: vi.fn(),
-        onDeletePlan: vi.fn(),
-        onCreateProvider: vi.fn(),
-      }),
-    );
+    await renderOfficialCatalogStatus(source, plan);
 
     expect(
-      await screen.findByText("MultiRouter catalog projection:Checking…"),
+      await screen.findByText("MultiRouter catalog projection: Checking…"),
     ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", {
+        name: "Force refresh official model catalog",
+      }),
+    ).toBeEnabled();
     expect(
       screen.queryByRole("button", { name: "Resync catalog" }),
     ).not.toBeInTheDocument();
   });
 
-  it("shows stale projection details and lets the user resync with readable provider names", async () => {
+  it("checks the local projection while offline before showing synchronization", async () => {
+    const source: Provider = {
+      id: "offline-live-catalog-source",
+      name: "Offline live catalog source",
+      settingsConfig: { modelCatalog: { models: [{ model: "worker" }] } },
+    };
+    const plan = createDraftRoutingPlan([source], [source]);
+    const inspection = createDeferred<CodexRoutingProjectionStatus>();
+    const inspectProjection = vi.mocked(
+      providersApi.inspectCodexMultiRouterProjection,
+    );
+    inspectProjection.mockReturnValueOnce(inspection.promise);
+
+    const wasOnline = onlineManager.isOnline();
+    let unmount: (() => void) | undefined;
+    onlineManager.setOnline(false);
+    try {
+      ({ unmount } = await renderOfficialCatalogStatus(source, plan));
+
+      expect(inspectProjection).toHaveBeenCalledOnce();
+      expect(inspectProjection).toHaveBeenCalledWith(plan.id);
+      expect(
+        screen.getByText("MultiRouter catalog projection: Checking…"),
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByText("MultiRouter catalog projection: Synchronized"),
+      ).not.toBeInTheDocument();
+
+      inspection.resolve({
+        schemaVersion: 1,
+        routerProviderId: plan.id,
+        state: "ready",
+        dependencyFingerprint: "offline-fingerprint",
+        generatedAt: "2026-09-23T03:00:00Z",
+        warnings: [],
+        routes: [],
+      });
+      expect(
+        await screen.findByText("MultiRouter catalog projection: Synchronized"),
+      ).toBeInTheDocument();
+    } finally {
+      unmount?.();
+      onlineManager.setOnline(wasOnline);
+    }
+  });
+
+  it("shows a failed inspection even when the previous projection was inactive", async () => {
+    const source: Provider = {
+      id: "offline-projection-source",
+      name: "Offline projection source",
+      settingsConfig: { modelCatalog: { models: [{ model: "worker" }] } },
+    };
+    const plan = createDraftRoutingPlan([source], [source]);
+    const inspection = createDeferred<CodexRoutingProjectionStatus>();
+    vi.mocked(providersApi.inspectCodexMultiRouterProjection)
+      .mockResolvedValueOnce({
+        schemaVersion: 1,
+        routerProviderId: plan.id,
+        state: "not_required",
+        dependencyFingerprint: "inactive",
+        generatedAt: "2026-08-21T00:00:00Z",
+        warnings: [],
+        routes: [],
+      })
+      .mockReturnValueOnce(inspection.promise);
+    const { queryClient } = await renderOfficialCatalogStatus(source, plan);
+    await screen.findByText(
+      "MultiRouter catalog projection: Generated on activation",
+    );
+
+    const queryKey = codexMultiRouterProjectionQueryKey(plan.id);
+    void queryClient.invalidateQueries({ queryKey });
+    await screen.findByText("MultiRouter catalog projection: Checking…");
+
+    await act(async () => {
+      inspection.reject(new Error("Unable to inspect the live catalog"));
+    });
+    expect(
+      await screen.findByText("MultiRouter catalog projection: Pending sync"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Unable to inspect the live catalog/),
+    ).toBeInTheDocument();
+  });
+
+  it("repairs catalog drift in one click even when the official snapshot is unavailable", async () => {
     const source: Provider = {
       id: "5626e6b9-33cb-4c3b-8d16-af8176e16209",
       name: "DeepSeek Relay",
@@ -11108,34 +12368,34 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
     vi.mocked(
       providersApi.inspectCodexMultiRouterProjection,
     ).mockResolvedValueOnce(staleStatus);
-    vi.mocked(
-      providersApi.retryCodexMultiRouterProjection,
-    ).mockResolvedValueOnce({
+    const synchronizedStatus: CodexRoutingProjectionStatus = {
       ...staleStatus,
       state: "ready",
-      dependencyFingerprint: "fresh-fingerprint",
+      dependencyFingerprint: "synchronized-fingerprint",
       lastErrorCode: null,
       lastError: null,
+    };
+    vi.mocked(refreshCodexOfficialModelCatalog).mockResolvedValueOnce({
+      source: "unavailable",
+      fetchedAt: null,
+      modelCount: 0,
+      usedStaleCache: false,
+      projectionApplied: true,
+      projectionReason: null,
+      projectionError: null,
+      projectionStatus: synchronizedStatus,
+      refreshError: "Unable to refresh the official model catalog",
     });
-
-    renderWorkspace(
-      React.createElement(CodexRouterWorkspacePage, {
-        providers: [source, plan],
-        isProxyRunning: true,
-        isCodexTakeoverActive: true,
-        activeProviderId: plan.id,
-        initialProviderId: plan.id,
-        initialTab: "status",
-        onEditProvider: vi.fn(),
-        onDeletePlan: vi.fn(),
-        onCreateProvider: vi.fn(),
-      }),
-    );
+    const { queryClient } = await renderOfficialCatalogStatus(source, plan);
 
     await waitFor(() =>
       expect(
-        screen.getByText("MultiRouter catalog projection:Pending sync"),
+        screen.getByText("MultiRouter catalog projection: Pending sync"),
       ).toBeInTheDocument(),
+    );
+    queryClient.setQueryData(
+      orchestrationProjectionQuery.queryKey,
+      staleStatus,
     );
     expect(plan.settingsConfig.codexRouting.schemaVersion).toBe(2);
     expect(plan.meta?.apiFormat).toBeUndefined();
@@ -11154,27 +12414,338 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
     expect(
       screen.queryByText(`router-${source.id}`, { exact: true }),
     ).not.toBeInTheDocument();
-
-    await userEvent
-      .setup()
-      .click(screen.getByRole("button", { name: "Resync catalog" }));
-
-    await waitFor(() =>
-      expect(providersApi.retryCodexMultiRouterProjection).toHaveBeenCalledWith(
-        plan.id,
+    expect(
+      screen.getByText(
+        /Use Force refresh official model catalog above to sync the live catalog/,
       ),
-    );
-    await waitFor(() =>
-      expect(
-        screen.getByText("MultiRouter catalog projection:Synchronized"),
-      ).toBeInTheDocument(),
-    );
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/to retry the live catalog update/),
+    ).not.toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: "Resync catalog" }),
     ).not.toBeInTheDocument();
-    expect(providersApi.retryCodexMultiRouterProjection).toHaveBeenCalledTimes(
-      1,
+
+    await userEvent.setup().click(
+      screen.getByRole("button", {
+        name: "Force refresh official model catalog",
+      }),
     );
+    expect(
+      await screen.findByText("Official snapshot refresh failed"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", {
+        name: /^(Resync catalog|Sync model catalog(?:ue)?)$/i,
+      }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText(/Upstream refresh failed/)).toBeInTheDocument();
+    expect(
+      screen.getByText("MultiRouter catalog projection: Synchronized"),
+    ).toBeInTheDocument();
+    expect(
+      queryClient.getQueryData(["codexMultiRouterProjection", plan.id]),
+    ).toEqual(synchronizedStatus);
+    expect(
+      queryClient.getQueryData(orchestrationProjectionQuery.queryKey),
+    ).toEqual(synchronizedStatus);
+    expect(refreshCodexOfficialModelCatalog).toHaveBeenCalledOnce();
+    expect(refreshCodexOfficialModelCatalog).toHaveBeenCalledWith(plan.id);
+    expect(
+      providersApi.inspectCodexMultiRouterProjection,
+    ).toHaveBeenCalledOnce();
+    expect(providersApi.retryCodexMultiRouterProjection).not.toHaveBeenCalled();
+  });
+
+  it.each(["active", "router"])(
+    "keeps a newer %s projection when the official refresh reply arrives late",
+    async (updatedView) => {
+      const source: Provider = {
+        id: "concurrent-official-source",
+        name: "Concurrent official catalog source",
+        settingsConfig: { modelCatalog: { models: [{ model: "test-model" }] } },
+      };
+      const plan = createDraftRoutingPlan([source], [source]);
+      const previous: CodexRoutingProjectionStatus = {
+        schemaVersion: 1,
+        routerProviderId: plan.id,
+        state: "ready",
+        dependencyFingerprint: "previous-projection",
+        generatedAt: "2026-08-21T00:00:00Z",
+        warnings: [],
+        routes: [],
+      };
+      const newer: CodexRoutingProjectionStatus = {
+        ...previous,
+        state: "pending",
+        dependencyFingerprint: "newer-provider-save",
+        lastErrorCode: "projection_publish_failed",
+        lastError: "Publishing the newer provider settings failed",
+      };
+      const refresh = createDeferred<CodexOfficialCatalogRefreshResult>();
+      vi.mocked(refreshCodexOfficialModelCatalog).mockReturnValueOnce(
+        refresh.promise,
+      );
+      const inspectProjection = vi.mocked(
+        providersApi.inspectCodexMultiRouterProjection,
+      );
+      inspectProjection
+        .mockResolvedValueOnce(previous)
+        .mockResolvedValueOnce(newer);
+      const { queryClient } = await renderOfficialCatalogStatus(source, plan);
+      await screen.findByText("MultiRouter catalog projection: Synchronized");
+      const activeKey = orchestrationProjectionQuery.queryKey;
+      const queryKey = codexMultiRouterProjectionQueryKey(plan.id);
+      queryClient.setQueryData(activeKey, previous);
+
+      const action = { name: "Force refresh official model catalog" };
+      const user = userEvent.setup();
+      await user.click(screen.getByRole("button", action));
+      const refreshing = screen.getByRole("button", {
+        name: "Refreshing official catalog",
+      });
+      expect(refreshing).toBeDisabled();
+      await user.click(refreshing);
+      expect(refreshCodexOfficialModelCatalog).toHaveBeenCalledOnce();
+      const changedKey = updatedView === "active" ? activeKey : queryKey;
+      await act(async () => {
+        queryClient.setQueryData(changedKey, newer);
+        refresh.resolve({
+          source: "openai_codex_models_json",
+          fetchedAt: "2026-08-21T00:01:00Z",
+          modelCount: 1,
+          usedStaleCache: false,
+          projectionApplied: true,
+          projectionReason: null,
+          projectionError: null,
+          projectionStatus: { ...previous, dependencyFingerprint: "refresh" },
+          refreshError: null,
+        });
+      });
+
+      await waitFor(() =>
+        expect(screen.getByRole("button", action)).toBeEnabled(),
+      );
+      expect(queryClient.getQueryData(queryKey)).toEqual(newer);
+      expect(queryClient.getQueryData(activeKey)).toEqual(
+        updatedView === "active" ? newer : previous,
+      );
+      expect(queryClient.getQueryState(activeKey)?.isInvalidated).toBe(true);
+      expect(inspectProjection).toHaveBeenCalledTimes(2);
+      expect(
+        screen.getByText("MultiRouter catalog projection: Pending sync"),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText(/Publishing the newer provider settings failed/),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText("Official snapshot refreshed"),
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByText("Active MultiRouter catalog refreshed"),
+      ).not.toBeInTheDocument();
+    },
+  );
+
+  it("uses the same catalog action to retry a failed publish when the proxy is off", async () => {
+    const source: Provider = {
+      id: "projection-publish-error-source",
+      name: "Projection publish error source",
+      category: "custom",
+      settingsConfig: {
+        modelCatalog: { models: [{ model: "publish-error-model" }] },
+      },
+    };
+    const plan = createDraftRoutingPlan([source], [source]);
+    const failedStatus: CodexRoutingProjectionStatus = {
+      schemaVersion: 1,
+      routerProviderId: plan.id,
+      state: "pending",
+      dependencyFingerprint: "failed-fingerprint",
+      generatedAt: "2026-08-21T00:00:00Z",
+      warnings: [],
+      routes: [],
+      lastErrorCode: "projection_publish_failed",
+      lastError:
+        "Codex MultiRouter projection publish failed; retry is available",
+    };
+    const readyStatus: CodexRoutingProjectionStatus = {
+      ...failedStatus,
+      state: "ready",
+      lastErrorCode: null,
+      lastError: null,
+    };
+    const result = {
+      source: "openai_codex_models_json",
+      fetchedAt: "2026-09-23T03:00:00Z",
+      modelCount: 11,
+      usedStaleCache: false,
+      refreshError: null,
+    };
+    vi.mocked(refreshCodexOfficialModelCatalog)
+      .mockResolvedValueOnce({
+        ...result,
+        projectionApplied: false,
+        projectionReason: "projection_publish_failed",
+        projectionError: failedStatus.lastError!,
+        projectionStatus: failedStatus,
+      })
+      .mockResolvedValueOnce({
+        ...result,
+        projectionApplied: true,
+        projectionReason: null,
+        projectionError: null,
+        projectionStatus: readyStatus,
+      });
+
+    await renderOfficialCatalogStatus(source, plan, false);
+
+    const user = userEvent.setup();
+    const catalogAction = { name: "Force refresh official model catalog" };
+    await user.click(screen.getByRole("button", catalogAction));
+    expect(
+      await screen.findByText("MultiRouter catalog projection: Pending sync"),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/projection_publish_failed/)).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Use Force refresh official model catalog above to retry the live catalog update.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Official snapshot refreshed")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Resync catalog" }),
+    ).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", catalogAction));
+    expect(
+      await screen.findByText("MultiRouter catalog projection: Synchronized"),
+    ).toBeInTheDocument();
+    expect(refreshCodexOfficialModelCatalog).toHaveBeenCalledTimes(2);
+    expect(refreshCodexOfficialModelCatalog).toHaveBeenNthCalledWith(
+      2,
+      plan.id,
+    );
+    expect(providersApi.retryCodexMultiRouterProjection).not.toHaveBeenCalled();
+    expect(
+      providersApi.inspectCodexMultiRouterProjection,
+    ).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [
+      "catalog_not_cc_switch_owned",
+      "The live Codex catalog is outside CCSwitchMulti management",
+    ],
+    [
+      "provider_not_cc_switch_router",
+      "The live Codex configuration is using a different model provider",
+    ],
+  ])(
+    "shows the %s ownership error without prompting another sync",
+    async (reason, error) => {
+      const source: Provider = {
+        id: "foreign-catalog-source",
+        name: "Foreign catalog source",
+        settingsConfig: { modelCatalog: { models: [{ model: "test-model" }] } },
+      };
+      const plan = createDraftRoutingPlan([source], [source]);
+      vi.mocked(
+        providersApi.inspectCodexMultiRouterProjection,
+      ).mockResolvedValue({
+        schemaVersion: 1,
+        routerProviderId: plan.id,
+        state: "pending",
+        dependencyFingerprint: "foreign-catalog",
+        generatedAt: "2026-09-23T03:00:00Z",
+        warnings: [],
+        routes: [],
+        lastErrorCode: "projection_live_drift",
+      });
+      vi.mocked(refreshCodexOfficialModelCatalog).mockResolvedValueOnce({
+        source: "openai_codex_models_json",
+        fetchedAt: "2026-09-23T03:00:00Z",
+        modelCount: 1,
+        usedStaleCache: false,
+        projectionApplied: false,
+        projectionReason: reason,
+        projectionError: error,
+        projectionStatus: null,
+        refreshError: null,
+      });
+      await renderOfficialCatalogStatus(source, plan);
+      const actionHint = /Use Force refresh official model catalog above/;
+      await screen.findByText(actionHint);
+
+      await userEvent.setup().click(
+        screen.getByRole("button", {
+          name: "Force refresh official model catalog",
+        }),
+      );
+
+      expect(await screen.findByText(new RegExp(error))).toBeInTheDocument();
+      expect(
+        screen.getByText("MultiRouter catalog projection: Pending sync"),
+      ).toBeInTheDocument();
+      expect(screen.queryByText(actionHint)).not.toBeInTheDocument();
+      expect(refreshCodexOfficialModelCatalog).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("disables request-log polling in Status views that do not read logs", async () => {
+    renderWorkspace(
+      React.createElement(CodexRouterWorkspacePage, {
+        providers: [],
+        isProxyRunning: false,
+        isCodexTakeoverActive: false,
+        initialTab: "status",
+        onEditProvider: vi.fn(),
+        onDeletePlan: vi.fn(),
+        onCreateProvider: vi.fn(),
+      }),
+    );
+    const user = userEvent.setup();
+    const expectLogsEnabled = (enabled: boolean) =>
+      expect(useRequestLogsMock).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          options: { enabled, refetchInterval: 30000 },
+        }),
+      );
+    expectLogsEnabled(true);
+    await user.click(screen.getByRole("button", { name: /Stream retry/i }));
+    expectLogsEnabled(false);
+    await user.click(screen.getByRole("button", { name: /^Protocol/ }));
+    expectLogsEnabled(true);
+    await user.click(screen.getByRole("button", { name: /^Debug/ }));
+    expectLogsEnabled(false);
+    await user.click(screen.getByRole("button", { name: /^Traffic/ }));
+    expectLogsEnabled(true);
+  });
+
+  it("syncs only Codex session usage without invalidating the event-owned queries", async () => {
+    const { queryClient } = renderWorkspace(
+      React.createElement(CodexRouterWorkspacePage, {
+        providers: [],
+        isProxyRunning: false,
+        isCodexTakeoverActive: false,
+        initialTab: "status",
+        onEditProvider: vi.fn(),
+        onDeletePlan: vi.fn(),
+        onCreateProvider: vi.fn(),
+      }),
+    );
+    const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: /^Traffic/ }));
+    await user.click(
+      screen.getByRole("button", { name: /Sync session usage now/i }),
+    );
+    expect(
+      await screen.findByText("Codex session usage is up to date"),
+    ).toBeInTheDocument();
+    expect(usageApi.syncSessionUsage).toHaveBeenCalledOnce();
+    expect(usageApi.syncSessionUsage).toHaveBeenCalledWith("codex");
+    expect(invalidate).not.toHaveBeenCalledWith({ queryKey: ["usage"] });
   });
 
   it("shows a visible result after refreshing multirouter validation state", async () => {
@@ -11190,19 +12761,30 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
     };
     const plan = createDraftRoutingPlan([source], [source]);
 
+    const readProxyStatus = vi.fn(async () => ({}));
+    function ObservedProxyStatus() {
+      useQuery({ queryKey: ["proxyStatus"], queryFn: readProxyStatus });
+      return null;
+    }
     renderWorkspace(
-      React.createElement(CodexRouterWorkspacePage, {
-        providers: [source, plan],
-        isProxyRunning: true,
-        isCodexTakeoverActive: true,
-        activeProviderId: plan.id,
-        initialProviderId: plan.id,
-        initialTab: "status",
-        onEditProvider: vi.fn(),
-        onDeletePlan: vi.fn(),
-        onCreateProvider: vi.fn(),
-      }),
+      React.createElement(
+        React.Fragment,
+        null,
+        React.createElement(ObservedProxyStatus),
+        React.createElement(CodexRouterWorkspacePage, {
+          providers: [source, plan],
+          isProxyRunning: true,
+          isCodexTakeoverActive: true,
+          activeProviderId: plan.id,
+          initialProviderId: plan.id,
+          initialTab: "status",
+          onEditProvider: vi.fn(),
+          onDeletePlan: vi.fn(),
+          onCreateProvider: vi.fn(),
+        }),
+      ),
     );
+    await waitFor(() => expect(readProxyStatus).toHaveBeenCalledTimes(1));
 
     await userEvent
       .setup()
@@ -11213,108 +12795,267 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
         screen.getByText(/Validation status refreshed/i),
       ).toBeInTheDocument(),
     );
+    expect(readProxyStatus).toHaveBeenCalledTimes(2);
   });
 
-  it("forces an official catalog refresh and reports the projection outcome", async () => {
+  it.each([true, false])(
+    "reports the active legacy catalog refresh when the selected Router is active: %s",
+    async (selectedRouterIsActive) => {
+      const source: Provider = {
+        id: "official-refresh-source",
+        name: "Official Source",
+        category: "custom",
+        settingsConfig: { modelCatalog: { models: [{ model: "gpt-6-sol" }] } },
+      };
+      const plan: Provider = {
+        id: "legacy-official-refresh",
+        name: "Legacy router",
+        category: "custom",
+        settingsConfig: {
+          codexRouting: { enabled: true, routes: [] },
+        },
+      };
+      vi.mocked(
+        providersApi.inspectCodexMultiRouterProjection,
+      ).mockRejectedValue(
+        new Error("Expected a schema-v2 MultiRouter provider"),
+      );
+      vi.mocked(refreshCodexOfficialModelCatalog).mockResolvedValueOnce({
+        source: "openai_codex_models_json",
+        fetchedAt: "2026-09-23T03:00:00Z",
+        modelCount: 11,
+        usedStaleCache: false,
+        projectionApplied: true,
+        projectionReason: null,
+        projectionError: null,
+        projectionStatus: null,
+        refreshError: null,
+      });
+      await renderOfficialCatalogStatus(
+        source,
+        plan,
+        true,
+        selectedRouterIsActive ? plan.id : "other-legacy-router",
+      );
+      await userEvent.setup().click(
+        screen.getByRole("button", {
+          name: "Force refresh official model catalog",
+        }),
+      );
+      expect(
+        await screen.findByText("Active MultiRouter catalog refreshed"),
+      ).toBeInTheDocument();
+      expect(refreshCodexOfficialModelCatalog).toHaveBeenCalledOnce();
+      expect(refreshCodexOfficialModelCatalog).toHaveBeenCalledWith(plan.id);
+      expect(
+        providersApi.inspectCodexMultiRouterProjection,
+      ).not.toHaveBeenCalled();
+      expect(screen.queryByText(/Pending sync/)).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: "Resync catalog" }),
+      ).not.toBeInTheDocument();
+      expect(screen.getByText(/11 models/)).toBeInTheDocument();
+      expect(screen.getByText(/2026-09-23T03:00:00Z/)).toBeInTheDocument();
+    },
+  );
+
+  it("uses the returned live owner after a Router switch during official refresh", async () => {
     const source: Provider = {
-      id: "official-refresh-source",
-      name: "Official Source",
-      category: "custom",
-      settingsConfig: { modelCatalog: { models: [{ model: "gpt-6-sol" }] } },
+      id: "refresh-switch-source",
+      name: "Refresh switch source",
+      settingsConfig: { modelCatalog: { models: [{ model: "worker" }] } },
     };
     const plan = createDraftRoutingPlan([source], [source]);
+    const activeProjection: CodexRoutingProjectionStatus = {
+      schemaVersion: 1,
+      routerProviderId: "new-live-router",
+      state: "ready",
+      dependencyFingerprint: "active-fingerprint",
+      generatedAt: "2026-09-23T03:00:00Z",
+      warnings: [],
+      routes: [],
+    };
+    const selectedProjection = {
+      ...activeProjection,
+      routerProviderId: plan.id,
+    };
+    const inactiveProjection: CodexRoutingProjectionStatus = {
+      ...selectedProjection,
+      state: "not_required",
+    };
+    const inspect = vi
+      .mocked(providersApi.inspectCodexMultiRouterProjection)
+      .mockResolvedValueOnce(selectedProjection)
+      .mockResolvedValueOnce(inactiveProjection);
     vi.mocked(refreshCodexOfficialModelCatalog).mockResolvedValueOnce({
       source: "openai_codex_models_json",
       fetchedAt: "2026-09-23T03:00:00Z",
-      modelCount: 11,
+      modelCount: 1,
       usedStaleCache: false,
       projectionApplied: true,
       projectionReason: null,
+      projectionError: null,
+      projectionStatus: activeProjection,
       refreshError: null,
     });
-    renderWorkspace(
-      React.createElement(CodexRouterWorkspacePage, {
-        providers: [source, plan],
-        isProxyRunning: true,
-        isCodexTakeoverActive: true,
-        activeProviderId: plan.id,
-        initialProviderId: plan.id,
-        initialTab: "status",
-        onEditProvider: vi.fn(),
-        onDeletePlan: vi.fn(),
-        onCreateProvider: vi.fn(),
-      }),
+    const { queryClient } = await renderOfficialCatalogStatus(source, plan);
+    const selectedQueryKey = codexMultiRouterProjectionQueryKey(plan.id);
+    await waitFor(() =>
+      expect(queryClient.getQueryData(selectedQueryKey)).toEqual(
+        selectedProjection,
+      ),
     );
+    queryClient.setQueryData(
+      orchestrationProjectionQuery.queryKey,
+      selectedProjection,
+    );
+
     await userEvent.setup().click(
       screen.getByRole("button", {
         name: "Force refresh official model catalog",
       }),
     );
-    await waitFor(() =>
-      expect(refreshCodexOfficialModelCatalog).toHaveBeenCalledTimes(1),
-    );
+
+    expect(
+      await screen.findByText("Official snapshot refreshed"),
+    ).toBeInTheDocument();
     expect(
       screen.getByText(
-        /Official catalog refreshed successfully; the takeover catalog was regenerated/,
+        "MultiRouter catalog projection: Generated on activation",
       ),
     ).toBeInTheDocument();
-    expect(screen.getByText(/11 models/)).toBeInTheDocument();
-    expect(screen.getByText(/2026-09-23T03:00:00Z/)).toBeInTheDocument();
     expect(
-      screen.getByText(/Refresh the Codex model picker/),
-    ).toBeInTheDocument();
+      screen.queryByText("Active MultiRouter catalog refreshed"),
+    ).not.toBeInTheDocument();
+    expect(refreshCodexOfficialModelCatalog).toHaveBeenCalledOnce();
+    expect(inspect.mock.calls).toEqual([[plan.id], [plan.id]]);
+    expect(queryClient.getQueryData(selectedQueryKey)).toEqual(
+      inactiveProjection,
+    );
+    expect(
+      queryClient.getQueryData(
+        codexMultiRouterProjectionQueryKey(activeProjection.routerProviderId),
+      ),
+    ).toEqual(activeProjection);
+    expect(
+      queryClient.getQueryData(orchestrationProjectionQuery.queryKey),
+    ).toEqual(activeProjection);
   });
 
-  it("keeps a stale official cache visibly distinct from a successful reprojection", async () => {
+  it("clears an inactive refresh result when the selected Router becomes active", async () => {
     const source: Provider = {
-      id: "stale-refresh-source",
-      name: "Stale Source",
+      id: "inactive-refresh-source",
+      name: "Inactive refresh source",
       category: "custom",
-      settingsConfig: { modelCatalog: { models: [{ model: "gpt-6-sol" }] } },
+      settingsConfig: { modelCatalog: { models: [{ model: "test-model" }] } },
     };
     const plan = createDraftRoutingPlan([source], [source]);
-    vi.mocked(refreshCodexOfficialModelCatalog).mockResolvedValueOnce({
-      source: "stale_cache",
-      fetchedAt: "2026-09-22T03:00:00Z",
-      modelCount: 9,
-      usedStaleCache: true,
-      projectionApplied: false,
-      projectionReason: "refresh_failed",
-      refreshError: "upstream unavailable",
-    });
-    renderWorkspace(
-      React.createElement(CodexRouterWorkspacePage, {
-        providers: [source, plan],
-        isProxyRunning: true,
-        isCodexTakeoverActive: true,
-        activeProviderId: plan.id,
-        initialProviderId: plan.id,
-        initialTab: "status",
-        onEditProvider: vi.fn(),
-        onDeletePlan: vi.fn(),
-        onCreateProvider: vi.fn(),
-      }),
+    const inactiveProjection: CodexRoutingProjectionStatus = {
+      schemaVersion: 1,
+      routerProviderId: plan.id,
+      state: "not_required",
+      dependencyFingerprint: "inactive-fingerprint",
+      generatedAt: "2026-09-23T03:00:00Z",
+      warnings: [],
+      routes: [],
+    };
+    vi.mocked(providersApi.inspectCodexMultiRouterProjection).mockResolvedValue(
+      inactiveProjection,
     );
-    await userEvent.setup().click(
+    vi.mocked(refreshCodexOfficialModelCatalog).mockResolvedValueOnce({
+      source: "openai_codex_models_json",
+      fetchedAt: "2026-09-23T03:00:00Z",
+      modelCount: 1,
+      usedStaleCache: false,
+      projectionApplied: false,
+      projectionReason: "requested_router_not_active",
+      projectionError: "The selected Codex MultiRouter is inactive",
+      projectionStatus: null,
+      refreshError: null,
+    });
+    const { queryClient, switchActiveProvider } =
+      await renderOfficialCatalogStatus(source, plan, true, "other-router");
+    await screen.findByText(
+      "MultiRouter catalog projection: Generated on activation",
+    );
+
+    fireEvent.click(
       screen.getByRole("button", {
         name: "Force refresh official model catalog",
       }),
     );
-    await waitFor(() =>
-      expect(refreshCodexOfficialModelCatalog).toHaveBeenCalledTimes(1),
-    );
+    const inactiveError = /The selected Codex MultiRouter is inactive/;
+    expect(await screen.findByText(inactiveError)).toBeInTheDocument();
+
+    await switchActiveProvider(plan.id);
+    queryClient.setQueryData(codexMultiRouterProjectionQueryKey(plan.id), {
+      ...inactiveProjection,
+      state: "ready",
+    });
+
     expect(
-      screen.getByText(/Official catalog refresh failed/),
+      await screen.findByText("MultiRouter catalog projection: Synchronized"),
     ).toBeInTheDocument();
-    expect(
-      screen.getByText(/Using the previous cache for this run./),
-    ).toBeInTheDocument();
-    expect(
-      screen.queryByText(/Refresh the Codex model picker/),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByText(inactiveError)).not.toBeInTheDocument();
+    expect(screen.getByText("Official snapshot refreshed")).toBeInTheDocument();
   });
 
-  it("does not claim both generated artifacts stayed unchanged after a projection error", async () => {
+  it.each([
+    [
+      "2026-09-22T03:00:00Z",
+      "Saved official snapshot · 9 models · 2026-09-22T03:00:00Z",
+    ],
+    [null, "Saved official snapshot · 9 models"],
+  ])(
+    "shows upstream failure and a synchronized live catalog from a saved snapshot with timestamp %s",
+    async (fetchedAt, expectedDetails) => {
+      const source: Provider = {
+        id: "stale-refresh-source",
+        name: "Stale Source",
+        category: "custom",
+        settingsConfig: { modelCatalog: { models: [{ model: "gpt-6-sol" }] } },
+      };
+      const plan = createDraftRoutingPlan([source], [source]);
+      vi.mocked(refreshCodexOfficialModelCatalog).mockResolvedValueOnce({
+        source: "stale_cache",
+        fetchedAt,
+        modelCount: 9,
+        usedStaleCache: true,
+        projectionApplied: true,
+        projectionReason: null,
+        projectionError: null,
+        projectionStatus: {
+          schemaVersion: 1,
+          routerProviderId: plan.id,
+          state: "ready",
+          dependencyFingerprint: "cached-fingerprint",
+          generatedAt: "2026-09-23T03:00:00Z",
+          warnings: [],
+          routes: [],
+        },
+        refreshError: "upstream unavailable",
+      });
+      await renderOfficialCatalogStatus(source, plan);
+      await userEvent.setup().click(
+        screen.getByRole("button", {
+          name: "Force refresh official model catalog",
+        }),
+      );
+      await waitFor(() =>
+        expect(refreshCodexOfficialModelCatalog).toHaveBeenCalledTimes(1),
+      );
+      expect(
+        await screen.findByText("MultiRouter catalog projection: Synchronized"),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText("Official snapshot refresh failed"),
+      ).toBeInTheDocument();
+      expect(screen.getByText(expectedDetails)).toBeInTheDocument();
+      expect(screen.getByText(/Upstream refresh failed/)).toBeInTheDocument();
+    },
+  );
+
+  it("reports a successful upstream refresh and unconfirmed local output separately", async () => {
     const source: Provider = {
       id: "projection-error-source",
       name: "Projection Error Source",
@@ -11322,6 +13063,18 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
       settingsConfig: { modelCatalog: { models: [{ model: "gpt-6-sol" }] } },
     };
     const plan = createDraftRoutingPlan([source], [source]);
+    vi.mocked(providersApi.inspectCodexMultiRouterProjection).mockResolvedValue(
+      {
+        schemaVersion: 1,
+        routerProviderId: plan.id,
+        state: "pending",
+        dependencyFingerprint: "unconfirmed-fingerprint",
+        generatedAt: "2026-09-23T03:00:00Z",
+        warnings: [],
+        routes: [],
+        lastErrorCode: "projection_live_drift",
+      },
+    );
     vi.mocked(refreshCodexOfficialModelCatalog).mockResolvedValueOnce({
       source: "openai_codex_models_json",
       fetchedAt: "2026-09-23T03:00:00Z",
@@ -11329,21 +13082,12 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
       usedStaleCache: false,
       projectionApplied: false,
       projectionReason: "projection_outputs_unconfirmed",
-      refreshError: "Catalog projection failed",
+      projectionError:
+        "CCSwitchMulti could not confirm the generated Codex catalog outputs",
+      projectionStatus: null,
+      refreshError: null,
     });
-    renderWorkspace(
-      React.createElement(CodexRouterWorkspacePage, {
-        providers: [source, plan],
-        isProxyRunning: true,
-        isCodexTakeoverActive: true,
-        activeProviderId: plan.id,
-        initialProviderId: plan.id,
-        initialTab: "status",
-        onEditProvider: vi.fn(),
-        onDeletePlan: vi.fn(),
-        onCreateProvider: vi.fn(),
-      }),
-    );
+    await renderOfficialCatalogStatus(source, plan);
     await userEvent.setup().click(
       screen.getByRole("button", {
         name: "Force refresh official model catalog",
@@ -11353,15 +13097,16 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
       expect(refreshCodexOfficialModelCatalog).toHaveBeenCalledTimes(1),
     );
     expect(
-      screen.getByText(
-        /Catalog regeneration failed; dual-catalog sync was not confirmed/,
-      ),
+      await screen.findByText("Official snapshot refreshed"),
     ).toBeInTheDocument();
     expect(
-      screen.queryByText(/本次未修改 Codex 生成目录/),
-    ).not.toBeInTheDocument();
+      screen.getByText(/could not confirm the generated Codex catalog outputs/),
+    ).toBeInTheDocument();
     expect(
-      screen.queryByText(/Refresh the Codex model picker/),
+      screen.getByText(/to retry the live catalog update/),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/Upstream refresh failed/),
     ).not.toBeInTheDocument();
   });
 

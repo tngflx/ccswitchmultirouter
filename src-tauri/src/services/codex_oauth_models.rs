@@ -9,14 +9,16 @@ use crate::services::model_fetch::{
     read_bounded_model_body, read_model_fetch_error_body, FetchedModel, ModelBodyError,
     MAX_MODEL_RESPONSE_BYTES, MAX_MODEL_RESPONSE_ROWS,
 };
+use crate::services::proxy::OfficialCatalogPublication;
 use once_cell::sync::Lazy;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::error::Error;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::Manager;
+use tokio::sync::watch;
 
 const CODEX_OAUTH_MODELS_URL: &str = "https://chatgpt.com/backend-api/codex/models";
 const CODEX_PUBLIC_MODELS_URL: &str =
@@ -32,8 +34,6 @@ const CODEX_OAUTH_CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 static CODEX_PUBLIC_CATALOG_REFRESH_GATE: Lazy<Mutex<CatalogRefreshGate>> =
     Lazy::new(|| Mutex::new(CatalogRefreshGate::default()));
-static CODEX_PUBLIC_CATALOG_REFRESH_COMPLETED: Lazy<tokio::sync::Notify> =
-    Lazy::new(tokio::sync::Notify::new);
 static CODEX_PUBLIC_CATALOG_APP_HANDLE: std::sync::OnceLock<tauri::AppHandle> =
     std::sync::OnceLock::new();
 
@@ -134,87 +134,267 @@ pub(crate) fn register_public_catalog_app_handle(app_handle: tauri::AppHandle) {
     let _ = CODEX_PUBLIC_CATALOG_APP_HANDLE.set(app_handle);
 }
 
-fn reproject_after_automatic_catalog_change() {
+fn schedule_catalog_reprojection(
+    publication: Arc<OfficialCatalogPublication>,
+    manual_projection: Option<watch::Receiver<bool>>,
+) {
     let Some(app_handle) = CODEX_PUBLIC_CATALOG_APP_HANDLE.get() else {
         return;
     };
     let app_handle = app_handle.clone();
-    tauri::async_runtime::spawn(async move {
-        let Some(state) = app_handle.try_state::<crate::store::AppState>() else {
-            return;
-        };
-        if let Err(reason) =
-            crate::commands::reproject_current_official_catalog_if_owned(&state).await
-        {
-            log::info!("skip automatic Codex catalog reprojection: {reason}");
+    tauri::async_runtime::spawn(reproject_catalog_if_unconfirmed(
+        manual_projection,
+        async move {
+            let Some(state) = app_handle.try_state::<crate::store::AppState>() else {
+                return;
+            };
+            if let Err(reason) =
+                crate::commands::reproject_current_official_catalog_if_owned(&state, &publication)
+                    .await
+            {
+                log::info!("skip automatic Codex catalog reprojection: {reason}");
+            }
+        },
+    ));
+}
+
+async fn reproject_catalog_if_unconfirmed(
+    manual_projection: Option<watch::Receiver<bool>>,
+    reproject: impl std::future::Future<Output = ()>,
+) {
+    // Only attempt background reconciliation if no manual command confirms
+    // the shared snapshot. Dropping the last sender ends the wait on decline,
+    // failure, or cancellation, including a command that started the fetch.
+    let confirmed = match manual_projection {
+        Some(mut completion) => {
+            let result = completion.wait_for(|applied| *applied).await;
+            result.is_ok()
         }
-    });
+        None => false,
+    };
+    if !confirmed {
+        reproject.await;
+    }
+}
+
+#[derive(Debug, Clone)]
+enum CatalogRefreshOutcome {
+    Refreshed(CommittedCatalogRefresh),
+    CacheAlreadyFresh,
+    Failed(Option<CatalogRefreshFailure>),
+}
+
+#[derive(Debug, Clone)]
+struct CommittedCatalogRefresh {
+    publication: Arc<OfficialCatalogPublication>,
+    fetched_at: String,
+    model_count: usize,
+}
+
+impl From<CommittedCatalogRefresh> for OfficialCatalogRefreshResult {
+    fn from(refresh: CommittedCatalogRefresh) -> Self {
+        Self {
+            source: "openai_codex_models_json".to_string(),
+            fetched_at: Some(refresh.fetched_at),
+            model_count: refresh.model_count,
+            used_stale_cache: false,
+            refresh_error: None,
+            publication: Some(refresh.publication),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CatalogRefreshFailure {
+    error: String,
+    retained_snapshot: Option<(Option<String>, usize)>,
+}
+
+impl CatalogRefreshFailure {
+    fn capture(error: String, report_retained_snapshot: bool) -> Self {
+        Self {
+            error,
+            retained_snapshot: report_retained_snapshot
+                .then(crate::codex_config::codex_public_official_models_cache_snapshot)
+                .flatten(),
+        }
+    }
+}
+
+impl From<CatalogRefreshFailure> for OfficialCatalogRefreshResult {
+    fn from(failure: CatalogRefreshFailure) -> Self {
+        let used_stale_cache = failure.retained_snapshot.is_some();
+        let (fetched_at, model_count) = failure.retained_snapshot.unwrap_or((None, 0));
+        Self {
+            source: if used_stale_cache {
+                "stale_cache".to_string()
+            } else {
+                "unavailable".to_string()
+            },
+            fetched_at,
+            model_count,
+            used_stale_cache,
+            refresh_error: Some(sanitize_public_catalog_error(&failure.error)),
+            publication: None,
+        }
+    }
 }
 
 #[derive(Default)]
 struct CatalogRefreshGate {
-    in_flight: bool,
+    in_flight: Option<CatalogRefreshAttempt>,
     retry_after: Option<Instant>,
+}
+
+struct CatalogRefreshAttempt {
+    completion: watch::Sender<Option<CatalogRefreshOutcome>>,
+    manual_projection: Option<watch::Sender<bool>>,
+}
+
+impl CatalogRefreshAttempt {
+    fn new() -> Self {
+        Self {
+            completion: watch::channel(None).0,
+            manual_projection: None,
+        }
+    }
+}
+
+struct JoinedCatalogRefresh {
+    completion: watch::Receiver<Option<CatalogRefreshOutcome>>,
+    manual_projection: watch::Sender<bool>,
 }
 
 impl CatalogRefreshGate {
     fn try_start(&mut self, now: Instant) -> bool {
-        if self.in_flight
+        if self.in_flight.is_some()
             || self
                 .retry_after
                 .is_some_and(|retry_after| now < retry_after)
         {
             return false;
         }
-        self.in_flight = true;
+        self.in_flight = Some(CatalogRefreshAttempt::new());
         true
     }
 
-    fn try_start_forced(&mut self, _now: Instant) -> bool {
-        if self.in_flight {
-            return false;
+    fn start_or_join_forced(&mut self) -> Result<watch::Sender<bool>, JoinedCatalogRefresh> {
+        let already_started = self.in_flight.is_some();
+        let attempt = self
+            .in_flight
+            .get_or_insert_with(CatalogRefreshAttempt::new);
+        let manual_projection = attempt
+            .manual_projection
+            .get_or_insert_with(|| watch::channel(false).0)
+            .clone();
+        if already_started {
+            Err(JoinedCatalogRefresh {
+                completion: attempt.completion.subscribe(),
+                manual_projection,
+            })
+        } else {
+            Ok(manual_projection)
         }
-        self.in_flight = true;
-        true
     }
 
-    fn finish(&mut self, now: Instant, succeeded: bool) {
-        self.in_flight = false;
-        self.retry_after = (!succeeded)
+    fn finish(
+        &mut self,
+        now: Instant,
+        outcome: CatalogRefreshOutcome,
+    ) -> Option<watch::Receiver<bool>> {
+        self.retry_after = matches!(outcome, CatalogRefreshOutcome::Failed(_))
             .then_some(now + Duration::from_secs(CODEX_PUBLIC_MODELS_FAILURE_COOLDOWN_SECS));
+        let attempt = self.in_flight.take()?;
+        let manual_projection = attempt.manual_projection.map(|sender| sender.subscribe());
+        attempt.completion.send_replace(Some(outcome));
+        manual_projection
     }
 }
 
-struct CatalogRefreshPermit {
+async fn joined_catalog_request_result(
+    mut join: JoinedCatalogRefresh,
+) -> Option<(OfficialCatalogRefreshResult, watch::Sender<bool>)> {
+    let outcome = join.completion.wait_for(Option::is_some).await.ok()?;
+    let result = match outcome.as_ref()? {
+        CatalogRefreshOutcome::Refreshed(refresh) => refresh.clone().into(),
+        CatalogRefreshOutcome::Failed(Some(failure)) => failure.clone().into(),
+        CatalogRefreshOutcome::CacheAlreadyFresh | CatalogRefreshOutcome::Failed(None) => {
+            return None;
+        }
+    };
+    Some((result, join.manual_projection))
+}
+
+#[cfg(test)]
+async fn joined_catalog_request_refreshed(
+    mut join: JoinedCatalogRefresh,
+) -> Option<(CommittedCatalogRefresh, watch::Sender<bool>)> {
+    let outcome = join.completion.wait_for(Option::is_some).await.ok()?;
+    match outcome.as_ref()? {
+        CatalogRefreshOutcome::Refreshed(refresh) => {
+            Some((refresh.clone(), join.manual_projection))
+        }
+        CatalogRefreshOutcome::CacheAlreadyFresh | CatalogRefreshOutcome::Failed(_) => None,
+    }
+}
+
+struct CatalogRefreshPermit<'a> {
+    gate: &'a Mutex<CatalogRefreshGate>,
     finished: bool,
 }
 
-impl CatalogRefreshPermit {
-    fn try_acquire() -> Option<Self> {
-        let mut gate = CODEX_PUBLIC_CATALOG_REFRESH_GATE.lock().ok()?;
-        gate.try_start(Instant::now())
-            .then_some(Self { finished: false })
+impl<'a> CatalogRefreshPermit<'a> {
+    fn try_acquire(gate: &'a Mutex<CatalogRefreshGate>, now: Instant) -> Option<Self> {
+        if !gate.lock().ok()?.try_start(now) {
+            return None;
+        }
+        Some(Self {
+            gate,
+            finished: false,
+        })
     }
 
-    fn finish(mut self, succeeded: bool) {
-        if let Ok(mut gate) = CODEX_PUBLIC_CATALOG_REFRESH_GATE.lock() {
-            gate.finish(Instant::now(), succeeded);
-        }
+    fn finish(mut self, outcome: CatalogRefreshOutcome) -> Option<watch::Receiver<bool>> {
+        let manual_projection = self.complete(outcome);
         self.finished = true;
-        CODEX_PUBLIC_CATALOG_REFRESH_COMPLETED.notify_waiters();
+        manual_projection
+    }
+
+    fn fail(mut self, error: String) -> CatalogRefreshFailure {
+        let mut gate = self
+            .gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let has_manual_request = gate
+            .in_flight
+            .as_ref()
+            .is_some_and(|attempt| attempt.manual_projection.is_some());
+        // Capture one consistent retained snapshot before another attempt can commit.
+        let failure = CatalogRefreshFailure::capture(error, has_manual_request);
+        gate.finish(
+            Instant::now(),
+            CatalogRefreshOutcome::Failed(has_manual_request.then(|| failure.clone())),
+        );
+        self.finished = true;
+        failure
+    }
+
+    fn complete(&self, outcome: CatalogRefreshOutcome) -> Option<watch::Receiver<bool>> {
+        let mut gate = self
+            .gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        gate.finish(Instant::now(), outcome)
     }
 }
 
-impl Drop for CatalogRefreshPermit {
+impl Drop for CatalogRefreshPermit<'_> {
     fn drop(&mut self) {
         if !self.finished {
             // Cancellation or unwinding between acquisition and completion
             // must never leave refreshes permanently disabled. Treat it as a
             // failed attempt so the normal short cooldown still applies.
-            if let Ok(mut gate) = CODEX_PUBLIC_CATALOG_REFRESH_GATE.lock() {
-                gate.finish(Instant::now(), false);
-            }
-            CODEX_PUBLIC_CATALOG_REFRESH_COMPLETED.notify_waiters();
+            self.complete(CatalogRefreshOutcome::Failed(None));
         }
     }
 }
@@ -226,9 +406,9 @@ pub struct OfficialCatalogRefreshResult {
     pub fetched_at: Option<String>,
     pub model_count: usize,
     pub used_stale_cache: bool,
-    #[serde(skip_serializing)]
-    pub refreshed: bool,
     pub refresh_error: Option<String>,
+    #[serde(skip)]
+    pub(crate) publication: Option<Arc<OfficialCatalogPublication>>,
 }
 
 /// 使用 ChatGPT OAuth access token 在线读取官方 Codex 模型列表。
@@ -356,141 +536,106 @@ pub async fn refresh_public_official_catalog_if_needed() -> Result<bool, String>
     // This function is also reached by synchronous live-config projection. Do
     // not queue every concurrent projection behind an outbound request: one
     // caller refreshes while all other callers retain their trusted snapshot.
-    let Some(permit) = CatalogRefreshPermit::try_acquire() else {
+    let Some(permit) =
+        CatalogRefreshPermit::try_acquire(&CODEX_PUBLIC_CATALOG_REFRESH_GATE, Instant::now())
+    else {
         return Ok(false);
     };
 
     // Re-check after winning the gate: another successful writer could have
     // refreshed the cache between the initial check and permit acquisition.
-    let result = if !crate::codex_config::codex_public_official_models_cache_needs_refresh() {
-        Ok(false)
-    } else {
-        match fetch_public_official_catalog_from_url(CODEX_PUBLIC_MODELS_URL).await {
-            Ok(models) => crate::codex_config::store_codex_public_official_models_cache(&models)
-                .map_err(|error| {
-                    format!("Failed to cache OpenAI public Codex model catalog: {error}")
-                }),
-            Err(error) => Err(error),
-        }
-    };
-    permit.finish(result.is_ok());
-    if result.as_ref().is_ok_and(|changed| *changed) {
-        reproject_after_automatic_catalog_change();
+    if !crate::codex_config::codex_public_official_models_cache_needs_refresh() {
+        permit.finish(CatalogRefreshOutcome::CacheAlreadyFresh);
+        return Ok(false);
     }
-    result
+    refresh_public_official_catalog(permit)
+        .await
+        .map(|refresh| refresh.publication.snapshot_changed)
+        .map_err(|failure| failure.error)
 }
 
 /// Explicitly refresh the public OpenAI/Codex catalog. Unlike the automatic
 /// path this ignores both the six-hour TTL and the short failure cooldown. A
-/// concurrent explicit caller waits for the in-flight request; if it failed,
-/// it owns a new forced attempt instead of presenting stale data as fresh.
-pub async fn refresh_public_official_catalog_force() -> OfficialCatalogRefreshResult {
+/// concurrent explicit caller shares the in-flight request's result. A
+/// skipped or cancelled request leaves the caller eligible to start a fetch.
+pub(crate) async fn refresh_public_official_catalog_force(
+) -> (OfficialCatalogRefreshResult, watch::Sender<bool>) {
     loop {
-        // Register before reading the gate. `notify_waiters` does not retain a
-        // permit for a future that has not been enabled yet, so reversing this
-        // order could leave a manual refresh waiting forever if the in-flight
-        // request completed in the tiny check-to-wait window.
-        let notified = CODEX_PUBLIC_CATALOG_REFRESH_COMPLETED.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        let permit = {
-            let mut gate = match CODEX_PUBLIC_CATALOG_REFRESH_GATE.lock() {
-                Ok(gate) => gate,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            gate.try_start_forced(Instant::now())
-                .then_some(CatalogRefreshPermit { finished: false })
+        let attempt = {
+            let mut gate = CODEX_PUBLIC_CATALOG_REFRESH_GATE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            gate.start_or_join_forced()
         };
 
-        let Some(permit) = permit else {
-            notified.await;
-            if !crate::codex_config::codex_public_official_models_cache_needs_refresh() {
-                return public_catalog_snapshot_result(
-                    "openai_codex_models_json",
-                    false,
-                    true,
-                    None,
-                );
+        let manual_projection = match attempt {
+            Ok(manual_projection) => manual_projection,
+            Err(join) => {
+                if let Some(result) = joined_catalog_request_result(join).await {
+                    return result;
+                }
+                continue;
             }
-            continue;
         };
 
-        let result = match fetch_public_official_catalog_from_url(CODEX_PUBLIC_MODELS_URL).await {
-            Ok(models) => crate::codex_config::store_codex_public_official_models_cache(&models)
-                .map(|changed| {
-                    (
-                        public_catalog_snapshot_result(
-                            "openai_codex_models_json",
-                            false,
-                            true,
-                            None,
-                        ),
-                        changed,
-                    )
-                })
-                .map_err(|error| {
-                    format!("Failed to cache OpenAI public Codex model catalog: {error}")
-                }),
-            Err(error) => Err(error),
+        let result = refresh_public_official_catalog(CatalogRefreshPermit {
+            gate: &CODEX_PUBLIC_CATALOG_REFRESH_GATE,
+            finished: false,
+        })
+        .await;
+        let refresh = match result {
+            Ok(refresh) => refresh.into(),
+            Err(failure) => failure.into(),
         };
-        permit.finish(result.is_ok());
-
-        return match result {
-            Ok((outcome, _changed)) => outcome,
-            Err(error) => public_catalog_snapshot_result(
-                "stale_cache",
-                true,
-                false,
-                Some(sanitize_public_catalog_error(&error)),
-            ),
-        };
+        return (refresh, manual_projection);
     }
 }
 
-fn public_catalog_snapshot_result(
-    source: &str,
-    used_stale_cache: bool,
-    refreshed: bool,
-    refresh_error: Option<String>,
-) -> OfficialCatalogRefreshResult {
-    public_catalog_result_from_snapshot(
-        crate::codex_config::codex_public_official_models_cache_snapshot(),
-        source,
-        used_stale_cache,
-        refreshed,
-        refresh_error,
-    )
-}
-
-fn public_catalog_result_from_snapshot(
-    snapshot: Option<(Option<String>, usize)>,
-    source: &str,
-    used_stale_cache: bool,
-    refreshed: bool,
-    refresh_error: Option<String>,
-) -> OfficialCatalogRefreshResult {
-    let has_snapshot = snapshot.is_some();
-    let (fetched_at, model_count) = snapshot.unwrap_or((None, 0));
-    OfficialCatalogRefreshResult {
-        source: if has_snapshot || refreshed {
-            source.to_string()
-        } else {
-            "unavailable".to_string()
-        },
-        fetched_at,
-        model_count,
-        used_stale_cache: used_stale_cache && has_snapshot,
-        refreshed,
-        refresh_error,
-    }
+async fn refresh_public_official_catalog(
+    permit: CatalogRefreshPermit<'static>,
+) -> Result<CommittedCatalogRefresh, CatalogRefreshFailure> {
+    let models = match fetch_public_official_catalog_from_url(CODEX_PUBLIC_MODELS_URL).await {
+        Ok(models) => models,
+        Err(error) => return Err(permit.fail(error)),
+    };
+    // Keep the fetch in flight until its commit finishes, including when a
+    // caller stops waiting while the worker is blocked on the projection.
+    tokio::task::spawn_blocking(move || {
+        let (changed, fetched_at) =
+            match crate::codex_multirouter::projection::commit_public_catalog_snapshot(|| {
+                crate::codex_config::store_codex_public_official_models_cache(&models)
+            }) {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    return Err(permit.fail(format!(
+                        "Failed to cache OpenAI public Codex model catalog: {error}"
+                    )));
+                }
+            };
+        let publication = Arc::new(OfficialCatalogPublication::new(changed));
+        let refresh = CommittedCatalogRefresh {
+            publication: publication.clone(),
+            fetched_at,
+            model_count: models.len(),
+        };
+        let manual_projection = permit.finish(CatalogRefreshOutcome::Refreshed(refresh.clone()));
+        // Even an unchanged snapshot can repair a failed live publication.
+        schedule_catalog_reprojection(publication, manual_projection);
+        Ok(refresh)
+    })
+    .await
+    .map_err(|error| CatalogRefreshFailure {
+        error: format!("Failed to commit OpenAI public Codex model catalog: {error}"),
+        // A cancelled worker can release the gate before this caller resumes.
+        retained_snapshot: None,
+    })?
 }
 
 fn sanitize_public_catalog_error(error: &str) -> String {
     // Do not expose transport diagnostics or response bodies at IPC. Either
     // could acquire sensitive details if a proxy or HTTP implementation changes.
     log::warn!("forced public Codex catalog refresh failed: {error}");
-    "Unable to refresh the official model catalog; the trusted cached snapshot was retained"
-        .to_string()
+    "Unable to refresh the official model catalog".to_string()
 }
 
 async fn fetch_public_official_catalog_from_url(url: &str) -> Result<Vec<Value>, String> {
@@ -561,22 +706,6 @@ fn sanitize_public_official_model(mut model: Value) -> Option<Value> {
         fields.remove(field);
     }
     Some(model)
-}
-
-pub(crate) fn public_catalog_models_changed(previous: &[Value], next: &[Value]) -> bool {
-    let mut previous = previous.to_vec();
-    let mut next = next.to_vec();
-    let sort_key = |model: &Value| {
-        let id = ["slug", "model", "id"]
-            .iter()
-            .find_map(|field| model.get(*field).and_then(Value::as_str))
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        (id, model.to_string())
-    };
-    previous.sort_by_key(&sort_key);
-    next.sort_by_key(&sort_key);
-    previous != next
 }
 
 /// 解析已经过来源隔离的官方模型目录。
@@ -913,6 +1042,102 @@ mod tests {
     use axum::{body::Body, routing::get, Json, Router};
     use serde_json::json;
 
+    fn committed_catalog_refresh(fetched_at: &str, model_count: usize) -> CommittedCatalogRefresh {
+        CommittedCatalogRefresh {
+            publication: Arc::new(OfficialCatalogPublication::new(true)),
+            fetched_at: fetched_at.to_string(),
+            model_count,
+        }
+    }
+
+    #[tokio::test]
+    async fn automatic_catalog_refresh_reprojects_an_unchanged_snapshot_once() {
+        let mut gate = CatalogRefreshGate::default();
+        let start = Instant::now();
+        assert!(gate.try_start(start));
+        let refresh = CommittedCatalogRefresh {
+            publication: Arc::new(OfficialCatalogPublication::new(false)),
+            fetched_at: "2026-09-23T00:00:00Z".into(),
+            model_count: 3,
+        };
+        let automatic = gate.finish(start, CatalogRefreshOutcome::Refreshed(refresh));
+        let mut publications = 0;
+        reproject_catalog_if_unconfirmed(automatic, async { publications += 1 }).await;
+        assert_eq!(publications, 1);
+    }
+
+    #[tokio::test]
+    async fn forced_catalog_refresh_only_reprojects_in_background_without_confirmation() {
+        for applied in [true, false] {
+            let mut gate = CatalogRefreshGate::default();
+            let start = Instant::now();
+            let projection = gate
+                .start_or_join_forced()
+                .ok()
+                .expect("start forced fetch");
+            let refresh = committed_catalog_refresh("2026-09-23T00:00:00Z", 3);
+            let automatic = gate.finish(start, CatalogRefreshOutcome::Refreshed(refresh));
+            if applied {
+                projection.send_replace(true);
+            }
+            drop(projection);
+
+            let mut publications = 0;
+            reproject_catalog_if_unconfirmed(automatic, async { publications += 1 }).await;
+            assert_eq!(publications, usize::from(!applied));
+        }
+    }
+
+    #[tokio::test]
+    async fn automatic_catalog_projection_waits_for_joined_manual_confirmation() {
+        let mut gate = CatalogRefreshGate::default();
+        let start = Instant::now();
+        assert!(gate.try_start(start));
+        let manual = gate
+            .start_or_join_forced()
+            .expect_err("join the automatic fetch");
+        let refresh = committed_catalog_refresh("2026-09-23T00:00:00Z", 3);
+        let automatic = gate.finish(start, CatalogRefreshOutcome::Refreshed(refresh.clone()));
+        let publications = std::cell::Cell::new(0);
+        let mut reproject = std::pin::pin!(reproject_catalog_if_unconfirmed(automatic, async {
+            publications.set(publications.get() + 1);
+        }));
+        assert!(futures::poll!(reproject.as_mut()).is_pending());
+
+        let (joined, projection) = joined_catalog_request_refreshed(manual).await.unwrap();
+        assert!(Arc::ptr_eq(&joined.publication, &refresh.publication));
+        projection.send_replace(true);
+        drop(projection);
+        reproject.await;
+        assert_eq!(publications.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn automatic_catalog_projection_resumes_when_manual_requests_do_not_confirm() {
+        let mut gate = CatalogRefreshGate::default();
+        let start = Instant::now();
+        assert!(gate.try_start(start));
+        let declined = gate
+            .start_or_join_forced()
+            .expect_err("first joined caller");
+        let cancelled = gate
+            .start_or_join_forced()
+            .expect_err("second joined caller");
+        let refresh = committed_catalog_refresh("2026-09-23T00:00:00Z", 3);
+        let automatic = gate.finish(start, CatalogRefreshOutcome::Refreshed(refresh));
+        let publications = std::cell::Cell::new(0);
+        let mut reproject = std::pin::pin!(reproject_catalog_if_unconfirmed(automatic, async {
+            publications.set(publications.get() + 1);
+        }));
+
+        let (_, projection) = joined_catalog_request_refreshed(declined).await.unwrap();
+        drop(projection);
+        assert!(futures::poll!(reproject.as_mut()).is_pending());
+        drop(cancelled);
+        reproject.await;
+        assert_eq!(publications.get(), 1);
+    }
+
     #[test]
     fn official_context_metadata_keeps_default_max_and_token_budgets_independent() {
         let models = parse_models(json!({"models":[
@@ -972,7 +1197,10 @@ mod tests {
             "concurrent projections must use their current trusted snapshot"
         );
 
-        gate.finish(start + Duration::from_secs(2), false);
+        gate.finish(
+            start + Duration::from_secs(2),
+            CatalogRefreshOutcome::Failed(None),
+        );
         assert!(
             !gate.try_start(start + Duration::from_secs(2)),
             "a failed request must not be retried by every hot-path projection"
@@ -983,11 +1211,45 @@ mod tests {
         );
         assert!(gate.try_start(start + Duration::from_secs(62)));
 
-        gate.finish(start + Duration::from_secs(63), true);
+        gate.finish(
+            start + Duration::from_secs(63),
+            CatalogRefreshOutcome::Refreshed(committed_catalog_refresh("first", 1)),
+        );
         assert!(
             gate.try_start(start + Duration::from_secs(63)),
             "a successful refresh clears the failure cooldown"
         );
+    }
+
+    #[test]
+    fn declined_public_catalog_refresh_permit_leaves_the_active_attempt_owned() {
+        let (finished, result) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let gate = Mutex::new(CatalogRefreshGate::default());
+            let now = Instant::now();
+            let permit = CatalogRefreshPermit::try_acquire(&gate, now).expect("first refresh");
+
+            assert!(CatalogRefreshPermit::try_acquire(&gate, now).is_none());
+            assert!(CatalogRefreshPermit::try_acquire(&gate, now).is_none());
+
+            permit.finish(CatalogRefreshOutcome::Failed(None));
+            assert!(CatalogRefreshPermit::try_acquire(&gate, now).is_none());
+            let next = CatalogRefreshPermit::try_acquire(
+                &gate,
+                Instant::now() + Duration::from_secs(CODEX_PUBLIC_MODELS_FAILURE_COOLDOWN_SECS),
+            )
+            .expect("refresh after cooldown");
+            next.finish(CatalogRefreshOutcome::Refreshed(committed_catalog_refresh(
+                "first", 1,
+            )));
+            finished.send(()).expect("receive result");
+        });
+        // Enclose both denial paths in a deadline so a recursive mutex lock
+        // can fail this test without hanging the test suite.
+        result
+            .recv_timeout(Duration::from_secs(5))
+            .expect("declined refresh must return without locking the gate recursively");
+        worker.join().expect("refresh permit regression");
     }
 
     #[test]
@@ -996,69 +1258,128 @@ mod tests {
         let mut gate = CatalogRefreshGate::default();
 
         assert!(gate.try_start(start));
-        gate.finish(start + Duration::from_secs(1), false);
+        gate.finish(
+            start + Duration::from_secs(1),
+            CatalogRefreshOutcome::Failed(None),
+        );
 
         assert!(
-            gate.try_start_forced(start + Duration::from_secs(2)),
+            gate.start_or_join_forced().is_ok(),
             "an explicit user refresh must request upstream even during automatic retry cooldown"
         );
     }
 
     #[tokio::test]
-    async fn enabled_manual_refresh_waiter_observes_completion_between_gate_check_and_wait() {
-        let notify = tokio::sync::Notify::new();
-        let notified = notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
+    async fn forced_catalog_refresh_waiter_uses_the_outcome_of_the_attempt_it_joined() {
+        let mut gate = CatalogRefreshGate::default();
+        let start = Instant::now();
 
-        // Models the in-flight request completing after the caller saw a busy
-        // gate but before it actually awaits the notification.
-        notify.notify_waiters();
-        tokio::time::timeout(Duration::from_millis(50), notified)
-            .await
-            .expect("pre-enabled waiter must not miss completion");
+        assert!(gate.start_or_join_forced().is_ok());
+        let cancelled = gate.start_or_join_forced().expect_err("join first attempt");
+        gate.finish(start, CatalogRefreshOutcome::Failed(None));
+
+        assert!(gate.start_or_join_forced().is_ok());
+        let skipped = gate.start_or_join_forced().expect_err("join next attempt");
+        gate.finish(start, CatalogRefreshOutcome::CacheAlreadyFresh);
+
+        assert!(gate.start_or_join_forced().is_ok());
+        let refreshed = gate.start_or_join_forced().expect_err("join final attempt");
+        let joined_refresh = committed_catalog_refresh("2026-09-23T00:00:00Z", 3);
+        gate.finish(
+            start,
+            CatalogRefreshOutcome::Refreshed(joined_refresh.clone()),
+        );
+
+        assert!(gate.start_or_join_forced().is_ok());
+        gate.finish(
+            start,
+            CatalogRefreshOutcome::Refreshed(committed_catalog_refresh("2026-09-24T00:00:00Z", 5)),
+        );
+
+        // Joining an attempt must retain its result even if later attempts
+        // have already finished and the catalog cache is now fresh.
+        assert!(joined_catalog_request_result(cancelled).await.is_none());
+        assert!(joined_catalog_request_result(skipped).await.is_none());
+        let (result, _) = joined_catalog_request_result(refreshed).await.unwrap();
+        assert_eq!(result.source, "openai_codex_models_json");
+        assert_eq!(
+            result.fetched_at.as_deref(),
+            Some(joined_refresh.fetched_at.as_str())
+        );
+        assert_eq!(result.model_count, joined_refresh.model_count);
+        assert!(Arc::ptr_eq(
+            &result.publication.unwrap(),
+            &joined_refresh.publication
+        ));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn concurrent_manual_catalog_requests_share_an_upstream_failure() {
+        let _home = crate::config::TestHomeGuard::new();
+        let (_, fetched_at) = crate::codex_config::store_codex_public_official_models_cache(&[
+            json!({"slug": "first"}),
+        ])
+        .expect("write retained catalog");
+
+        for started_forced in [false, true] {
+            let gate = Mutex::new(CatalogRefreshGate::default());
+            let permit = if started_forced {
+                assert!(gate.lock().unwrap().start_or_join_forced().is_ok());
+                CatalogRefreshPermit {
+                    gate: &gate,
+                    finished: false,
+                }
+            } else {
+                CatalogRefreshPermit::try_acquire(&gate, Instant::now()).unwrap()
+            };
+            let first = gate.lock().unwrap().start_or_join_forced().unwrap_err();
+            let second = gate.lock().unwrap().start_or_join_forced().unwrap_err();
+            permit.fail("refresh failed".to_string());
+            let (first, _) = joined_catalog_request_result(first).await.unwrap();
+            let (second, _) = joined_catalog_request_result(second).await.unwrap();
+
+            for result in [first, second] {
+                assert_eq!(result.source, "stale_cache");
+                assert!(result.used_stale_cache);
+                assert_eq!(result.model_count, 1);
+                assert_eq!(result.fetched_at.as_deref(), Some(fetched_at.as_str()));
+                assert!(result.refresh_error.is_some());
+            }
+        }
     }
 
     #[test]
-    fn failed_forced_refresh_reports_only_an_actual_stale_snapshot() {
-        let stale = public_catalog_result_from_snapshot(
-            Some((Some("2026-09-23T00:00:00Z".to_string()), 3)),
-            "stale_cache",
-            true,
-            false,
-            Some("refresh failed".to_string()),
-        );
+    #[serial_test::serial]
+    fn failed_forced_refresh_reports_only_the_snapshot_retained_by_its_attempt() {
+        let _home = crate::config::TestHomeGuard::new();
+        let capture_failure = || CatalogRefreshFailure::capture("refresh failed".to_string(), true);
+        let unavailable = capture_failure();
+        let (_, fetched_at) = crate::codex_config::store_codex_public_official_models_cache(&[
+            json!({"slug": "first"}),
+        ])
+        .expect("write retained catalog");
+        let failed = capture_failure();
+        crate::codex_config::store_codex_public_official_models_cache(&[
+            json!({"slug": "second"}),
+            json!({"slug": "third"}),
+        ])
+        .expect("write subsequent catalog");
+
+        let stale = OfficialCatalogRefreshResult::from(failed);
         assert_eq!(stale.source, "stale_cache");
         assert!(stale.used_stale_cache);
-        assert_eq!(stale.model_count, 3);
-        assert!(!stale.refreshed);
-
-        let unavailable = public_catalog_result_from_snapshot(
-            None,
-            "stale_cache",
-            true,
-            false,
-            Some("refresh failed".to_string()),
+        assert_eq!(stale.model_count, 1);
+        assert_eq!(stale.fetched_at, Some(fetched_at));
+        assert_eq!(
+            stale.refresh_error.as_deref(),
+            Some("Unable to refresh the official model catalog")
         );
+
+        let unavailable = OfficialCatalogRefreshResult::from(unavailable);
         assert_eq!(unavailable.source, "unavailable");
         assert!(!unavailable.used_stale_cache);
         assert_eq!(unavailable.model_count, 0);
-    }
-
-    #[test]
-    fn public_catalog_change_detection_ignores_model_order_but_not_metadata() {
-        let original = vec![
-            json!({"slug": "gpt-6-sol", "supported_reasoning_levels": ["low", "max"]}),
-            json!({"slug": "gpt-6-luna", "context_window": 128000}),
-        ];
-        let reordered = vec![original[1].clone(), original[0].clone()];
-        let changed = vec![
-            json!({"slug": "gpt-6-sol", "supported_reasoning_levels": ["low", "max", "ultra"]}),
-            original[1].clone(),
-        ];
-
-        assert!(!public_catalog_models_changed(&original, &reordered));
-        assert!(public_catalog_models_changed(&original, &changed));
     }
 
     #[test]

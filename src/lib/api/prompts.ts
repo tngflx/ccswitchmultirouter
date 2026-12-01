@@ -19,6 +19,11 @@ export interface PiPromptFileSnapshot {
   content: string;
 }
 
+export interface PiGlobalPromptSnapshot {
+  prompts: Record<string, Prompt>;
+  hasExternalPrompt: boolean;
+}
+
 export interface PiPromptTemplate {
   slug: string;
   content: string;
@@ -48,6 +53,10 @@ export const promptsApi = {
 
   async getCurrentFileContent(app: AppId): Promise<string | null> {
     return await invoke("get_current_prompt_file_content", { app });
+  },
+
+  async getPiGlobalPromptSnapshot(): Promise<PiGlobalPromptSnapshot> {
+    return await invoke("get_pi_global_prompt_snapshot");
   },
 
   async getPiPromptFile(kind: PiPromptFileKind): Promise<PiPromptFileSnapshot> {

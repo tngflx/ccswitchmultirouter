@@ -1,38 +1,9 @@
-use std::sync::Arc;
-
 use serde_json::json;
 use tauri::{AppHandle, Emitter};
 
 use crate::error::AppError;
-use crate::services::sync_protocol::should_trigger_auto_sync_for_table;
 use crate::services::webdav_sync as webdav_sync_service;
 use crate::settings::{self, WebDavSyncSettings};
-
-use crate::services::auto_sync::{AutoSyncState, SuppressionGuard};
-
-static AUTO_SYNC: AutoSyncState = AutoSyncState::new();
-
-pub(crate) struct AutoSyncSuppressionGuard {
-    _guard: SuppressionGuard,
-}
-
-impl AutoSyncSuppressionGuard {
-    pub fn new() -> Self {
-        Self {
-            _guard: AUTO_SYNC.suppress(),
-        }
-    }
-}
-
-#[cfg(test)]
-fn is_auto_sync_suppressed() -> bool {
-    AUTO_SYNC.is_suppressed()
-}
-
-#[allow(dead_code)]
-pub fn should_trigger_for_table(table: &str) -> bool {
-    should_trigger_auto_sync_for_table(table)
-}
 
 fn should_run_auto_sync(settings: Option<&WebDavSyncSettings>) -> bool {
     let Some(sync) = settings else {
@@ -65,73 +36,32 @@ fn emit_auto_sync_status_updated(app: &AppHandle, status: &str, error: Option<&s
     }
 }
 
-async fn run_auto_sync_upload(
+pub(crate) async fn try_upload(
     db: &crate::database::Database,
     app: &AppHandle,
-) -> Result<(), AppError> {
-    let mut settings = settings::get_webdav_sync_settings();
-    if !should_run_auto_sync(settings.as_ref()) {
-        return Ok(());
-    }
-
-    let mut sync_settings = match settings.take() {
-        Some(value) => value,
-        None => return Ok(()),
+) -> Result<bool, AppError> {
+    let Some(mut sync_settings) = settings::get_webdav_sync_settings()
+        .filter(|settings| should_run_auto_sync(Some(settings)))
+    else {
+        return Ok(false);
     };
 
-    let result = webdav_sync_service::run_with_sync_lock(webdav_sync_service::upload(
-        db,
-        &mut sync_settings,
-    ))
-    .await;
-    match result {
-        Ok(_) => {
-            emit_auto_sync_status_updated(app, "success", None);
-            Ok(())
-        }
-        Err(err) => {
-            persist_auto_sync_error(&mut sync_settings, &err);
-            emit_auto_sync_status_updated(app, "error", Some(&err.to_string()));
-            Err(err)
+    match webdav_sync_service::upload_automatically(db, &mut sync_settings).await {
+        Ok(true) => emit_auto_sync_status_updated(app, "success", None),
+        Ok(false) => {}
+        Err(error) => {
+            persist_auto_sync_error(&mut sync_settings, &error);
+            emit_auto_sync_status_updated(app, "error", Some(&error.to_string()));
+            return Err(error);
         }
     }
-}
-
-pub fn notify_db_changed(table: &str) {
-    AUTO_SYNC.notify(table);
-}
-
-pub fn start_worker(db: Arc<crate::database::Database>, app: tauri::AppHandle) {
-    AUTO_SYNC.start(db, app, "WebDAV", |db, app| async move {
-        run_auto_sync_upload(&db, &app).await
-    });
+    Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        is_auto_sync_suppressed, should_run_auto_sync, should_trigger_for_table,
-        AutoSyncSuppressionGuard,
-    };
+    use super::should_run_auto_sync;
     use crate::settings::WebDavSyncSettings;
-
-    #[test]
-    fn should_trigger_sync_for_config_tables_only() {
-        assert!(should_trigger_for_table("providers"));
-        assert!(should_trigger_for_table("settings"));
-        assert!(!should_trigger_for_table("proxy_request_logs"));
-        assert!(!should_trigger_for_table("provider_health"));
-    }
-
-    #[test]
-    fn suppression_guard_enables_and_restores_state() {
-        assert!(!is_auto_sync_suppressed());
-        {
-            let _guard = AutoSyncSuppressionGuard::new();
-            assert!(is_auto_sync_suppressed());
-        }
-        assert!(!is_auto_sync_suppressed());
-    }
 
     #[test]
     fn should_run_auto_sync_requires_enabled_and_auto_sync_flag() {

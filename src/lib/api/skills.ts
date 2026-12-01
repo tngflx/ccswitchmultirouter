@@ -103,6 +103,11 @@ export interface SkillUpdateInfo {
   remoteHash: string;
 }
 
+export interface SkillBulkUpdateResult {
+  updated: InstalledSkill[];
+  failed: { id: string; error: string }[];
+}
+
 /** 存储位置迁移结果 */
 export interface MigrationResult {
   migratedCount: number;
@@ -208,6 +213,10 @@ export const skillsApi = {
   /** 更新单个 Skill */
   async updateSkill(id: string): Promise<InstalledSkill> {
     return await invoke("update_skill", { id });
+  },
+
+  async updateSkills(ids: string[]): Promise<SkillBulkUpdateResult> {
+    return await invoke("update_skills", { ids });
   },
 
   /** 迁移 Skill 存储位置 */

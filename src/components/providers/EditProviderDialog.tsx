@@ -15,6 +15,7 @@ import {
   getCodexProviderEditorSnapshot,
   type CodexProviderEditorSnapshot,
 } from "@/lib/api/protocol-compatibility";
+import { readCodexCatalogSettings } from "@/lib/codexCatalogSchema";
 
 interface EditProviderDialogProps {
   open: boolean;
@@ -233,11 +234,12 @@ export function EditProviderDialog({
       ) {
         merged = { ...merged, auth: dbConfig.auth };
       }
-      for (const privateField of ["modelCatalog", "codexRouting"]) {
-        const dbValue = dbConfig[privateField];
-        if (dbValue !== undefined) {
-          merged = { ...merged, [privateField]: dbValue };
-        }
+      const dbCatalog = readCodexCatalogSettings(dbConfig);
+      if (dbCatalog !== undefined) {
+        merged = { ...merged, modelCatalog: dbCatalog };
+      }
+      if (dbConfig.codexRouting !== undefined) {
+        merged = { ...merged, codexRouting: dbConfig.codexRouting };
       }
       if (merged !== base) {
         return merged;

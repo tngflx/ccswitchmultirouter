@@ -5,6 +5,7 @@ use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::UpdaterExt;
 
 const UPDATER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+static SETTINGS_SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Tauri Updater 使用自己的 HTTP client，不会自动继承代理转发器的 client。
 /// 因此显式复用用户已保存的全局代理，避免模型能访问外网而更新器直连超时。
@@ -183,7 +184,36 @@ pub async fn run_tool_auto_update(app: AppHandle, tool: String) -> Result<bool, 
 #[serde(rename_all = "camelCase")]
 pub struct SettingsSaveResult {
     pub settings_saved: bool,
-    pub env_injection: crate::env_injection::EnvInjectionSyncReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env_injection: Option<crate::env_injection::EnvInjectionSyncReport>,
+    pub opencode_config_changed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex_history_error: Option<String>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SettingsSaveEffects {
+    sync_env_injection: bool,
+    start_watchdog: bool,
+    refresh_tray: bool,
+    opencode_config_changed: bool,
+}
+
+fn settings_save_effects(
+    previous: &crate::settings::AppSettings,
+    next: &crate::settings::AppSettings,
+) -> SettingsSaveEffects {
+    SettingsSaveEffects {
+        sync_env_injection: previous.env_injection != next.env_injection
+            || (next.env_injection.enabled
+                && (previous.claude_config_dir != next.claude_config_dir
+                    || previous.codex_config_dir != next.codex_config_dir)),
+        start_watchdog: !previous.watchdog_enabled && next.watchdog_enabled,
+        refresh_tray: previous.language != next.language
+            || previous.visible_apps.clone().unwrap_or_default()
+                != next.visible_apps.clone().unwrap_or_default(),
+        opencode_config_changed: previous.opencode_config_dir != next.opencode_config_dir,
+    }
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize)]
@@ -258,12 +288,29 @@ fn apply_settings_patch(settings: &mut crate::settings::AppSettings, patch: Sett
     }
 }
 
+fn persist_settings_patch(patch: SettingsPatch) -> Result<bool, crate::error::AppError> {
+    crate::settings::mutate_settings(|settings| {
+        let language_changed = patch
+            .language
+            .as_ref()
+            .is_some_and(|language| settings.language.as_ref() != Some(language));
+        apply_settings_patch(settings, patch);
+        language_changed
+    })
+}
+
 /// Persist small UI changes without replaying a stale full settings snapshot.
 #[tauri::command]
-pub async fn patch_settings(patch: SettingsPatch) -> Result<(), String> {
+pub async fn patch_settings(app: AppHandle, patch: SettingsPatch) -> Result<(), String> {
     super::run_command_blocking(move || {
-        crate::settings::mutate_settings(|settings| apply_settings_patch(settings, patch))
-            .map_err(|error| error.to_string())
+        let _save_guard = SETTINGS_SAVE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let language_changed = persist_settings_patch(patch).map_err(|error| error.to_string())?;
+        if language_changed {
+            crate::tray::refresh_tray_menu(&app);
+        }
+        Ok(())
     })
     .await
 }
@@ -273,38 +320,40 @@ pub async fn save_settings(
     app: AppHandle,
     settings: crate::settings::AppSettings,
 ) -> Result<SettingsSaveResult, String> {
-    let (watchdog_enabled, env_injection) = super::run_app_state_blocking(&app, move |state| {
+    let app_for_save = app.clone();
+    let (effects, env_injection, codex_history_error) = super::run_app_state_blocking(&app, move |state| {
+        // Match each projection with the committed change, including rollback.
+        let _save_guard = SETTINGS_SAVE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let existing = crate::settings::get_settings();
         let merged = merge_settings_for_save(settings, &existing);
-        let env_injection = merged.env_injection.clone();
-        let watchdog_enabled = merged.watchdog_enabled;
-        let unify_codex_changed =
-            merged.unify_codex_session_history != existing.unify_codex_session_history;
         let unify_codex_enabled = merged.unify_codex_session_history;
-        crate::settings::update_settings_preserving_dedicated_settings(merged)
-            .map_err(|e| e.to_string())?;
+        let (effects, previous_history_settings) =
+            crate::settings::update_settings_preserving_dedicated_settings(merged, |previous, next| {
+                let previous_history_settings = (previous.unify_codex_session_history
+                    != next.unify_codex_session_history)
+                    .then(|| previous.clone());
+                (settings_save_effects(previous, next), previous_history_settings)
+            })
+            .map_err(|error| error.to_string())?;
+        let mut codex_history_error = None;
 
         // 统一会话开关变更时立即重写当前官方 Codex 供应商的 live 配置，
         // 不必等下一次切换才生效。
-        if unify_codex_changed {
-            // live 重写失败时回滚设置并把保存整体报失败：若设置保持已切换状态，
-            // live 仍跑旧桶，后续的历史迁移/还原会让会话再次分裂（开启=历史
-            // 迁走而新会话仍写 openai 桶；关闭=会话还原而 live 仍写 custom）。
-            // 报错让前端 saved=false 短路还原；回滚是整次保存的事务语义
-            // （本开关的保存只携带开关相关字段）。
+        if let Some(previous_history_settings) = previous_history_settings {
+            // Roll back only the history switch if its live rewrite fails.
             if let Err(err) = crate::services::provider::reapply_current_codex_official_live(state) {
                 log::warn!("统一 Codex 会话历史开关变更后重写 live 配置失败，回滚设置: {err}");
                 if let Err(rollback_err) = crate::settings::mutate_settings(|current| {
-                    restore_codex_history_unify_settings(current, &existing);
+                    restore_codex_history_unify_settings(current, &previous_history_settings);
                 }) {
                     log::error!("回滚统一会话开关设置失败: {rollback_err}");
                 }
-                return Err(format!(
+                codex_history_error = Some(format!(
                     "统一 Codex 会话历史开关未生效（live 配置重写失败）: {err}"
                 ));
-            }
-
-            if unify_codex_enabled {
+            } else if unify_codex_enabled {
                 // 后台执行存量迁移（openai 桶 → custom 桶；仅当用户勾选了迁入既有
                 // 会话，函数内部自门控）。大会话目录可能要读数秒，不能阻塞设置保存；
                 // 失败时不写完成标记，下次启动自动重试。
@@ -337,11 +386,16 @@ pub async fn save_settings(
                 }
             }
         }
-        let env_injection = crate::env_injection::sync_to_live_configs(&env_injection);
-        Ok((watchdog_enabled, env_injection))
+        let env_injection = effects
+            .sync_env_injection
+            .then(crate::env_injection::sync_to_live_configs);
+        if effects.refresh_tray {
+            crate::tray::refresh_tray_menu(&app_for_save);
+        }
+        Ok((effects, env_injection, codex_history_error))
     })
     .await?;
-    if watchdog_enabled {
+    if effects.start_watchdog {
         let watchdog_port = app
             .state::<crate::store::AppState>()
             .db
@@ -349,15 +403,20 @@ pub async fn save_settings(
             .await
             .map(|config| config.listen_port)
             .unwrap_or(0);
-        super::run_command_blocking(move || {
+        if let Err(error) = super::run_command_blocking(move || {
             crate::watchdog::ensure_supervisor(&crate::config::get_app_config_dir(), watchdog_port);
             Ok(())
         })
-        .await?;
+        .await
+        {
+            log::warn!("Failed to reconcile the saved watchdog setting: {error}");
+        }
     }
     Ok(SettingsSaveResult {
         settings_saved: true,
         env_injection,
+        opencode_config_changed: effects.opencode_config_changed,
+        codex_history_error,
     })
 }
 
@@ -399,13 +458,7 @@ pub async fn inspect_env_injection_status(
 #[tauri::command]
 pub async fn retry_env_injection_sync(
 ) -> Result<crate::env_injection::EnvInjectionSyncReport, String> {
-    super::run_command_blocking(|| {
-        let settings = crate::settings::get_settings();
-        Ok(crate::env_injection::sync_to_live_configs(
-            &settings.env_injection,
-        ))
-    })
-    .await
+    super::run_command_blocking(|| Ok(crate::env_injection::sync_to_live_configs())).await
 }
 
 #[derive(serde::Serialize)]
@@ -633,9 +686,100 @@ pub async fn set_auto_launch(enabled: bool) -> Result<bool, String> {
 mod tests {
     use super::{
         apply_settings_patch, build_app_update_info, merge_settings_for_save,
-        restore_codex_history_unify_settings, SettingsPatch,
+        restore_codex_history_unify_settings, settings_save_effects, SettingsPatch,
+        SettingsSaveEffects,
     };
     use crate::settings::{CodexEgressTimezoneMode, CodexEgressTimezoneSettings};
+
+    #[test]
+    fn window_preference_does_not_schedule_runtime_reconciliation() {
+        let previous = AppSettings {
+            watchdog_enabled: true,
+            ..AppSettings::default()
+        };
+        let mut next = previous.clone();
+        next.env_injection.enabled = true;
+        let previous = next.clone();
+        next.minimize_to_tray_on_close = !previous.minimize_to_tray_on_close;
+        next.visible_apps = Some(crate::settings::VisibleApps::default());
+
+        assert_eq!(
+            settings_save_effects(&previous, &next),
+            SettingsSaveEffects::default()
+        );
+    }
+
+    #[test]
+    fn settings_changes_schedule_only_the_affected_runtime_work() {
+        let previous = AppSettings {
+            watchdog_enabled: false,
+            ..AppSettings::default()
+        };
+        let mut next = previous.clone();
+        next.watchdog_enabled = true;
+        assert_eq!(
+            settings_save_effects(&previous, &next),
+            SettingsSaveEffects {
+                start_watchdog: true,
+                ..SettingsSaveEffects::default()
+            }
+        );
+        assert_eq!(
+            settings_save_effects(&next, &previous),
+            SettingsSaveEffects::default()
+        );
+
+        let mut next = previous.clone();
+        next.env_injection.enabled = true;
+        assert_eq!(
+            settings_save_effects(&previous, &next),
+            SettingsSaveEffects {
+                sync_env_injection: true,
+                ..SettingsSaveEffects::default()
+            }
+        );
+        let enabled = next.clone();
+        next.codex_config_dir = Some("new-codex-dir".to_string());
+        assert_eq!(
+            settings_save_effects(&enabled, &next),
+            SettingsSaveEffects {
+                sync_env_injection: true,
+                ..SettingsSaveEffects::default()
+            }
+        );
+
+        let mut next = previous.clone();
+        next.language = Some("ja".to_string());
+        assert_eq!(
+            settings_save_effects(&previous, &next),
+            SettingsSaveEffects {
+                refresh_tray: true,
+                ..SettingsSaveEffects::default()
+            }
+        );
+        let mut next = previous.clone();
+        next.visible_apps = Some(crate::settings::VisibleApps {
+            codex: false,
+            ..crate::settings::VisibleApps::default()
+        });
+        assert_eq!(
+            settings_save_effects(&previous, &next),
+            SettingsSaveEffects {
+                refresh_tray: true,
+                ..SettingsSaveEffects::default()
+            }
+        );
+
+        let mut next = previous.clone();
+        next.opencode_config_dir = Some("new-opencode-dir".to_string());
+        assert_eq!(
+            settings_save_effects(&previous, &next),
+            SettingsSaveEffects {
+                opencode_config_changed: true,
+                ..SettingsSaveEffects::default()
+            }
+        );
+    }
 
     #[test]
     fn stale_frontend_save_preserves_tool_auto_update_preferences() {
@@ -680,7 +824,7 @@ mod tests {
         };
         crate::settings::update_settings(initial.clone()).expect("persist initial settings");
 
-        super::patch_settings(
+        super::persist_settings_patch(
             serde_json::from_value(serde_json::json!({
                 "enableStreamRetry": true,
                 "streamRetryMode": "aggressive",
@@ -689,15 +833,17 @@ mod tests {
             }))
             .expect("decode the retry control patch"),
         )
-        .await
         .expect("enable continuation through the dedicated retry control");
         crate::settings::reload_settings().expect("reload retry policy");
         assert_eq!(crate::settings::get_settings().stream_recovery_budget(), 2);
 
         let mut stale_form = initial;
         stale_form.language = Some("ja".to_string());
-        crate::settings::update_settings_preserving_dedicated_settings(stale_form.clone())
-            .expect("save unrelated General setting from a stale form");
+        crate::settings::update_settings_preserving_dedicated_settings(
+            stale_form.clone(),
+            |_, _| (),
+        )
+        .expect("save unrelated General setting from a stale form");
         crate::settings::reload_settings().expect("reload after unrelated General save");
 
         let persisted: AppSettings = serde_json::from_slice(
@@ -719,16 +865,18 @@ mod tests {
             (StreamRetryMode::Safe, true, 0),
             (StreamRetryMode::Aggressive, true, 3),
         ] {
-            super::patch_settings(SettingsPatch {
+            super::persist_settings_patch(SettingsPatch {
                 enable_stream_retry: Some(enabled),
                 stream_retry_mode: Some(mode),
                 stream_retry_max_attempts: Some(3),
                 ..SettingsPatch::default()
             })
-            .await
             .expect("persist intentional retry policy change");
-            crate::settings::update_settings_preserving_dedicated_settings(stale_form.clone())
-                .expect("save unrelated stale form after retry policy change");
+            crate::settings::update_settings_preserving_dedicated_settings(
+                stale_form.clone(),
+                |_, _| (),
+            )
+            .expect("save unrelated stale form after retry policy change");
             crate::settings::reload_settings().expect("reload intentional retry policy");
             let current = crate::settings::get_settings();
             assert_eq!(current.stream_retry_mode, mode);
@@ -743,14 +891,16 @@ mod tests {
         }
 
         let stale_opted_in_form = crate::settings::get_settings();
-        super::patch_settings(SettingsPatch {
+        super::persist_settings_patch(SettingsPatch {
             stream_retry_unlimited_reconnects: Some(false),
             ..SettingsPatch::default()
         })
-        .await
         .expect("turn off unlimited reconnects through the retry control");
-        crate::settings::update_settings_preserving_dedicated_settings(stale_opted_in_form)
-            .expect("save unrelated stale form after disabling unlimited reconnects");
+        crate::settings::update_settings_preserving_dedicated_settings(
+            stale_opted_in_form,
+            |_, _| (),
+        )
+        .expect("save unrelated stale form after disabling unlimited reconnects");
         crate::settings::reload_settings().expect("reload after disabling unlimited reconnects");
         let current = crate::settings::get_settings();
         assert!(!current.stream_retry_unlimited_reconnects);
@@ -796,7 +946,7 @@ mod tests {
         crate::settings::set_tool_auto_update("codex", true).expect("save unrelated preference");
         let mut stale_form = initial.clone();
         stale_form.language = Some("ja".to_string());
-        crate::settings::update_settings_preserving_dedicated_settings(stale_form)
+        crate::settings::update_settings_preserving_dedicated_settings(stale_form, |_, _| ())
             .expect("persist stale General form");
         crate::settings::reload_settings().expect("reload after unrelated saves");
 

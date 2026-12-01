@@ -1660,13 +1660,16 @@ pub(crate) fn resolve_codex_chat_reasoning_projection(
     .unwrap_or(ReasoningProjection::None)
 }
 
-/// Resolves the reasoning shape observed for a native Responses upstream.
+/// Resolves the reasoning shape of a native Responses upstream.
 ///
 /// The Desktop adapter must not rewrite every successful Responses response:
 /// a native provider may already emit summary events, or may not expose a
-/// readable reasoning channel at all.  Only a current, verified Responses
-/// probe profile with a readable reasoning source is allowed to request the
-/// raw-text -> summary projection at the response edge.
+/// readable reasoning channel at all. A current, verified Responses probe
+/// profile with a readable reasoning source remains the observed evidence for
+/// the raw-text -> summary projection at the response edge, and a manual
+/// declaration is honoured as written. Only when neither exists may the
+/// maintained shape of a documented raw-only upstream fill the gap; every
+/// other endpoint still fails closed.
 pub(crate) fn resolve_codex_native_responses_reasoning_projection(
     provider: &Provider,
     public_model: &str,
@@ -1680,7 +1683,10 @@ pub(crate) fn resolve_codex_native_responses_reasoning_projection(
         upstream_model,
         TransportKind::OpenAiResponses,
     ) else {
-        return ReasoningProjection::None;
+        // Without a probe target there is no stored evidence to consult; a
+        // documented raw-only upstream still knows its own shape.
+        return maintained_native_responses_reasoning_projection(provider)
+            .unwrap_or(ReasoningProjection::None);
     };
 
     if let Ok(Some(manual_override)) = db.get_reasoning_manual_override(&target) {
@@ -1688,17 +1694,21 @@ pub(crate) fn resolve_codex_native_responses_reasoning_projection(
     }
 
     if provider.uses_manual_codex_protocol() {
-        return provider
+        if let Some(projection) = provider
             .meta
             .as_ref()
             .and_then(|meta| meta.codex_reasoning_projection.as_deref())
-            .map(
-                |projection| match projection.trim().to_ascii_lowercase().as_str() {
-                    "raw_reasoning_text" => ReasoningProjection::RawReasoningText,
-                    "reasoning_summary" => ReasoningProjection::ReasoningSummary,
-                    _ => ReasoningProjection::None,
-                },
-            )
+        {
+            return match projection.trim().to_ascii_lowercase().as_str() {
+                "raw_reasoning_text" => ReasoningProjection::RawReasoningText,
+                "reasoning_summary" => ReasoningProjection::ReasoningSummary,
+                _ => ReasoningProjection::None,
+            };
+        }
+        // A manual Responses provider may predate the explicit projection
+        // field. Only a maintained upstream shape may fill that gap; an
+        // unknown endpoint still fails closed.
+        return maintained_native_responses_reasoning_projection(provider)
             .unwrap_or(ReasoningProjection::None);
     }
 
@@ -1709,6 +1719,7 @@ pub(crate) fn resolve_codex_native_responses_reasoning_projection(
             && record.result.selected_transport == Some(TransportKind::OpenAiResponses)
     })
     .map(|record| record.automatic_reasoning_projection(now))
+    .or_else(|| maintained_native_responses_reasoning_projection(provider))
     .unwrap_or(ReasoningProjection::None)
 }
 
@@ -1734,6 +1745,51 @@ pub(crate) fn adapt_codex_reasoning_projection_for_desktop(
         ReasoningProjection::ReasoningSummary
     } else {
         projection
+    }
+}
+
+/// Maintained reasoning shape for native Responses upstreams whose documented
+/// protocol exposes readable reasoning only as `reasoning_text` content.
+///
+/// Zhipu's Responses API (`bigmodel.cn` / `z.ai` under `/api/v1`) documents
+/// `reasoning.effort` as its only reasoning parameter. It has no
+/// `reasoning.summary` control and returns reasoning items with `content`
+/// parts and an empty `summary`. Codex Desktop only renders summary-backed
+/// reasoning, so without this shape a manual route never shows thinking even
+/// though the upstream reports reasoning tokens. The response-edge adapter is
+/// a no-op for items that already carry summary text, so an upstream that
+/// starts emitting native summaries keeps working unchanged.
+fn maintained_native_responses_reasoning_projection(
+    provider: &Provider,
+) -> Option<ReasoningProjection> {
+    let base_url = provider_codex_base_url(provider)?;
+    (zhipu_codex_endpoint_protocol(&base_url) == Some(CodexResponsesUpstreamProtocol::Responses))
+        .then_some(ReasoningProjection::RawReasoningText)
+}
+
+/// History replay required when the Desktop adapter rewrites upstream raw
+/// reasoning into summary-backed items.
+///
+/// Codex persists the mapped items with `summary` only. A raw-only upstream
+/// expects its native `reasoning_text` content on replay, so the request edge
+/// restores that shape through the existing reasoning-text history replay
+/// instead of forwarding `native_only` summaries the upstream never produced.
+/// Any declared or probe-verified replay mode other than the implicit native
+/// default is left untouched.
+pub(crate) fn resolve_codex_desktop_reasoning_history_replay(
+    history_replay: HistoryReplay,
+    desktop_client: bool,
+    transport: TransportKind,
+    projection: ReasoningProjection,
+) -> HistoryReplay {
+    if desktop_client
+        && transport == TransportKind::OpenAiResponses
+        && projection == ReasoningProjection::RawReasoningText
+        && history_replay == HistoryReplay::NativeOnly
+    {
+        HistoryReplay::ResponsesReasoningTextContent
+    } else {
+        history_replay
     }
 }
 
@@ -4340,6 +4396,51 @@ fn zhipu_codex_endpoint_protocol(value: &str) -> Option<CodexResponsesUpstreamPr
         return Some(CodexResponsesUpstreamProtocol::Chat);
     }
     None
+}
+
+/// Zhipu's native Responses endpoint accepts `auto`, `low`, and `high` image
+/// detail but rejects OpenAI's `original` value with `invalid_request`. Codex
+/// marks `view_image` results with `original`, so one such item makes every
+/// later turn in that thread fail. Mirror the Chat path's `original` -> `high`
+/// mapping. Images sit either in message `content` or in tool `output` arrays.
+pub(crate) fn apply_zhipu_native_responses_request_compat(
+    provider: &Provider,
+    body: &mut JsonValue,
+) -> bool {
+    let is_zhipu_responses = provider_codex_base_url(provider)
+        .and_then(|base_url| zhipu_codex_endpoint_protocol(&base_url))
+        .is_some_and(|protocol| protocol == CodexResponsesUpstreamProtocol::Responses);
+    if !is_zhipu_responses {
+        return false;
+    }
+    body.get_mut("input")
+        .map(rewrite_original_image_detail)
+        .unwrap_or(false)
+}
+
+fn rewrite_original_image_detail(value: &mut JsonValue) -> bool {
+    let mut changed = false;
+    match value {
+        JsonValue::Object(map) => {
+            let is_original_image = map.get("type").and_then(JsonValue::as_str)
+                == Some("input_image")
+                && map.get("detail").and_then(JsonValue::as_str) == Some("original");
+            if is_original_image {
+                map.insert("detail".to_string(), JsonValue::String("high".to_string()));
+                changed = true;
+            }
+            for child in map.values_mut() {
+                changed |= rewrite_original_image_detail(child);
+            }
+        }
+        JsonValue::Array(items) => {
+            for item in items {
+                changed |= rewrite_original_image_detail(item);
+            }
+        }
+        _ => {}
+    }
+    changed
 }
 
 /// 统一判断当前入口是否是 Codex Responses 路径。
@@ -7296,6 +7397,68 @@ wire_api = "anthropic"
             resolve_codex_catalog_tool_profile(&chat),
             CodexCatalogToolProfile::ProxyChat
         );
+    }
+
+    #[test]
+    fn zhipu_native_responses_maps_original_image_detail_to_high() {
+        let provider = create_provider(json!({
+            "config": "model_provider = \"zhipu\"\nmodel = \"glm-5.4\"\n\n[model_providers.zhipu]\nname = \"Zhipu GLM\"\nbase_url = \"https://open.bigmodel.cn/api/v1\"\nwire_api = \"responses\"\n"
+        }));
+        let mut body = json!({
+            "model": "glm-5.4",
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "look"},
+                        {"type": "input_image", "image_url": "data:image/jpeg;base64,AA==", "detail": "original"}
+                    ]
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_a",
+                    "output": [{"type": "input_image", "image_url": "data:image/jpeg;base64,AA==", "detail": "original"}]
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_b",
+                    "output": [{"type": "input_image", "image_url": "data:image/jpeg;base64,AA==", "detail": "low"}]
+                }
+            ]
+        });
+
+        assert!(apply_zhipu_native_responses_request_compat(
+            &provider, &mut body
+        ));
+
+        assert_eq!(body["input"][0]["content"][1]["detail"], "high");
+        assert_eq!(body["input"][1]["output"][0]["detail"], "high");
+        assert_eq!(body["input"][2]["output"][0]["detail"], "low");
+        assert!(!apply_zhipu_native_responses_request_compat(
+            &provider, &mut body
+        ));
+    }
+
+    #[test]
+    fn original_image_detail_is_untouched_outside_zhipu_native_responses() {
+        for config in [
+            "model_provider = \"relay\"\nmodel = \"glm-5.4\"\n\n[model_providers.relay]\nname = \"Relay\"\nbase_url = \"https://relay.example/v1\"\nwire_api = \"responses\"\n",
+            "model_provider = \"zhipu\"\nmodel = \"glm-5.4\"\n\n[model_providers.zhipu]\nname = \"Zhipu GLM\"\nbase_url = \"https://open.bigmodel.cn/api/coding/paas/v4\"\nwire_api = \"chat\"\n",
+        ] {
+            let provider = create_provider(json!({ "config": config }));
+            let mut body = json!({
+                "model": "glm-5.4",
+                "input": [{
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_image", "image_url": "data:image/jpeg;base64,AA==", "detail": "original"}]
+                }]
+            });
+
+            assert!(!apply_zhipu_native_responses_request_compat(&provider, &mut body));
+            assert_eq!(body["input"][0]["content"][0]["detail"], "original");
+        }
     }
 
     #[test]
@@ -11521,6 +11684,148 @@ wire_api = "responses"
             ReasoningProjection::None,
             "a different endpoint must not reuse the Responses probe"
         );
+    }
+
+    #[test]
+    fn manual_zhipu_responses_without_declared_projection_use_the_maintained_raw_shape() {
+        let db = Database::memory().expect("memory database");
+        let mut provider = create_provider(json!({
+            "auth": {"OPENAI_API_KEY": "zhipu-secret"},
+            "config": "model = \"glm-5.4\"\nbase_url = \"https://open.bigmodel.cn/api/v1\"\nwire_api = \"responses\"\n",
+            "base_url": "https://open.bigmodel.cn/api/v1"
+        }));
+        provider.meta = Some(ProviderMeta {
+            codex_protocol_mode: Some(crate::provider::CodexProtocolMode::Manual),
+            codex_reasoning_projection: None,
+            ..ProviderMeta::default()
+        });
+
+        assert_eq!(
+            resolve_codex_native_responses_reasoning_projection(
+                &provider, "glm-5.4", "glm-5.4", &db, 150,
+            ),
+            ReasoningProjection::RawReasoningText,
+            "Zhipu's documented raw-only Responses surface must reach the Desktop adapter without a probe",
+        );
+
+        if let Some(meta) = provider.meta.as_mut() {
+            meta.codex_reasoning_projection = Some("reasoning_summary".to_string());
+        }
+        assert_eq!(
+            resolve_codex_native_responses_reasoning_projection(
+                &provider, "glm-5.4", "glm-5.4", &db, 150,
+            ),
+            ReasoningProjection::ReasoningSummary,
+            "an explicit manual declaration always wins over the maintained shape",
+        );
+    }
+
+    #[test]
+    fn automatic_zhipu_responses_without_a_verified_profile_use_the_maintained_raw_shape() {
+        let db = Database::memory().expect("memory database");
+        let provider = create_provider(json!({
+            "auth": {"OPENAI_API_KEY": "zhipu-secret"},
+            "config": "model = \"glm-5.4\"\nbase_url = \"https://open.bigmodel.cn/api/v1\"\nwire_api = \"responses\"\n",
+            "base_url": "https://open.bigmodel.cn/api/v1"
+        }));
+
+        assert_eq!(
+            resolve_codex_native_responses_reasoning_projection(
+                &provider, "glm-5.4", "glm-5.4", &db, 150,
+            ),
+            ReasoningProjection::RawReasoningText,
+        );
+    }
+
+    #[test]
+    fn maintained_raw_shape_is_limited_to_zhipu_native_responses() {
+        let db = Database::memory().expect("memory database");
+        for (label, base_url) in [
+            ("zhipu-chat", "https://open.bigmodel.cn/api/coding/paas/v4"),
+            ("relay", "https://relay.example/v1"),
+        ] {
+            let mut provider = create_provider(json!({
+                "auth": {"OPENAI_API_KEY": "probe-secret"},
+                "config": format!(
+                    "model = \"glm-5.4\"\nbase_url = \"{base_url}\"\nwire_api = \"responses\"\n"
+                ),
+                "base_url": base_url
+            }));
+            provider.meta = Some(ProviderMeta {
+                codex_protocol_mode: Some(crate::provider::CodexProtocolMode::Manual),
+                ..ProviderMeta::default()
+            });
+
+            assert_eq!(
+                resolve_codex_native_responses_reasoning_projection(
+                    &provider, "glm-5.4", "glm-5.4", &db, 150,
+                ),
+                ReasoningProjection::None,
+                "{label} endpoints without evidence must fail closed",
+            );
+        }
+    }
+
+    #[test]
+    fn desktop_raw_reasoning_responses_restore_reasoning_text_on_replay() {
+        assert_eq!(
+            resolve_codex_desktop_reasoning_history_replay(
+                HistoryReplay::NativeOnly,
+                true,
+                TransportKind::OpenAiResponses,
+                ReasoningProjection::RawReasoningText,
+            ),
+            HistoryReplay::ResponsesReasoningTextContent,
+        );
+
+        for (history_replay, desktop_client, transport, projection) in [
+            (
+                HistoryReplay::NativeOnly,
+                false,
+                TransportKind::OpenAiResponses,
+                ReasoningProjection::RawReasoningText,
+            ),
+            (
+                HistoryReplay::NativeOnly,
+                true,
+                TransportKind::OpenAiChat,
+                ReasoningProjection::RawReasoningText,
+            ),
+            (
+                HistoryReplay::NativeOnly,
+                true,
+                TransportKind::OpenAiResponses,
+                ReasoningProjection::ReasoningSummary,
+            ),
+            (
+                HistoryReplay::NativeOnly,
+                true,
+                TransportKind::OpenAiResponses,
+                ReasoningProjection::None,
+            ),
+            (
+                HistoryReplay::Omit,
+                true,
+                TransportKind::OpenAiResponses,
+                ReasoningProjection::RawReasoningText,
+            ),
+            (
+                HistoryReplay::ResponsesReasoningSummaryOnly,
+                true,
+                TransportKind::OpenAiResponses,
+                ReasoningProjection::RawReasoningText,
+            ),
+        ] {
+            assert_eq!(
+                resolve_codex_desktop_reasoning_history_replay(
+                    history_replay,
+                    desktop_client,
+                    transport,
+                    projection,
+                ),
+                history_replay,
+            );
+        }
     }
 
     #[test]

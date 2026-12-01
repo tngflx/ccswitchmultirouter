@@ -54,7 +54,8 @@ export interface CatalogSyncResult<T extends CodexCatalogRowLike> {
   missingRows: T[];
 }
 
-export type ExistingCatalogMetadataMode = "fill-missing" | "refresh";
+export type ExistingCatalogMetadataMode =
+  "fill-missing" | "refresh" | "preserve";
 
 export function catalogModelIdentity(value: unknown): string {
   return typeof value === "string" ? value.trim().toLowerCase() : "";
@@ -552,6 +553,9 @@ export function reconcileFetchedCodexCatalogRows<T extends CodexCatalogRowLike>(
   const updatedIndices = new Set<number>();
   const protocolDeclarationIndices = new Set<number>();
   const refresh = options.existingMetadataMode === "refresh";
+  const preserve = options.existingMetadataMode === "preserve";
+  const removeMissingRemote = !preserve && options.removeMissingRemote === true;
+  const normalizeNewMetadata = refresh || preserve;
   const contextSource =
     options.inferContextWindow === false
       ? undefined
@@ -566,6 +570,7 @@ export function reconcileFetchedCodexCatalogRows<T extends CodexCatalogRowLike>(
     const fetchedIdentities = modelIdentityValues(fetched);
     if (!wireModel || !model || fetchedIdentities.length === 0) continue;
     const existingIndices = existingIndicesByFetchedIndex.get(fetchedIndex);
+    if (preserve && existingIndices) continue;
     if (!existingIndices && !options.appendNew) continue;
     const contextWindow = contextSource
       ? resolveFetchedCodexModelContextWindow(fetched, contextSource)
@@ -602,11 +607,7 @@ export function reconcileFetchedCodexCatalogRows<T extends CodexCatalogRowLike>(
       Object.assign(
         patch,
         refresh
-          ? refreshedCapabilityPatch(
-              row,
-              fetched,
-              options.removeMissingRemote === true,
-            )
+          ? refreshedCapabilityPatch(row, fetched, removeMissingRemote)
           : missingCapabilityPatch(row, fetched),
       );
       Object.assign(patch, fetchedIdentityPatch(row, fetched, refresh));
@@ -662,16 +663,17 @@ export function reconcileFetchedCodexCatalogRows<T extends CodexCatalogRowLike>(
     };
     const created = options.createRow({
       ...seed,
-      ...(refresh && fetched.inputModalities?.length
+      ...(normalizeNewMetadata && fetched.inputModalities?.length
         ? { input_modalities: [...fetched.inputModalities] }
         : {}),
-      ...(refresh && typeof fetched.supportsImage === "boolean"
+      ...(normalizeNewMetadata && typeof fetched.supportsImage === "boolean"
         ? { supports_image: fetched.supportsImage }
         : {}),
-      ...(refresh && typeof fetched.supportsParallelToolCalls === "boolean"
+      ...(normalizeNewMetadata &&
+      typeof fetched.supportsParallelToolCalls === "boolean"
         ? { supports_parallel_tool_calls: fetched.supportsParallelToolCalls }
         : {}),
-      ...(refresh
+      ...(normalizeNewMetadata
         ? refreshedCapabilityPatch(seed as CodexCatalogRowLike, fetched)
         : missingCapabilityPatch(seed as CodexCatalogRowLike, fetched)),
     });
@@ -684,7 +686,7 @@ export function reconcileFetchedCodexCatalogRows<T extends CodexCatalogRowLike>(
 
   // A complete successful refresh owns API declarations too. Partial key-group
   // fetches and failures must not erase the last usable capability snapshot.
-  if (options.removeMissingRemote) {
+  if (removeMissingRemote) {
     next.forEach((row, index) => {
       if (
         row.protocolCapability === undefined ||
@@ -701,7 +703,7 @@ export function reconcileFetchedCodexCatalogRows<T extends CodexCatalogRowLike>(
     });
   }
 
-  const authoritativeResult = options.removeMissingRemote
+  const authoritativeResult = removeMissingRemote
     ? pruneMissingRemoteCodexCatalogRows(next, fetchedModels, {
         includeUnboundRows: options.includeUnboundRemoteRows,
         markMissingDisabled: options.markMissingRemoteDisabled,

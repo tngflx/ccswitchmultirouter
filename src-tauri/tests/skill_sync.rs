@@ -84,6 +84,82 @@ fn import_from_apps_respects_explicit_app_selection() {
 }
 
 #[test]
+fn import_from_apps_deploys_to_a_newly_selected_app() {
+    let _guard = test_mutex().lock().expect("acquire test mutex");
+    reset_test_fs();
+    let home = ensure_test_home();
+    let directory = "shared-skill";
+    let source = home.join(".claude").join("skills").join(directory);
+    write_skill(&source, "Shared skill");
+    fs::write(source.join("instructions.md"), "shared instructions").expect("write skill file");
+    let unselected = home.join(".gemini").join("skills").join(directory);
+    write_skill(&unselected, "Native Gemini skill");
+
+    let state = create_test_state().expect("create test state");
+    let imported = SkillService::import_from_apps(
+        &state.db,
+        vec![ImportSkillSelection {
+            directory: directory.into(),
+            apps: SkillApps {
+                claude: true,
+                codex: true,
+                ..Default::default()
+            },
+        }],
+    )
+    .expect("import skills");
+
+    let destination = home.join(".codex").join("skills").join(directory);
+    assert_eq!(
+        fs::read_to_string(destination.join("instructions.md")).expect("read deployed skill file"),
+        "shared instructions"
+    );
+    assert!(source.join("instructions.md").is_file());
+    assert!(unselected.join("SKILL.md").is_file());
+    assert_eq!(imported.len(), 1);
+    let stored = state
+        .db
+        .get_installed_skill(&imported[0].id)
+        .expect("read imported skill")
+        .expect("imported skill exists");
+    assert!(stored.apps.claude && stored.apps.codex && !stored.apps.gemini);
+}
+
+#[test]
+fn failed_skill_import_rolls_back_new_app_deployments() {
+    let _guard = test_mutex().lock().expect("acquire test mutex");
+    reset_test_fs();
+    let home = ensure_test_home();
+    let directory = "shared-skill";
+    let source = home.join(".gemini").join("skills").join(directory);
+    write_skill(&source, "Shared skill");
+    let blocked = home.join(".codex").join("skills").join(directory);
+    fs::create_dir_all(blocked.parent().expect("destination parent")).expect("create skills dir");
+    fs::write(&blocked, "native file").expect("create conflicting native file");
+    let state = create_test_state().expect("create test state");
+
+    let result = SkillService::import_from_apps(
+        &state.db,
+        vec![ImportSkillSelection {
+            directory: directory.into(),
+            apps: SkillApps {
+                claude: true,
+                codex: true,
+                gemini: true,
+                ..Default::default()
+            },
+        }],
+    );
+
+    assert!(result.is_err());
+    assert!(state.db.get_all_installed_skills().unwrap().is_empty());
+    let claude = home.join(".claude").join("skills").join(directory);
+    assert!(fs::symlink_metadata(claude).is_err());
+    assert_eq!(fs::read_to_string(blocked).unwrap(), "native file");
+    assert!(source.join("SKILL.md").is_file());
+}
+
+#[test]
 fn import_from_apps_does_not_rewrite_selected_app_directory() {
     let _guard = test_mutex().lock().expect("acquire test mutex");
     reset_test_fs();

@@ -23,7 +23,7 @@ export const MODELS_DEV_STARTUP_SYNC_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const errorMessage = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
 
-export async function syncModelsDevPricing(
+async function performModelsDevPricingSync(
   state?: ModelsDevSyncState,
   force = false,
 ): Promise<ModelsDevSyncResult> {
@@ -82,6 +82,65 @@ export async function syncModelsDevPricing(
     }
     throw error;
   }
+}
+
+let syncInFlight: Promise<ModelsDevSyncResult> | null = null;
+let syncInFlightIsForced = false;
+let queuedForceSync: Promise<ModelsDevSyncResult> | null = null;
+
+function startModelsDevPricingSync(
+  state?: ModelsDevSyncState,
+  force = false,
+): Promise<ModelsDevSyncResult> {
+  const promise = performModelsDevPricingSync(state, force);
+  syncInFlight = promise;
+  syncInFlightIsForced = force;
+  void promise.then(
+    () => {
+      if (syncInFlight === promise) {
+        syncInFlight = null;
+        syncInFlightIsForced = false;
+      }
+    },
+    () => {
+      if (syncInFlight === promise) {
+        syncInFlight = null;
+        syncInFlightIsForced = false;
+      }
+    },
+  );
+  return promise;
+}
+
+/**
+ * Share one active sync across startup and manual callers. A manual force
+ * request joins active work. If the active startup attempt skips or fails,
+ * callers share one forced follow-up instead of starting several retries.
+ */
+export function syncModelsDevPricing(
+  state?: ModelsDevSyncState,
+  force = false,
+): Promise<ModelsDevSyncResult> {
+  const active = syncInFlight;
+  if (!active) return startModelsDevPricingSync(state, force);
+  if (!force || syncInFlightIsForced) return active;
+  if (queuedForceSync) return queuedForceSync;
+
+  const queued = active.then(
+    (result) =>
+      result.skipped ? startModelsDevPricingSync(state, true) : result,
+    () => startModelsDevPricingSync(state, true),
+  );
+  queuedForceSync = queued;
+  void queued.then(
+    () => {
+      if (queuedForceSync === queued) queuedForceSync = null;
+    },
+    () => {
+      if (queuedForceSync === queued) queuedForceSync = null;
+    },
+  );
+  return queued;
 }
 
 let startupSync: Promise<ModelsDevSyncResult> | null = null;

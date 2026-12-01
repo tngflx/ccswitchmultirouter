@@ -55,7 +55,7 @@ describe("useUsageEventBridge", () => {
       ),
     );
     listeners.get("session-collection-updated")?.({
-      payload: { revision: 2, phase: "idle" },
+      payload: { revision: 2, phase: "idle", imported: 0 },
     });
 
     expect(invalidateQueries).toHaveBeenCalledWith({
@@ -77,10 +77,35 @@ describe("useUsageEventBridge", () => {
       ),
     );
     const listener = listeners.get("session-collection-updated")!;
-    listener({ payload: { revision: 5, phase: "idle" } });
+    listener({ payload: { revision: 5, phase: "idle", imported: 0 } });
     listener({ payload: { revision: 4, phase: "running" } });
 
     expect(invalidateQueries).toHaveBeenCalledTimes(2);
+  });
+
+  it("refreshes usage and Sub-Agent stats once for a collection that imports rows", async () => {
+    const queryClient = new QueryClient();
+    const invalidateQueries = vi.spyOn(queryClient, "invalidateQueries");
+    renderBridge(queryClient);
+    await waitFor(() => expect(listenMock).toHaveBeenCalledTimes(2));
+
+    const collection = listeners.get("session-collection-updated")!;
+    collection({ payload: { revision: 1, phase: "running", imported: 0 } });
+    collection({ payload: { revision: 2, phase: "degraded", imported: 4 } });
+    listeners.get("usage-log-recorded")!({ payload: null });
+
+    const statusKey = ["usage", "session-collection-status"];
+    expect(
+      invalidateQueries.mock.calls.map(([filters]) => filters?.queryKey),
+    ).toEqual([statusKey, statusKey, ["usage"]]);
+    const usageRefresh = invalidateQueries.mock.calls[2][0]?.predicate;
+    const cache = queryClient.getQueryCache();
+    const status = cache.build<unknown>(queryClient, { queryKey: statusKey });
+    const stats = cache.build<unknown>(queryClient, {
+      queryKey: ["usage", "codex-subagent-stats"],
+    });
+    expect(usageRefresh?.(status)).toBe(false);
+    expect(usageRefresh?.(stats)).toBe(true);
   });
 
   it("unsubscribes an asynchronously resolved listener after unmount", async () => {

@@ -1,17 +1,20 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const {
   getModelsDevSyncConfig,
   saveModelsDevSyncConfig,
   getModelPricing,
+  reloadLocalModelPricing,
   openAppConfigFolder,
   syncModelsDevPricing,
 } = vi.hoisted(() => ({
   getModelsDevSyncConfig: vi.fn(),
   saveModelsDevSyncConfig: vi.fn(),
   getModelPricing: vi.fn(),
+  reloadLocalModelPricing: vi.fn(),
   openAppConfigFolder: vi.fn(),
   syncModelsDevPricing: vi.fn(),
 }));
@@ -33,6 +36,7 @@ vi.mock("@/lib/api/usage", () => ({
     getModelsDevSyncConfig,
     saveModelsDevSyncConfig,
     getModelPricing,
+    reloadLocalModelPricing,
   },
 }));
 
@@ -46,6 +50,8 @@ vi.mock("@/lib/modelsDevAutoSync", () => ({
 }));
 
 import { ModelsDevAutoSyncPanel } from "@/components/usage/ModelsDevAutoSyncPanel";
+import { usageKeys, useModelPricing } from "@/lib/query/usage";
+import type { ModelPricing } from "@/types/usage";
 
 const state = {
   configPath: "C:/Users/test/.cc-switch/model-pricing.json",
@@ -59,15 +65,22 @@ const state = {
   },
 };
 
-function renderPanel() {
+function PricingObserver() {
+  const { data } = useModelPricing();
+  return <div>{data?.[0]?.displayName}</div>;
+}
+
+function renderPanel(children?: ReactNode) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
-  return render(
+  render(
     <QueryClientProvider client={client}>
       <ModelsDevAutoSyncPanel />
+      {children}
     </QueryClientProvider>,
   );
+  return client;
 }
 
 describe("ModelsDevAutoSyncPanel", () => {
@@ -180,15 +193,37 @@ describe("ModelsDevAutoSyncPanel", () => {
     expect(screen.getByRole("switch")).not.toBeChecked();
   });
 
-  it("reloads the automatic sync config after reading the local pricing file", async () => {
+  it("updates the active pricing and sync settings from a single local reload", async () => {
     const initialState = {
       ...state,
       config: { ...state.config, autoSyncEnabled: true },
     };
-    getModelsDevSyncConfig
-      .mockResolvedValueOnce(initialState)
-      .mockResolvedValue(state);
-    renderPanel();
+    const initialPricing: ModelPricing = {
+      modelId: "local-model",
+      displayName: "Initial pricing",
+      inputCostPerMillion: "1",
+      outputCostPerMillion: "2",
+      cacheReadCostPerMillion: "0",
+      cacheCreationCostPerMillion: "0",
+    };
+    const reloadedPricing = {
+      ...initialPricing,
+      displayName: "Reloaded pricing",
+    };
+    getModelsDevSyncConfig.mockResolvedValue(initialState);
+    getModelPricing.mockResolvedValue([initialPricing]);
+    reloadLocalModelPricing.mockResolvedValue({
+      pricing: [reloadedPricing],
+      syncState: state,
+    });
+    const client = renderPanel(<PricingObserver />);
+    const detailKey = usageKeys.detail("request-id");
+    const quotaKey = usageKeys.quotaCollaboration();
+    client.setQueryData(detailKey, { totalCostUsd: "0" });
+    client.setQueryData(quotaKey, {});
+
+    expect(await screen.findByText("Initial pricing")).toBeInTheDocument();
+    expect(await screen.findByRole("switch")).toBeChecked();
 
     fireEvent.click(
       await screen.findByRole("button", {
@@ -196,11 +231,13 @@ describe("ModelsDevAutoSyncPanel", () => {
       }),
     );
 
-    await waitFor(() =>
-      expect(getModelsDevSyncConfig).toHaveBeenCalledTimes(2),
-    );
+    expect(await screen.findByText("Reloaded pricing")).toBeInTheDocument();
+    expect(screen.getByRole("switch")).not.toBeChecked();
+    expect(reloadLocalModelPricing).toHaveBeenCalledTimes(1);
+    expect(getModelsDevSyncConfig).toHaveBeenCalledTimes(1);
     expect(getModelPricing).toHaveBeenCalledTimes(1);
-    await waitFor(() => expect(screen.getByRole("switch")).not.toBeChecked());
+    expect(client.getQueryState(detailKey)?.isInvalidated).toBe(true);
+    expect(client.getQueryState(quotaKey)?.isInvalidated).toBe(false);
   });
 
   it("opens the searchable multi-select dialog with common models selected", async () => {

@@ -27,7 +27,7 @@ it("does not paint a fully installed but pending picker as ready", () => {
   const panel = screen.getByRole("status");
   expect(panel).toHaveAttribute("data-picker-ready", "false");
   expect(panel).toHaveTextContent(en.modelPickerGuardian.pending);
-  expect(panel).toHaveTextContent("Installed: 2 · verified ready: 0");
+  expect(panel).toHaveTextContent("2 installed · 0 with verified picker data");
   expect(panel.className).not.toContain("emerald");
 });
 
@@ -135,11 +135,32 @@ it("does not retain stale ready status when Codex or CDP becomes unavailable", (
   expect(screen.getByRole("status")).toHaveTextContent(
     en.modelPickerGuardian.polling,
   );
-  expect(screen.getByRole("status")).toHaveTextContent("verified ready: 0");
+  expect(screen.getByRole("status")).toHaveTextContent(
+    "2 installed · 0 with verified picker data",
+  );
   expect(screen.getByRole("status")).toHaveAttribute(
     "data-picker-ready",
     "false",
   );
+});
+
+it("surfaces a stale renderer runtime instead of waiting for installation", () => {
+  render(
+    <ModelPickerGuardianStatus
+      status={{
+        ...installed(),
+        injected: false,
+        pickerStatus: "unverified",
+        pickerVerificationIssues: ["runtime_not_current"],
+      }}
+    />,
+  );
+  const panel = screen.getByRole("status");
+  expect(panel).toHaveTextContent(
+    en.modelPickerGuardian.issues.runtimeNotCurrent,
+  );
+  expect(panel).not.toHaveTextContent(en.modelPickerGuardian.pendingInjection);
+  expect(panel).toHaveAttribute("data-picker-ready", "false");
 });
 
 const unverifiedEvidence = () => ({
@@ -293,3 +314,110 @@ it("explains unverified native Boolean controls even when every picker query suc
     "The native reasoning on/off controls could not be verified",
   );
 });
+
+const readyPickerData = (): CodexGuardianStatus => {
+  const status = unverifiedEvidence();
+  return {
+    ...status,
+    pickerStatus: "ready",
+    pickerReadyTargetCount: 1,
+    pickerVerificationIssues: [],
+    pickerDiagnostics: {
+      ...status.pickerDiagnostics,
+      nativeVisibilityUnverifiedObserverCount: 0,
+    },
+  };
+};
+
+const observedComposer = {
+  model: "glm-5.4",
+  efforts: ["low", "high", "max"],
+  catalogDeclaresMax: true,
+};
+
+it("shows unlocked composer options alongside the picker data status", () => {
+  render(
+    <ModelPickerGuardianStatus
+      status={{ ...readyPickerData(), composerEffortOptions: observedComposer }}
+    />,
+  );
+  const panel = screen.getByRole("status");
+  expect(panel).toHaveTextContent("Picker data verified");
+  expect(panel).toHaveTextContent(
+    "Unlocked composer efforts for glm-5.4 · low, high, max",
+  );
+  expect(panel).not.toHaveTextContent(
+    en.modelPickerGuardian.composerMissingMax,
+  );
+});
+
+it.each([true, false])(
+  "warns about missing composer Max only when the catalog declares it (%s)",
+  (catalogDeclaresMax) => {
+    render(
+      <ModelPickerGuardianStatus
+        status={{
+          ...readyPickerData(),
+          composerEffortOptions: {
+            ...observedComposer,
+            efforts: ["low", "high"],
+            catalogDeclaresMax,
+          },
+        }}
+      />,
+    );
+    const panel = screen.getByRole("status");
+    expect(panel).toHaveTextContent(
+      "Unlocked composer efforts for glm-5.4 · low, high",
+    );
+    if (catalogDeclaresMax) {
+      expect(panel).toHaveTextContent(
+        en.modelPickerGuardian.composerMissingMax,
+      );
+      expect(panel.className).not.toContain("emerald");
+    } else {
+      expect(panel).not.toHaveTextContent(
+        en.modelPickerGuardian.composerMissingMax,
+      );
+    }
+  },
+);
+
+it("keeps composer efforts unverified when picker data reports Max without composer evidence", () => {
+  render(<ModelPickerGuardianStatus status={readyPickerData()} />);
+  const panel = screen.getByRole("status");
+  expect(panel).toHaveTextContent("Picker data verified");
+  expect(panel).toHaveTextContent(en.modelPickerGuardian.composerUnverified);
+  expect(panel).not.toHaveTextContent(
+    en.modelPickerGuardian.composerMissingMax,
+  );
+});
+
+it.each([
+  { cdpAvailable: false },
+  { codexRunning: false },
+  { active: false },
+  { injected: false },
+  { pickerStatus: "not_required" },
+] satisfies Partial<CodexGuardianStatus>[])(
+  "clears the composer observation when the picker is no longer current or managed: %j",
+  (unavailable) => {
+    const status = {
+      ...readyPickerData(),
+      composerEffortOptions: { ...observedComposer, efforts: ["low", "high"] },
+    };
+    const { rerender } = render(<ModelPickerGuardianStatus status={status} />);
+    const panel = screen.getByRole("status");
+    expect(panel).toHaveTextContent(observedComposer.model);
+    rerender(
+      <ModelPickerGuardianStatus status={{ ...status, ...unavailable }} />,
+    );
+    expect(panel).not.toHaveTextContent(observedComposer.model);
+    expect(panel).not.toHaveTextContent(
+      en.modelPickerGuardian.composerMissingMax,
+    );
+    expect(panel).not.toHaveTextContent(
+      en.modelPickerGuardian.composerUnverified,
+    );
+  },
+);

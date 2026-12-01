@@ -2,7 +2,6 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { mcpApi } from "@/lib/api/mcp";
 import type { McpServer } from "@/types";
 import type { AppId } from "@/lib/api/types";
-import { runSequentialBulkAction } from "@/lib/utils/sequentialBulkAction";
 
 /**
  * 查询所有 MCP 服务器（统一管理）
@@ -28,7 +27,7 @@ export function useUpsertMcpServer() {
   });
 }
 
-/** Toggle multiple MCP servers serially to avoid lost whole-file writes. */
+/** Update multiple MCP servers through a single backend operation. */
 export function useBulkToggleMcpApp() {
   const queryClient = useQueryClient();
   return useMutation({
@@ -40,10 +39,7 @@ export function useBulkToggleMcpApp() {
       serverIds: string[];
       app: AppId;
       enabled: boolean;
-    }) =>
-      runSequentialBulkAction(serverIds, (serverId) =>
-        mcpApi.toggleApp(serverId, app, enabled),
-      ),
+    }) => mcpApi.bulkToggleApp(serverIds, app, enabled),
     onSettled: () =>
       queryClient.invalidateQueries({ queryKey: ["mcp", "all"] }),
   });

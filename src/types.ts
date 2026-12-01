@@ -774,6 +774,7 @@ export interface RemoteSnapshotInfo {
   deviceName: string;
   createdAt: string;
   snapshotId: string;
+  manifestRevision: string;
   version: number;
   protocolVersion: number;
   dbCompatVersion?: number | null;
@@ -979,7 +980,9 @@ export interface EnvInjectionSyncReport {
 
 export interface SettingsSaveResult {
   settingsSaved: boolean;
-  envInjection: EnvInjectionSyncReport;
+  envInjection?: EnvInjectionSyncReport;
+  opencodeConfigChanged?: boolean;
+  codexHistoryError?: string;
 }
 
 /** 多设备额度协作的本机配置，不包含任何 Codex 登录凭据。 */

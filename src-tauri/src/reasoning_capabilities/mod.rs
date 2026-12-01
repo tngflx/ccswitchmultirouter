@@ -604,6 +604,29 @@ pub(crate) fn resolve_codex_model_capability_for_settings(
     )
 }
 
+pub(crate) fn resolve_codex_model_capability_for_indexed_settings(
+    settings: &Value,
+    index: &CatalogModelIndex<'_>,
+    platform: Option<&str>,
+    model: &str,
+    library: Option<&catalog::CapabilityLibrary>,
+    official_models: &[Value],
+) -> ResolvedModelCapability {
+    resolve_codex_model_capability_for_catalog(
+        ModelCatalog {
+            settings,
+            index: Some(index),
+            provider: None,
+        },
+        platform,
+        None,
+        model,
+        library,
+        official_models,
+        |_| None,
+    )
+}
+
 fn resolve_codex_model_capability_for_provider(
     provider: &Provider,
     platform: Option<&str>,

@@ -22,6 +22,7 @@ const restoreSkillBackupMock = vi.fn();
 const bulkToggleSkillAppMock = vi.fn();
 const checkUpdatesMock = vi.fn();
 const updateSkillMock = vi.fn();
+const updateSkillsMock = vi.fn();
 const refetchSkillBackupsMock = vi.fn();
 const { toastErrorMock, toastSuccessMock, toastWarningMock } = vi.hoisted(
   () => ({
@@ -36,12 +37,10 @@ let skillUpdatesMock: SkillUpdateInfo[] = [];
 let checkUpdatesFetching = false;
 let toggleSkillAppPending = false;
 let toggleSkillAppVariables:
-  | { id: string; app: "claude"; enabled: boolean }
-  | undefined;
+  { id: string; app: "claude"; enabled: boolean } | undefined;
 let bulkToggleSkillAppPending = false;
 let bulkToggleSkillAppVariables:
-  | { ids: string[]; app: "claude"; enabled: boolean }
-  | undefined;
+  { ids: string[]; app: "claude"; enabled: boolean } | undefined;
 
 vi.mock("sonner", () => ({
   toast: {
@@ -108,6 +107,10 @@ vi.mock("@/hooks/useSkills", () => ({
   }),
   useUpdateSkill: () => ({
     mutateAsync: updateSkillMock,
+    isPending: false,
+  }),
+  useUpdateSkills: () => ({
+    mutateAsync: updateSkillsMock,
     isPending: false,
   }),
 }));
@@ -191,6 +194,7 @@ describe("UnifiedSkillsPanel", () => {
     updateSkillMock.mockImplementation(async (id: string) =>
       makeInstalledSkill({ id }),
     );
+    updateSkillsMock.mockReset();
   });
 
   it("opens the import dialog without crashing when app toggles render", async () => {
@@ -635,15 +639,26 @@ describe("UnifiedSkillsPanel", () => {
     });
   });
 
-  it("ignores stale update entries for uninstalled Skills", async () => {
-    installedSkillsMock = [makeInstalledSkill({ id: "installed-id" })];
+  it("batches installed Skill updates and reports partial success", async () => {
+    const alpha = makeInstalledSkill({ id: "alpha-id" });
+    const beta = makeInstalledSkill({
+      id: "beta-id",
+      name: "Beta Skill",
+      directory: "beta-skill",
+    });
+    installedSkillsMock = [alpha, beta];
     skillUpdatesMock = [
       { id: "removed-id", name: "Removed Skill", remoteHash: "removed" },
-      { id: "installed-id", name: "Alpha Skill", remoteHash: "current" },
+      { id: alpha.id, name: alpha.name, remoteHash: "alpha-new" },
+      { id: beta.id, name: beta.name, remoteHash: "beta-new" },
     ];
+    updateSkillsMock.mockResolvedValueOnce({
+      updated: [{ ...alpha, contentHash: "alpha-new" }],
+      failed: [{ id: beta.id, error: "Skill directory not found" }],
+    });
     renderPanel();
 
-    expect(screen.getAllByText("skills.updateAvailable")).toHaveLength(1);
+    expect(screen.getAllByText("skills.updateAvailable")).toHaveLength(2);
     await userEvent.setup().click(
       screen.getByRole("button", {
         name: "skills.updateAll",
@@ -651,9 +666,37 @@ describe("UnifiedSkillsPanel", () => {
     );
 
     await waitFor(() => {
-      expect(updateSkillMock).toHaveBeenCalledTimes(1);
-      expect(updateSkillMock).toHaveBeenCalledWith("installed-id");
+      expect(toastSuccessMock).toHaveBeenCalledWith("skills.updateAllSuccess", {
+        closeButton: true,
+      });
     });
+    expect(updateSkillsMock).toHaveBeenCalledTimes(1);
+    expect(updateSkillsMock).toHaveBeenCalledWith([alpha.id, beta.id]);
+    expect(updateSkillMock).not.toHaveBeenCalled();
+    expect(toastErrorMock).toHaveBeenCalledTimes(1);
+    expect(toastErrorMock).toHaveBeenCalledWith("skills.updateFailed", {
+      description: "Beta Skill: Skill directory not found",
+    });
+  });
+
+  it("reports a rejected Skill batch and allows retry", async () => {
+    const alpha = makeInstalledSkill();
+    installedSkillsMock = [alpha];
+    skillUpdatesMock = [
+      { id: alpha.id, name: alpha.name, remoteHash: "alpha-new" },
+    ];
+    updateSkillsMock.mockRejectedValueOnce(new Error("Update command failed"));
+    renderPanel();
+
+    const updateAll = screen.getByRole("button", { name: "skills.updateAll" });
+    await userEvent.setup().click(updateAll);
+
+    expect(toastErrorMock).toHaveBeenCalledTimes(1);
+    expect(toastErrorMock).toHaveBeenCalledWith("skills.updateFailed", {
+      description: "Error: Update command failed",
+    });
+    expect(toastSuccessMock).not.toHaveBeenCalled();
+    expect(updateAll).toBeEnabled();
   });
 
   it("waits for an explicit backup refresh before reporting deletion failure", async () => {

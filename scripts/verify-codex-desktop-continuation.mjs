@@ -1258,24 +1258,30 @@ const listenerCoversHost = (address, host) =>
     : ["127.0.0.1", "0.0.0.0", "::ffff:7f00:1", "::ffff:0:0"].includes(
         address,
       ));
-const readNativeIdentity = () => {
+const readNativeIdentity = (retryDeadline) => {
   nativeIdentityDiagnostic = undefined;
+  const queryTimeoutMs = 8000;
   // Query only the explicitly supplied debug port. Preserve unknown owners as
   // unverified rows: they may reject their endpoint, never authorize another.
   // An IPv6 wildcard can be dual-stack, so it covers BOTH concrete endpoints.
+  // Query the NetTCPIP CIM class directly to avoid loading the NetTCPIP module.
+  // State 2 means Listen. A successful query with no matching rows has no errors.
   const script = `
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+[Console]::Error.WriteLine('CCSWITCH_NATIVE_IDENTITY_PHASE=version_check')
 if ($PSVersionTable.PSVersion.Major -ne 7 -or $PSVersionTable.PSVersion.Minor -lt 5) { throw 'powershell_75_required' }
+[Console]::Error.WriteLine('CCSWITCH_NATIVE_IDENTITY_PHASE=listener_query')
 $listenerErrors = @()
-$listeners = @(Get-NetTCPConnection -State Listen -LocalPort ${port} -ErrorAction SilentlyContinue -ErrorVariable listenerErrors)
-if (@($listenerErrors | Where-Object { $_.CategoryInfo.Category -ne 'ObjectNotFound' }).Count -gt 0 -or ($listenerErrors.Count -gt 0 -and $listeners.Count -gt 0)) { throw 'listener_query_failed' }
+$listeners = @(Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetTCPConnection -Filter 'LocalPort = ${port} AND State = 2' -ErrorAction SilentlyContinue -ErrorVariable listenerErrors)
+if ($listenerErrors.Count -gt 0) { throw 'listener_query_failed' }
 $processes = @{}
 $result = @($listeners | ForEach-Object {
   $listener = $_
   $ownerPid = $listener.OwningProcess
   $key = [string]$ownerPid
   if (-not $processes.ContainsKey($key)) {
+    [Console]::Error.WriteLine('CCSWITCH_NATIVE_IDENTITY_PHASE=owner_query')
     $processes[$key] = try { Get-CimInstance Win32_Process -Filter ("ProcessId=" + $ownerPid) -ErrorAction Stop } catch { $null }
   }
   $item = $processes[$key]
@@ -1287,13 +1293,38 @@ $result = @($listeners | ForEach-Object {
   $verified = $creationTicks -and $main -and $exe -and (($item.Name -ceq 'ChatGPT.exe' -and $packaged) -or ($item.Name -ceq 'Codex.exe' -and $legacy.Count -gt 0 -and -not $exe.EndsWith('\\resources\\codex.exe')))
   [pscustomobject]@{address=[string]$listener.LocalAddress; pid=$ownerPid; creationTicks=$creationTicks; verified=[bool]$verified}
 })
+[Console]::Error.WriteLine('CCSWITCH_NATIVE_IDENTITY_PHASE=result_projection')
 ConvertTo-Json -InputObject $result -Compress
 `;
-  const result = spawnSync(
-    "pwsh",
-    ["-NoProfile", "-NonInteractive", "-Command", script],
-    { windowsHide: true, encoding: "utf8", timeout: 8000 },
-  );
+  const probe = () =>
+    spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", script], {
+      windowsHide: true,
+      encoding: "utf8",
+      timeout: queryTimeoutMs,
+    });
+  let attemptCount = 1;
+  let result = probe();
+  // Picker inspection may retry a transient Windows timeout within its existing budget.
+  if (
+    result.error?.code === "ETIMEDOUT" &&
+    retryDeadline !== undefined &&
+    Date.now() + queryTimeoutMs <= retryDeadline
+  ) {
+    result = probe();
+    attemptCount += 1;
+  }
+  const diagnosticFor = (cause) => {
+    let probePhase = "unobserved";
+    if (typeof result.stderr === "string") {
+      for (const line of result.stderr.split(/\r?\n/)) {
+        const match = line.match(
+          /^CCSWITCH_NATIVE_IDENTITY_PHASE=(version_check|listener_query|owner_query|result_projection)$/,
+        );
+        if (match) probePhase = match[1];
+      }
+    }
+    return { cause, queryTimeoutMs, attemptCount, probePhase };
+  };
   if (result.status !== 0) {
     // Fixed causes only: subprocess output and exceptions may contain secrets.
     const launchCode = result.error?.code;
@@ -1310,14 +1341,14 @@ ConvertTo-Json -InputObject $result -Compress
                   result.stderr.includes("powershell_75_required")
                 ? "powershell_version_required"
                 : "query_failed";
-    nativeIdentityDiagnostic = { cause, queryTimeoutMs: 8000 };
+    nativeIdentityDiagnostic = diagnosticFor(cause);
     throw fail("native_identity_query_failed");
   }
   let listeners;
   try {
     listeners = JSON.parse(result.stdout);
   } catch {
-    nativeIdentityDiagnostic = { cause: "invalid_json", queryTimeoutMs: 8000 };
+    nativeIdentityDiagnostic = diagnosticFor("invalid_json");
     throw fail("native_identity_invalid");
   }
   if (!Array.isArray(listeners)) throw fail("native_identity_invalid");
@@ -1375,8 +1406,8 @@ ConvertTo-Json -InputObject $result -Compress
   if (blocked) throw fail("debug_port_owner_not_codex");
   return null;
 };
-const checkNativeIdentity = () => {
-  if (!sameIdentity(nativeIdentity, readNativeIdentity()))
+const checkNativeIdentity = (retryDeadline) => {
+  if (!sameIdentity(nativeIdentity, readNativeIdentity(retryDeadline)))
     throw fail("debug_port_identity_changed");
 };
 const readTargets = () =>
@@ -1696,6 +1727,158 @@ const pickerInspectionExpression = () => `(() => {
   const fingerprintMatches = expected !== null && installed === expected;
   const runtimeStatus = !state ? 'not_installed' : !installed ? 'unverified' : !expected ? 'expected_fingerprint_unavailable' : fingerprintMatches ? 'current' : 'mismatch';
   const payload = own(state,'payload');
+  // Sample shapes from existing picker registrations, including retained
+  // caches. The renderer's picker diagnostics below supplies ownership proof.
+  const queryCacheShapes = {
+    available: false,
+    registeredCacheCount: 0,
+    inspectedCacheCount: 0,
+    unreadableCacheCount: 0,
+    truncated: false,
+    emptyCacheCount: 0,
+    cacheWithoutLocalModelListCount: 0,
+    inspectedQueryCount: 0,
+    unreadableKeyCount: 0,
+    modelsKeyCount: 0,
+    modelListKeyCount: 0,
+    localModelListKeyCount: 0,
+    wrappedLocalModelListKeyCount: 0,
+    unrecognizedAuthCount: 0,
+    unqualifiedKeyCount: 0,
+    nonStringTailCount: 0,
+    localKeyLengthCounts: {},
+    tailShapeSampleCount: 0,
+    tailShapeCounts: {},
+  };
+  const readCacheQueries = (cache) => {
+    let owner = cache;
+    for (let depth = 0; owner && depth < 5; depth += 1) {
+      const field = Object.getOwnPropertyDescriptor(owner, 'getAll');
+      if (field) {
+        return 'value' in field && typeof field.value === 'function'
+          ? Reflect.apply(field.value, cache, [])
+          : null;
+      }
+      owner = Object.getPrototypeOf(owner);
+    }
+    return null;
+  };
+  const hasLocalModelListPrefix = (key) =>
+    Array.isArray(key) &&
+    own(key, '0') === 'models' &&
+    own(key, '1') === 'list' &&
+    own(key, '2') === 'local';
+  const providerValue = own(payload, 'modelProvider');
+  const currentProvider = typeof providerValue === 'string' ? providerValue.trim() : '';
+  const cacheLimit = 16;
+  const queryLimit = 256;
+  const keyLimit = 13;
+  const tailShapeLimit = 32;
+  const tailFields = [
+    'modelProvider', 'model_provider', 'provider', 'providerId',
+    'modelProviderId', 'host', 'hostId', 'limit', 'options', 'params', 'config',
+  ];
+  const increment = (counts, key) => {
+    counts[key] = (counts[key] || 0) + 1;
+  };
+  const countTailShape = (path, value, depth) => {
+    const isArray = Array.isArray(value);
+    let kind = typeof value;
+    if (value === null) kind = 'null';
+    else if (isArray) kind = 'array';
+    else if (currentProvider && value === currentProvider) kind = 'activeProvider';
+    else if (value === 'local') kind = 'local';
+    const counts = queryCacheShapes.tailShapeCounts[path] ??= {};
+    increment(counts, kind);
+    if (depth >= 2 || !value || typeof value !== 'object') return;
+    if (isArray) {
+      const itemLimit = 4;
+      const arrayLength = length(value);
+      increment(counts, arrayLength > itemLimit ? 'lengthOverLimit' : 'length' + arrayLength);
+      for (let index = 0; index < Math.min(arrayLength, itemLimit); index += 1)
+        countTailShape(path + '.' + index, own(value, String(index)), depth + 1);
+      return;
+    }
+    for (const field of tailFields) {
+      const child = own(value, field);
+      if (child !== undefined)
+        countTailShape(path + '.' + field, child, depth + 1);
+    }
+  };
+  try {
+    const registrations = own(state, 'reasoningQueryCaches');
+    const registeredCacheCount = Object.getOwnPropertyDescriptor(
+      Map.prototype, 'size',
+    ).get.call(registrations);
+    queryCacheShapes.available = true;
+    queryCacheShapes.registeredCacheCount = registeredCacheCount;
+    queryCacheShapes.truncated = registeredCacheCount > cacheLimit;
+    const caches = Map.prototype.keys.call(registrations);
+    for (let index = 0; index < Math.min(registeredCacheCount, cacheLimit); index += 1) {
+      let queries;
+      try {
+        queries = readCacheQueries(caches.next().value);
+      } catch {}
+      if (!Array.isArray(queries)) {
+        queryCacheShapes.unreadableCacheCount += 1;
+        continue;
+      }
+      queryCacheShapes.inspectedCacheCount += 1;
+      const queryCount = length(queries);
+      if (!queryCount) queryCacheShapes.emptyCacheCount += 1;
+      if (queryCount > queryLimit) queryCacheShapes.truncated = true;
+      let localKeySeen = false;
+      let unreadableKeySeen = false;
+      for (const query of items(queries, queryLimit)) {
+        queryCacheShapes.inspectedQueryCount += 1;
+        const key = own(query, 'queryKey');
+        if (!Array.isArray(key)) {
+          queryCacheShapes.unreadableKeyCount += 1;
+          unreadableKeySeen = true;
+          continue;
+        }
+        const first = own(key, '0');
+        const second = own(key, '1');
+        if (hasLocalModelListPrefix(first) || hasLocalModelListPrefix(second)) {
+          localKeySeen = true;
+          queryCacheShapes.wrappedLocalModelListKeyCount += 1;
+        }
+        if (first !== 'models') continue;
+        queryCacheShapes.modelsKeyCount += 1;
+        if (second !== 'list') continue;
+        queryCacheShapes.modelListKeyCount += 1;
+        if (own(key, '2') !== 'local') continue;
+        localKeySeen = true;
+        queryCacheShapes.localModelListKeyCount += 1;
+        if (!['chatgpt', 'apikey', 'no-auth'].includes(own(key, '3')))
+          queryCacheShapes.unrecognizedAuthCount += 1;
+        const keyLength = length(key);
+        increment(
+          queryCacheShapes.localKeyLengthCounts,
+          keyLength > keyLimit ? 'overLimit' : String(keyLength),
+        );
+        if (keyLength <= 5) {
+          queryCacheShapes.unqualifiedKeyCount += 1;
+          continue;
+        }
+        const tail = items(key, keyLimit).slice(5);
+        if (queryCacheShapes.tailShapeSampleCount < tailShapeLimit) {
+          queryCacheShapes.tailShapeSampleCount += 1;
+          for (let index = 0; index < tail.length; index += 1)
+            countTailShape(String(index + 5), tail[index], 0);
+        } else {
+          queryCacheShapes.truncated = true;
+        }
+        if (tail.some((value) => typeof value !== 'string'))
+          queryCacheShapes.nonStringTailCount += 1;
+        if (keyLength > keyLimit) queryCacheShapes.truncated = true;
+      }
+      if (!localKeySeen && !unreadableKeySeen && queryCount <= queryLimit)
+        queryCacheShapes.cacheWithoutLocalModelListCount += 1;
+    }
+  } catch {
+    if (queryCacheShapes.available) queryCacheShapes.truncated = true;
+  }
   const rawNames = own(payload,'modelNames');
   const rawModels = own(payload,'models');
   const names = items(rawNames,4096).map(modelId).filter(Boolean);
@@ -1704,6 +1887,7 @@ const pickerInspectionExpression = () => `(() => {
   const catalogModels = [];
   const rows = items(rawModels,4096);
   const rowsByName = new Map();
+  const trimEffort = (value) => typeof value === 'string' ? value.trim() : '';
   for (const row of rows) {
     const name = modelId(own(row,'model'));
     if (name) rowsByName.set(name, rowsByName.has(name) ? null : row);
@@ -1714,11 +1898,26 @@ const pickerInspectionExpression = () => `(() => {
     allowedNames.add(name.toLowerCase());
     canonicalNames.set(name.toLowerCase(),name);
     if (catalogModels.length >= 256) continue;
-    const nested = own(row,'reasoning');
-    const candidates = ['supportedReasoningEfforts','supportedReasoningLevels','supported_reasoning_levels','supported_reasoning_efforts'].map((key) => own(row,key));
-    candidates.push(own(nested,'supportedEfforts'),own(nested,'supported_efforts'));
-    const source = candidates.find(Array.isArray);
-    const declaredEfforts = [...new Set(items(source,64).map((item) => typeof item === 'string' ? item : own(item,'reasoningEffort') || own(item,'reasoning_effort') || own(item,'effort')).filter((effort) => effortNames.has(effort)))].slice(0,8);
+    const nested = own(row, 'reasoning');
+    // Match normalizeReasoningDescriptor's precedence without invoking getters.
+    const source = [
+      own(row, 'supported_reasoning_levels'),
+      own(row, 'supported_reasoning_efforts'),
+      own(row, 'supportedReasoningEfforts'),
+      own(row, 'supportedReasoningLevels'),
+      own(nested, 'supportedEfforts'),
+      own(nested, 'supported_efforts'),
+    ].find(Array.isArray);
+    const effortsInOrder = items(source, 64).map((item) =>
+      typeof item === 'string'
+        ? trimEffort(item)
+        : trimEffort(own(item, 'effort')) ||
+          trimEffort(own(item, 'reasoningEffort')) ||
+          trimEffort(own(item, 'reasoning_effort')),
+    );
+    const declaredEfforts = [
+      ...new Set(effortsInOrder.filter((effort) => effortNames.has(effort))),
+    ].slice(0, 8);
     catalogModels.push({model:name,declaredEfforts});
   }
   // Mirror nativeBooleanCurrentFiberPath's exact current-branch proof without
@@ -1934,30 +2133,38 @@ const pickerInspectionExpression = () => `(() => {
   const refusalReasons = new Set(['native_atom_unverified','renderer_scope_snapshot_unverified','native_atom_definition_unverified','scope_set_unverified','scope_enumeration_failed','owner_cache_inventory_unverified','no_managed_picker_query','native_get_unpatchable','native_set_unverified','native_get_read_failed','native_get_patch_failed','no_patchable_native_scope']);
   const rawRefusalReason = own(reconciliation,'refusalReason');
   const refusalReason = rawRefusalReason === null || refusalReasons.has(rawRefusalReason) ? rawRefusalReason : undefined;
-  const rawOwnerScopeCount = own(reconciliation,'ownerScopeCount');
-  const ownerScopeCount = Number.isSafeInteger(rawOwnerScopeCount) && rawOwnerScopeCount >= 0 && rawOwnerScopeCount <= 2048 ? rawOwnerScopeCount : undefined;
-  const rawCanonicalOwnerCounts = own(reconciliation,'canonicalOwnerCounts');
-  const canonicalOwnerCounts = rawCanonicalOwnerCounts && typeof rawCanonicalOwnerCounts === 'object' && !Array.isArray(rawCanonicalOwnerCounts) ? {} : undefined;
-  if (canonicalOwnerCounts) {
-    // The owner scan can report one additional hint to signal overflow.
-    for (const [key, maximum] of [['appServerStatusAtomCount',17],['uniqueBrandCount',16],['hintCount',2049],['pendingNodeCount',30000]]) {
-      const value = own(rawCanonicalOwnerCounts,key);
-      if (Number.isSafeInteger(value) && value >= 0 && value <= maximum) canonicalOwnerCounts[key] = value;
+  const canonicalOwnerReasons = new Set(['unavailable','atoms_unverified','pending_nodes','roots_unavailable','hints_read_failed','snapshot_changed','hints_ambiguous','hints_incomplete','hint_count_mismatch','scope_unmounted','scope_cache_unverified','provider_contract_unverified','provider_inventory_incomplete','provider_inventory_empty','provider_cache_ambiguous']);
+  const projectOwnerInspection = (source) => {
+    const rawOwnerScopeCount = own(source,'ownerScopeCount');
+    const ownerScopeCount = Number.isSafeInteger(rawOwnerScopeCount) && rawOwnerScopeCount >= 0 && rawOwnerScopeCount <= 2048 ? rawOwnerScopeCount : undefined;
+    const rawCanonicalOwnerCounts = own(source,'canonicalOwnerCounts');
+    const canonicalOwnerCounts = rawCanonicalOwnerCounts && typeof rawCanonicalOwnerCounts === 'object' && !Array.isArray(rawCanonicalOwnerCounts) ? {} : undefined;
+    if (canonicalOwnerCounts) {
+      // The owner scan can report one additional hint or provider to signal overflow.
+      for (const [key, maximum] of [['appServerStatusAtomCount',17],['uniqueBrandCount',16],['hintCount',2049],['pendingNodeCount',30000],['committedProviderCount',2049],['committedFiberCount',120000]]) {
+        const value = own(rawCanonicalOwnerCounts,key);
+        if (Number.isSafeInteger(value) && value >= 0 && value <= maximum) canonicalOwnerCounts[key] = value;
+      }
+      const hintScanStatus = own(rawCanonicalOwnerCounts,'hintScanStatus');
+      if (['unknown','scanning','complete','capped'].includes(hintScanStatus)) canonicalOwnerCounts.hintScanStatus = hintScanStatus;
+      const hintScanReason = own(rawCanonicalOwnerCounts,'hintScanReason');
+      if (hintScanReason === null || ['value_limit','scope_limit','read_failed','fiber_limit','object_limit','field_limit'].includes(hintScanReason)) canonicalOwnerCounts.hintScanReason = hintScanReason;
     }
-    const hintScanStatus = own(rawCanonicalOwnerCounts,'hintScanStatus');
-    if (['unknown','scanning','complete','capped'].includes(hintScanStatus)) canonicalOwnerCounts.hintScanStatus = hintScanStatus;
-    const hintScanReason = own(rawCanonicalOwnerCounts,'hintScanReason');
-    if (hintScanReason === null || ['value_limit','scope_limit','read_failed','fiber_limit','object_limit','field_limit'].includes(hintScanReason)) canonicalOwnerCounts.hintScanReason = hintScanReason;
-  }
-  const canonicalOwnerReasons = new Set(['unavailable','atoms_unverified','pending_nodes','roots_unavailable','hints_read_failed','snapshot_changed','hints_ambiguous','hints_incomplete','hint_count_mismatch','scope_unmounted','scope_cache_unverified']);
-  const rawCanonicalOwnerRefusalReason = own(reconciliation,'canonicalOwnerRefusalReason');
-  const canonicalOwnerRefusalReason = rawCanonicalOwnerRefusalReason === null || canonicalOwnerReasons.has(rawCanonicalOwnerRefusalReason) ? rawCanonicalOwnerRefusalReason : undefined;
-  const rawOwnerFailures = own(reconciliation,'ownerFailureCounts');
-  const ownerFailureCounts = rawOwnerFailures && typeof rawOwnerFailures === 'object' && !Array.isArray(rawOwnerFailures) ? {} : undefined;
-  if (ownerFailureCounts) for (const key of ['scope_contract','node_unavailable','node_client_absent','node_client_accessor','node_client_uninitialized','client_mismatch','client_methods_unavailable','cache_unavailable','scope_read_failed','inventory_empty','inventory_capped','inventory_read_failed','owner_snapshot_unverified','canonical_owner_unavailable','canonical_owner_unverified']) {
-    const value = own(rawOwnerFailures,key);
-    if (value === 0 || value === 1) ownerFailureCounts[key] = value;
-  }
+    const rawCanonicalOwnerRefusalReason = own(source,'canonicalOwnerRefusalReason');
+    const canonicalOwnerRefusalReason = rawCanonicalOwnerRefusalReason === null || canonicalOwnerReasons.has(rawCanonicalOwnerRefusalReason) ? rawCanonicalOwnerRefusalReason : undefined;
+    const rawOwnerFailures = own(source,'ownerFailureCounts');
+    const ownerFailureCounts = rawOwnerFailures && typeof rawOwnerFailures === 'object' && !Array.isArray(rawOwnerFailures) ? {} : undefined;
+    if (ownerFailureCounts) for (const key of ['scope_contract','node_unavailable','node_client_absent','node_client_accessor','node_client_uninitialized','client_mismatch','client_methods_unavailable','cache_unavailable','scope_read_failed','inventory_empty','inventory_capped','inventory_read_failed','owner_snapshot_unverified','canonical_owner_unavailable','canonical_owner_unverified']) {
+      const value = own(rawOwnerFailures,key);
+      if (value === 0 || value === 1) ownerFailureCounts[key] = value;
+    }
+    return {ownerScopeCount,canonicalOwnerCounts,canonicalOwnerRefusalReason,ownerFailureCounts};
+  };
+  const sampledOwnerInspection = own(rawDiagnostics,'ownerInspection');
+  const sampledOwnerStatus = own(sampledOwnerInspection,'status');
+  pickerDiagnostics.ownerInspection = fingerprintMatches && ['verified','unverified','not_required'].includes(sampledOwnerStatus)
+    ? {status:sampledOwnerStatus,...projectOwnerInspection(sampledOwnerInspection)}
+    : {status:'unavailable'};
 
   return {
     runtimeInstalled: !!state,
@@ -1968,6 +2175,7 @@ const pickerInspectionExpression = () => `(() => {
     renderedMenuVerified: false,
     catalog: {available:own(payload,'catalogAvailable') === true,declaredOnly:true,truncated:length(rawNames)>256 || length(rawModels)>4096,models:catalogModels},
     pickerDiagnostics,
+    queryCacheShapes,
     mountedReasoningLabels,
     nativePowerSelections,
     nativeVisibility: {
@@ -1979,7 +2187,7 @@ const pickerInspectionExpression = () => `(() => {
       lastSettledScopeScan,
       schedulerCapabilities,
       ownershipStatus:queryRowsVerified ? 'verified_current_query_rows' : 'unverified',
-      reconciliation: {status:reconciliationStatus === 'known' || statusNames.has(reconciliationStatus) ? reconciliationStatus : 'unverified',managed:own(reconciliation,'managed') === true,patchedScopes:count(own(reconciliation,'patchedScopes')),restoredScopes:count(own(reconciliation,'restoredScopes')),refusalReason,ownerScopeCount,canonicalOwnerCounts,canonicalOwnerRefusalReason,ownerFailureCounts},
+      reconciliation: {status:reconciliationStatus === 'known' || statusNames.has(reconciliationStatus) ? reconciliationStatus : 'unverified',managed:own(reconciliation,'managed') === true,patchedScopes:count(own(reconciliation,'patchedScopes')),restoredScopes:count(own(reconciliation,'restoredScopes')),refusalReason,...projectOwnerInspection(reconciliation)},
     },
     modelObservations: {renderedMenuVerified:false,queryRowsVerified,truncated,unavailable:!queryRowsVerified,unavailableReasons:[...new Set(unavailableReasons)].slice(0,16),rows:observedRows},
   };
@@ -2504,6 +2712,10 @@ const verifyTerminalFixtureRefusal = async (prepared, failed) => {
   };
 };
 const PICKER_INSPECTION_TARGET_LIMIT = 8;
+const verifyPickerOwnership = async (deadline) => {
+  checkNativeIdentity(deadline);
+  await checkBinary();
+};
 const inspectPickerTargets = async (
   targets,
   deadline,
@@ -2648,6 +2860,28 @@ const inspectPickerTargets = async (
               ? 1
               : 0),
   )[0];
+  const verificationFailureCodes = new Set([
+    ...failureCodes,
+    "inspection_deadline",
+    "debug_port_identity_changed",
+    "native_identity_query_failed",
+    "native_identity_invalid",
+    "debug_port_owner_not_codex",
+    "ccswitch_binary_changed",
+  ]);
+  const failureCode = (error) =>
+    verificationFailureCodes.has(error?.message)
+      ? error.message
+      : "picker_target_unavailable";
+  const invalidateInspections = (failure, stage) => {
+    // Preserve each unavailable target's original connection or evaluation failure.
+    for (const observation of successful) {
+      delete observation.inspection;
+      observation.status = "unavailable";
+      observation.failure = failure;
+      observation.failureStage = stage;
+    }
+  };
   let sampling;
   if (sampleCount > 1) {
     sampling = {
@@ -2670,27 +2904,13 @@ const inspectPickerTargets = async (
       }
     }
     const candidate = retained.get(best?.targetRef);
-    const sampleFailures = new Set([
-      ...failureCodes,
-      "inspection_deadline",
-      "debug_port_identity_changed",
-      "native_identity_query_failed",
-      "native_identity_invalid",
-      "debug_port_owner_not_codex",
-      "ccswitch_binary_changed",
-    ]);
-    const failureCode = (error) =>
-      sampleFailures.has(error?.message)
-        ? error.message
-        : "picker_target_unavailable";
     let validatedBefore = false;
     let validationFailed = false;
     let samplingFailure;
     try {
       if (!candidate || !best) throw fail("picker_target_unavailable");
       if (Date.now() >= deadline) throw fail("inspection_deadline");
-      checkNativeIdentity();
-      await checkBinary();
+      await verifyPickerOwnership(deadline);
       if (Date.now() >= deadline) throw fail("inspection_deadline");
       validatedBefore = true;
       const started = Date.now();
@@ -2719,8 +2939,7 @@ const inspectPickerTargets = async (
     } finally {
       if (validatedBefore) {
         try {
-          checkNativeIdentity();
-          await checkBinary();
+          await verifyPickerOwnership(deadline);
           sampling.ownershipVerified = true;
         } catch (error) {
           validationFailed = true;
@@ -2732,16 +2951,10 @@ const inspectPickerTargets = async (
         // certify ANY retained inspection as current. Keep only finite causes.
         sampling.samples = [];
         sampling.ownershipVerified = false;
-        for (const observation of observations) {
-          // An unavailable target has no retained proof to invalidate. Keep its
-          // original finite connection/evaluation failure instead of replacing
-          // the actual cause with a later sampling failure from another stage.
-          if (observation.status !== "inspected") continue;
-          delete observation.inspection;
-          observation.status = "unavailable";
-          observation.failure = samplingFailure || "picker_target_unavailable";
-          observation.failureStage = "sampling";
-        }
+        invalidateInspections(
+          samplingFailure || "picker_target_unavailable",
+          "sampling",
+        );
       }
       if (samplingFailure) sampling.failure = samplingFailure;
       sampling.complete =
@@ -2750,6 +2963,12 @@ const inspectPickerTargets = async (
         sampling.samples.length === sampleCount;
       if (best) close(candidate, best);
       retained.clear();
+    }
+  } else if (best) {
+    try {
+      await verifyPickerOwnership(deadline);
+    } catch (error) {
+      invalidateInspections(failureCode(error), "post_sweep_verification");
     }
   }
   const finalSuccessful = observations.filter(
@@ -2791,7 +3010,9 @@ const run = async () => {
   do {
     await checkBinary();
     if (!sourceRuntimeBootstrapped) await refreshFingerprint();
-    const owner = readNativeIdentity();
+    const owner = readNativeIdentity(
+      inspectPicker ? readinessDeadline : undefined,
+    );
     if (nativeIdentity && !sameIdentity(nativeIdentity, owner))
       throw fail("debug_port_identity_changed");
     readinessBlocker = undefined;
@@ -2808,7 +3029,7 @@ const run = async () => {
       if (inspectPicker && targets.length > 0) {
         stage = "picker_inspection";
         const inspectionFingerprint = expectedFingerprint;
-        pickerTargetInspections = await inspectPickerTargets(
+        const targetInspections = await inspectPickerTargets(
           targets,
           readinessDeadline,
           {
@@ -2816,11 +3037,13 @@ const run = async () => {
             sampleIntervalMs: pickerSampleIntervalMs,
           },
         );
-        pickerInspection = pickerTargetInspections.targets.find(
-          (target) =>
-            target.targetRef === pickerTargetInspections.selectedTargetRef,
+        const inspection = targetInspections.targets.find(
+          (target) => target.targetRef === targetInspections.selectedTargetRef,
         )?.inspection;
-        if (!pickerInspection) throw fail("picker_inspection_unavailable");
+        if (!inspection) {
+          pickerTargetInspections = targetInspections;
+          throw fail("picker_inspection_unavailable");
+        }
         if (!inspectionFingerprint && Date.now() < readinessDeadline) {
           // Preserve the first snapshot if the log never supplies an expected
           // fingerprint. A late record requires a new sweep under that authority.
@@ -2830,9 +3053,10 @@ const run = async () => {
               await sleep(Math.min(500, readinessDeadline - Date.now()));
           }
           if (expectedFingerprint && Date.now() < readinessDeadline) continue;
-          await checkBinary();
-          checkNativeIdentity();
+          await verifyPickerOwnership(readinessDeadline);
         }
+        pickerTargetInspections = targetInspections;
+        pickerInspection = inspection;
         break;
       }
       for (const target of targets) {

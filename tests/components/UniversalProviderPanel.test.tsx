@@ -1,3 +1,4 @@
+import { QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
   fireEvent,
@@ -8,12 +9,17 @@ import {
 } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { UniversalProviderPanel } from "@/components/universal/UniversalProviderPanel";
+import type { CodexRoutingProjectionStatus } from "@/lib/api/providers";
 import type {
   CodexProviderSetPreview,
   CodexProviderProtocolPreflightOutcome,
   UniversalProviderSetPreview,
 } from "@/lib/api/protocol-compatibility";
+import { orchestrationProjectionQuery } from "@/lib/query/orchestration";
+import { codexMultiRouterProjectionQueryKey } from "@/lib/query/queries";
 import type { UniversalProvider } from "@/types";
+import type { ComponentProps } from "react";
+import { createTestQueryClient } from "../utils/testQueryClient";
 
 const apiMocks = vi.hoisted(() => ({
   getAll: vi.fn().mockResolvedValue({}),
@@ -34,9 +40,6 @@ const protocolMocks = vi.hoisted(() => ({
 const callbackOutcome = vi.hoisted(() => ({
   resolved: vi.fn(),
   rejected: vi.fn(),
-}));
-const queryClientMocks = vi.hoisted(() => ({
-  invalidateQueries: vi.fn().mockResolvedValue(undefined),
 }));
 const formSubmission = vi.hoisted(() => ({
   current: null as UniversalProvider | null,
@@ -106,13 +109,17 @@ const splitPreview = preview({
   },
 });
 
-vi.mock("@tanstack/react-query", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@tanstack/react-query")>();
-  return {
-    ...actual,
-    useQueryClient: () => queryClientMocks,
-  };
-});
+const pendingProjection: CodexRoutingProjectionStatus = {
+  schemaVersion: 2,
+  routerProviderId: "router-needs-refresh",
+  state: "pending",
+  dependencyFingerprint: "pending-fingerprint",
+  generatedAt: "2026-08-30T00:00:00Z",
+  warnings: [],
+  routes: [],
+  lastErrorCode: "projection_publish_failed",
+};
+
 vi.mock("@/lib/api", () => ({
   universalProvidersApi: apiMocks,
   providersApi: {
@@ -132,7 +139,17 @@ vi.mock("@/lib/api/protocol-compatibility", async (importOriginal) => {
 });
 vi.mock("sonner", () => ({ toast: toastMocks }));
 vi.mock("@/components/universal/UniversalProviderCard", () => ({
-  UniversalProviderCard: () => null,
+  UniversalProviderCard: ({
+    provider,
+    onDelete,
+  }: {
+    provider: UniversalProvider;
+    onDelete: (id: string) => void;
+  }) => (
+    <button type="button" onClick={() => onDelete(provider.id)}>
+      Delete {provider.name}
+    </button>
+  ),
 }));
 vi.mock("@/components/universal/UniversalProviderFormModal", () => ({
   UniversalProviderFormModal: ({
@@ -164,8 +181,21 @@ vi.mock("@/components/universal/UniversalProviderFormModal", () => ({
 }));
 
 describe("UniversalProviderPanel Provider Set persistence", () => {
+  let queryClient: ReturnType<typeof createTestQueryClient>;
+
+  function renderPanel(
+    props: ComponentProps<typeof UniversalProviderPanel> = {},
+  ) {
+    return render(
+      <QueryClientProvider client={queryClient}>
+        <UniversalProviderPanel {...props} />
+      </QueryClientProvider>,
+    );
+  }
+
   beforeEach(() => {
     vi.clearAllMocks();
+    queryClient = createTestQueryClient();
     apiMocks.getAll.mockResolvedValue({});
     protocolMocks.preflight.mockResolvedValue(preflightOutcome);
     protocolMocks.prepare.mockResolvedValue(singlePreview);
@@ -180,10 +210,78 @@ describe("UniversalProviderPanel Provider Set persistence", () => {
     formSubmission.isNew = false;
   });
 
+  it("submits deletion once and removes the committed row without reloading the list", async () => {
+    const other = { ...provider, id: "other", name: "Other Gateway" };
+    apiMocks.getAll.mockResolvedValueOnce({ [provider.id]: provider, other });
+    let resolveDelete!: (result: boolean) => void;
+    apiMocks.delete.mockReturnValueOnce(
+      new Promise<boolean>((resolve) => {
+        resolveDelete = resolve;
+      }),
+    );
+
+    renderPanel();
+    const deleteRow = await screen.findByRole("button", {
+      name: "Delete Contract Gateway",
+    });
+    fireEvent.click(deleteRow);
+    const confirm = within(screen.getByRole("dialog")).getByRole("button", {
+      name: /^(delete|删除)$/i,
+    });
+    fireEvent.click(confirm);
+    expect(confirm).toBeDisabled();
+    fireEvent.click(confirm);
+    expect(apiMocks.delete).toHaveBeenCalledTimes(1);
+    expect(apiMocks.delete).toHaveBeenCalledWith(provider.id);
+    expect(deleteRow).toBeInTheDocument();
+
+    await act(async () => resolveDelete(true));
+
+    expect(deleteRow).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Delete Other Gateway" }),
+    ).toBeInTheDocument();
+    expect(apiMocks.getAll).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the row when deletion is rejected because a child is active", async () => {
+    apiMocks.getAll.mockResolvedValueOnce({ [provider.id]: provider });
+    apiMocks.delete.mockRejectedValueOnce(new Error("Active child"));
+
+    renderPanel();
+    const deleteRow = await screen.findByRole("button", {
+      name: "Delete Contract Gateway",
+    });
+    fireEvent.click(deleteRow);
+    fireEvent.click(
+      within(screen.getByRole("dialog")).getByRole("button", {
+        name: /^(delete|删除)$/i,
+      }),
+    );
+
+    await waitFor(() => expect(toastMocks.error).toHaveBeenCalledTimes(1));
+    expect(deleteRow).toBeInTheDocument();
+    expect(apiMocks.getAll).toHaveBeenCalledTimes(1);
+  });
+
   it("saves a new Codex-enabled Universal provider as unverified without deep probing", async () => {
     formSubmission.isNew = true;
+    protocolMocks.commit.mockResolvedValueOnce({
+      preview: singlePreview,
+      codexSnapshot: {
+        logicalProvider: {
+          id: "committed-universal-codex-source",
+          name: "Mixed Gateway",
+          settingsConfig: {},
+        },
+      },
+      status: "committed",
+      projectionErrorCode: null,
+      projections: [],
+    });
+    const handleCodexProviderSaved = vi.fn();
 
-    render(<UniversalProviderPanel />);
+    renderPanel({ onCodexProviderSaved: handleCodexProviderSaved });
     fireEvent.click(
       screen.getByRole("button", { name: "invoke-save-and-sync" }),
     );
@@ -213,10 +311,15 @@ describe("UniversalProviderPanel Provider Set persistence", () => {
     expect(toastMocks.success).toHaveBeenCalledWith(
       expect.stringContaining("has not been deeply verified"),
     );
+    expect(handleCodexProviderSaved).toHaveBeenCalledTimes(1);
+    expect(handleCodexProviderSaved).toHaveBeenCalledWith(
+      "committed-universal-codex-source",
+    );
   });
 
   it("deep-probes, prepares, and directly commits a Single plan", async () => {
-    render(<UniversalProviderPanel />);
+    const invalidateQueries = vi.spyOn(queryClient, "invalidateQueries");
+    renderPanel();
     expect(screen.queryByText("legacy-save-present")).toBeNull();
     fireEvent.click(
       screen.getByRole("button", { name: "invoke-save-and-sync" }),
@@ -241,36 +344,116 @@ describe("UniversalProviderPanel Provider Set persistence", () => {
       "accept_auto",
     );
     expect(apiMocks.saveAndSync).not.toHaveBeenCalled();
-    expect(queryClientMocks.invalidateQueries).toHaveBeenCalledWith({
+    expect(invalidateQueries).toHaveBeenCalledWith({
       queryKey: ["providers"],
     });
-    expect(queryClientMocks.invalidateQueries).toHaveBeenCalledWith({
+    expect(invalidateQueries).toHaveBeenCalledWith({
       queryKey: ["codex-provider-adaptation-summaries"],
     });
     expect(apiMocks.updateTrayMenu).toHaveBeenCalledTimes(1);
   });
 
-  it("reports a committed projection warning instead of a save failure or success", async () => {
+  it.each(["ready", "pending"] as const)(
+    "updates only the projection cache when a retry returns %s",
+    async (state) => {
+      protocolMocks.commit.mockResolvedValueOnce({
+        preview: singlePreview,
+        codexSnapshot: null,
+        status: "committed_with_projection_error",
+        projectionErrorCode: "codex_provider_set_live_projection_failed",
+        projections: [pendingProjection],
+      });
+      const retryResult: CodexRoutingProjectionStatus = {
+        ...pendingProjection,
+        state,
+        dependencyFingerprint: "retry-fingerprint",
+        lastErrorCode: state === "ready" ? null : "projection_publish_failed",
+      };
+      apiMocks.retryCodexMultiRouterProjection.mockResolvedValueOnce(
+        retryResult,
+      );
+
+      renderPanel();
+      fireEvent.click(
+        screen.getByRole("button", { name: "invoke-save-and-sync" }),
+      );
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Confirm test" }),
+      );
+
+      await waitFor(() => expect(callbackOutcome.resolved).toHaveBeenCalled());
+      expect(toastMocks.warning).toHaveBeenCalledWith(
+        expect.stringContaining("was saved"),
+        expect.objectContaining({
+          action: expect.objectContaining({ label: "Reproject" }),
+        }),
+      );
+      expect(toastMocks.success).not.toHaveBeenCalled();
+      expect(toastMocks.error).not.toHaveBeenCalled();
+
+      const activeKey = orchestrationProjectionQuery.queryKey;
+      const routerKey = codexMultiRouterProjectionQueryKey(
+        pendingProjection.routerProviderId,
+      );
+      expect(queryClient.getQueryData(activeKey)).toEqual(pendingProjection);
+      expect(queryClient.getQueryData(routerKey)).toEqual(pendingProjection);
+
+      apiMocks.getAll.mockClear();
+      apiMocks.updateTrayMenu.mockClear();
+      const invalidateQueries = vi.spyOn(queryClient, "invalidateQueries");
+      const cancelQueries = vi.spyOn(queryClient, "cancelQueries");
+      const warningOptions = toastMocks.warning.mock.calls[0]?.[1] as {
+        action?: { onClick?: () => void | Promise<void> };
+      };
+      await act(async () => {
+        await warningOptions.action?.onClick?.();
+      });
+      if (state === "ready") {
+        await waitFor(() =>
+          expect(toastMocks.success).toHaveBeenCalledWith(
+            "Current Codex configuration reprojected",
+          ),
+        );
+        expect(toastMocks.error).not.toHaveBeenCalled();
+      } else {
+        await waitFor(() =>
+          expect(toastMocks.error).toHaveBeenCalledWith(
+            "Reprojection failed. Try again later.",
+          ),
+        );
+        expect(toastMocks.success).not.toHaveBeenCalled();
+      }
+      expect(apiMocks.retryCodexMultiRouterProjection).toHaveBeenCalledWith(
+        "router-needs-refresh",
+      );
+      expect(cancelQueries).toHaveBeenCalledTimes(2);
+      expect(cancelQueries).toHaveBeenCalledWith({
+        queryKey: activeKey,
+        exact: true,
+      });
+      expect(cancelQueries).toHaveBeenCalledWith({
+        queryKey: routerKey,
+        exact: true,
+      });
+      expect(queryClient.getQueryData(activeKey)).toEqual(retryResult);
+      expect(queryClient.getQueryData(routerKey)).toEqual(retryResult);
+      expect(invalidateQueries).not.toHaveBeenCalled();
+      expect(apiMocks.getAll).not.toHaveBeenCalled();
+      expect(apiMocks.updateTrayMenu).not.toHaveBeenCalled();
+      expect(protocolMocks.preflight).toHaveBeenCalledTimes(1);
+      expect(protocolMocks.commit).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("reports a saved definition when a connected app fails to sync", async () => {
     protocolMocks.commit.mockResolvedValueOnce({
       preview: singlePreview,
-      codexSnapshot: null,
       status: "committed_with_projection_error",
-      projectionErrorCode: "codex_provider_set_live_projection_failed",
-      projections: [
-        {
-          schemaVersion: 2,
-          routerProviderId: "router-needs-refresh",
-          state: "pending",
-          dependencyFingerprint: "pending-fingerprint",
-          generatedAt: "2026-08-30T00:00:00Z",
-          warnings: [],
-          routes: [],
-          lastErrorCode: "projection_publish_failed",
-        },
-      ],
+      projectionErrorCode: "universal_provider_live_projection_failed",
+      projections: [],
     });
 
-    render(<UniversalProviderPanel />);
+    renderPanel();
     fireEvent.click(
       screen.getByRole("button", { name: "invoke-save-and-sync" }),
     );
@@ -280,23 +463,11 @@ describe("UniversalProviderPanel Provider Set persistence", () => {
 
     await waitFor(() => expect(callbackOutcome.resolved).toHaveBeenCalled());
     expect(toastMocks.warning).toHaveBeenCalledWith(
-      expect.stringContaining("was saved"),
-      expect.objectContaining({
-        action: expect.objectContaining({ label: "Reproject" }),
-      }),
+      "The universal provider was saved, but one or more connected apps could not be synced.",
+      undefined,
     );
     expect(toastMocks.success).not.toHaveBeenCalled();
     expect(toastMocks.error).not.toHaveBeenCalled();
-
-    const warningOptions = toastMocks.warning.mock.calls[0]?.[1] as {
-      action?: { onClick?: () => void | Promise<void> };
-    };
-    await act(async () => {
-      await warningOptions.action?.onClick?.();
-    });
-    expect(apiMocks.retryCodexMultiRouterProjection).toHaveBeenCalledWith(
-      "router-needs-refresh",
-    );
   });
 
   it("keeps advanced manual protocol separate from automatic probing", async () => {
@@ -310,7 +481,7 @@ describe("UniversalProviderPanel Provider Set persistence", () => {
     formSubmission.current = manualProvider;
     protocolMocks.prepare.mockResolvedValueOnce(singlePreview);
 
-    render(<UniversalProviderPanel />);
+    renderPanel();
     fireEvent.click(
       screen.getByRole("button", { name: "invoke-save-and-sync" }),
     );
@@ -331,7 +502,7 @@ describe("UniversalProviderPanel Provider Set persistence", () => {
   it("commits an automatic Split without a second split confirmation", async () => {
     protocolMocks.prepare.mockResolvedValueOnce(splitPreview);
 
-    render(<UniversalProviderPanel />);
+    renderPanel();
     fireEvent.click(
       screen.getByRole("button", { name: "invoke-save-and-sync" }),
     );
@@ -372,7 +543,7 @@ describe("UniversalProviderPanel Provider Set persistence", () => {
     });
     protocolMocks.prepare.mockResolvedValueOnce(blockedPreview);
 
-    render(<UniversalProviderPanel />);
+    renderPanel();
     fireEvent.click(
       screen.getByRole("button", { name: "invoke-save-and-sync" }),
     );
@@ -397,7 +568,7 @@ describe("UniversalProviderPanel Provider Set persistence", () => {
       new Error("database failure"),
     );
 
-    render(<UniversalProviderPanel />);
+    renderPanel();
     fireEvent.click(
       screen.getByRole("button", { name: "invoke-save-and-sync" }),
     );

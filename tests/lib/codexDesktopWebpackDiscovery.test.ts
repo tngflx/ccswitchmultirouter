@@ -170,6 +170,85 @@ describe("Codex Desktop initialized numeric Webpack discovery", () => {
     expect(result.registries).toEqual([AppServerRegistry]);
   });
 
+  it("discovers nested app-server registries when the generic candidate queue fills", () => {
+    class AppServerRegistry {
+      scope: object;
+
+      constructor(scope: object) {
+        this.scope = scope;
+      }
+
+      getForHostId(hostId: string) {
+        return (this.scope as { get: (id: string) => unknown }).get(hostId);
+      }
+
+      getAll() {
+        return [];
+      }
+
+      getImplForHostId(hostId: string) {
+        return (this.scope as { get: (id: string) => unknown }).get(hostId);
+      }
+    }
+
+    const filler = Array.from({ length: 300 }, (_, index) => [
+      `filler-${index}`,
+      {
+        exports: Object.fromEntries(
+          Array.from({ length: 128 }, (_, field) => [`field-${field}`, {}]),
+        ),
+      },
+    ]);
+    const cache = Object.fromEntries([
+      ...filler,
+      [
+        "nested-registry",
+        { exports: { nested: { registry: { AppServerRegistry } } } },
+      ],
+    ]);
+
+    const result = api.candidates(namespace(cache));
+
+    expect(result.candidateCount).toBe(32_768);
+    expect(result.truncated).toBe(true);
+    expect(result.registries).toEqual([AppServerRegistry]);
+  });
+
+  it("keeps inspecting initialized modules after the former module cutoff", () => {
+    class AppServerRegistry {
+      scope: object;
+
+      constructor(scope: object) {
+        this.scope = scope;
+      }
+
+      getForHostId(hostId: string) {
+        return (this.scope as { get: (id: string) => unknown }).get(hostId);
+      }
+
+      getAll() {
+        return [];
+      }
+
+      getImplForHostId(hostId: string) {
+        return (this.scope as { get: (id: string) => unknown }).get(hostId);
+      }
+    }
+
+    const cache = Object.fromEntries([
+      ...Array.from({ length: 16_384 }, (_, index) => [
+        `filler-${index}`,
+        { exports: {} },
+      ]),
+      ["late-registry", { exports: { AppServerRegistry } }],
+    ]);
+
+    const result = api.candidates(namespace(cache));
+
+    expect(result.moduleCount).toBe(16_385);
+    expect(result.registries).toEqual([AppServerRegistry]);
+  });
+
   it("accepts the explicitly exported runtime from a real ESM namespace", async () => {
     const client = new QueryClient();
     const sourceUrl = `data:text/javascript,export function __webpack_require__(){throw new Error('must not execute')}\n__webpack_require__.c={};`;
@@ -553,7 +632,7 @@ describe("Codex Desktop initialized numeric Webpack discovery", () => {
     const client = new QueryClient();
     const tooDeep = { next: { next: { next: { client } } } };
     const cache = Object.fromEntries(
-      Array.from({ length: 20_000 }, (_, index) => [
+      Array.from({ length: 40_000 }, (_, index) => [
         String(index),
         { exports: {} },
       ]),
@@ -562,7 +641,7 @@ describe("Codex Desktop initialized numeric Webpack discovery", () => {
       const result = api.candidates(namespace(cache));
       expect(result.runtimeCount).toBe(1);
       expect(result.moduleCount).toBeGreaterThan(0);
-      expect(result.moduleCount).toBeLessThan(20_000);
+      expect(result.moduleCount).toBe(32_768);
       expect(result.truncated).toBe(true);
       expect(
         api.candidates(namespace({ deep: { exports: tooDeep } })).queryClients,

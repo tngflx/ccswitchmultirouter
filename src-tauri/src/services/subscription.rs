@@ -1462,6 +1462,65 @@ async fn query_gemini_quota(access_token: &str) -> Result<SubscriptionQuota, Str
 
 // ── 入口函数 ──────────────────────────────────────────────
 
+/// Return the owning account from the same credentials used for the request.
+pub(crate) async fn get_codex_subscription_quota(
+) -> (Option<String>, Result<SubscriptionQuota, String>) {
+    let (token, account_id, status, message) = read_codex_credentials();
+    let quota = query_codex_subscription_quota(token, account_id.as_deref(), status, message).await;
+    (account_id, quota)
+}
+
+async fn query_codex_subscription_quota(
+    token: Option<String>,
+    account_id: Option<&str>,
+    status: CredentialStatus,
+    message: Option<String>,
+) -> Result<SubscriptionQuota, String> {
+    match status {
+        CredentialStatus::NotFound => Ok(SubscriptionQuota::not_found("codex")),
+        CredentialStatus::ParseError => Ok(SubscriptionQuota::error(
+            "codex",
+            CredentialStatus::ParseError,
+            message.unwrap_or_else(|| "Failed to parse credentials".to_string()),
+        )),
+        CredentialStatus::ReauthRequired => Ok(SubscriptionQuota::error(
+            "codex",
+            CredentialStatus::ReauthRequired,
+            message.unwrap_or_else(|| "Sign-in is required".to_string()),
+        )),
+        CredentialStatus::Expired => {
+            // 即使可能过期也尝试调用 API
+            if let Some(token) = token {
+                let result = query_codex_quota(
+                    &token,
+                    account_id,
+                    "codex",
+                    "Authentication failed. Please re-login with Codex CLI.",
+                )
+                .await?;
+                if result.success {
+                    return Ok(result);
+                }
+            }
+            Ok(SubscriptionQuota::error(
+                "codex",
+                CredentialStatus::Expired,
+                message.unwrap_or_else(|| "Codex OAuth token may be stale".to_string()),
+            ))
+        }
+        CredentialStatus::Valid => {
+            let token = token.expect("token must be Some when status is Valid");
+            query_codex_quota(
+                &token,
+                account_id,
+                "codex",
+                "Authentication failed. Please re-login with Codex CLI.",
+            )
+            .await
+        }
+    }
+}
+
 /// 查询指定 CLI 工具的官方订阅额度
 ///
 /// 瞬时传输失败以 `Err` 传播（前端 reject → retry + 保留上次成功值）。Expired
@@ -1504,53 +1563,7 @@ pub async fn get_subscription_quota(tool: &str) -> Result<SubscriptionQuota, Str
                 }
             }
         }
-        "codex" => {
-            let (token, account_id, status, message) = read_codex_credentials();
-
-            match status {
-                CredentialStatus::NotFound => Ok(SubscriptionQuota::not_found("codex")),
-                CredentialStatus::ParseError => Ok(SubscriptionQuota::error(
-                    "codex",
-                    CredentialStatus::ParseError,
-                    message.unwrap_or_else(|| "Failed to parse credentials".to_string()),
-                )),
-                CredentialStatus::ReauthRequired => Ok(SubscriptionQuota::error(
-                    "codex",
-                    CredentialStatus::ReauthRequired,
-                    message.unwrap_or_else(|| "Sign-in is required".to_string()),
-                )),
-                CredentialStatus::Expired => {
-                    // 即使可能过期也尝试调用 API
-                    if let Some(token) = token {
-                        let result = query_codex_quota(
-                            &token,
-                            account_id.as_deref(),
-                            "codex",
-                            "Authentication failed. Please re-login with Codex CLI.",
-                        )
-                        .await?;
-                        if result.success {
-                            return Ok(result);
-                        }
-                    }
-                    Ok(SubscriptionQuota::error(
-                        "codex",
-                        CredentialStatus::Expired,
-                        message.unwrap_or_else(|| "Codex OAuth token may be stale".to_string()),
-                    ))
-                }
-                CredentialStatus::Valid => {
-                    let token = token.expect("token must be Some when status is Valid");
-                    query_codex_quota(
-                        &token,
-                        account_id.as_deref(),
-                        "codex",
-                        "Authentication failed. Please re-login with Codex CLI.",
-                    )
-                    .await
-                }
-            }
-        }
+        "codex" => get_codex_subscription_quota().await.1,
         "gemini" => {
             let (token, refresh_token, status, message) = read_gemini_credentials();
 

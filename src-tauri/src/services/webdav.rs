@@ -221,13 +221,13 @@ pub async fn ensure_remote_directories(
     Ok(())
 }
 
-/// PUT bytes to a remote WebDAV URL.
+/// PUT bytes to a remote WebDAV URL and return its ETag if supplied.
 pub async fn put_bytes(
     url: &str,
     auth: &WebDavAuth,
     bytes: Vec<u8>,
     content_type: &str,
-) -> Result<(), AppError> {
+) -> Result<Option<String>, AppError> {
     let client = http_client::get();
     let resp = apply_auth(
         client
@@ -241,10 +241,10 @@ pub async fn put_bytes(
     .await
     .map_err(|e| webdav_transport_error("webdav.put_failed", "PUT 请求", "PUT request", url, &e))?;
 
-    if resp.status().is_success() {
-        return Ok(());
+    if !resp.status().is_success() {
+        return Err(webdav_status_error("PUT", resp.status(), url));
     }
-    Err(webdav_status_error("PUT", resp.status(), url))
+    Ok(response_etag(&resp).filter(|etag| !etag.trim().is_empty()))
 }
 
 /// GET bytes from a remote WebDAV URL. Returns `None` on 404.
@@ -274,11 +274,7 @@ pub async fn get_bytes(
     }
     ensure_content_length_within_limit(resp.headers(), max_bytes, url)?;
 
-    let etag = resp
-        .headers()
-        .get("etag")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
+    let etag = response_etag(&resp);
     let mut bytes = Vec::new();
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
@@ -318,11 +314,14 @@ pub async fn head_etag(url: &str, auth: &WebDavAuth) -> Result<Option<String>, A
     if !resp.status().is_success() {
         return Err(webdav_status_error("HEAD", resp.status(), url));
     }
-    Ok(resp
-        .headers()
-        .get("etag")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string()))
+    Ok(response_etag(&resp))
+}
+
+fn response_etag(resp: &reqwest::Response) -> Option<String> {
+    resp.headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
 }
 
 /// 列出一个目录下的直接子资源 URL。

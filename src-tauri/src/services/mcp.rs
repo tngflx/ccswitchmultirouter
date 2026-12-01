@@ -1,13 +1,53 @@
 use indexmap::IndexMap;
-use std::collections::HashMap;
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
-use crate::app_config::{AppType, McpServer};
+use crate::app_config::{AppType, McpServer, MultiAppConfig};
 use crate::error::AppError;
 use crate::mcp;
 use crate::store::AppState;
 
 static MCP_PROJECTION_LOCK: Mutex<()> = Mutex::new(());
+
+type McpImporter = fn(&mut MultiAppConfig) -> Result<usize, AppError>;
+
+#[derive(Serialize)]
+pub struct McpBulkToggleResult {
+    succeeded: Vec<String>,
+    failed: Vec<McpToggleFailure>,
+}
+
+#[derive(Serialize)]
+struct McpToggleFailure {
+    item: String,
+    error: String,
+}
+
+enum McpSelection<'a> {
+    Profile {
+        target_ids: &'a [String],
+        project_after_provider_switch: bool,
+    },
+    Toggle {
+        server_ids: &'a [String],
+        enabled: bool,
+    },
+}
+
+enum McpSelectionWarning {
+    Toggle(McpToggleFailure),
+    Projection(String),
+}
+
+impl McpSelectionWarning {
+    fn into_message(self) -> String {
+        match self {
+            Self::Toggle(failure) => failure.error,
+            Self::Projection(message) => message,
+        }
+    }
+}
 
 /// MCP 相关业务逻辑（v3.7.0 统一结构）
 pub struct McpService;
@@ -73,6 +113,237 @@ impl McpService {
                     .map(|_| ())
             },
         )
+    }
+
+    /// Toggle the requested servers from one inventory snapshot.
+    pub fn bulk_toggle_app(
+        state: &AppState,
+        server_ids: Vec<String>,
+        app: AppType,
+        enabled: bool,
+    ) -> Result<McpBulkToggleResult, AppError> {
+        let _guard = MCP_PROJECTION_LOCK.lock()?;
+        let warnings = Self::apply_selection(
+            state,
+            &app,
+            McpSelection::Toggle {
+                server_ids: &server_ids,
+                enabled,
+            },
+        )?;
+        Ok(Self::bulk_toggle_result(server_ids, warnings))
+    }
+
+    fn bulk_toggle_result(
+        mut server_ids: Vec<String>,
+        warnings: Vec<McpSelectionWarning>,
+    ) -> McpBulkToggleResult {
+        let mut failed = Vec::new();
+        for warning in warnings {
+            match warning {
+                McpSelectionWarning::Toggle(failure) => failed.push(failure),
+                McpSelectionWarning::Projection(message) => log::error!("{message}"),
+            }
+        }
+        let failed_ids = failed
+            .iter()
+            .map(|failure| failure.item.as_str())
+            .collect::<HashSet<_>>();
+        server_ids.retain(|id| !failed_ids.contains(id.as_str()));
+        McpBulkToggleResult {
+            succeeded: server_ids,
+            failed,
+        }
+    }
+
+    /// Apply one profile's MCP selection using a single snapshot under the projection lock.
+    pub(crate) fn apply_profile_servers(
+        state: &AppState,
+        app: &AppType,
+        target_ids: &[String],
+        project_after_provider_switch: bool,
+    ) -> Result<Vec<String>, AppError> {
+        let _guard = match MCP_PROJECTION_LOCK.lock() {
+            Ok(guard) => guard,
+            Err(error) => {
+                return Ok(vec![format!(
+                    "[{}] apply MCP profile failed: {error}",
+                    app.as_str()
+                )]);
+            }
+        };
+        Self::apply_selection(
+            state,
+            app,
+            McpSelection::Profile {
+                target_ids,
+                project_after_provider_switch,
+            },
+        )
+        .map(|warnings| {
+            warnings
+                .into_iter()
+                .map(McpSelectionWarning::into_message)
+                .collect()
+        })
+    }
+
+    fn apply_selection(
+        state: &AppState,
+        app: &AppType,
+        selection: McpSelection<'_>,
+    ) -> Result<Vec<McpSelectionWarning>, AppError> {
+        Self::apply_selection_with(
+            app,
+            selection,
+            || Self::get_all_servers(state),
+            |servers, id| match id {
+                Some(id) => Self::project_server_change(state, servers, id, app),
+                None => Self::project_servers_to_app(state, servers, app),
+            },
+            |id, enabled| {
+                state
+                    .db
+                    .update_mcp_server_app_enabled(id, app, enabled)?
+                    .ok_or_else(|| AppError::Database(format!("MCP server '{id}' was removed")))?;
+                Ok(())
+            },
+        )
+    }
+
+    fn apply_selection_with(
+        app: &AppType,
+        selection: McpSelection<'_>,
+        load: impl FnOnce() -> Result<IndexMap<String, McpServer>, AppError>,
+        mut project: impl FnMut(&IndexMap<String, McpServer>, Option<&str>) -> Result<(), AppError>,
+        mut commit: impl FnMut(&str, bool) -> Result<(), AppError>,
+    ) -> Result<Vec<McpSelectionWarning>, AppError> {
+        let mut servers = load()?;
+        let app_name = app.as_str();
+        let mut warnings = Vec::new();
+        let (changes, project_after_provider_switch) = match selection {
+            McpSelection::Profile {
+                target_ids,
+                project_after_provider_switch,
+            } => {
+                warnings.extend(
+                    target_ids
+                        .iter()
+                        .filter(|id| !servers.contains_key(id.as_str()))
+                        .map(|id| {
+                            McpSelectionWarning::Projection(format!(
+                                "[{app_name}] MCP '{id}' no longer exists, skipped"
+                            ))
+                        }),
+                );
+                let enabled_ids = target_ids
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<HashSet<_>>();
+                let changes = servers
+                    .iter()
+                    .filter_map(|(id, server)| {
+                        let enabled = enabled_ids.contains(id.as_str());
+                        if enabled == server.apps.is_enabled_for(app) {
+                            return None;
+                        }
+                        Some((id.clone(), enabled))
+                    })
+                    .collect::<Vec<_>>();
+                (changes, project_after_provider_switch)
+            }
+            McpSelection::Toggle {
+                server_ids,
+                enabled,
+            } => {
+                let mut seen = HashSet::new();
+                let changes = server_ids
+                    .iter()
+                    .filter(|id| seen.insert(id.as_str()))
+                    .filter(|&id| {
+                        servers
+                            .get(id)
+                            .is_some_and(|server| enabled != server.apps.is_enabled_for(app))
+                    })
+                    .map(|id| (id.clone(), enabled))
+                    .collect();
+                (changes, false)
+            }
+        };
+        let toggle_failed = |id: String, enabled, error| {
+            let error = format!("[{app_name}] toggle MCP '{id}' -> {enabled} failed: {error}");
+            McpSelectionWarning::Toggle(McpToggleFailure { item: id, error })
+        };
+        if changes.is_empty() {
+            if project_after_provider_switch {
+                if let Err(error) = project(&servers, None) {
+                    warnings.push(McpSelectionWarning::Projection(format!(
+                        "[{app_name}] MCP projection failed: {error}"
+                    )));
+                }
+            }
+            return Ok(warnings);
+        }
+
+        if matches!(app, AppType::Codex) {
+            for (id, enabled) in &changes {
+                servers[id].apps.set_enabled_for(app, *enabled);
+            }
+            if project(&servers, None).is_ok() {
+                let mut failed_write = false;
+                for (id, enabled) in changes {
+                    if let Err(error) = commit(&id, enabled) {
+                        servers[&id].apps.set_enabled_for(app, !enabled);
+                        warnings.push(toggle_failed(id, enabled, error));
+                        failed_write = true;
+                    }
+                }
+                if failed_write {
+                    if let Err(error) = project(&servers, None) {
+                        warnings.push(McpSelectionWarning::Projection(format!(
+                            "[{app_name}] Failed to restore MCP projection: {error}"
+                        )));
+                    }
+                }
+                return Ok(warnings);
+            }
+
+            // A single conflicting server can reject the entire Codex table.
+            // Retry changes independently to preserve successful toggles.
+            for (id, enabled) in &changes {
+                servers[id].apps.set_enabled_for(app, !enabled);
+            }
+        }
+
+        let mut projected = false;
+        for (id, enabled) in changes {
+            servers[&id].apps.set_enabled_for(app, enabled);
+            if let Err(error) = project(&servers, Some(&id)) {
+                servers[&id].apps.set_enabled_for(app, !enabled);
+                warnings.push(toggle_failed(id, enabled, error));
+                continue;
+            }
+            projected = true;
+            if let Err(error) = commit(&id, enabled) {
+                servers[&id].apps.set_enabled_for(app, !enabled);
+                let restoration = project(&servers, Some(&id));
+                warnings.push(toggle_failed(id, enabled, error));
+                if let Err(restore_error) = restoration {
+                    projected = false;
+                    warnings.push(McpSelectionWarning::Projection(format!(
+                        "[{app_name}] Failed to restore MCP projection: {restore_error}"
+                    )));
+                }
+            }
+        }
+        if project_after_provider_switch && !projected {
+            if let Err(error) = project(&servers, None) {
+                warnings.push(McpSelectionWarning::Projection(format!(
+                    "[{app_name}] MCP projection failed: {error}"
+                )));
+            }
+        }
+        Ok(warnings)
     }
 
     fn apply_server_change(
@@ -327,223 +598,75 @@ impl McpService {
         Ok(())
     }
 
-    /// 从 Claude 导入 MCP（v3.7.0 已更新为统一结构）
     pub fn import_from_claude(state: &AppState) -> Result<usize, AppError> {
-        let _guard = MCP_PROJECTION_LOCK.lock()?;
-        // 创建临时 MultiAppConfig 用于导入
-        let mut temp_config = crate::app_config::MultiAppConfig::default();
-
-        // 调用原有的导入逻辑（从 mcp.rs）
-        let count = crate::mcp::import_from_claude(&mut temp_config)?;
-
-        let mut new_count = 0;
-
-        // 如果有导入的服务器，保存到数据库
-        if count > 0 {
-            if let Some(servers) = &temp_config.mcp.servers {
-                let mut existing = state.db.get_all_mcp_servers()?;
-                for server in servers.values() {
-                    // 已存在：仅启用 Claude，不覆盖其他字段（与导入模块语义保持一致）
-                    let to_save = if let Some(existing_server) = existing.get(&server.id) {
-                        let mut merged = existing_server.clone();
-                        merged.apps.claude = true;
-                        merged
-                    } else {
-                        // 真正的新服务器
-                        new_count += 1;
-                        server.clone()
-                    };
-
-                    state.db.save_mcp_server(&to_save)?;
-                    existing.insert(to_save.id.clone(), to_save.clone());
-
-                    // 导入是读取已有配置，不应反向写回任何应用的 live 配置。
-                    // 显式编辑、启用/禁用或手动同步时再执行写回。
-                }
-            }
-        }
-
-        Ok(new_count)
+        Self::import_one(state, AppType::Claude, mcp::import_from_claude)
     }
 
-    /// 从 Codex 导入 MCP（v3.7.0 已更新为统一结构）
     pub fn import_from_codex(state: &AppState) -> Result<usize, AppError> {
-        let _guard = MCP_PROJECTION_LOCK.lock()?;
-        // 创建临时 MultiAppConfig 用于导入
-        let mut temp_config = crate::app_config::MultiAppConfig::default();
-
-        // 调用原有的导入逻辑（从 mcp.rs）
-        let count = crate::mcp::import_from_codex(&mut temp_config)?;
-
-        let mut new_count = 0;
-
-        // 如果有导入的服务器，保存到数据库
-        if count > 0 {
-            if let Some(servers) = &temp_config.mcp.servers {
-                let mut existing = state.db.get_all_mcp_servers()?;
-                for server in servers.values() {
-                    // 已存在：仅启用 Codex，不覆盖其他字段（与导入模块语义保持一致）
-                    let to_save = if let Some(existing_server) = existing.get(&server.id) {
-                        let mut merged = existing_server.clone();
-                        merged.apps.codex = true;
-                        merged
-                    } else {
-                        // 真正的新服务器
-                        new_count += 1;
-                        server.clone()
-                    };
-
-                    state.db.save_mcp_server(&to_save)?;
-                    existing.insert(to_save.id.clone(), to_save.clone());
-
-                    // 导入是读取已有配置，不应反向写回任何应用的 live 配置。
-                    // 显式编辑、启用/禁用或手动同步时再执行写回。
-                }
-            }
-        }
-
-        Ok(new_count)
+        Self::import_one(state, AppType::Codex, mcp::import_from_codex)
     }
 
-    /// 从 Gemini 导入 MCP（v3.7.0 已更新为统一结构）
     pub fn import_from_gemini(state: &AppState) -> Result<usize, AppError> {
-        let _guard = MCP_PROJECTION_LOCK.lock()?;
-        // 创建临时 MultiAppConfig 用于导入
-        let mut temp_config = crate::app_config::MultiAppConfig::default();
-
-        // 调用原有的导入逻辑（从 mcp.rs）
-        let count = crate::mcp::import_from_gemini(&mut temp_config)?;
-
-        let mut new_count = 0;
-
-        // 如果有导入的服务器，保存到数据库
-        if count > 0 {
-            if let Some(servers) = &temp_config.mcp.servers {
-                let mut existing = state.db.get_all_mcp_servers()?;
-                for server in servers.values() {
-                    // 已存在：仅启用 Gemini，不覆盖其他字段（与导入模块语义保持一致）
-                    let to_save = if let Some(existing_server) = existing.get(&server.id) {
-                        let mut merged = existing_server.clone();
-                        merged.apps.gemini = true;
-                        merged
-                    } else {
-                        // 真正的新服务器
-                        new_count += 1;
-                        server.clone()
-                    };
-
-                    state.db.save_mcp_server(&to_save)?;
-                    existing.insert(to_save.id.clone(), to_save.clone());
-
-                    // 导入是读取已有配置，不应反向写回任何应用的 live 配置。
-                    // 显式编辑、启用/禁用或手动同步时再执行写回。
-                }
-            }
-        }
-
-        Ok(new_count)
+        Self::import_one(state, AppType::Gemini, mcp::import_from_gemini)
     }
 
-    /// 从 Grok Build 的 `[mcp_servers]` 导入 MCP。
     pub fn import_from_grokbuild(state: &AppState) -> Result<usize, AppError> {
-        let _guard = MCP_PROJECTION_LOCK.lock()?;
-        let mut temp_config = crate::app_config::MultiAppConfig::default();
-        let count = crate::mcp::import_from_grokbuild(&mut temp_config)?;
-        let mut new_count = 0;
-
-        if count > 0 {
-            if let Some(servers) = &temp_config.mcp.servers {
-                let mut existing = state.db.get_all_mcp_servers()?;
-                for server in servers.values() {
-                    let to_save = if let Some(existing_server) = existing.get(&server.id) {
-                        let mut merged = existing_server.clone();
-                        merged.apps.grokbuild = true;
-                        merged
-                    } else {
-                        new_count += 1;
-                        server.clone()
-                    };
-                    state.db.save_mcp_server(&to_save)?;
-                    existing.insert(to_save.id.clone(), to_save);
-                }
-            }
-        }
-        Ok(new_count)
+        Self::import_one(state, AppType::GrokBuild, mcp::import_from_grokbuild)
     }
 
-    /// 从 OpenCode 导入 MCP（v3.9.2+ 新增）
     pub fn import_from_opencode(state: &AppState) -> Result<usize, AppError> {
-        let _guard = MCP_PROJECTION_LOCK.lock()?;
-        // 创建临时 MultiAppConfig 用于导入
-        let mut temp_config = crate::app_config::MultiAppConfig::default();
-
-        // 调用原有的导入逻辑（从 mcp/opencode.rs）
-        let count = crate::mcp::import_from_opencode(&mut temp_config)?;
-
-        let mut new_count = 0;
-
-        // 如果有导入的服务器，保存到数据库
-        if count > 0 {
-            if let Some(servers) = &temp_config.mcp.servers {
-                let mut existing = state.db.get_all_mcp_servers()?;
-                for server in servers.values() {
-                    // 已存在：仅启用 OpenCode，不覆盖其他字段（与导入模块语义保持一致）
-                    let to_save = if let Some(existing_server) = existing.get(&server.id) {
-                        let mut merged = existing_server.clone();
-                        merged.apps.opencode = true;
-                        merged
-                    } else {
-                        // 真正的新服务器
-                        new_count += 1;
-                        server.clone()
-                    };
-
-                    state.db.save_mcp_server(&to_save)?;
-                    existing.insert(to_save.id.clone(), to_save.clone());
-
-                    // 导入是读取已有配置，不应反向写回任何应用的 live 配置。
-                    // 显式编辑、启用/禁用或手动同步时再执行写回。
-                }
-            }
-        }
-
-        Ok(new_count)
+        Self::import_one(state, AppType::OpenCode, mcp::import_from_opencode)
     }
 
-    /// 从 Hermes 导入 MCP
     pub fn import_from_hermes(state: &AppState) -> Result<usize, AppError> {
-        let _guard = MCP_PROJECTION_LOCK.lock()?;
-        // 创建临时 MultiAppConfig 用于导入
-        let mut temp_config = crate::app_config::MultiAppConfig::default();
+        Self::import_one(state, AppType::Hermes, mcp::import_from_hermes)
+    }
 
-        // 调用导入逻辑（从 mcp/hermes.rs）
-        let count = crate::mcp::import_from_hermes(&mut temp_config)?;
+    fn import_one(
+        state: &AppState,
+        app: AppType,
+        importer: McpImporter,
+    ) -> Result<usize, AppError> {
+        let _guard = MCP_PROJECTION_LOCK.lock()?;
+        Self::import_from_app(state, &app, importer, &mut None)
+    }
+
+    fn import_from_app(
+        state: &AppState,
+        app: &AppType,
+        importer: McpImporter,
+        inventory: &mut Option<IndexMap<String, McpServer>>,
+    ) -> Result<usize, AppError> {
+        let mut config = MultiAppConfig::default();
+        if importer(&mut config)? == 0 {
+            return Ok(0);
+        }
+        let Some(discovered) = config.mcp.servers else {
+            return Ok(0);
+        };
+        let inventory = match inventory {
+            Some(servers) => servers,
+            None => inventory.insert(Self::get_all_servers(state)?),
+        };
 
         let mut new_count = 0;
-
-        // 如果有导入的服务器，保存到数据库
-        if count > 0 {
-            if let Some(servers) = &temp_config.mcp.servers {
-                let mut existing = state.db.get_all_mcp_servers()?;
-                for server in servers.values() {
-                    // 已存在：仅启用 Hermes，不覆盖其他字段（与导入模块语义保持一致）
-                    let to_save = if let Some(existing_server) = existing.get(&server.id) {
-                        let mut merged = existing_server.clone();
-                        merged.apps.hermes = true;
-                        merged
-                    } else {
-                        // 真正的新服务器
-                        new_count += 1;
-                        server.clone()
-                    };
-
-                    state.db.save_mcp_server(&to_save)?;
-                    existing.insert(to_save.id.clone(), to_save.clone());
-
-                    // 导入是读取已有配置，不应反向写回任何应用的 live 配置。
-                    // 显式编辑、启用/禁用或手动同步时再执行写回。
+        for imported in discovered.into_values() {
+            let (server, is_new) = match inventory.get(&imported.id) {
+                Some(existing) => {
+                    if existing.apps.is_enabled_for(app) {
+                        continue;
+                    }
+                    let mut merged = existing.clone();
+                    merged.apps.set_enabled_for(app, true);
+                    (merged, false)
                 }
-            }
+                None => (imported, true),
+            };
+
+            // Import merges into the inventory. The native configs are only sources here.
+            state.db.save_mcp_server(&server)?;
+            inventory.insert(server.id.clone(), server);
+            new_count += usize::from(is_new);
         }
 
         Ok(new_count)
@@ -556,21 +679,24 @@ impl McpService {
     /// `unwrap_or(0)` 吞错，坏文件只会表现为"导入成功 0 个"，用户
     /// 无从得知哪个应用出了问题。
     pub fn import_from_all_apps(state: &AppState) -> Result<usize, AppError> {
+        let _guard = MCP_PROJECTION_LOCK.lock()?;
+        let mut inventory = None;
         let mut total = 0;
         let mut failures: Vec<String> = Vec::new();
 
-        let results: [(&str, Result<usize, AppError>); 6] = [
-            ("claude", Self::import_from_claude(state)),
-            ("codex", Self::import_from_codex(state)),
-            ("gemini", Self::import_from_gemini(state)),
-            ("grokbuild", Self::import_from_grokbuild(state)),
-            ("opencode", Self::import_from_opencode(state)),
-            ("hermes", Self::import_from_hermes(state)),
+        let importers: [(AppType, McpImporter); 6] = [
+            (AppType::Claude, mcp::import_from_claude),
+            (AppType::Codex, mcp::import_from_codex),
+            (AppType::Gemini, mcp::import_from_gemini),
+            (AppType::GrokBuild, mcp::import_from_grokbuild),
+            (AppType::OpenCode, mcp::import_from_opencode),
+            (AppType::Hermes, mcp::import_from_hermes),
         ];
-        for (app, result) in results {
-            match result {
+        for (app, importer) in importers {
+            match Self::import_from_app(state, &app, importer, &mut inventory) {
                 Ok(count) => total += count,
                 Err(err) => {
+                    let app = app.as_str();
                     log::warn!("从 {app} 导入 MCP 失败: {err}");
                     failures.push(format!("{app}: {err}"));
                 }
@@ -620,6 +746,414 @@ mod tests {
         AppState::new(Arc::new(
             crate::database::Database::memory().expect("memory database"),
         ))
+    }
+
+    #[test]
+    #[serial]
+    fn import_all_reads_inventory_once_and_skips_unchanged_writes() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _home = TestHomeGuard::new();
+        let claude_path = crate::config::get_claude_mcp_path();
+        let codex_path = crate::codex_config::get_codex_config_path();
+        let claude = r#"{"mcpServers":{"shared":{"type":"stdio","command":"from-claude"}}}"#;
+        let codex = "[mcp_servers.shared]\ncommand = 'from-codex'\n";
+        for (path, contents) in [(&claude_path, claude), (&codex_path, codex)] {
+            std::fs::create_dir_all(path.parent().unwrap()).expect("create config directory");
+            std::fs::write(path, contents).expect("seed native MCP config");
+        }
+
+        let state = state();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&reads);
+        state
+            .db
+            .conn
+            .lock()
+            .unwrap()
+            .authorizer(Some(move |context: AuthContext<'_>| {
+                if matches!(
+                    context.action,
+                    AuthAction::Read {
+                        table_name: "mcp_servers",
+                        column_name: "server_config",
+                    }
+                ) {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
+                Authorization::Allow
+            }));
+        let changes = || {
+            state
+                .db
+                .conn
+                .lock()
+                .unwrap()
+                .query_row("SELECT total_changes()", [], |row| row.get::<_, i64>(0))
+                .expect("read SQLite write count")
+        };
+
+        assert_eq!(McpService::import_from_all_apps(&state).unwrap(), 1);
+        assert_eq!(reads.swap(0, Ordering::Relaxed), 1);
+        let after_import = changes();
+        assert_eq!(McpService::import_from_all_apps(&state).unwrap(), 0);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        assert_eq!(changes(), after_import);
+
+        let inventory = McpService::get_all_servers(&state).unwrap();
+        let shared = &inventory["shared"];
+        assert_eq!(inventory.len(), 1);
+        assert_eq!(shared.server["command"], "from-claude");
+        assert!(shared.apps.claude && shared.apps.codex);
+        assert_eq!(std::fs::read_to_string(claude_path).unwrap(), claude);
+        assert_eq!(std::fs::read_to_string(codex_path).unwrap(), codex);
+    }
+
+    fn seed_profile_server(state: &AppState, id: &str, enabled: bool) {
+        let mut row = server(McpApps {
+            claude: true,
+            codex: enabled,
+            ..McpApps::default()
+        });
+        row.id = id.into();
+        state.db.save_mcp_server(&row).expect("seed server");
+    }
+
+    fn enabled_codex_servers(servers: &IndexMap<String, McpServer>) -> Vec<String> {
+        servers
+            .values()
+            .filter(|server| server.apps.codex)
+            .map(|server| server.id.clone())
+            .collect()
+    }
+
+    #[test]
+    #[serial]
+    fn codex_profile_restores_live_if_mcp_receipt_publication_fails() {
+        let _home = TestHomeGuard::new();
+        std::fs::create_dir_all(crate::codex_config::get_codex_config_dir())
+            .expect("create Codex home");
+        let path = crate::codex_config::get_codex_config_path();
+        std::fs::write(&path, "[mcp_servers.user]\ncommand = 'user'\n")
+            .expect("seed Codex Live config");
+        let state = state();
+        seed_profile_server(&state, "old", true);
+        seed_profile_server(&state, "new", false);
+        McpService::sync_enabled_for_app(&state, &AppType::Codex).expect("project old selection");
+        let before_config = std::fs::read(&path).expect("capture Live config");
+        let receipt_key = "codex_mcp_ownership_receipts_v1";
+        let before_receipt = state.db.get_setting(receipt_key).expect("read old receipt");
+        let target = ["new".into()];
+
+        // The first trigger fails while staging the receipt. The second allows the
+        // receipt and Live writes, then fails when SQLite commits the transaction.
+        for (trigger, expected) in [
+            (
+                "CREATE TRIGGER fail_mcp_receipt BEFORE INSERT ON settings
+                 WHEN NEW.key = 'codex_mcp_ownership_receipts_v1'
+                 BEGIN SELECT RAISE(ABORT, 'fixture receipt write failure'); END;",
+                "fixture receipt write failure",
+            ),
+            (
+                "PRAGMA foreign_keys = ON;
+                 CREATE TABLE receipt_parent (id INTEGER PRIMARY KEY);
+                 CREATE TABLE deferred_receipt_failure (
+                     parent_id INTEGER REFERENCES receipt_parent(id) DEFERRABLE INITIALLY DEFERRED
+                 );
+                 CREATE TRIGGER fail_mcp_receipt AFTER INSERT ON settings
+                 WHEN NEW.key = 'codex_mcp_ownership_receipts_v1'
+                 BEGIN INSERT INTO deferred_receipt_failure VALUES (1); END;",
+                "FOREIGN KEY constraint failed",
+            ),
+        ] {
+            state
+                .db
+                .conn
+                .lock()
+                .unwrap()
+                .execute_batch(trigger)
+                .unwrap();
+            let warnings =
+                McpService::apply_profile_servers(&state, &AppType::Codex, &target, false)
+                    .expect("apply profile with receipt failure");
+            assert_eq!(warnings.len(), 2);
+            assert!(
+                warnings.iter().all(|warning| warning.contains(expected)),
+                "{warnings:?}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), before_config);
+            assert_eq!(state.db.get_setting(receipt_key).unwrap(), before_receipt);
+            let saved = state.db.get_all_mcp_servers().expect("read MCP flags");
+            assert_eq!(enabled_codex_servers(&saved), ["old"]);
+            state
+                .db
+                .conn
+                .lock()
+                .unwrap()
+                .execute_batch("DROP TRIGGER fail_mcp_receipt;")
+                .unwrap();
+        }
+
+        let warnings = McpService::apply_profile_servers(&state, &AppType::Codex, &target, false)
+            .expect("retry profile");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let saved = state.db.get_all_mcp_servers().expect("read MCP flags");
+        assert_eq!(enabled_codex_servers(&saved), ["new"]);
+        let config = std::fs::read_to_string(&path).expect("read Live config after retry");
+        assert!(config.contains("[mcp_servers.user]"));
+        assert!(config.contains("[mcp_servers.new]"));
+        assert!(!config.contains("[mcp_servers.old]"));
+        let receipt = state.db.get_setting(receipt_key).unwrap().unwrap();
+        assert!(receipt.contains("new"));
+        assert!(!receipt.contains("old"));
+    }
+
+    #[test]
+    fn codex_profile_projects_once_for_any_number_of_changes() {
+        for row_count in [2, 64] {
+            let state = state();
+            let desired_ids = (0..row_count)
+                .filter(|index| index % 2 == 0)
+                .map(|index| format!("server-{index:03}"))
+                .collect::<Vec<_>>();
+            for index in 0..row_count {
+                seed_profile_server(&state, &format!("server-{index:03}"), index % 2 == 1);
+            }
+
+            for (expected_projections, expected_commits) in [(1, row_count), (0, 0)] {
+                let mut snapshots = 0;
+                let mut projections = 0;
+                let mut commits = 0;
+                let warnings = McpService::apply_selection_with(
+                    &AppType::Codex,
+                    McpSelection::Profile {
+                        target_ids: &desired_ids,
+                        project_after_provider_switch: false,
+                    },
+                    || {
+                        snapshots += 1;
+                        state.db.get_all_mcp_servers()
+                    },
+                    |servers, id| {
+                        assert!(id.is_none());
+                        assert_eq!(enabled_codex_servers(servers), desired_ids);
+                        projections += 1;
+                        Ok(())
+                    },
+                    |id, enabled| {
+                        commits += 1;
+                        state
+                            .db
+                            .update_mcp_server_app_enabled(id, &AppType::Codex, enabled)
+                            .map(|_| ())
+                    },
+                )
+                .expect("apply profile");
+
+                assert!(warnings.is_empty());
+                assert_eq!(snapshots, 1);
+                assert_eq!(projections, expected_projections);
+                assert_eq!(commits, expected_commits);
+                let saved = state.db.get_all_mcp_servers().expect("read saved flags");
+                assert_eq!(enabled_codex_servers(&saved), desired_ids);
+                assert!(saved.values().all(|server| server.apps.claude));
+            }
+        }
+    }
+
+    #[test]
+    fn codex_profile_reverts_only_failed_writes_in_its_projection() {
+        let state = state();
+        seed_profile_server(&state, "broken", true);
+        seed_profile_server(&state, "healthy", false);
+        let mut projections = Vec::new();
+        let warnings = McpService::apply_selection_with(
+            &AppType::Codex,
+            McpSelection::Profile {
+                target_ids: &["healthy".into(), "missing".into()],
+                project_after_provider_switch: false,
+            },
+            || state.db.get_all_mcp_servers(),
+            |servers, id| {
+                assert!(id.is_none());
+                projections.push(enabled_codex_servers(servers));
+                Ok(())
+            },
+            |id, enabled| {
+                if id == "broken" {
+                    return Err(AppError::Database("simulated write failure".into()));
+                }
+                state
+                    .db
+                    .update_mcp_server_app_enabled(id, &AppType::Codex, enabled)
+                    .map(|_| ())
+            },
+        )
+        .expect("apply profile")
+        .into_iter()
+        .map(McpSelectionWarning::into_message)
+        .collect::<Vec<_>>();
+
+        let saved = state.db.get_all_mcp_servers().expect("read saved flags");
+        assert_eq!(projections[0], ["healthy"]);
+        assert_eq!(projections.len(), 2);
+        assert_eq!(projections[1], ["broken", "healthy"]);
+        assert_eq!(projections[1], enabled_codex_servers(&saved));
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].contains("MCP 'missing' no longer exists"));
+        assert!(warnings[1].contains("toggle MCP 'broken' -> false failed"));
+    }
+
+    #[test]
+    fn codex_profile_recovers_valid_changes_after_a_projection_conflict() {
+        let state = state();
+        seed_profile_server(&state, "broken", false);
+        seed_profile_server(&state, "healthy", false);
+        let mut snapshots = 0;
+        let mut projections = Vec::new();
+        let warnings = McpService::apply_selection_with(
+            &AppType::Codex,
+            McpSelection::Profile {
+                target_ids: &["broken".into(), "healthy".into()],
+                project_after_provider_switch: false,
+            },
+            || {
+                snapshots += 1;
+                state.db.get_all_mcp_servers()
+            },
+            |servers, id| {
+                projections.push(id.map(str::to_owned));
+                if servers["broken"].apps.codex {
+                    return Err(AppError::McpValidation(
+                        "simulated ownership conflict".into(),
+                    ));
+                }
+                assert_eq!(enabled_codex_servers(servers), ["healthy"]);
+                Ok(())
+            },
+            |id, enabled| {
+                assert_eq!(id, "healthy");
+                state
+                    .db
+                    .update_mcp_server_app_enabled(id, &AppType::Codex, enabled)
+                    .map(|_| ())
+            },
+        )
+        .expect("apply profile")
+        .into_iter()
+        .map(McpSelectionWarning::into_message)
+        .collect::<Vec<_>>();
+
+        assert_eq!(snapshots, 1);
+        assert_eq!(
+            projections,
+            [None, Some("broken".into()), Some("healthy".into())]
+        );
+        let saved = state.db.get_all_mcp_servers().expect("read saved flags");
+        assert_eq!(enabled_codex_servers(&saved), ["healthy"]);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("toggle MCP 'broken' -> true failed"));
+    }
+
+    #[test]
+    fn codex_bulk_toggle_loads_and_projects_once_for_many_requested_servers() {
+        for row_count in [2, 64] {
+            let state = state();
+            let server_ids = (0..row_count)
+                .map(|index| format!("server-{index:03}"))
+                .collect::<Vec<_>>();
+            for id in &server_ids {
+                seed_profile_server(&state, id, false);
+            }
+            seed_profile_server(&state, "untouched", true);
+
+            for enabled in [true, false] {
+                let mut snapshots = 0;
+                let mut projections = 0;
+                let mut commits = 0;
+                let mut expected = if enabled {
+                    server_ids.clone()
+                } else {
+                    Vec::new()
+                };
+                expected.push("untouched".to_string());
+
+                let warnings = McpService::apply_selection_with(
+                    &AppType::Codex,
+                    McpSelection::Toggle {
+                        server_ids: &server_ids,
+                        enabled,
+                    },
+                    || {
+                        snapshots += 1;
+                        state.db.get_all_mcp_servers()
+                    },
+                    |servers, id| {
+                        projections += 1;
+                        assert!(id.is_none());
+                        assert_eq!(enabled_codex_servers(servers), expected);
+                        Ok(())
+                    },
+                    |id, enabled| {
+                        commits += 1;
+                        state
+                            .db
+                            .update_mcp_server_app_enabled(id, &AppType::Codex, enabled)
+                            .map(|_| ())
+                    },
+                )
+                .expect("bulk toggle");
+                let result = McpService::bulk_toggle_result(server_ids.clone(), warnings);
+                assert_eq!(result.succeeded, server_ids);
+                assert!(result.failed.is_empty());
+                assert_eq!(snapshots, 1);
+                assert_eq!(projections, 1);
+                assert_eq!(commits, row_count);
+                let saved = state.db.get_all_mcp_servers().expect("read saved flags");
+                assert_eq!(enabled_codex_servers(&saved), expected);
+                assert!(saved.values().all(|server| server.apps.claude));
+            }
+        }
+    }
+
+    #[test]
+    fn codex_bulk_toggle_reports_only_the_conflicting_server() {
+        let state = state();
+        seed_profile_server(&state, "broken", false);
+        seed_profile_server(&state, "healthy", false);
+        let server_ids = vec!["broken".to_string(), "healthy".to_string()];
+        let warnings = McpService::apply_selection_with(
+            &AppType::Codex,
+            McpSelection::Toggle {
+                server_ids: &server_ids,
+                enabled: true,
+            },
+            || state.db.get_all_mcp_servers(),
+            |servers, _| {
+                if servers["broken"].apps.codex {
+                    return Err(AppError::McpValidation("MCP ownership conflict".into()));
+                }
+                assert_eq!(enabled_codex_servers(servers), ["healthy"]);
+                Ok(())
+            },
+            |id, enabled| {
+                assert_eq!(id, "healthy");
+                state
+                    .db
+                    .update_mcp_server_app_enabled(id, &AppType::Codex, enabled)
+                    .map(|_| ())
+            },
+        )
+        .expect("bulk toggle");
+        let result = McpService::bulk_toggle_result(server_ids, warnings);
+
+        assert_eq!(result.succeeded, ["healthy"]);
+        assert_eq!(result.failed.len(), 1);
+        assert_eq!(result.failed[0].item, "broken");
+        assert!(result.failed[0].error.contains("MCP ownership conflict"));
+        let saved = state.db.get_all_mcp_servers().expect("read saved flags");
+        assert_eq!(enabled_codex_servers(&saved), ["healthy"]);
     }
 
     #[test]

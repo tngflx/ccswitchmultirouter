@@ -2953,6 +2953,7 @@ pub async fn update_global_proxy_config(
     state: tauri::State<'_, AppState>,
     config: GlobalProxyConfig,
 ) -> Result<(), String> {
+    let _codex_switch = state.proxy_service.lock_switch_for_app("codex").await;
     let db = &state.db;
     let previous_config = db
         .get_global_proxy_config()
@@ -3010,7 +3011,7 @@ pub async fn get_proxy_config_for_app(
 
 /// 更新指定应用的代理配置
 ///
-/// 更新应用级配置（enabled、auto_failover、超时、熔断器等）
+/// 更新应用级重试、超时和熔断器设置。
 #[tauri::command]
 pub async fn update_proxy_config_for_app(
     state: tauri::State<'_, AppState>,
@@ -3021,8 +3022,7 @@ pub async fn update_proxy_config_for_app(
     crate::services::proxy::parse_local_proxy_app(&app_type)?;
     let circuit_config = CircuitBreakerConfig::from(&config);
 
-    db.update_proxy_config_for_app(config)
-        .await
+    db.update_app_proxy_settings(&config)
         .map_err(|e| e.to_string())?;
 
     state
@@ -3208,17 +3208,14 @@ pub async fn switch_proxy_provider(
 
 // ==================== 故障转移相关命令 ====================
 
-/// 获取供应商健康状态
+/// Read the app's recorded provider health in one snapshot.
 #[tauri::command]
 pub async fn get_provider_health(
     state: tauri::State<'_, AppState>,
-    provider_id: String,
     app_type: String,
-) -> Result<ProviderHealth, String> {
+) -> Result<Vec<ProviderHealth>, String> {
     let db = &state.db;
-    db.get_provider_health(&provider_id, &app_type)
-        .await
-        .map_err(|e| e.to_string())
+    db.get_provider_health(&app_type).map_err(|e| e.to_string())
 }
 
 /// 重置熔断器
@@ -3245,73 +3242,15 @@ pub async fn reset_circuit_breaker(
         .reset_provider_circuit_breaker(&provider_id, &app_type)
         .await?;
 
-    // 3. 检查是否应该切回优先级更高的供应商（从 proxy_config 表读取）
-    // 只有当该应用已被代理接管（enabled=true）且开启了自动故障转移时才执行
-    let (app_enabled, auto_failover_enabled) = match db.get_proxy_config_for_app(&app_type).await {
-        Ok(config) => (config.enabled, config.auto_failover_enabled),
-        Err(e) => {
-            log::error!("[{app_type}] Failed to read proxy_config: {e}, defaulting to disabled");
-            (false, false)
-        }
-    };
-
-    if app_enabled && auto_failover_enabled && state.proxy_service.is_running().await {
-        let app_type_for_recovery = app_type.clone();
-        let provider_id_for_recovery = provider_id.clone();
-        let (current_id, queue, provider_name) =
-            crate::commands::run_state_blocking(&state, move |state| {
-                let current_id = state
-                    .db
-                    .get_current_provider(&app_type_for_recovery)
-                    .map_err(|e| e.to_string())?;
-                let queue = state
-                    .db
-                    .get_failover_queue(&app_type_for_recovery)
-                    .map_err(|e| e.to_string())?;
-                let provider_name = state
-                    .db
-                    .get_all_providers(&app_type_for_recovery)
-                    .ok()
-                    .and_then(|providers| {
-                        providers
-                            .get(&provider_id_for_recovery)
-                            .map(|provider| provider.name.clone())
-                    })
-                    .unwrap_or_else(|| provider_id_for_recovery.clone());
-                Ok((current_id, queue, provider_name))
-            })
-            .await?;
-
-        if let Some(current_id) = current_id {
-            // 找到恢复的供应商和当前供应商在队列中的位置（使用 sort_index）
-            let restored_order = queue
-                .iter()
-                .find(|item| item.provider_id == provider_id)
-                .and_then(|item| item.sort_index);
-
-            let current_order = queue
-                .iter()
-                .find(|item| item.provider_id == current_id)
-                .and_then(|item| item.sort_index);
-
-            // 如果恢复的供应商优先级更高（sort_index 更小），则切换
-            if let (Some(restored), Some(current)) = (restored_order, current_order) {
-                if restored < current {
-                    log::info!(
-                        "[Recovery] 供应商 {provider_id} 已恢复且优先级更高 (P{restored} vs P{current})，自动切换"
-                    );
-
-                    // 创建故障转移切换管理器并执行切换
-                    let switch_manager =
-                        crate::proxy::failover_switch::FailoverSwitchManager::new(state.db.clone());
-                    if let Err(e) = switch_manager
-                        .try_switch(Some(&app_handle), &app_type, &provider_id, &provider_name)
-                        .await
-                    {
-                        log::error!("[Recovery] 自动切换失败: {e}");
-                    }
-                }
-            }
+    // Evaluate the effective current provider and queue priority under the switch lock.
+    if state.proxy_service.is_running().await {
+        let switch_manager =
+            crate::proxy::failover_switch::FailoverSwitchManager::new(state.db.clone());
+        if let Err(error) = switch_manager
+            .try_recovery_switch(&app_handle, &app_type, &provider_id)
+            .await
+        {
+            log::error!("[Recovery] 自动切换失败: {error}");
         }
     }
 

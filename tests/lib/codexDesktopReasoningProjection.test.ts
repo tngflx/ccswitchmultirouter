@@ -386,6 +386,47 @@ describe("Codex Desktop post-filter reasoning projection", () => {
     }
   });
 
+  it("uses the structured provider identity instead of matching other key segments", () => {
+    const harness = createHarness();
+    const readProvider = vi.fn(() => provider);
+    const inherited = Object.create({ modelProvider: provider });
+    const accessor = Object.defineProperty({}, "modelProvider", {
+      get: readProvider,
+    });
+    try {
+      const base = key.slice(0, 5);
+      const selected = select(raw);
+      for (const options of [
+        { modelProvider: "another-provider" },
+        inherited,
+        accessor,
+      ]) {
+        expect(
+          harness.api.restoreCodexCatalogReasoningSelection(
+            [...base, provider, options, "fixture-catalog"],
+            selected,
+          ),
+        ).toBe(selected);
+      }
+      expect(readProvider).not.toHaveBeenCalled();
+      const remote = [...base];
+      remote[2] = "remote";
+      expect(
+        harness.api.restoreCodexCatalogReasoningSelection(
+          [
+            ...remote,
+            "fixture-account",
+            { modelProvider: provider },
+            "fixture-catalog",
+          ],
+          selected,
+        ),
+      ).toBe(selected);
+    } finally {
+      harness.dispose();
+    }
+  });
+
   it.each(["current", "v8"])(
     "releases %s projection to native cached queries and reactivates without nesting",
     async (version) => {
@@ -1406,7 +1447,126 @@ return patchCodexScopedAppServerClients;`,
     }
   });
 
-  it("clears cached capabilities when an explicit empty declaration replaces them", () => {
+  it("projects the catalog levels and default when Desktop aliases are stale", () => {
+    const harness = createHarness();
+    try {
+      harness.state.payload.models = [
+        {
+          model: "sol-relay",
+          supported_reasoning_levels: allEfforts.map((effort) => ({
+            effort,
+            description: effort,
+            ...(effort === "max" ? { reasoningEffort: "ultra" } : {}),
+          })),
+          default_reasoning_level: "max",
+          supportedReasoningEfforts: [{ reasoningEffort: "ultra" }],
+          defaultReasoningEffort: "ultra",
+        },
+      ];
+      harness.patch();
+
+      expect(harness.efforts()).toEqual(allEfforts);
+      expect(harness.observer.getCurrentResult().data?.models[0]).toMatchObject(
+        {
+          defaultReasoningEffort: "max",
+          supportedReasoningLevels: allEfforts.map((effort) => ({ effort })),
+        },
+      );
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  it("refreshes and clears reasoning summaries on a pre-existing cached picker row", () => {
+    const harness = createHarness();
+    const staleSummary = {
+      reasoningSummaryFormat: "concise",
+      reasoning_summary_format: "concise",
+      defaultReasoningSummary: "auto",
+      default_reasoning_summary: "auto",
+    };
+    const currentSummary = {
+      reasoningSummaryFormat: "none",
+      reasoning_summary_format: "none",
+      defaultReasoningSummary: "none",
+      default_reasoning_summary: "none",
+    };
+    const cached = { data: [{ ...raw.data[0], ...staleSummary }] };
+    try {
+      harness.state.payload.models = [{ model: "sol-relay", ...staleSummary }];
+      harness.client.setQueryData(key, cached);
+      harness.patch();
+
+      harness.state.payload = {
+        ...harness.state.payload,
+        models: [{ model: "sol-relay", ...currentSummary }],
+      };
+      harness.patch();
+
+      const revised = harness.observer.getCurrentResult().data;
+      expect(revised?.models[0]).toMatchObject({
+        ...currentSummary,
+        supportedReasoningEfforts: [],
+      });
+      expect(revised?.defaultModel).toEqual(revised?.models[0]);
+
+      harness.state.payload = {
+        ...harness.state.payload,
+        models: [{ model: "sol-relay" }],
+      };
+      harness.patch();
+
+      const cleared = harness.observer.getCurrentResult().data;
+      expect(cleared?.models[0]).toMatchObject({
+        model: "sol-relay",
+        supportedReasoningEfforts: [],
+      });
+      for (const field of Object.keys(staleSummary))
+        expect(cleared?.models[0]).not.toHaveProperty(field);
+      expect(cleared?.defaultModel).toEqual(cleared?.models[0]);
+      const cachedResult = harness.client.getQueryData<typeof cached>(key);
+      expect(cachedResult?.data[0]).toMatchObject(staleSummary);
+
+      const nativeSelection = select(cached);
+      const foreignKey = [...key.slice(0, 5), "another-provider"];
+      expect(
+        harness.api.restoreCodexCatalogReasoningSelection(
+          foreignKey,
+          nativeSelection,
+        ),
+      ).toBe(nativeSelection);
+      harness.state.payload = {
+        ...harness.state.payload,
+        modelProvider: "openai",
+      };
+      const officialKey = [...key.slice(0, 5), "openai"];
+      expect(
+        harness.api.restoreCodexCatalogReasoningSelection(
+          officialKey,
+          nativeSelection,
+        ),
+      ).toBe(nativeSelection);
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  it.each([
+    [
+      "catalog",
+      {
+        supported_reasoning_levels: [],
+        supportedReasoningEfforts: [{ reasoningEffort: "ultra" }],
+      },
+    ],
+    [
+      "legacy",
+      {
+        supportedReasoningEfforts: [],
+        reasoning: { supportedEfforts: [...allEfforts] },
+      },
+    ],
+  ])("clears cached capabilities for an empty %s effort array", (_, fields) => {
     const harness = createHarness();
     try {
       harness.patch();
@@ -1415,8 +1575,7 @@ return patchCodexScopedAppServerClients;`,
         models: [
           {
             model: "sol-relay",
-            supportedReasoningEfforts: [],
-            supported_reasoning_levels: [...allEfforts],
+            ...fields,
             defaultReasoningEffort: "ultra",
           },
         ],
@@ -1493,6 +1652,7 @@ return patchCodexScopedAppServerClients;`,
         {
           model: "sol-relay",
           defaultReasoningEffort: "ultra",
+          defaultReasoningLevel: "max",
           default_reasoning_level: "ultra",
           supportedReasoningEfforts: [{ reasoningEffort: "ultra" }],
           supportedReasoningLevels: [{ effort: "ultra" }],
@@ -1506,6 +1666,7 @@ return patchCodexScopedAppServerClients;`,
       harness.api.patchModelArray(models);
       for (const field of [
         "defaultReasoningEffort",
+        "defaultReasoningLevel",
         "default_reasoning_level",
         "supportedReasoningLevels",
         "supported_reasoning_levels",
@@ -2094,6 +2255,37 @@ return patchCodexScopedAppServerClients;`,
     } finally {
       harness.dispose();
     }
+  });
+
+  it("projects one canonical identity across managed model name arrays and sets", () => {
+    const state = {
+      payload: {
+        modelProvider: provider,
+        catalogAvailable: true,
+        modelNames: ["first-relay", "sol-relay"],
+        models: [{ model: "first-relay" }, { model: "sol-relay" }],
+      },
+    };
+    const patch = new Function("state", `${core}\nreturn patchModelContainer;`)(
+      state,
+    ) as (result: object, managedOnly: boolean) => boolean;
+    const result = {
+      models: [" SOL-RELAY ", "sol-relay", "native-stale"],
+      availableModels: ["sol-relay", "native-stale"],
+      available_models: new Set([" SOL-RELAY ", "sol-relay", "native-stale"]),
+      hiddenModels: [" SOL-RELAY ", "keep-hidden"],
+      hidden_models: ["FIRST-RELAY", "keep-hidden"],
+      default_model: " SOL-RELAY ",
+    };
+
+    expect(patch(result, true)).toBe(true);
+    expect(result.models).toEqual(state.payload.modelNames);
+    expect(result.availableModels).toEqual(state.payload.modelNames);
+    expect([...result.available_models]).toEqual(state.payload.modelNames);
+    expect(result.hiddenModels).toEqual(["keep-hidden"]);
+    expect(result.hidden_models).toEqual(["keep-hidden"]);
+    expect(result.default_model).toBe("sol-relay");
+    expect(patch(result, true)).toBe(false);
   });
 
   it("does not mutate source capability objects while clearing stale nested aliases", () => {

@@ -1,7 +1,9 @@
 //! 使用统计相关命令
 
 use crate::error::AppError;
-use crate::services::model_pricing::{ModelPricingInfo, ModelsDevSyncConfig, ModelsDevSyncState};
+use crate::services::model_pricing::{
+    LocalModelPricingReload, ModelPricingInfo, ModelsDevSyncConfig, ModelsDevSyncState,
+};
 use crate::services::usage_stats::*;
 use crate::store::AppState;
 use std::sync::Arc;
@@ -197,9 +199,13 @@ pub async fn get_quota_collaboration_overview(
 /// 上传本机额度报告并拉取同账号下其它 CCSwitchMulti 设备的报告。
 #[tauri::command]
 pub async fn sync_quota_collaboration(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<crate::services::quota_collaboration::QuotaCollaborationOverview, AppError> {
-    crate::services::quota_collaboration::sync_reports(&state.db).await
+    crate::services::quota_collaboration::sync_reports(&state.db, async {
+        super::subscription::refresh_codex_subscription_quota(&app, &state).await
+    })
+    .await
 }
 
 /// 清空本地使用统计日志和日汇总。
@@ -215,51 +221,16 @@ pub async fn clear_usage_logs(state: State<'_, AppState>) -> Result<u64, AppErro
 #[tauri::command]
 pub fn get_model_pricing(state: State<'_, AppState>) -> Result<Vec<ModelPricingInfo>, AppError> {
     log::info!("获取模型定价列表");
-    state.db.ensure_model_pricing_seeded()?;
-    crate::services::model_pricing::sync_local_model_pricing(&state.db)?;
-
-    let db = state.db.clone();
-    let conn = crate::database::lock_conn!(db.conn);
-
-    // 检查表是否存在
-    let table_exists: bool = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='model_pricing'",
-            [],
-            |row| row.get::<_, i64>(0).map(|count| count > 0),
-        )
-        .unwrap_or(false);
-
-    if !table_exists {
-        log::error!("model_pricing 表不存在,可能需要重启应用以触发数据库迁移");
-        return Ok(Vec::new());
-    }
-
-    let mut stmt = conn.prepare(
-        "SELECT model_id, display_name, input_cost_per_million, output_cost_per_million,
-                cache_read_cost_per_million, cache_creation_cost_per_million
-         FROM model_pricing
-         ORDER BY display_name",
-    )?;
-
-    let rows = stmt.query_map([], |row| {
-        Ok(ModelPricingInfo {
-            model_id: row.get(0)?,
-            display_name: row.get(1)?,
-            input_cost_per_million: row.get(2)?,
-            output_cost_per_million: row.get(3)?,
-            cache_read_cost_per_million: row.get(4)?,
-            cache_creation_cost_per_million: row.get(5)?,
-        })
-    })?;
-
-    let mut pricing = Vec::new();
-    for row in rows {
-        pricing.push(row?);
-    }
-
+    let pricing = crate::services::model_pricing::reload_local_model_pricing(&state.db)?.pricing;
     log::info!("成功获取 {} 条模型定价数据", pricing.len());
     Ok(pricing)
+}
+
+#[tauri::command]
+pub fn reload_local_model_pricing(
+    state: State<'_, AppState>,
+) -> Result<LocalModelPricingReload, AppError> {
+    crate::services::model_pricing::reload_local_model_pricing(&state.db)
 }
 
 /// 更新模型定价
@@ -342,9 +313,15 @@ pub fn delete_model_pricing(state: State<'_, AppState>, model_id: String) -> Res
 #[tauri::command]
 pub async fn sync_session_usage(
     state: State<'_, AppState>,
+    scope: Option<crate::services::session_collection::SessionCollectionScope>,
 ) -> Result<crate::services::session_usage::SessionSyncResult, AppError> {
-    crate::services::session_collection::run_session_collection(state.db.clone(), false, false)
-        .await
+    crate::services::session_collection::run_session_collection(
+        state.db.clone(),
+        scope.unwrap_or_default(),
+        false,
+        false,
+    )
+    .await
 }
 
 /// Codex reset 成功后，无论重导是否导入新行或返回错误，都必须通知前端刷新。

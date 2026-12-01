@@ -176,6 +176,23 @@ export const usageKeys = {
     [...usageKeys.all, providerId, appType] as const,
 };
 
+const usageCostQueryNames = new Set<unknown>([
+  "summary",
+  "summary-by-app",
+  "trends",
+  "provider-stats",
+  "model-stats",
+  "logs",
+  "codex-subagent-stats",
+  "detail",
+]);
+
+export function isUsageCostQuery(queryKey: readonly unknown[]): boolean {
+  return (
+    queryKey[0] === usageKeys.all[0] && usageCostQueryNames.has(queryKey[1])
+  );
+}
+
 export interface RecentUsageRate {
   inputTokens: number;
   outputTokens: number;
@@ -412,6 +429,7 @@ export function useRequestLogs({
     },
     refetchInterval: options?.refetchInterval ?? DEFAULT_REFETCH_INTERVAL_MS, // 每30秒自动刷新
     refetchIntervalInBackground: options?.refetchIntervalInBackground ?? false,
+    enabled: options?.enabled ?? true,
   });
 }
 
@@ -464,10 +482,10 @@ export function useSyncQuotaCollaboration() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: usageApi.syncQuotaCollaboration,
-    onSuccess: () => {
-      queryClient.invalidateQueries({
-        queryKey: usageKeys.quotaCollaboration(),
-      });
+    onSuccess: async (overview) => {
+      const queryKey = usageKeys.quotaCollaboration();
+      await queryClient.cancelQueries({ queryKey, exact: true });
+      queryClient.setQueryData(queryKey, overview);
     },
   });
 }

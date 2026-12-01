@@ -12,6 +12,7 @@ import type { Provider } from "@/types";
 import type { CodexProviderProtocolPreflightOutcome } from "@/lib/api/protocol-compatibility";
 import type { ComponentProps } from "react";
 import { providersApi } from "@/lib/api/providers";
+import { useProvidersQuery } from "@/lib/query/queries";
 import {
   buildWizardConnectivityResultsFromBatchOutcome,
   CodexMultiRouterWizard,
@@ -763,10 +764,10 @@ describe("CodexMultiRouterWizard", () => {
         screen.getByRole("button", { name: "Save and publish" }),
       ).toBeDisabled();
       fireEvent.click(
-        screen.getByRole("button", { name: "Sync model catalogs" }),
+        screen.getByRole("button", { name: "Review source catalogs" }),
       );
       fireEvent.click(
-        screen.getByRole("button", { name: "Fetch model lists automatically" }),
+        screen.getByRole("button", { name: "Refresh draft model lists" }),
       );
       await waitFor(() =>
         expect(
@@ -780,10 +781,10 @@ describe("CodexMultiRouterWizard", () => {
         ).toBeEnabled(),
       );
       fireEvent.click(
-        screen.getByRole("button", { name: "Sync model catalogs" }),
+        screen.getByRole("button", { name: "Review source catalogs" }),
       );
       fireEvent.click(
-        screen.getByRole("button", { name: "Fetch model lists automatically" }),
+        screen.getByRole("button", { name: "Refresh draft model lists" }),
       );
       await screen.findByText("Model-list fetch failed");
       fireEvent.click(screen.getByRole("button", { name: "Save and enable" }));
@@ -1342,10 +1343,10 @@ describe("CodexMultiRouterWizard", () => {
         preflightCodexProviderProtocolCompatibility.mock.calls.length;
 
       fireEvent.click(
-        screen.getByRole("button", { name: "Sync model catalogs" }),
+        screen.getByRole("button", { name: "Review source catalogs" }),
       );
       fireEvent.click(
-        screen.getByRole("button", { name: "Fetch model lists automatically" }),
+        screen.getByRole("button", { name: "Refresh draft model lists" }),
       );
 
       await waitFor(() =>
@@ -1587,10 +1588,10 @@ describe("CodexMultiRouterWizard", () => {
       planId: plan.id,
     });
     fireEvent.click(
-      screen.getByRole("button", { name: "Sync model catalogs" }),
+      screen.getByRole("button", { name: "Review source catalogs" }),
     );
     fireEvent.click(
-      screen.getByRole("button", { name: "Fetch model lists automatically" }),
+      screen.getByRole("button", { name: "Refresh draft model lists" }),
     );
     expect(fetchSpy).toHaveBeenCalled();
     rerenderWizard(false);
@@ -1950,7 +1951,7 @@ describe("CodexMultiRouterWizard", () => {
       "Environment check",
       "Model source readiness",
       "Choose model sources",
-      "Sync model catalogs",
+      "Review source catalogs",
       "Protocol deep probe",
       "Choose models",
       "Model order",
@@ -2358,6 +2359,82 @@ describe("CodexMultiRouterWizard", () => {
     );
     expect(screen.queryByText("legacy-secret")).not.toBeInTheDocument();
     expect(screen.queryByText("must-not-render")).not.toBeInTheDocument();
+  });
+
+  it("uses one post-migration provider read for the wizard and provider list", async () => {
+    const source: Provider = { id: "qwen", name: "Qwen", settingsConfig: {} };
+    const migratedPlan = savedProtocolPlan(source);
+    const legacyPlan: Provider = {
+      ...migratedPlan,
+      settingsConfig: {
+        codexRouting: {
+          ...migratedPlan.settingsConfig.codexRouting,
+          schemaVersion: 1,
+        },
+      },
+    };
+    const oldInventory = { [source.id]: source, [legacyPlan.id]: legacyPlan };
+    const newInventory = { ...oldInventory, [migratedPlan.id]: migratedPlan };
+    vi.mocked(providersApi.getAll)
+      .mockResolvedValueOnce(oldInventory)
+      .mockResolvedValueOnce(newInventory);
+    vi.mocked(
+      providersApi.applyCodexMultiRouterMigration,
+    ).mockResolvedValueOnce({
+      providerId: migratedPlan.id,
+      revision: "revision-2",
+      createdProviderIds: [],
+      alreadyApplied: false,
+    });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const editorKey = ["providers", "codex", "editor"];
+    const failoverKey = ["availableProvidersForFailover", "codex"];
+    queryClient.setQueryData(editorKey, oldInventory);
+    queryClient.setQueryData(failoverKey, [source, legacyPlan]);
+
+    function ObservedWizard() {
+      const { data } = useProvidersQuery("codex");
+      return (
+        <CodexMultiRouterWizard
+          open
+          providers={Object.values(data?.providers ?? oldInventory)}
+          mode="edit"
+          planId={legacyPlan.id}
+          onOpenChange={vi.fn()}
+          onCreateProvider={vi.fn()}
+          onOpenProviderConfig={vi.fn()}
+          onOpenWorkspace={vi.fn()}
+          onEnablePlan={vi.fn()}
+        />
+      );
+    }
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ObservedWizard />
+      </QueryClientProvider>,
+    );
+    const apply = await screen.findByRole("button", {
+      name: "Apply migration and continue editing",
+    });
+    await waitFor(() => expect(apply).toBeEnabled());
+    expect(providersApi.getAll).toHaveBeenCalledTimes(1);
+    fireEvent.click(apply);
+
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("heading", {
+          name: "Migrate legacy MultiRouter before editing",
+        }),
+      ).not.toBeInTheDocument();
+      expect(queryClient.getQueryData(["providers", "codex"])).toEqual({
+        providers: newInventory,
+      });
+    });
+    expect(providersApi.getAll).toHaveBeenCalledTimes(2);
+    expect(queryClient.getQueryState(editorKey)?.isInvalidated).toBe(true);
+    expect(queryClient.getQueryState(failoverKey)?.isInvalidated).toBe(true);
   });
 
   it("keeps provider-owned protocol and hosted-tool controls out of source selection", () => {

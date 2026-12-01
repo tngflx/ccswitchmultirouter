@@ -61,13 +61,21 @@ export function CodexPluginHealthPanel() {
       try {
         const plugin =
           await settingsApi.repairCodexPluginRegistration(pluginId);
+        setReport(
+          (current) =>
+            current && {
+              ...current,
+              repairablePlugins: current.repairablePlugins.filter(
+                (candidate) => candidate.id !== plugin.id,
+              ),
+            },
+        );
         toast.success(
           t("settings.codexPluginHealth.repairSuccess", {
             name: plugin.name,
           }),
           { closeButton: true },
         );
-        await refresh();
       } catch (error) {
         toast.error(
           t("settings.codexPluginHealth.repairFailed", {
@@ -79,7 +87,7 @@ export function CodexPluginHealthPanel() {
         setRepairingId(null);
       }
     },
-    [refresh, t],
+    [t],
   );
 
   if (isLoading && !report) {
@@ -141,7 +149,7 @@ export function CodexPluginHealthPanel() {
           variant="outline"
           size="sm"
           className="gap-2"
-          disabled={isLoading}
+          disabled={isLoading || repairingId !== null}
           onClick={() => void refresh()}
         >
           {isLoading ? (
@@ -236,7 +244,7 @@ export function CodexPluginHealthPanel() {
                 type="button"
                 size="sm"
                 className="shrink-0 gap-2"
-                disabled={repairingId === plugin.id}
+                disabled={isLoading || repairingId !== null}
                 onClick={() => void repair(plugin.id)}
               >
                 {repairingId === plugin.id ? (

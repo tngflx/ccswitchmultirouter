@@ -1,11 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { providersApi } from "@/lib/api/providers";
-import type { QueryClient } from "@tanstack/react-query";
+import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import {
   createProviderSwitchFailureToastOptions,
   refreshProviderSwitchQueries,
 } from "./mutations";
+import { refreshCodexProviderSelectionAfterSwitch } from "./orchestration";
+import { currentProviderQueryOptions } from "./queries";
 
 describe("provider switch force repair action", () => {
   it("schedules switch cache refreshes without awaiting a slow query", async () => {
@@ -13,23 +15,66 @@ describe("provider switch force repair action", () => {
     const slowRefresh = new Promise<boolean>((resolve) => {
       finishRefresh = () => resolve(true);
     });
-    const invalidateQueries = vi.fn(() => slowRefresh);
+    const queryClient = new QueryClient();
+    const invalidateQueries = vi
+      .spyOn(queryClient, "invalidateQueries")
+      .mockImplementation(() => slowRefresh.then(() => undefined));
     const trayMenu = vi
       .spyOn(providersApi, "updateTrayMenu")
       .mockReturnValue(slowRefresh);
 
     try {
-      const queryClient = { invalidateQueries } as unknown as QueryClient;
       expect(
-        refreshProviderSwitchQueries(queryClient, "codex"),
+        refreshProviderSwitchQueries(queryClient, "codex", "provider"),
       ).toBeUndefined();
-      expect(invalidateQueries).toHaveBeenCalledWith({
-        queryKey: ["providers", "codex"],
-      });
+      await vi.waitFor(() =>
+        expect(invalidateQueries).toHaveBeenCalledWith({
+          queryKey: ["providers", "codex"],
+        }),
+      );
       expect(trayMenu).toHaveBeenCalledTimes(1);
     } finally {
       finishRefresh();
       trayMenu.mockRestore();
+    }
+  });
+
+  it("shares the current-provider read for overlapping switch reports", async () => {
+    const queryClient = new QueryClient();
+    const currentOptions = currentProviderQueryOptions("codex");
+    queryClient.setQueryData(currentOptions.queryKey, "previous");
+    let finishRead!: (id: string) => void;
+    const slowRead = new Promise<string>((resolve) => {
+      finishRead = resolve;
+    });
+    const readCurrent = vi.fn(() => slowRead);
+    const observer = new QueryObserver(queryClient, {
+      ...currentOptions,
+      queryFn: readCurrent,
+      staleTime: Infinity,
+    });
+    const stop = observer.subscribe(() => undefined);
+
+    try {
+      const local = refreshCodexProviderSelectionAfterSwitch(
+        queryClient,
+        "next",
+      );
+      await vi.waitFor(() => expect(readCurrent).toHaveBeenCalledTimes(1));
+      const native = refreshCodexProviderSelectionAfterSwitch(
+        queryClient,
+        "next",
+      );
+      expect(native).toBe(local);
+
+      finishRead("next");
+      await Promise.all([local, native]);
+      expect(readCurrent).toHaveBeenCalledTimes(1);
+      expect(queryClient.getQueryData(currentOptions.queryKey)).toBe("next");
+    } finally {
+      finishRead("next");
+      stop();
+      queryClient.clear();
     }
   });
 

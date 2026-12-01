@@ -27,32 +27,16 @@ import {
   supportsOfficialProxyTakeover,
   providerNeedsRouting,
 } from "@/utils/providerCapabilities";
-import { useProviderHealth } from "@/lib/query/failover";
 import { useUsageQuery } from "@/lib/query/queries";
 import { resolveProviderIcon } from "@/utils/providerIcon";
 import { isProxyAppId } from "@/config/appConfig";
 import type { CodexProviderAdaptationSummary } from "@/lib/api/protocol-compatibility";
+import type { ProviderHealth } from "@/types/proxy";
 
 interface DragHandleProps {
   attributes: DraggableAttributes;
   listeners: DraggableSyntheticListeners;
   isDragging: boolean;
-}
-
-function FailoverHealthBadge({
-  providerId,
-  appId,
-}: {
-  providerId: string;
-  appId: AppId;
-}) {
-  const { data: health } = useProviderHealth(providerId, appId);
-  return health ? (
-    <ProviderHealthBadge
-      consecutiveFailures={health.consecutive_failures}
-      isHealthy={health.is_healthy}
-    />
-  ) : null;
 }
 
 interface ProviderCardProps {
@@ -81,6 +65,7 @@ interface ProviderCardProps {
   isAutoFailoverEnabled?: boolean; // 是否开启自动故障转移
   failoverPriority?: number; // 故障转移优先级（1 = P1, 2 = P2, ...）
   isInFailoverQueue?: boolean; // 是否在故障转移队列中
+  failoverHealth?: ProviderHealth | null;
   onToggleFailover?: (enabled: boolean) => void; // 切换故障转移队列
   activeProviderId?: string; // 代理当前实际使用的供应商 ID（用于故障转移模式下标注绿色边框）
   // OpenClaw: default model
@@ -249,6 +234,7 @@ export function ProviderCard({
   isAutoFailoverEnabled = false,
   failoverPriority,
   isInFailoverQueue = false,
+  failoverHealth,
   onToggleFailover,
   activeProviderId,
   // OpenClaw: default model
@@ -585,9 +571,17 @@ export function ProviderCard({
                   </span>
                 )}
 
-              {isProxyAppId(appId) && isProxyRunning && isInFailoverQueue && (
-                <FailoverHealthBadge providerId={provider.id} appId={appId} />
-              )}
+              {isProxyAppId(appId) &&
+                isProxyRunning &&
+                isInFailoverQueue &&
+                failoverHealth !== undefined && (
+                  <ProviderHealthBadge
+                    consecutiveFailures={
+                      failoverHealth?.consecutive_failures ?? 0
+                    }
+                    isHealthy={failoverHealth?.is_healthy ?? true}
+                  />
+                )}
 
               {isAutoFailoverEnabled &&
                 isInFailoverQueue &&

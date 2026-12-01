@@ -1,6 +1,19 @@
 import { renderHook, act } from "@testing-library/react";
+import { QueryClientProvider } from "@tanstack/react-query";
+import type { PropsWithChildren } from "react";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { useImportExport } from "@/hooks/useImportExport";
+import { createTestQueryClient } from "../utils/testQueryClient";
+
+function renderImportExport() {
+  const client = createTestQueryClient();
+  const view = renderHook(useImportExport, {
+    wrapper: ({ children }: PropsWithChildren) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    ),
+  });
+  return { ...view, client };
+}
 
 const toastSuccessMock = vi.fn();
 const toastErrorMock = vi.fn();
@@ -50,7 +63,7 @@ afterEach(() => {
 describe("useImportExport Hook", () => {
   it("should update state after successfully selecting file", async () => {
     openFileDialogMock.mockResolvedValue("/path/config.json");
-    const { result } = renderHook(() => useImportExport());
+    const { result } = renderImportExport();
 
     await act(async () => {
       await result.current.selectImportFile();
@@ -63,7 +76,7 @@ describe("useImportExport Hook", () => {
 
   it("should show error toast and keep initial state when file dialog fails", async () => {
     openFileDialogMock.mockRejectedValue(new Error("file dialog error"));
-    const { result } = renderHook(() => useImportExport());
+    const { result } = renderImportExport();
 
     await act(async () => {
       await result.current.selectImportFile();
@@ -75,9 +88,7 @@ describe("useImportExport Hook", () => {
   });
 
   it("should show error and return early when no file is selected for import", async () => {
-    const { result } = renderHook(() =>
-      useImportExport({ onImportSuccess: vi.fn() }),
-    );
+    const { result } = renderImportExport();
 
     await act(async () => {
       await result.current.importConfig();
@@ -88,15 +99,14 @@ describe("useImportExport Hook", () => {
     expect(result.current.status).toBe("idle");
   });
 
-  it("should set success status, record backup ID, and call callback on successful import", async () => {
+  it("records the backup ID and marks cached data stale on successful import", async () => {
     openFileDialogMock.mockResolvedValue("/config.json");
     importConfigMock.mockResolvedValue({
       success: true,
       backupId: "backup-123",
     });
-    const onImportSuccess = vi.fn();
-
-    const { result } = renderHook(() => useImportExport({ onImportSuccess }));
+    const { result, client } = renderImportExport();
+    client.setQueryData(["profiles"], []);
 
     await act(async () => {
       await result.current.selectImportFile();
@@ -110,7 +120,7 @@ describe("useImportExport Hook", () => {
     expect(result.current.status).toBe("success");
     expect(result.current.backupId).toBe("backup-123");
     expect(toastSuccessMock).toHaveBeenCalledTimes(1);
-    expect(onImportSuccess).toHaveBeenCalledTimes(1);
+    expect(client.getQueryState(["profiles"])?.isInvalidated).toBe(true);
   });
 
   it("should show error message and keep selected file when import result fails", async () => {
@@ -120,7 +130,7 @@ describe("useImportExport Hook", () => {
       message: "Config corrupted",
     });
 
-    const { result } = renderHook(() => useImportExport());
+    const { result } = renderImportExport();
 
     await act(async () => {
       await result.current.selectImportFile();
@@ -140,7 +150,7 @@ describe("useImportExport Hook", () => {
     openFileDialogMock.mockResolvedValue("/config.json");
     importConfigMock.mockRejectedValue(new Error("Import failed"));
 
-    const { result } = renderHook(() => useImportExport());
+    const { result } = renderImportExport();
 
     await act(async () => {
       await result.current.selectImportFile();
@@ -164,7 +174,7 @@ describe("useImportExport Hook", () => {
       filePath: "/backup/export.json",
     });
 
-    const { result } = renderHook(() => useImportExport());
+    const { result } = renderImportExport();
 
     await act(async () => {
       await result.current.exportConfig();
@@ -185,7 +195,7 @@ describe("useImportExport Hook", () => {
       message: "Write failed",
     });
 
-    const { result } = renderHook(() => useImportExport());
+    const { result } = renderImportExport();
 
     await act(async () => {
       await result.current.exportConfig();
@@ -200,7 +210,7 @@ describe("useImportExport Hook", () => {
     saveFileDialogMock.mockResolvedValue("/export.json");
     exportConfigMock.mockRejectedValue(new Error("Disk read-only"));
 
-    const { result } = renderHook(() => useImportExport());
+    const { result } = renderImportExport();
 
     await act(async () => {
       await result.current.exportConfig();
@@ -214,7 +224,7 @@ describe("useImportExport Hook", () => {
   it("should show error and return when user cancels save dialog during export", async () => {
     saveFileDialogMock.mockResolvedValue(null);
 
-    const { result } = renderHook(() => useImportExport());
+    const { result } = renderImportExport();
 
     await act(async () => {
       await result.current.exportConfig();
@@ -226,7 +236,7 @@ describe("useImportExport Hook", () => {
 
   it("should restore initial values when clearing selection and resetting status", async () => {
     openFileDialogMock.mockResolvedValue("/config.json");
-    const { result } = renderHook(() => useImportExport());
+    const { result } = renderImportExport();
 
     await act(async () => {
       await result.current.selectImportFile();

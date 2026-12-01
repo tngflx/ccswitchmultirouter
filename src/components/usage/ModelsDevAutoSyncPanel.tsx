@@ -41,7 +41,7 @@ import {
   getCommonModelKeys,
   type ModelsDevEntry,
 } from "@/lib/modelsDevPricing";
-import { usageKeys } from "@/lib/query/usage";
+import { isUsageCostQuery, usageKeys } from "@/lib/query/usage";
 import { useModelsDevCatalog } from "@/hooks/useModelsDevCatalog";
 import type { ModelsDevSyncConfig, ModelsDevSyncState } from "@/types/usage";
 import { isTextEditableTarget } from "@/utils/domUtils";
@@ -454,11 +454,23 @@ export function ModelsDevAutoSyncPanel() {
   const reloadLocalFile = async () => {
     setIsReloading(true);
     try {
-      await usageApi.getModelPricing();
+      const { pricing, syncState } = await usageApi.reloadLocalModelPricing();
       await Promise.all([
-        refetch(),
-        queryClient.invalidateQueries({ queryKey: usageKeys.all }),
+        queryClient.cancelQueries({
+          queryKey: MODELS_DEV_SYNC_CONFIG_QUERY_KEY,
+          exact: true,
+        }),
+        queryClient.cancelQueries({
+          queryKey: usageKeys.pricing(),
+          exact: true,
+        }),
       ]);
+      updateCachedState(syncState);
+      queryClient.setQueryData(usageKeys.pricing(), pricing);
+      await queryClient.invalidateQueries({
+        queryKey: usageKeys.all,
+        predicate: (query) => isUsageCostQuery(query.queryKey),
+      });
       toast.success(t("usage.modelsDevAutoSync.localFileReloaded"));
     } catch (reloadError) {
       toast.error(

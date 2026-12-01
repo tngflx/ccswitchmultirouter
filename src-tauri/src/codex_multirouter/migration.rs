@@ -9,7 +9,6 @@ use crate::error::AppError;
 use crate::provider::Provider;
 use crate::proxy::providers::codex_reasoning::reasoning_capability_from_model_entry;
 use crate::proxy::providers::codex_route_auth_source;
-use rusqlite::params;
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -221,42 +220,12 @@ pub fn apply_codex_multirouter_migration(
         return Err(AppError::InvalidInput("migration_revision_conflict".into()));
     }
 
-    {
-        let mut conn = crate::database::lock_conn!(db.conn);
-        let tx = conn
-            .transaction()
-            .map_err(|error| AppError::Database(error.to_string()))?;
-        for provider in &stored.generated_providers {
-            insert_migration_provider(&tx, provider)?;
-        }
-        for provider in &stored.updated_providers {
-            tx.execute(
-                "UPDATE providers SET settings_config = ?1, meta = ?2 WHERE id = ?3 AND app_type = 'codex'",
-                params![
-                    serde_json::to_string(&provider.settings_config)
-                        .map_err(|error| AppError::Database(error.to_string()))?,
-                    serde_json::to_string(&provider.meta.clone().unwrap_or_default())
-                        .map_err(|error| AppError::Database(error.to_string()))?,
-                    provider.id
-                ],
-            )
-            .map_err(|error| AppError::Database(error.to_string()))?;
-        }
-        tx.execute(
-            "UPDATE providers SET settings_config = ?1 WHERE id = ?2 AND app_type = 'codex'",
-            params![
-                serde_json::to_string(&stored.migrated_router.settings_config).map_err(
-                    |error| {
-                        AppError::Database(format!("Failed to serialize migrated router: {error}"))
-                    }
-                )?,
-                provider_id
-            ],
-        )
-        .map_err(|error| AppError::Database(error.to_string()))?;
-        tx.commit()
-            .map_err(|error| AppError::Database(error.to_string()))?;
-    }
+    super::mutation::apply_codex_multirouter_migration_mutation(
+        db,
+        stored.migrated_router.clone(),
+        &stored.generated_providers,
+        &stored.updated_providers,
+    )?;
     let result_revision = codex_multirouter_revision(db, provider_id)?;
     if let Ok(mut tokens) = migration_tokens().lock() {
         if let Some(entry) = tokens.get_mut(plan_token) {
@@ -273,31 +242,6 @@ pub fn apply_codex_multirouter_migration(
             .collect(),
         already_applied: false,
     })
-}
-
-fn insert_migration_provider(
-    tx: &rusqlite::Transaction<'_>,
-    provider: &Provider,
-) -> Result<(), AppError> {
-    tx.execute(
-        "INSERT INTO providers (id, app_type, name, settings_config, website_url, category, created_at, sort_index, notes, icon, icon_color, meta, is_current, in_failover_queue)
-         VALUES (?1, 'codex', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, 0)",
-        params![
-            provider.id,
-            provider.name,
-            serde_json::to_string(&provider.settings_config).map_err(|error| AppError::Database(error.to_string()))?,
-            provider.website_url,
-            provider.category,
-            provider.created_at,
-            provider.sort_index,
-            provider.notes,
-            provider.icon,
-            provider.icon_color,
-            serde_json::to_string(&provider.meta.clone().unwrap_or_default()).map_err(|error| AppError::Database(error.to_string()))?
-        ],
-    )
-    .map_err(|error| AppError::Database(error.to_string()))?;
-    Ok(())
 }
 
 fn build_migration(
@@ -1092,6 +1036,38 @@ mod tests {
             .warnings
             .iter()
             .any(|warning| warning.starts_with("prefix_selection_frozen:")));
+    }
+
+    #[test]
+    fn migration_replaces_stale_projection_through_provider_set_boundary() {
+        let db = Database::memory().expect("memory db");
+        db.save_provider("codex", &target()).expect("save target");
+        db.save_provider(
+            "codex",
+            &legacy_router(legacy_route(json!({
+                "apiFormat": "openai_responses",
+                "apiFormatSource": "provider",
+                "auth": {"source": "provider_config"}
+            }))),
+        )
+        .expect("save router");
+        db.set_setting(
+            "codex_multirouter_projection:router",
+            "stale-before-migration",
+        )
+        .expect("seed stale projection");
+
+        let revision = codex_multirouter_revision(&db, "router").expect("revision");
+        let preview =
+            preview_codex_multirouter_migration(&db, "router", &revision).expect("preview");
+        apply_codex_multirouter_migration(&db, "router", &revision, &preview.plan_token)
+            .expect("apply migration");
+
+        let published = db
+            .get_setting("codex_multirouter_projection:router")
+            .expect("read projection setting")
+            .expect("projection should be published");
+        assert_ne!(published, "stale-before-migration");
     }
 
     #[test]

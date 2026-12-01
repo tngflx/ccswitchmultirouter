@@ -1,5 +1,5 @@
 import {
-  modelIdentityValues,
+  codexCatalogFallbackIdentityValues,
   type ModelIdentityShape,
 } from "@/lib/modelIdentities";
 import { isGeneratedCodexApiKeyGroupModel } from "@/lib/codexApiKeyGroup";
@@ -15,7 +15,15 @@ type ModelReferenceRecord = Record<string, unknown>;
 export interface CodexModelReferenceIndex {
   /** Includes excluded and ambiguous declarations, which cannot become route aliases. */
   hasIdentity(value: unknown): boolean;
+  /** Return the inventory owner, including excluded rows, or null for ambiguity. */
+  lookup(value: unknown): string | null | undefined;
   resolve(value: unknown): string | undefined;
+  /** Return a selected alias owner, or null for ambiguity. */
+  lookupAlias(
+    visible: unknown,
+    target: unknown,
+    selectedCanonicalModels?: ReadonlySet<string>,
+  ): string | null | undefined;
   /** Bind an explicit route alias to one enabled, selected public source row. */
   resolveAlias(
     visible: unknown,
@@ -48,10 +56,10 @@ const sameIdentity = (left: string, right: string): boolean =>
 export function buildCodexModelReferenceIndex(
   models: CodexCatalogModel[],
 ): CodexModelReferenceIndex {
-  const canonicalByIdentity = new Map<string, string>();
+  const exactByIdentity = new Map<string, string | null>();
+  const fallbackByIdentity = new Map<string, string | null>();
   const canonicalIdentities = new Set<string>();
   const enabledCanonicals = new Set<string>();
-  const ambiguousIdentities = new Set<string>();
   const upstreamByCanonical = new Map<string, string>();
   const canonicalsByUpstream = new Map<string, Set<string>>();
 
@@ -61,29 +69,30 @@ export function buildCodexModelReferenceIndex(
     const canonical = trimmed(model.model);
     if (!canonical) continue;
     const key = normalized(canonical);
-    if (canonicalIdentities.has(key)) {
-      canonicalByIdentity.delete(key);
-      enabledCanonicals.delete(key);
-      ambiguousIdentities.add(key);
-      continue;
-    }
-    canonicalByIdentity.set(key, canonical);
     canonicalIdentities.add(key);
-    if (model.enabled !== false) enabledCanonicals.add(key);
+    const metadata: ModelIdentityShape = model;
+    const exactIdentities = new Set([key, normalized(metadata.id)]);
+    for (const identity of exactIdentities) {
+      if (!identity) continue;
+      exactByIdentity.set(
+        identity,
+        exactByIdentity.has(identity) ? null : canonical,
+      );
+    }
   }
 
   for (const model of models) {
     const canonical = trimmed(model.model);
     if (!canonical) continue;
     const canonicalKey = normalized(canonical);
-    if (!canonicalKey) continue;
 
-    const upstream =
-      trimmed(model.upstreamModel) ||
-      trimmed(model.upstream_model) ||
-      canonical;
-    upstreamByCanonical.set(canonicalKey, upstream);
-    if (model.enabled !== false && enabledCanonicals.has(canonicalKey)) {
+    if (model.enabled !== false && exactByIdentity.get(canonicalKey)) {
+      enabledCanonicals.add(canonicalKey);
+      const upstream =
+        trimmed(model.upstreamModel) ||
+        trimmed(model.upstream_model) ||
+        canonical;
+      upstreamByCanonical.set(canonicalKey, upstream);
       const upstreamKey = normalized(upstream);
       const owners = canonicalsByUpstream.get(upstreamKey) ?? new Set<string>();
       owners.add(canonical);
@@ -93,64 +102,66 @@ export function buildCodexModelReferenceIndex(
     // Credential-group rows inherit the base row's slug/alias metadata but
     // have their own generated picker id. Re-indexing inherited identities
     // would make the base model look ambiguous and prune valid references.
-    const identities = isGeneratedCodexApiKeyGroupModel(model)
-      ? [canonical]
-      : modelIdentityValues(model as ModelIdentityShape);
-
-    for (const identity of identities) {
-      if (canonicalIdentities.has(identity)) continue;
-      if (ambiguousIdentities.has(identity)) continue;
-      const existing = canonicalByIdentity.get(identity);
-      if (existing && !sameIdentity(existing, canonical)) {
-        canonicalByIdentity.delete(identity);
-        ambiguousIdentities.add(identity);
-        continue;
-      }
-      canonicalByIdentity.set(identity, canonical);
+    if (isGeneratedCodexApiKeyGroupModel(model)) continue;
+    for (const identity of codexCatalogFallbackIdentityValues(model)) {
+      if (exactByIdentity.has(identity)) continue;
+      fallbackByIdentity.set(
+        identity,
+        fallbackByIdentity.has(identity) ? null : canonical,
+      );
     }
   }
 
-  const resolve = (value: unknown): string | undefined => {
+  const lookup = (value: unknown): string | null | undefined => {
     const key = normalized(value);
-    const canonical =
-      key && !ambiguousIdentities.has(key)
-        ? canonicalByIdentity.get(key)
-        : undefined;
+    return exactByIdentity.has(key)
+      ? exactByIdentity.get(key)
+      : fallbackByIdentity.get(key);
+  };
+  const resolve = (value: unknown): string | undefined => {
+    const canonical = lookup(value);
     return canonical && enabledCanonicals.has(normalized(canonical))
       ? canonical
       : undefined;
   };
 
+  const lookupAlias: CodexModelReferenceIndex["lookupAlias"] = (
+    visible,
+    target,
+    selectedCanonicalModels,
+  ) => {
+    const isSelected = (canonical: string): boolean =>
+      !selectedCanonicalModels || selectedCanonicalModels.has(canonical);
+    // Public identities reserve ownership even when excluded, duplicated,
+    // or outside the selection. Metadata aliases never override this tier.
+    for (const publicIdentity of [visible, target]) {
+      const key = normalized(publicIdentity);
+      if (!canonicalIdentities.has(key)) continue;
+      const canonical = exactByIdentity.get(key);
+      if (canonical === null) return null;
+      return canonical &&
+        enabledCanonicals.has(normalized(canonical)) &&
+        isSelected(canonical)
+        ? canonical
+        : undefined;
+    }
+    // Unlike selection references, an explicit route alias binds against
+    // already-selected wire owners, matching the production compiler.
+    const owners = Array.from(
+      canonicalsByUpstream.get(normalized(target)) ?? [],
+    ).filter(isSelected);
+    return owners.length > 1 ? null : owners[0];
+  };
+
   return {
     hasIdentity(value: unknown): boolean {
-      const key = normalized(value);
-      return Boolean(
-        key &&
-        (canonicalIdentities.has(key) ||
-          canonicalByIdentity.has(key) ||
-          ambiguousIdentities.has(key)),
-      );
+      return lookup(value) !== undefined;
     },
+    lookup,
     resolve,
+    lookupAlias,
     resolveAlias(visible, target, selectedCanonicalModels) {
-      const isSelected = (canonical: string | undefined): canonical is string =>
-        Boolean(
-          canonical &&
-          (!selectedCanonicalModels || selectedCanonicalModels.has(canonical)),
-        );
-      // Public identities reserve ownership even when excluded, duplicated,
-      // or outside the selection. Metadata aliases never override this tier.
-      for (const publicIdentity of [visible, target]) {
-        if (!canonicalIdentities.has(normalized(publicIdentity))) continue;
-        const canonical = resolve(publicIdentity);
-        return isSelected(canonical) ? canonical : undefined;
-      }
-      // Unlike selection references, an explicit route alias binds against
-      // already-selected wire owners, matching the production compiler.
-      const owners = Array.from(
-        canonicalsByUpstream.get(normalized(target)) ?? [],
-      ).filter(isSelected);
-      return owners.length === 1 ? owners[0] : undefined;
+      return lookupAlias(visible, target, selectedCanonicalModels) ?? undefined;
     },
     upstreamFor(value: unknown): string | undefined {
       const canonical = resolve(value);

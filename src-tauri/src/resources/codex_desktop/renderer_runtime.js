@@ -153,6 +153,7 @@
     // that the current renderer no longer exposes.
     state.nativeReasoningVisibilityRequired = false;
     state.nativeReasoningVisibilityAtoms = [];
+    state.nativeReasoningVisibilityProviders = new Map();
     state.pendingReactNodes = new Set();
     state.reactMutationGeneration = 0;
     state.lastReactFullScanAt = 0;
@@ -161,8 +162,8 @@
     state.rendererRuntimeFingerprint = rendererRuntimeFingerprint;
   }
   if (
-    normalizedCatalogProvider(previousPayload?.modelProvider) !==
-    normalizedCatalogProvider(payload?.modelProvider)
+    !preservePreviousCatalog &&
+    !sameCatalogProjection(previousPayload, payload)
   ) {
     state.catalogProviderEpoch = (state.catalogProviderEpoch || 0) + 1;
   }
@@ -201,23 +202,25 @@
   // status/client and current mounted node before authorizing requests.
   state.appServerStatusAtoms = previousAppServerStatusAtoms;
   state.appServerStatusBindings = previousAppServerStatusBindings;
-  // Bootstrap only canonical app-server brands. Retained picker scopes can
-  // include thousands of orphan aliases; they belong to async inventory.
+  // Bootstrap new hints only for canonical app-server brands.
   const mountedPreviousScopes = previousAppServerStatusAtoms.length
     ? codexCurrentAppServerScopeHints()
     : [];
-  // Canonical RPC brands are only a warm subset, never a replacement for
-  // a complete current picker-owner inventory on same-fingerprint injection.
-  // An old or incomplete snapshot must instead be proved by a fresh tree scan.
+  // Warm hints find the first scope per brand. Keep previously discovered
+  // candidates available for revalidation until a complete tree scan settles.
   if (!codexRendererScopeSnapshotIsCurrent()) {
     state.scopedAppServerScopeScanComplete = false;
-    state.scopedAppServerScopeCandidates = new Set(mountedPreviousScopes);
+    state.scopedAppServerScopeCandidates = new Set([
+      ...(state.scopedAppServerScopeCandidates || []),
+      ...mountedPreviousScopes,
+    ]);
   }
   state.scopedAppServerSeedRefreshPending = mountedPreviousScopes.length > 0;
   /*__CCSWITCH_WEBPACK_DISCOVERY_CORE__*/
   /*__CCSWITCH_NATIVE_REASONING_VISIBILITY_CORE__*/
   /*__CCSWITCH_MODEL_PICKER_DIAGNOSTICS_CORE__*/
   state.readCodexModelPickerDiagnostics = codexModelPickerDiagnostics;
+  state.readCodexComposerEffortOptions = readCodexComposerEffortOptions;
   /*__CCSWITCH_REQUEST_HEALTH_WARNING_CORE__*/
   /*__CCSWITCH_SUMMARY_HANDOFF_CORE__*/
   /*__CCSWITCH_CODEX_CONTINUATION_CORE__*/
@@ -255,7 +258,7 @@
       ...value,
       available_models: available,
       use_hidden_models: false,
-      default_model: modelNames()[0] || value.default_model,
+      default_model: available[0] || value.default_model,
     };
     if (
       changed ||
@@ -397,16 +400,53 @@
   };
   // Current Desktop uses numeric Rspack ESM entrypoints instead of the old
   // semantic Vite chunk names. Re-import only exact loaded same-origin entry
-  // URLs (an ESM cache hit), then inspect initialized exports without invoking
-  // the runtime, factories, export getters, or application constructors.
-  const discoverCodexWebpackModelPicker = async (patchedCaches) => {
-    const entryUrls = codexLoadedWebpackEntryUrls(
-      Array.from(document.scripts || []).map((script) => ({
-        src: script.src,
-        type: script.type,
-      })),
+  // URLs (an ESM cache hit), then inspect their initialized module caches.
+  const loadedWebpackEntryUrls = () =>
+    codexLoadedWebpackEntryUrls(
+      // The selector considers only the first 64 script records.
+      Array.prototype.slice
+        .call(document.scripts || [], 0, 64)
+        .map((script) => ({
+          src: script.src,
+          type: script.type,
+        })),
       document.baseURI || window.location?.href || globalThis.location?.href,
     );
+  let activeWebpackPickerDiscovery = null;
+  const ownsWebpackPickerDiscovery = (job) =>
+    installationIsCurrent() && activeWebpackPickerDiscovery === job;
+  const observedWebpackEntryImports = new Set();
+  const observeWebpackEntryImport = (url) => {
+    // An inventory update can reuse a stalled import without attaching another
+    // settlement handler. Only the discovery for the current inventory sees it.
+    if (observedWebpackEntryImports.has(url)) return;
+    observedWebpackEntryImports.add(url);
+    const key = `webpack-entry:${url}`;
+    const modulePromises = state.modulePromises;
+    if (!modulePromises.has(key)) {
+      const promise = import(url).catch((error) => {
+        // An old import must not evict a replacement promise after reinjection.
+        if (modulePromises.get(key) === promise) modulePromises.delete(key);
+        throw error;
+      });
+      modulePromises.set(key, promise);
+    }
+    const settle = (outcome) => {
+      observedWebpackEntryImports.delete(url);
+      if (installationIsCurrent())
+        activeWebpackPickerDiscovery?.settleEntry?.(url, outcome);
+    };
+    void modulePromises.get(key).then(
+      (namespace) => settle({ loaded: true, namespace }),
+      (error) => settle({ loaded: false, error }),
+    );
+  };
+  const discoverCodexWebpackModelPicker = async (
+    job,
+    patchedCaches,
+    onContinuationProgress,
+  ) => {
+    const { entryUrls } = job;
     // Keep entry-backed discovery fail-closed while imports are unresolved.
     // The completed candidate scan below is authoritative when every entry
     // import succeeds and no validated native atom is present.
@@ -416,7 +456,7 @@
     state.nativeReasoningVisibilityRequired =
       priorNativeVisibilityRequired || entryUrls.length > 0;
     state.nativeReasoningVisibilityAtoms = [];
-    const namespaces = [];
+    state.nativeReasoningVisibilityProviders = new Map();
     // Keep exact, previously imported namespaces as read-only inspection roots.
     // Re-awaiting a fulfilled ESM import used to publish an empty atom list on
     // every routine scan, allowing a concurrent guardian probe to see a false
@@ -426,47 +466,66 @@
     for (const url of initializedNamespaces.keys()) {
       if (!entryUrls.includes(url)) initializedNamespaces.delete(url);
     }
-    for (const url of entryUrls) {
-      if (!installationIsCurrent()) return [];
-      const key = `webpack-entry:${url}`;
-      const modulePromises = state.modulePromises;
-      if (!modulePromises.has(key)) {
-        const promise = import(url).catch((error) => {
-          // Reinjection can replace the promise map or this exact entry. A
-          // failed old import must not evict a successor installation's job.
-          if (modulePromises.get(key) === promise) modulePromises.delete(key);
-          throw error;
+    const inspectNamespaces = () =>
+      codexInitializedWebpackPickerCandidates(
+        entryUrls.map((url) => initializedNamespaces.get(url)),
+      );
+    const retainContinuationCandidates = (candidates) => {
+      // The separate mounted-scope check binds these initialized discovery
+      // hints to a current local manager before any continuation RPC.
+      state.scopedAppServerRegistryClasses = candidates.registries;
+      state.appServerStatusAtoms = candidates.appServerStatusAtoms;
+      state.appServerStatusBindings = candidates.appServerStatusBindings;
+    };
+    const pendingUrls = new Set(
+      entryUrls.filter((url) => !initializedNamespaces.has(url)),
+    );
+    let progressScheduled = false;
+    const scheduleProgress = () => {
+      if (progressScheduled || pendingUrls.size === 0) return;
+      progressScheduled = true;
+      void Promise.resolve()
+        .then(() => {
+          progressScheduled = false;
+          if (!ownsWebpackPickerDiscovery(job) || pendingUrls.size === 0)
+            return;
+          retainContinuationCandidates(inspectNamespaces());
+          onContinuationProgress();
+        })
+        .catch((error) => {
+          if (ownsWebpackPickerDiscovery(job)) recordFailure(error);
         });
-        modulePromises.set(key, promise);
-      }
-      try {
-        let namespace = initializedNamespaces.get(url);
-        if (!namespace) {
-          namespace = await modulePromises.get(key);
-          if (!installationIsCurrent()) return [];
-          initializedNamespaces.set(url, namespace);
-        }
-        namespaces.push(namespace);
-      } catch (error) {
-        if (!installationIsCurrent()) return [];
-        entryImportsComplete = false;
-        recordFailure(error);
-      }
+    };
+    if (pendingUrls.size > 0) {
+      // An earlier entry may never settle. Publish the current initialized
+      // continuation hints while withholding picker proof for the full set.
+      await new Promise((finish) => {
+        job.cancel = finish;
+        job.settleEntry = (url, outcome) => {
+          if (!pendingUrls.delete(url)) return;
+          if (outcome.loaded) {
+            initializedNamespaces.set(url, outcome.namespace);
+          } else {
+            entryImportsComplete = false;
+            recordFailure(outcome.error);
+          }
+          if (pendingUrls.size === 0) finish();
+          else scheduleProgress();
+        };
+        for (const url of pendingUrls) observeWebpackEntryImport(url);
+        if (initializedNamespaces.size > 0) scheduleProgress();
+      });
     }
-    if (!installationIsCurrent()) return [];
-    const candidates = codexInitializedWebpackPickerCandidates(namespaces);
+    if (!ownsWebpackPickerDiscovery(job)) return [];
+    const candidates = inspectNamespaces();
     state.nativeReasoningVisibilityRequired =
       candidates.nativeReasoningVisibilityRequired === true ||
       !entryImportsComplete;
     state.nativeReasoningVisibilityAtoms =
       candidates.nativeReasoningVisibilityAtoms;
-    // Rspack can keep the app-server registry in an initialized numeric module
-    // cache while the current React scope contains only its query client. Keep
-    // the validated registry classes on the shared discovery state so the
-    // continuation client refresh can bind the exact local manager.
-    state.scopedAppServerRegistryClasses = candidates.registries || [];
-    state.appServerStatusAtoms = candidates.appServerStatusAtoms || [];
-    state.appServerStatusBindings = candidates.appServerStatusBindings || [];
+    state.nativeReasoningVisibilityProviders =
+      candidates.nativeReasoningVisibilityProviders;
+    retainContinuationCandidates(candidates);
     if (recoveryOnly) return candidates.scopes;
     for (const prototype of candidates.queryObserverPrototypes) {
       try {
@@ -645,59 +704,17 @@
     state.historySyncPromise = job;
   };
   /*__CCSWITCH_APP_SERVER_MODEL_LIST_SCOPE_CORE__*/
-  const patchModelListResult = (result) => {
-    if (result == null) return false;
-    if (state.payload?.catalogAvailable !== true) return false;
-    let changed = false;
-    if (Array.isArray(result) && patchModelArray(result, true, true))
-      changed = true;
-    if (Array.isArray(result?.data) && patchModelArray(result.data, true, true))
-      changed = true;
-    if (
-      Array.isArray(result?.models) &&
-      patchModelArray(result.models, true, true)
-    )
-      changed = true;
-    if (
-      Array.isArray(result?.result) &&
-      patchModelArray(result.result, true, true)
-    )
-      changed = true;
-    if (
-      Array.isArray(result?.result?.data) &&
-      patchModelArray(result.result.data, true, true)
-    )
-      changed = true;
-    if (
-      Array.isArray(result?.result?.models) &&
-      patchModelArray(result.result.models, true, true)
-    )
-      changed = true;
-    if (
-      Array.isArray(result?.pages?.[0]?.data) &&
-      patchModelArray(result.pages[0].data, true, true)
-    )
-      changed = true;
-    if (
-      Array.isArray(result?.message?.result?.data) &&
-      patchModelArray(result.message.result.data, true, true)
-    )
-      changed = true;
-    if (
-      Array.isArray(result?.message?.result?.models) &&
-      patchModelArray(result.message.result.models, true, true)
-    )
-      changed = true;
-    if (patchModelContainer(result, true)) changed = true;
-    return changed;
+  const patchModelListResponse = (result, scope, client, params) => {
+    const projection = modelListProjectionForScope(scope, client, params);
+    if (!projection) return false;
+    const patched = patchModelContainer(result, true, projection);
+    const nested = result?.data;
+    if (!nested || nested === result || Array.isArray(nested)) return patched;
+    return patchModelContainer(nested, true, projection) || patched;
   };
   const patchAppServerResult = (method, result, scope, client, params) => {
-    if (
-      !isModelListMethod(method) ||
-      !isCurrentModelListScope(scope, client, params)
-    )
-      return result;
-    patchModelListResult(result);
+    if (isModelListMethod(method))
+      patchModelListResponse(result, scope, client, params);
     return result;
   };
   const patchRequestClient = (client) => {
@@ -1233,13 +1250,14 @@
       const warmScopes = codexCurrentAppServerScopeHints();
       if (!warmScopes.length) return 0;
       state.appServerScopeHints = warmScopes;
-      // A canonical status brand can authorize its exact mounted RPC owner,
-      // but it is not a complete inventory of native picker cache owners. Keep
-      // a current complete snapshot; otherwise mark the warm subset incomplete
-      // until the independent current-tree inventory has proved every owner.
+      // Keep a current complete snapshot. A partial warm refresh adds hints
+      // while retaining known scope candidates for current ownership checks.
       if (!codexRendererScopeSnapshotIsCurrent()) {
         state.scopedAppServerScopeScanComplete = false;
-        state.scopedAppServerScopeCandidates = new Set(warmScopes);
+        state.scopedAppServerScopeCandidates = new Set([
+          ...(state.scopedAppServerScopeCandidates || []),
+          ...warmScopes,
+        ]);
       }
       const patched = refreshCodexScopedAppServerClients(
         state.scopedAppServerScopeCandidates,
@@ -1255,6 +1273,7 @@
         state.nativeReasoningVisibilityReconciliation =
           reconcileCodexNativeReasoningVisibility(
             codexNativeReasoningManagedEfforts(),
+            patchedCaches,
           );
       } catch (error) {
         recordFailure(error);
@@ -1283,45 +1302,63 @@
     // Numeric modules may initialize after installation even when no RPC client
     // can be authorized. Retry unresolved native bindings in a bounded 5s loop;
     // a known initialized atom only needs the regular 30s inventory refresh.
-    if (
-      !state.webpackPickerDiscoveryPromise &&
-      (!state.webpackPickerDiscoveryRetryAt ||
-        wallNow >= state.webpackPickerDiscoveryRetryAt)
-    ) {
+    let entryUrls = null;
+    if (wallNow >= state.webpackPickerDiscoveryRetryAt) {
       state.webpackPickerDiscoveryRetryAt = wallNow + 5000;
+      entryUrls = loadedWebpackEntryUrls();
+    }
+    if (
+      entryUrls &&
+      (!activeWebpackPickerDiscovery ||
+        entryUrls.length !== activeWebpackPickerDiscovery.entryUrls.length ||
+        entryUrls.some(
+          (url) => !activeWebpackPickerDiscovery.entryUrls.includes(url),
+        ))
+    ) {
+      activeWebpackPickerDiscovery?.cancel?.();
+      const job = { entryUrls, cancel: null, settleEntry: null };
+      activeWebpackPickerDiscovery = job;
       // Execute cached inspection synchronously, but never await browser module
       // imports here: a renderer-owned import may remain pending indefinitely.
       // It must not prevent compatibility installation or its heartbeat.
-      const discovery = discoverCodexWebpackModelPicker(patchedCaches);
+      const refreshWebpackContinuation = () => {
+        // Initialized status atoms can bind a current manager before the full
+        // picker scan settles, independently of the React inventory walk.
+        refreshMountedAppServerScopeHints(patchedCaches);
+        scanInitialUsageLimitIfReady();
+      };
+      const discovery = discoverCodexWebpackModelPicker(
+        job,
+        patchedCaches,
+        refreshWebpackContinuation,
+      );
       state.webpackPickerDiscoveryPromise = discovery;
-      const ownsDiscovery = () =>
-        installationIsCurrent() &&
-        state.webpackPickerDiscoveryPromise === discovery;
       void discovery
         .then(() => {
-          if (!ownsDiscovery()) return;
-          // New initialized status atoms can bind the exact current manager
-          // immediately, without gating the canonical tree scan on this import.
-          refreshMountedAppServerScopeHints(patchedCaches);
-          scanInitialUsageLimitIfReady();
+          if (!ownsWebpackPickerDiscovery(job)) return;
+          refreshWebpackContinuation();
           // Numeric picker discovery can finish after this heartbeat. Reconcile
           // immediately so the mounted native picker does not wait for another
           // scheduler turn before exposing the catalog-approved efforts.
           if (!recoveryOnly) reconcileNativeReasoningVisibility();
           const known = recoveryOnly
             ? codexContinuationLocalClients().length > 0
-            : Array.isArray(state.nativeReasoningVisibilityAtoms) &&
-              state.nativeReasoningVisibilityAtoms.length === 1;
+            : state.nativeReasoningVisibilityAtoms.length === 1 &&
+              state.nativeReasoningVisibilityProviders.get(
+                state.nativeReasoningVisibilityAtoms[0],
+              ) !== null;
           state.webpackPickerDiscoveryRetryAt =
             Date.now() + (known ? 30000 : 5000);
         })
         .catch((error) => {
-          if (!ownsDiscovery()) return;
+          if (!ownsWebpackPickerDiscovery(job)) return;
           state.webpackPickerDiscoveryRetryAt = Date.now() + 5000;
           recordFailure(error);
         })
         .finally(() => {
-          if (ownsDiscovery()) state.webpackPickerDiscoveryPromise = null;
+          if (!ownsWebpackPickerDiscovery(job)) return;
+          activeWebpackPickerDiscovery = null;
+          state.webpackPickerDiscoveryPromise = null;
         });
     }
     if (
@@ -1525,10 +1562,12 @@
     const scope = state.requestIds.get(requestId);
     if (!scope) return false;
     state.requestIds.delete(requestId);
-    if (!isCurrentModelListScope(scope, null, message?.params || data?.params))
-      return false;
-    const result = message?.result ?? data?.result;
-    return patchModelListResult(result) || patchModelListResult(result?.data);
+    return patchModelListResponse(
+      message?.result ?? data?.result,
+      scope,
+      null,
+      message?.params || data?.params,
+    );
   };
   const installMessagePatch = () => {
     if (state.messagePatchInstalled) return;

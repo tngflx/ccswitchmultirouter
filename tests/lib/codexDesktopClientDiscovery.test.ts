@@ -227,10 +227,11 @@ describe("Codex Desktop declared client discovery", () => {
     }
   });
 
-  it("does not publish a yielded pre-commit scope inventory as complete", async () => {
+  it("keeps a warm scope published while a pre-commit inventory yields", async () => {
     const client = new QueryClient();
     const oldScope = createScope(client);
-    const newScope = createScope(client);
+    const brand = {};
+    const newScope = Object.assign(createScope(client), { scope: brand });
     const fiberRoot = {};
     const first: Record<string, unknown> = {
       stateNode: fiberRoot,
@@ -249,19 +250,31 @@ describe("Codex Desktop declared client discovery", () => {
     };
     first.alternate = second;
     const window = { __codexRoot: { _internalRoot: { current: first } } };
-    const harness = createHarness({}, window, {
+    const state: State = { appServerStatusAtoms: [{ scope: brand }] };
+    const harness = createHarness(state, window, {
       yieldDiscovery: async () => {
         window.__codexRoot._internalRoot.current = second;
+        state.scopedAppServerScopeCandidates = new Set([
+          ...(state.scopedAppServerScopeCandidates || []),
+          ...harness.api.codexCurrentAppServerScopeHints(),
+        ]);
       },
     });
     try {
-      await harness.api.codexRendererScopeCandidates();
-      expect(harness.state.scopedAppServerScopeScanComplete).toBe(false);
+      expect(await harness.api.codexRendererScopeCandidates()).toEqual([
+        newScope,
+        oldScope,
+      ]);
+      expect(state.scopedAppServerScopeCandidates).toEqual(
+        new Set([newScope, oldScope]),
+      );
+      expect(state.scopedAppServerScopeScanComplete).toBe(false);
       expect(harness.api.codexRendererScopeSnapshotIsCurrent()).toBe(false);
       expect(await harness.api.codexRendererScopeCandidates()).toEqual([
         newScope,
       ]);
-      expect(harness.state.scopedAppServerScopeScanComplete).toBe(true);
+      expect(state.scopedAppServerScopeCandidates).toEqual(new Set([newScope]));
+      expect(state.scopedAppServerScopeScanComplete).toBe(true);
     } finally {
       client.clear();
     }
@@ -534,6 +547,197 @@ describe("Codex Desktop declared client discovery", () => {
       root.memoizedState = { shared: { scope } };
       expect(
         harness.api.codexRendererScopePathIsCurrent(scope, bindings.get(scope)),
+      ).toBe(true);
+    } finally {
+      client.clear();
+    }
+  });
+
+  it("keeps browser objects outside the complete scope walk's object budget", () => {
+    const client = new QueryClient();
+    const brand = {};
+    const owner = Object.assign(createScope(client), { scope: brand });
+    const root = {
+      pendingProps: document.createElement("div"),
+      memoizedState: { browserObjects: {}, holder: { current: owner } },
+    };
+    const rendererWindow = {
+      __codexRoot: { _internalRoot: { current: root } },
+    };
+    root.memoizedState.browserObjects = {
+      view: rendererWindow,
+      container: document.createElement("main"),
+      composer: document.createElement("section"),
+    };
+    const harness = createHarness(
+      { appServerStatusAtoms: [{ scope: brand }] },
+      rendererWindow,
+      { objectScanLimit: 4 },
+    );
+    try {
+      const bindings = new Map<Scope, ScopeBinding>();
+      expect(
+        harness.api.codexCurrentAppServerScopeHints(true, bindings),
+      ).toEqual([owner]);
+      expect(harness.state.scopedAppServerScopeHintScan).toEqual({
+        status: "complete",
+      });
+      expect(
+        harness.api.codexRendererScopePathIsCurrent(owner, bindings.get(owner)),
+      ).toBe(true);
+    } finally {
+      client.clear();
+    }
+  });
+
+  it.each([
+    {
+      fanout: 8,
+      inspections: 19,
+      expectedScan: { status: "complete" },
+    },
+    {
+      fanout: 32,
+      inspections: 24,
+      expectedScan: { status: "capped", reason: "object_limit" },
+    },
+  ])(
+    "discovers a canonical scope while preserving bounded inventory after $fanout unrelated branches",
+    ({ fanout, inspections, expectedScan }) => {
+      const client = new QueryClient();
+      const brand = {};
+      let inspected = 0;
+      const countInspections = <T extends object>(value: T) =>
+        new Proxy(value, {
+          getOwnPropertyDescriptor(target, key) {
+            if (key === "queryClient") inspected += 1;
+            return Reflect.getOwnPropertyDescriptor(target, key);
+          },
+        });
+      const owner = countInspections(
+        Object.assign(createScope(client), { scope: brand }),
+      );
+      const noise = Object.fromEntries(
+        Array.from({ length: fanout }, (_, index) => [
+          `unrelated${index}`,
+          countInspections({ nested: countInspections({ value: index }) }),
+        ]),
+      );
+      const root = {
+        memoizedState: countInspections({
+          ...noise,
+          ownerRef: countInspections({ current: owner }),
+        }),
+      };
+      const harness = createHarness(
+        { appServerStatusAtoms: [{ scope: brand }] },
+        { __codexRoot: { _internalRoot: { current: root } } },
+        { objectScanLimit: 24 },
+      );
+      try {
+        const bindings = new Map<Scope, ScopeBinding>();
+        const found = harness.api.codexCurrentAppServerScopeHints(
+          true,
+          bindings,
+        );
+        expect(inspected).toBe(inspections);
+        expect(found).toEqual([owner]);
+        expect(harness.state.scopedAppServerScopeHintScan).toEqual(
+          expectedScan,
+        );
+        expect(harness.state.scopedAppServerScopeHintScanComplete).toBe(
+          expectedScan.status === "complete",
+        );
+        expect(
+          harness.api.codexRendererScopePathIsCurrent(
+            owner,
+            bindings.get(owner),
+          ),
+        ).toBe(true);
+      } finally {
+        client.clear();
+      }
+    },
+  );
+
+  it("prioritizes a React context owner before unrelated branches at a tight cap", () => {
+    const client = new QueryClient();
+    const brand = {};
+    let inspected = 0;
+    const owner = new Proxy(
+      Object.assign(createScope(client), { scope: brand }),
+      {
+        getOwnPropertyDescriptor(target, key) {
+          if (key === "queryClient") inspected += 1;
+          return Reflect.getOwnPropertyDescriptor(target, key);
+        },
+      },
+    );
+    const noise = Object.fromEntries(
+      Array.from({ length: 8 }, (_, index) => [
+        `unrelated${index}`,
+        { nested: { value: index } },
+      ]),
+    );
+    const root = {
+      dependencies: {
+        ...noise,
+        firstContext: { memoizedValue: owner },
+      },
+    };
+    const harness = createHarness(
+      { appServerStatusAtoms: [{ scope: brand }] },
+      { __codexRoot: { _internalRoot: { current: root } } },
+      { objectScanLimit: 4 },
+    );
+    try {
+      const bindings = new Map<Scope, ScopeBinding>();
+      expect(
+        harness.api.codexCurrentAppServerScopeHints(true, bindings),
+      ).toEqual([owner]);
+      expect(inspected).toBe(1);
+      expect(harness.state.scopedAppServerScopeHintScan).toEqual({
+        status: "capped",
+        reason: "object_limit",
+      });
+      expect(harness.state.scopedAppServerScopeHintScanComplete).toBe(false);
+      expect(
+        harness.api.codexRendererScopePathIsCurrent(
+          owner,
+          bindings.get(owner),
+        ),
+      ).toBe(true);
+    } finally {
+      client.clear();
+    }
+  });
+
+  it("expands a shorter ownership path after inspecting the same object at the depth limit", () => {
+    const client = new QueryClient();
+    const brand = {};
+    const owner = Object.assign(createScope(client), { scope: brand });
+    const shared = { next: { owner } };
+    const root = {
+      memoizedState: {
+        ownerRef: { current: { holder: { value: shared } } },
+        alternative: { shared },
+      },
+    };
+    const harness = createHarness(
+      { appServerStatusAtoms: [{ scope: brand }] },
+      { __codexRoot: { _internalRoot: { current: root } } },
+    );
+    try {
+      const bindings = new Map<Scope, ScopeBinding>();
+      expect(
+        harness.api.codexCurrentAppServerScopeHints(true, bindings),
+      ).toEqual([owner]);
+      expect(harness.state.scopedAppServerScopeHintScanComplete).toBe(true);
+      root.memoizedState.ownerRef = {
+        current: { holder: { value: { next: { owner } } } },
+      };
+      expect(
+        harness.api.codexRendererScopePathIsCurrent(owner, bindings.get(owner)),
       ).toBe(true);
     } finally {
       client.clear();

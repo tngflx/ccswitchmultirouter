@@ -116,7 +116,7 @@ impl Default for RequestHealthConfig {
 }
 
 /// 主页面显示的应用配置
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VisibleApps {
     #[serde(default = "default_true")]
@@ -1230,17 +1230,21 @@ pub(crate) fn preserve_dedicated_settings(incoming: &mut AppSettings, existing: 
     incoming.codex_egress_timezone.last_applied_at = existing.codex_egress_timezone.last_applied_at;
 }
 
-pub fn update_settings_preserving_dedicated_settings(
+pub(crate) fn update_settings_preserving_dedicated_settings<R>(
     mut new_settings: AppSettings,
-) -> Result<(), AppError> {
+    changes: impl FnOnce(&AppSettings, &AppSettings) -> R,
+) -> Result<R, AppError> {
     new_settings.env_injection.validate()?;
     crate::codex_egress_timezone::validate_timezone_settings(&new_settings.codex_egress_timezone)
         .map_err(AppError::InvalidInput)?;
+    new_settings.normalize_paths();
     mutate_settings(|existing| {
         // Dedicated setters and full saves must share the same current state,
         // including updates made after the settings page loaded.
         preserve_dedicated_settings(&mut new_settings, existing);
+        let changes = changes(existing, &new_settings);
         *existing = new_settings;
+        changes
     })
 }
 
@@ -1309,12 +1313,19 @@ pub(crate) fn mutate_settings<F, R>(mutator: F) -> Result<R, AppError>
 where
     F: FnOnce(&mut AppSettings) -> R,
 {
+    try_mutate_settings(|next| Ok(mutator(next)))
+}
+
+pub(crate) fn try_mutate_settings<F, R>(mutator: F) -> Result<R, AppError>
+where
+    F: FnOnce(&mut AppSettings) -> Result<R, AppError>,
+{
     let mut guard = settings_store().write().unwrap_or_else(|e| {
         log::warn!("设置锁已毒化，使用恢复值: {e}");
         e.into_inner()
     });
     let mut next = guard.clone();
-    let result = mutator(&mut next);
+    let result = mutator(&mut next)?;
     next.normalize_paths();
     let request_health_windows_notifications_active =
         request_health_windows_notifications_active(&next.request_health);
@@ -1721,6 +1732,7 @@ pub fn get_webdav_sync_settings() -> Option<WebDavSyncSettings> {
 }
 
 /// 保存 WebDAV 同步设置
+#[cfg(test)]
 pub fn set_webdav_sync_settings(settings: Option<WebDavSyncSettings>) -> Result<(), AppError> {
     mutate_settings(|current| {
         current.webdav_sync = settings;
@@ -1784,6 +1796,7 @@ pub fn get_s3_sync_settings() -> Option<S3SyncSettings> {
     settings_store().read().ok()?.s3_sync.clone()
 }
 
+#[cfg(test)]
 pub fn set_s3_sync_settings(settings: Option<S3SyncSettings>) -> Result<(), AppError> {
     mutate_settings(|current| {
         current.s3_sync = settings;

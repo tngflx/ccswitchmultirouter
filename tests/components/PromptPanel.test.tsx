@@ -11,7 +11,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import PromptPanel, {
   type PromptPanelHandle,
 } from "@/components/prompts/PromptPanel";
+import { useTauriEvent } from "@/hooks/useTauriEvent";
 import type { AppId, Prompt } from "@/lib/api";
+import type { ProfileAppliedEvent } from "@/lib/api/profiles";
 
 const mocks = vi.hoisted(() => ({
   state: {
@@ -160,8 +162,19 @@ async function waitForPanelReady() {
   });
 }
 
+async function emitProfileApplied(event: ProfileAppliedEvent) {
+  const subscription = vi
+    .mocked(useTauriEvent)
+    .mock.calls.filter(([name]) => name === "profile-applied")
+    .at(-1);
+  await act(async () => {
+    await subscription?.[1](event);
+  });
+}
+
 describe("PromptPanel", () => {
   beforeEach(() => {
+    vi.mocked(useTauriEvent).mockClear();
     mocks.state.prompts = createPrompts();
     mocks.state.loading = false;
     mocks.reload.mockReset();
@@ -174,6 +187,65 @@ describe("PromptPanel", () => {
     mocks.deletePrompt.mockResolvedValue(true);
     mocks.toggleEnabled.mockReset();
     mocks.toggleEnabled.mockResolvedValue(true);
+  });
+
+  it("reloads visible prompts only after applying a profile for the displayed app", async () => {
+    renderPanel("claude");
+    await waitForPanelReady();
+    expect(mocks.reload).toHaveBeenCalledOnce();
+
+    await emitProfileApplied({
+      profileId: "desktop-profile",
+      scope: "claude-desktop",
+      source: "tray",
+    });
+    await emitProfileApplied({
+      profileId: null,
+      scope: "claude",
+      source: "tray",
+    });
+    expect(mocks.reload).toHaveBeenCalledOnce();
+
+    await emitProfileApplied({
+      profileId: "code-profile",
+      scope: "claude",
+      source: "command",
+    });
+    expect(mocks.reload).toHaveBeenCalledTimes(2);
+    await emitProfileApplied({
+      profileId: "code-profile",
+      scope: "claude",
+      source: "tray",
+    });
+    expect(mocks.reload).toHaveBeenCalledTimes(3);
+  });
+
+  it("loads the current prompts when opening after a profile was applied while closed", async () => {
+    const view = render(
+      <PromptPanel open={false} appId="codex" onOpenChange={() => undefined} />,
+    );
+    await emitProfileApplied({
+      profileId: "codex-profile",
+      scope: "codex",
+      source: "tray",
+    });
+    expect(mocks.reload).not.toHaveBeenCalled();
+
+    view.rerender(
+      <PromptPanel open appId="codex" onOpenChange={() => undefined} />,
+    );
+    await waitForPanelReady();
+    expect(mocks.reload).toHaveBeenCalledOnce();
+  });
+
+  it("does not subscribe Pi prompts to profile changes", () => {
+    renderPanel("pi");
+
+    expect(mocks.reload).toHaveBeenCalledOnce();
+    expect(useTauriEvent).not.toHaveBeenCalledWith(
+      "profile-applied",
+      expect.any(Function),
+    );
   });
 
   it.each([

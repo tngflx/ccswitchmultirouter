@@ -158,16 +158,16 @@ pub(crate) fn sync_enabled_to_codex_with_ownership(
     let _guard = codex_mcp_sync_lock()
         .lock()
         .map_err(|_| AppError::McpValidation("Codex MCP sync lock is poisoned".to_string()))?;
-    let receipts = match db.get_setting(CODEX_MCP_OWNERSHIP_RECEIPTS_KEY)? {
-        Some(raw) => serde_json::from_str::<CodexMcpOwnershipReceipts>(&raw).map_err(|error| {
+    let previous_receipts = db.get_setting(CODEX_MCP_OWNERSHIP_RECEIPTS_KEY)?;
+    let receipts = match previous_receipts.as_deref() {
+        Some(raw) => serde_json::from_str::<CodexMcpOwnershipReceipts>(raw).map_err(|error| {
             AppError::McpValidation(format!(
                 "Codex MCP ownership receipts are invalid; refusing to modify config.toml: {error}"
             ))
         })?,
         None => CodexMcpOwnershipReceipts::default(),
     };
-    let mut committed_receipts = None;
-    crate::codex_config::reconcile_codex_live_config_atomic(|live| {
+    crate::codex_config::reconcile_codex_live_config_with_staged_publication(|live| {
         let mut doc = if live.trim().is_empty() {
             toml_edit::DocumentMut::new()
         } else {
@@ -182,15 +182,17 @@ pub(crate) fn sync_enabled_to_codex_with_ownership(
                 outcome.conflicts.join(", ")
             )));
         }
-        committed_receipts = Some(outcome.receipts);
-        Ok(doc.to_string())
-    })?;
-    let committed_receipts = committed_receipts.ok_or_else(|| {
-        AppError::McpValidation("Codex MCP reconcile produced no ownership receipt".to_string())
-    })?;
-    let serialized = serde_json::to_string(&committed_receipts)
-        .map_err(|error| AppError::McpValidation(error.to_string()))?;
-    db.set_setting(CODEX_MCP_OWNERSHIP_RECEIPTS_KEY, &serialized)
+        let serialized = serde_json::to_string(&outcome.receipts)
+            .map_err(|error| AppError::McpValidation(error.to_string()))?;
+        Ok((doc.to_string(), serialized))
+    }, |serialized, commit| {
+        db.publish_setting(
+            CODEX_MCP_OWNERSHIP_RECEIPTS_KEY,
+            previous_receipts.as_deref(),
+            &serialized,
+            commit,
+        )
+    }).map(|_| ())
 }
 
 /// 从 ~/.codex/config.toml 导入 MCP 到统一结构（v3.7.0+）

@@ -24,6 +24,12 @@ export { proxyApi } from "./proxy";
 export { openclawApi } from "./openclaw";
 export { sessionsApi } from "./sessions";
 export { workspaceApi } from "./workspace";
+export { repositoryPushApi } from "./repositoryPush";
+export type {
+  RepositoryPushPreview,
+  RepositoryPushRepository,
+  RepositoryPushResult,
+} from "./repositoryPush";
 export { orchestrationApi } from "./orchestration";
 export { codexSubagentV2Api } from "./codexSubagentV2";
 export {

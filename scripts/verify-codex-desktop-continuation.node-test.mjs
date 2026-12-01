@@ -1041,7 +1041,7 @@ test("dual-stack ownership pins address, listener coverage, PID and process crea
 });
 
 test(
-  "the native listener query rejects partial snapshots even when their error is ObjectNotFound",
+  "the native CIM listener query accepts empty results and rejects failed or partial snapshots",
   { skip: process.platform !== "win32", timeout: 15_000 },
   async () => {
     const source = await readMonitorSource();
@@ -1063,45 +1063,85 @@ test(
       `${source.slice(begin, end)}; readNativeIdentity();`,
       context,
     );
-    for (const [hasRow, category, accepted] of [
-      [false, "ObjectNotFound", true],
+    const cases = [
+      [false, null, true],
+      [false, "ObjectNotFound", false],
       [true, "ObjectNotFound", false],
       [true, "PermissionDenied", false],
       [false, "PermissionDenied", false],
       [true, null, true],
-    ]) {
-      const controlledNativeCommands = `
-function Get-NetTCPConnection {
-  [CmdletBinding()]
-  param([string]$State, [int]$LocalPort)
-  ${hasRow ? "[pscustomobject]@{LocalAddress='127.0.0.1';OwningProcess=200}" : ""}
-  ${category ? `$PSCmdlet.WriteError([Management.Automation.ErrorRecord]::new([Exception]::new('fixture-only'), 'fixture-only', [Management.Automation.ErrorCategory]::${category}, $null))` : ""}
-}
+    ];
+    // Start PowerShell once. Give each fixture its own command scope so the
+    // same query sees only that fixture's rows and errors.
+    const fixtureCalls = cases.map(
+      ([hasRow, category]) => `
+& {
 function Get-CimInstance {
   [CmdletBinding()]
-  param([string]$ClassName, [string]$Filter)
+  param([string]$ClassName, [string]$Filter, [string]$Namespace)
+  if ($ClassName -eq 'MSFT_NetTCPConnection') {
+    if ($Namespace -ne 'root/StandardCimv2' -or $Filter -ne 'LocalPort = 9229 AND State = 2') { throw 'incorrect_listener_query' }
+    ${hasRow ? "[pscustomobject]@{LocalAddress='127.0.0.1';OwningProcess=200}" : ""}
+    ${category ? `$PSCmdlet.WriteError([Management.Automation.ErrorRecord]::new([Exception]::new('fixture-only'), 'fixture-only', [Management.Automation.ErrorCategory]::${category}, $null))` : ""}
+    return
+  }
+  if ($ClassName -ne 'Win32_Process' -or $Filter -ne 'ProcessId=200') { throw 'incorrect_process_query' }
   [pscustomobject]@{ProcessId=200;Name='ChatGPT.exe';ExecutablePath='C:\\Program Files\\WindowsApps\\OpenAI.Codex_fixture\\app\\ChatGPT.exe';CommandLine='fixture-main-shell';CreationDate=[datetime]::UtcNow}
 }
-`;
-      const result = spawnSync(
-        "pwsh",
-        [
-          "-NoProfile",
-          "-NonInteractive",
-          "-Command",
-          controlledNativeCommands + query,
-        ],
-        { windowsHide: true, encoding: "utf8", timeout: 2000 },
-      );
+  try {
+    $rows = & $readNativeIdentity
+    [pscustomobject]@{rows=(ConvertFrom-Json -InputObject $rows -NoEnumerate); failure=$null}
+  } catch {
+    [pscustomobject]@{rows=$null; failure=$_.Exception.Message}
+  }
+}
+`,
+    );
+    const result = spawnSync(
+      "pwsh",
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        `$ErrorActionPreference = 'Stop'
+$readNativeIdentity = { ${query} }
+$results = @(
+${fixtureCalls.join("\n")}
+)
+ConvertTo-Json -InputObject $results -Depth 4 -Compress`,
+      ],
+      { windowsHide: true, encoding: "utf8", timeout: 8000 },
+    );
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    const outcomes = JSON.parse(result.stdout);
+    const phases = result.stderr.split(/\r?\n/).filter(Boolean);
+    assert.deepEqual(
+      phases,
+      cases.flatMap(([hasRow, , accepted]) => [
+        "CCSWITCH_NATIVE_IDENTITY_PHASE=version_check",
+        "CCSWITCH_NATIVE_IDENTITY_PHASE=listener_query",
+        ...(accepted && hasRow
+          ? ["CCSWITCH_NATIVE_IDENTITY_PHASE=owner_query"]
+          : []),
+        ...(accepted
+          ? ["CCSWITCH_NATIVE_IDENTITY_PHASE=result_projection"]
+          : []),
+      ]),
+    );
+    assert.equal(outcomes.length, cases.length);
+    for (const [index, [hasRow, category, accepted]] of cases.entries()) {
+      const { rows, failure } = outcomes[index];
       assert.equal(
-        result.status === 0,
-        accepted,
+        failure,
+        accepted ? null : "listener_query_failed",
         `hasRow=${hasRow}, category=${category}`,
       );
       if (accepted) {
-        const rows = JSON.parse(result.stdout);
         assert.equal(rows.length, hasRow ? 1 : 0);
         if (hasRow) assert.equal(rows[0].verified, true);
+      } else {
+        assert.equal(rows, null);
       }
     }
   },
@@ -1187,16 +1227,25 @@ test("CDP metadata and WebSockets stay on the selected concrete endpoint without
   }
 });
 
-const nativeIdentityFixture = async (result) => {
+const nativeIdentityFixture = async (
+  result,
+  { nativeIdentity = null, retryDeadline, expectedCalls = 1 } = {},
+) => {
   const source = await readMonitorSource();
   const begin = source.indexOf("const normalizeListenerAddress =");
-  const end = source.indexOf("const checkNativeIdentity = () => {", begin);
+  const end = source.indexOf("const readTargets =", begin);
   assert.ok(begin >= 0 && end > begin);
   let calls = 0;
+  let now = 0;
+  const results = Array.isArray(result) ? result : [result];
   const context = vm.createContext({
     isIP,
     URL,
-    nativeIdentity: null,
+    Date: { now: () => now },
+    nativeIdentity,
+    sameIdentity: (left, right) =>
+      JSON.stringify(left) === JSON.stringify(right),
+    retryDeadline,
     port: 49152,
     nativeIdentityDiagnostic: { cause: "previous_failure" },
     fail: (code) => new Error(code),
@@ -1210,24 +1259,139 @@ const nativeIdentityFixture = async (result) => {
       ]);
       assert.match(
         args[3],
-        /Get-NetTCPConnection -State Listen -LocalPort 49152/,
+        /Get-CimInstance -Namespace root\/StandardCimv2 -ClassName MSFT_NetTCPConnection -Filter 'LocalPort = 49152 AND State = 2'/,
       );
       assert.match(args[3], /PSVersionTable.PSVersion.Major -ne 7/);
       assert.match(args[3], /PSVersionTable.PSVersion.Minor -lt 5/);
       assert.equal(options.windowsHide, true);
       assert.equal(options.encoding, "utf8");
       assert.equal(options.timeout, 8000);
-      return result;
+      const response = results[calls - 1];
+      assert.ok(response, "Unexpected native owner probe");
+      if (response.error?.code === "ETIMEDOUT") now += 8000;
+      return response;
     },
   });
   const projection = vm.runInContext(
     source.slice(begin, end) +
-      "; (() => { try { return JSON.stringify({ owners: readNativeIdentity(), diagnostic: nativeIdentityDiagnostic }); } catch (error) { return JSON.stringify({ failure: error.message, diagnostic: nativeIdentityDiagnostic }); } })()",
+      "; (() => { try { if (nativeIdentity) checkNativeIdentity(retryDeadline); const owners = nativeIdentity || readNativeIdentity(retryDeadline); return JSON.stringify({ owners, diagnostic: nativeIdentityDiagnostic }); } catch (error) { return JSON.stringify({ failure: error.message, diagnostic: nativeIdentityDiagnostic }); } })()",
     context,
   );
-  assert.equal(calls, 1);
+  assert.equal(calls, expectedCalls);
   return JSON.parse(projection);
 };
+
+test("native identity retries only a timeout and only when the deadline fits a full second probe", async () => {
+  const secret = "private-timeout-fixture";
+  const timeout = {
+    status: null,
+    error: { code: "ETIMEDOUT", message: secret },
+    stderr: [
+      "CCSWITCH_NATIVE_IDENTITY_PHASE=version_check",
+      "CCSWITCH_NATIVE_IDENTITY_PHASE=listener_query",
+      "CCSWITCH_NATIVE_IDENTITY_PHASE=owner_query",
+      `CCSWITCH_NATIVE_IDENTITY_PHASE=result_projection ${secret}`,
+      `${secret} CCSWITCH_NATIVE_IDENTITY_PHASE=result_projection`,
+      `CCSWITCH_NATIVE_IDENTITY_PHASE=${secret}`,
+    ].join("\r\n"),
+  };
+  const reachable = { status: 0, stdout: "[]" };
+  assert.deepEqual(
+    await nativeIdentityFixture([timeout, reachable], {
+      retryDeadline: 16000,
+      expectedCalls: 2,
+    }),
+    { owners: null },
+  );
+  assert.deepEqual(
+    await nativeIdentityFixture(timeout, { retryDeadline: 15999 }),
+    {
+      failure: "native_identity_query_failed",
+      diagnostic: {
+        cause: "timeout",
+        queryTimeoutMs: 8000,
+        attemptCount: 1,
+        probePhase: "owner_query",
+      },
+    },
+  );
+  for (const [stderr, probePhase] of [
+    ["CCSWITCH_NATIVE_IDENTITY_PHASE=listener_query", "listener_query"],
+    [secret, "unobserved"],
+  ]) {
+    assert.deepEqual(
+      await nativeIdentityFixture([timeout, { ...timeout, stderr }], {
+        retryDeadline: 40000,
+        expectedCalls: 2,
+      }),
+      {
+        failure: "native_identity_query_failed",
+        diagnostic: {
+          cause: "timeout",
+          queryTimeoutMs: 8000,
+          attemptCount: 2,
+          probePhase,
+        },
+      },
+    );
+  }
+  assert.deepEqual(
+    await nativeIdentityFixture(
+      { status: 1, stderr: "powershell_75_required " + secret },
+      { retryDeadline: 40000 },
+    ),
+    {
+      failure: "native_identity_query_failed",
+      diagnostic: {
+        cause: "powershell_version_required",
+        queryTimeoutMs: 8000,
+        attemptCount: 1,
+        probePhase: "unobserved",
+      },
+    },
+  );
+});
+
+test("native identity retry still rejects changed pinned owners and listener addresses", async () => {
+  const original = {
+    address: "127.0.0.1",
+    pid: 10,
+    creationTicks: "100",
+    verified: true,
+  };
+  const nativeIdentity = {
+    host: original.address,
+    owners: [
+      {
+        pid: original.pid,
+        creationTicks: original.creationTicks,
+        verified: true,
+        addresses: [original.address],
+      },
+    ],
+  };
+  for (const change of [
+    {},
+    { pid: 20 },
+    { creationTicks: "200" },
+    { address: "0.0.0.0" },
+    { address: "::1" },
+  ]) {
+    const projection = await nativeIdentityFixture(
+      [
+        { status: null, error: { code: "ETIMEDOUT" } },
+        { status: 0, stdout: JSON.stringify([{ ...original, ...change }]) },
+      ],
+      { retryDeadline: 16000, expectedCalls: 2, nativeIdentity },
+    );
+    assert.deepEqual(
+      projection,
+      Object.keys(change).length
+        ? { failure: "debug_port_identity_changed" }
+        : { owners: nativeIdentity },
+    );
+  }
+});
 
 test("native identity failures expose only finite sanitized spawn causes without changing the shell guard", async () => {
   const secret = "private-fixture-never-reflect";
@@ -1269,7 +1433,12 @@ test("native identity failures expose only finite sanitized spawn causes without
       ...result,
     });
     assert.equal(projection.failure, "native_identity_query_failed");
-    assert.deepEqual(projection.diagnostic, { cause, queryTimeoutMs: 8000 });
+    assert.deepEqual(projection.diagnostic, {
+      cause,
+      queryTimeoutMs: 8000,
+      attemptCount: 1,
+      probePhase: "unobserved",
+    });
     assert.equal(JSON.stringify(projection).includes(secret), false);
   }
 });
@@ -1289,12 +1458,14 @@ test("native identity diagnostic state clears on success while invalid output an
   const invalid = await nativeIdentityFixture({
     status: 0,
     stdout: "private-malformed-fixture",
-    stderr: "private-fixture",
+    stderr: "CCSWITCH_NATIVE_IDENTITY_PHASE=result_projection\nprivate-fixture",
   });
   assert.equal(invalid.failure, "native_identity_invalid");
   assert.deepEqual(invalid.diagnostic, {
     cause: "invalid_json",
     queryTimeoutMs: 8000,
+    attemptCount: 1,
+    probePhase: "result_projection",
   });
   assert.equal(JSON.stringify(invalid).includes("private"), false);
   for (const owner of [
@@ -1326,17 +1497,13 @@ test("native identity diagnostic state clears on success while invalid output an
   assert.equal(Object.hasOwn(projection, "diagnostic"), false);
 });
 
-test("the actual monitor failure receipt attaches sanitized native identity diagnostics without Desktop actions", async () => {
-  const source = await readMonitorSource();
+const readFailureReceipt = (source, fixture, setup = "") => {
   const begin = source.indexOf("let evidence;\ntry {");
   const end = source.indexOf("} finally {", begin);
   assert.ok(begin >= 0 && end > begin);
   const context = vm.createContext({
-    run: async () => {
-      throw new Error("native_identity_query_failed");
-    },
     connection: undefined,
-    nativeIdentityDiagnostic: { cause: "timeout", queryTimeoutMs: 8000 },
+    nativeIdentityDiagnostic: undefined,
     scenario: "overload",
     stage: "readiness",
     initialRequests: 0,
@@ -1359,14 +1526,32 @@ test("the actual monitor failure receipt attaches sanitized native identity diag
     testThreadCreationAttempted: false,
     threadScopeEvidence: () => ({ existingThreadsTouched: false }),
     process: { exitCode: undefined },
+    ...fixture,
   });
-  const evidence = await vm.runInContext(
-    "(async () => {" + source.slice(begin, end + 1) + "; return evidence; })()",
+  return vm.runInContext(
+    `(async () => {\n${setup}\n${source.slice(begin, end + 1)}; return evidence; })()`,
     context,
   );
+};
+
+test("the actual monitor failure receipt attaches sanitized native identity diagnostics without Desktop actions", async () => {
+  const source = await readMonitorSource();
+  const evidence = await readFailureReceipt(source, {
+    nativeIdentityDiagnostic: {
+      cause: "timeout",
+      queryTimeoutMs: 8000,
+      attemptCount: 2,
+      probePhase: "listener_query",
+    },
+    run: async () => {
+      throw new Error("native_identity_query_failed");
+    },
+  });
   assert.equal(evidence.failure, "native_identity_query_failed");
   assert.equal(evidence.nativeIdentityDiagnostic.cause, "timeout");
   assert.equal(evidence.nativeIdentityDiagnostic.queryTimeoutMs, 8000);
+  assert.equal(evidence.nativeIdentityDiagnostic.attemptCount, 2);
+  assert.equal(evidence.nativeIdentityDiagnostic.probePhase, "listener_query");
   assert.equal(evidence.pickerInspectionPerformed, false);
   assert.equal(evidence.renderedMenuVerified, false);
   assert.equal(evidence.existingThreadsTouched, false);
@@ -1407,7 +1592,11 @@ test(
       ]);
       assert.equal(result.code, 1, result.stderr);
       const evidence = JSON.parse(result.stdout);
-      assert.equal(evidence.failure, "debug_port_owner_not_codex");
+      assert.equal(
+        evidence.failure,
+        "debug_port_owner_not_codex",
+        JSON.stringify(evidence.nativeIdentityDiagnostic),
+      );
       assert.equal(evidence.stage, "readiness");
       assert.equal(evidence.desktopCdpVerified, false);
       assert.equal(evidence.temporaryDurableTestThread, false);
@@ -1441,7 +1630,11 @@ test(
     const result = await runVerifier(port);
     assert.equal(result.code, 1);
     const evidence = JSON.parse(result.stdout);
-    assert.equal(evidence.failure, "desktop_debug_port_unavailable");
+    assert.equal(
+      evidence.failure,
+      "desktop_debug_port_unavailable",
+      JSON.stringify(evidence.nativeIdentityDiagnostic),
+    );
     assert.equal(evidence.existingThreadsTouched, false);
     assert.equal(evidence.temporaryDurableTestThread, false);
   },
@@ -1450,7 +1643,7 @@ test(
 test("the actual log watcher accepts newly appended same-second installation records and rotation", async () => {
   const source = await readMonitorSource();
   const begin = source.indexOf("const refreshFingerprint = async () => {");
-  const end = source.indexOf("const readNativeIdentity = () => {", begin);
+  const end = source.indexOf("const readNativeIdentity =", begin);
   assert.ok(begin >= 0 && end > begin);
   const prefix = path.join(os.tmpdir(), "ccswitch-desktop-log-guard-");
   const directory = await mkdtemp(prefix);
@@ -1522,32 +1715,70 @@ test("the actual log watcher accepts newly appended same-second installation rec
   }
 });
 
-test(
-  "a missing explicitly supplied debug port stops within its bounded wait without a thread",
-  { skip: process.platform !== "win32", timeout: 15_000 },
-  async () => {
-    const reservation = createServer();
-    await new Promise((resolve) => reservation.listen(0, "127.0.0.1", resolve));
-    const port = reservation.address().port;
-    await new Promise((resolve) => reservation.close(resolve));
-    const startedAt = Date.now();
-    const result = await runVerifier(port, [
-      "--wait-ms",
-      "250",
-      "--run-disposable-test",
-    ]);
-    assert.equal(result.code, 1, result.stderr);
-    const evidence = JSON.parse(result.stdout);
+test("an absent listener stops readiness after the wait budget without creating a disposable thread", async () => {
+  const source = await readMonitorSource();
+  const begin = source.indexOf("const run = async () => {");
+  const end = source.indexOf("\nlet evidence;", begin);
+  assert.ok(begin >= 0 && end > begin);
+  const waitMs = 250;
+  const forbidden = () => {
+    assert.fail("Readiness must stop before any Desktop or fixture operation");
+  };
+  for (const [nativeProbeMs, expectedProbes] of [
+    [0, 2],
+    [750, 1],
+  ]) {
+    let elapsedMs = 0;
+    let probes = 0;
+    const process = {};
+    // The real unopened-port test above covers the Windows query itself.
+    // Control the clock here to exercise both sides of the readiness deadline.
+    const evidence = await readFailureReceipt(
+      source,
+      {
+        Date: { now: () => elapsedMs },
+        options: new Map(),
+        startedAt: elapsedMs,
+        waitMs,
+        fail: (reason) => new Error(reason),
+        checkBinary: async () => {},
+        sourceRuntimeBootstrapped: false,
+        refreshFingerprint: async () => {},
+        nativeIdentity: null,
+        readNativeIdentity: () => {
+          probes += 1;
+          assert.ok(
+            probes <= expectedProbes,
+            "Readiness polled past its deadline",
+          );
+          elapsedMs += nativeProbeMs;
+          return null;
+        },
+        sleep: async (delayMs) => {
+          elapsedMs += delayMs;
+        },
+        expectedFingerprint: fingerprint,
+        inspectPicker: false,
+        runDisposableTest: true,
+        readTargets: forbidden,
+        connect: forbidden,
+        createServer: forbidden,
+        mkdtemp: forbidden,
+        process,
+      },
+      source.slice(begin, end),
+    );
+    assert.equal(process.exitCode, 1);
     assert.equal(evidence.failure, "desktop_debug_port_unavailable");
     assert.equal(evidence.desktopCdpVerified, false);
     assert.equal(evidence.temporaryDurableTestThread, false);
     assert.equal(evidence.existingThreadsTouched, false);
+    assert.equal(probes, expectedProbes);
     assert.ok(
-      Date.now() - startedAt < 10_000,
-      "A bounded native probe must not hang on a closed port",
+      elapsedMs >= waitMs && elapsedMs <= Math.max(waitMs + 500, nativeProbeMs),
     );
-  },
-);
+  }
+});
 
 test(
   "an existing evidence file is preserved before any native or Desktop operation",
@@ -1818,6 +2049,168 @@ test("picker inspection leaves older diagnostics callbacks untouched", async () 
   );
 });
 
+test("picker inspection counts registered model-list key shapes without exposing values or invoking getters", async () => {
+  const privateValue = "private-query-key-fixture";
+  const local = ["models", "list", "local"];
+  let getterReads = 0;
+  let cacheReads = 0;
+  const unreadable = Object.defineProperty({}, "queryKey", {
+    get() {
+      getterReads += 1;
+      return privateValue;
+    },
+  });
+  const nestedTail = {
+    provider: privateValue,
+    host: "local",
+    options: { modelProviderId: privateValue, limit: null },
+    params: [privateValue, null, "local"],
+    unrelatedField: privateValue,
+    get config() {
+      getterReads += 1;
+      return privateValue;
+    },
+  };
+  const keys = [
+    [...local, "chatgpt", 100],
+    [...local, "apikey", 100, privateValue],
+    [...local, "no-auth", 100, "different-private-provider"],
+    [...local, privateValue, 100, nestedTail],
+    [
+      ...local,
+      "apikey",
+      100,
+      "account-fixture",
+      { modelProvider: privateValue },
+      "catalog-fixture",
+    ],
+    ["app-server", [...local, "chatgpt", 100]],
+    ["models", "list", privateValue],
+    ["models", privateValue],
+    [privateValue],
+  ];
+  const queries = [...keys.map((queryKey) => ({ queryKey })), unreadable];
+  const cache = Object.create({
+    getAll() {
+      assert.equal(this, cache);
+      cacheReads += 1;
+      return queries;
+    },
+  });
+  const accessorCache = Object.defineProperty({}, "getAll", {
+    get() {
+      getterReads += 1;
+      return () => {
+        throw new Error(privateValue);
+      };
+    },
+  });
+  const emptyCache = { getAll: () => [] };
+  const unrelatedCache = { getAll: () => [{ queryKey: [privateValue] }] };
+  const reasoningQueryCaches = new Map(
+    [cache, accessorCache, emptyCache, unrelatedCache].map((key) => [key, {}]),
+  );
+  const state = {
+    rendererRuntimeFingerprint: fingerprint,
+    payload: { modelProvider: privateValue },
+    reasoningQueryCaches,
+  };
+  const context = pickerInspectionContext(state, {
+    expectedFingerprint: undefined,
+  });
+  const result = vm.runInContext(
+    await pickerInspectionProgram(context),
+    context,
+  );
+  assert.deepEqual(JSON.parse(JSON.stringify(result.queryCacheShapes)), {
+    available: true,
+    registeredCacheCount: 4,
+    inspectedCacheCount: 3,
+    unreadableCacheCount: 1,
+    truncated: false,
+    emptyCacheCount: 1,
+    cacheWithoutLocalModelListCount: 2,
+    inspectedQueryCount: 11,
+    unreadableKeyCount: 1,
+    modelsKeyCount: 7,
+    modelListKeyCount: 6,
+    localModelListKeyCount: 5,
+    wrappedLocalModelListKeyCount: 1,
+    unrecognizedAuthCount: 1,
+    unqualifiedKeyCount: 1,
+    nonStringTailCount: 2,
+    localKeyLengthCounts: { 5: 1, 6: 3, 8: 1 },
+    tailShapeSampleCount: 4,
+    tailShapeCounts: {
+      5: { activeProvider: 1, string: 2, object: 1 },
+      6: { object: 1 },
+      7: { string: 1 },
+      "5.provider": { activeProvider: 1 },
+      "5.host": { local: 1 },
+      "5.options": { object: 1 },
+      "5.options.modelProviderId": { activeProvider: 1 },
+      "5.options.limit": { null: 1 },
+      "5.params": { array: 1, length3: 1 },
+      "5.params.0": { activeProvider: 1 },
+      "5.params.1": { null: 1 },
+      "5.params.2": { local: 1 },
+      "6.modelProvider": { activeProvider: 1 },
+    },
+  });
+  assert.equal(getterReads, 0);
+  assert.equal(cacheReads, 1);
+  assert.equal(reasoningQueryCaches.size, 4);
+  assert.equal(queries.length, 10);
+  assert.equal(result.readinessVerified, undefined);
+  assert.equal(result.modelObservations.queryRowsVerified, false);
+  assert.ok(!JSON.stringify(result).includes(privateValue));
+  assert.ok(!JSON.stringify(result).includes("unrelatedField"));
+});
+
+test("picker inspection bounds registered caches and query keys before classifying an incomplete cache", async () => {
+  let cacheReads = 0;
+  let keyReads = 0;
+  const localQuery = {
+    queryKey: ["models", "list", "local", "chatgpt", 100, null],
+  };
+  const localQueries = Array.from({ length: 33 }, () => localQuery);
+  const rows = Array.from({ length: 257 }, () => ({ queryKey: ["other"] }));
+  Object.defineProperty(rows, "256", {
+    get() {
+      keyReads += 1;
+      return localQuery;
+    },
+  });
+  const reasoningQueryCaches = new Map(
+    Array.from({ length: 17 }, (_, index) => [
+      {
+        getAll() {
+          cacheReads += 1;
+          if (index === 0) return rows;
+          if (index === 1) return localQueries;
+          return [];
+        },
+      },
+      {},
+    ]),
+  );
+  const context = pickerInspectionContext({ reasoningQueryCaches });
+  const result = vm.runInContext(
+    await pickerInspectionProgram(context),
+    context,
+  );
+  assert.equal(result.queryCacheShapes.registeredCacheCount, 17);
+  assert.equal(result.queryCacheShapes.inspectedCacheCount, 16);
+  assert.equal(result.queryCacheShapes.inspectedQueryCount, 289);
+  assert.equal(result.queryCacheShapes.cacheWithoutLocalModelListCount, 14);
+  assert.equal(result.queryCacheShapes.localModelListKeyCount, 33);
+  assert.equal(result.queryCacheShapes.tailShapeSampleCount, 32);
+  assert.equal(result.queryCacheShapes.tailShapeCounts[5].null, 32);
+  assert.equal(result.queryCacheShapes.truncated, true);
+  assert.equal(cacheReads, 16);
+  assert.equal(keyReads, 0);
+});
+
 test("picker inspection reports a stale runtime without requiring or invoking continuation APIs", async () => {
   let reads = 0;
   const state = {
@@ -1869,6 +2262,60 @@ test("picker inspection reports a stale runtime without requiring or invoking co
     { model: "openai/gpt-test:free", declaredEfforts: ["high", "max"] },
     { model: "gpt-test-sublyx", declaredEfforts: ["max", "ultra"] },
   ]);
+});
+
+test("picker inspection gives canonical effort arrays and identifiers precedence over stale aliases", async () => {
+  let getterReads = 0;
+  const legacy = {
+    supportedReasoningEfforts: [{ reasoningEffort: "ultra" }],
+    supportedReasoningLevels: ["high"],
+    reasoning: { supportedEfforts: ["medium"] },
+  };
+  const models = [
+    {
+      ...legacy,
+      model: "fixture-canonical",
+      supported_reasoning_levels: [
+        { effort: " max ", reasoningEffort: "ultra", reasoning_effort: "high" },
+        { effort: "  ", reasoningEffort: "xhigh" },
+        { effort: "private-effort", reasoningEffort: "medium" },
+      ],
+      supported_reasoning_efforts: ["low"],
+    },
+    {
+      ...legacy,
+      model: "fixture-empty",
+      supported_reasoning_levels: [],
+      supported_reasoning_efforts: ["max"],
+    },
+    {
+      ...legacy,
+      model: "fixture-snake-alias",
+      get supported_reasoning_levels() {
+        getterReads += 1;
+        return ["ultra"];
+      },
+      supported_reasoning_efforts: [{ reasoning_effort: "medium" }],
+    },
+  ];
+  const context = pickerInspectionContext({
+    payload: {
+      catalogAvailable: true,
+      modelNames: models.map(({ model }) => model),
+      models,
+    },
+  });
+  const result = vm.runInContext(
+    await pickerInspectionProgram(context),
+    context,
+  );
+  assert.deepEqual(JSON.parse(JSON.stringify(result.catalog.models)), [
+    { model: "fixture-canonical", declaredEfforts: ["max", "xhigh"] },
+    { model: "fixture-empty", declaredEfforts: [] },
+    { model: "fixture-snake-alias", declaredEfforts: ["medium"] },
+  ]);
+  assert.equal(getterReads, 0);
+  assert.ok(!JSON.stringify(result).includes("private-effort"));
 });
 
 test("picker inspection distinguishes a missing expected fingerprint from a mismatch", async () => {
@@ -2318,6 +2765,67 @@ test("picker inspection whitelists finite native reconciliation refusal evidence
   }
 });
 
+test("picker inspection keeps sampled proof independent of older reconciliation", async () => {
+  const privateDetail = "private-owner-fixture";
+  const canonicalOwnerCounts = {
+    hintCount: 0,
+    hintScanStatus: "capped",
+    hintScanReason: "object_limit",
+    privateDetail,
+  };
+  Object.defineProperty(canonicalOwnerCounts, "pendingNodeCount", {
+    get: () => assert.fail("must not read a native owner evidence getter"),
+  });
+  const sampled = {
+    status: "unverified",
+    ownerScopeCount: 0,
+    canonicalOwnerRefusalReason: "hints_incomplete",
+    canonicalOwnerCounts,
+    ownerFailureCounts: { canonical_owner_unverified: 1 },
+  };
+  for (const ownerInspection of [sampled, undefined]) {
+    const context = pickerInspectionContext({
+      rendererRuntimeFingerprint: fingerprint,
+      payload: { catalogAvailable: true, modelNames: [], models: [] },
+      nativeReasoningVisibilityReconciliation: {
+        status: "known",
+        ownerScopeCount: 9,
+        canonicalOwnerRefusalReason: null,
+        canonicalOwnerCounts: { hintCount: 9, hintScanStatus: "complete" },
+        ownerFailureCounts: { canonical_owner_unverified: 0 },
+      },
+      readCodexModelPickerDiagnostics: ({ includeModelObservations }) => {
+        assert.equal(includeModelObservations, true);
+        return { status: "unverified", ownerInspection };
+      },
+    });
+    const result = vm.runInContext(
+      await pickerInspectionProgram(context),
+      context,
+    );
+    assert.deepEqual(
+      JSON.parse(JSON.stringify(result.pickerDiagnostics.ownerInspection)),
+      ownerInspection
+        ? {
+            status: "unverified",
+            ownerScopeCount: 0,
+            canonicalOwnerRefusalReason: "hints_incomplete",
+            canonicalOwnerCounts: {
+              hintCount: 0,
+              hintScanStatus: "capped",
+              hintScanReason: "object_limit",
+            },
+            ownerFailureCounts: { canonical_owner_unverified: 1 },
+          }
+        : { status: "unavailable" },
+    );
+    assert.equal(result.nativeVisibility.reconciliation.ownerScopeCount, 9);
+    assert.equal(result.nativeVisibility.reconciliation.status, "known");
+    assert.equal(result.nativeVisibility.ownershipStatus, "unverified");
+    assert.equal(JSON.stringify(result).includes(privateDetail), false);
+  }
+});
+
 test("picker inspection preserves fixed-enum current and settled cap reasons", async () => {
   for (const reason of [
     "value_limit",
@@ -2354,12 +2862,18 @@ test("picker inspection preserves bounded canonical owner diagnostics without ce
     "hint_count_mismatch",
     "scope_unmounted",
     "scope_cache_unverified",
+    "provider_contract_unverified",
+    "provider_inventory_incomplete",
+    "provider_inventory_empty",
+    "provider_cache_ambiguous",
   ]) {
     const counts = {
       appServerStatusAtomCount: 17,
       uniqueBrandCount: 16,
       hintCount: 17,
       pendingNodeCount: 30000,
+      committedProviderCount: 2049,
+      committedFiberCount: 120000,
     };
     const context = pickerInspectionContext({
       rendererRuntimeFingerprint: fingerprint,
@@ -2434,6 +2948,8 @@ test("picker inspection filters malformed canonical diagnostics without getter r
     uniqueBrandCount: -1,
     hintCount: 1.5,
     pendingNodeCount: 30001,
+    committedProviderCount: 2050,
+    committedFiberCount: 120001,
     private: secret,
   };
   for (const key of ["hintCount", "hintScanStatus", "hintScanReason"])
@@ -3630,6 +4146,8 @@ const runPickerTargetsFixture = async (
   let now = Date.now();
   const startedAt = now;
   let nativeChecks = 0;
+  const nativeDeadlines = [];
+  const initialNativeDeadlines = [];
   let binaryChecks = 0;
   const sleeps = [];
   const readCounts = new Map();
@@ -3659,8 +4177,9 @@ const runPickerTargetsFixture = async (
     checkBinary: async () => {
       binaryChecks += 1;
     },
-    checkNativeIdentity: () => {
+    checkNativeIdentity: (deadline) => {
       nativeChecks += 1;
+      nativeDeadlines.push({ deadline, remaining: deadline - now });
       if (nativeFailure && nativeChecks === nativeFailureAt)
         throw new Error(nativeFailure);
     },
@@ -3669,17 +4188,20 @@ const runPickerTargetsFixture = async (
       if (now - startedAt >= fingerprintAvailableAtMs)
         context.expectedFingerprint = fingerprint;
     },
-    readNativeIdentity: () => ({
-      host: "127.0.0.1",
-      owners: [
-        {
-          pid: 123,
-          creationTicks: "123",
-          verified: true,
-          addresses: ["127.0.0.1"],
-        },
-      ],
-    }),
+    readNativeIdentity: (deadline) => {
+      initialNativeDeadlines.push({ deadline, remaining: deadline - now });
+      return {
+        host: "127.0.0.1",
+        owners: [
+          {
+            pid: 123,
+            creationTicks: "123",
+            verified: true,
+            addresses: ["127.0.0.1"],
+          },
+        ],
+      };
+    },
     expectedFingerprint:
       fingerprintAvailableAtMs === 0 ? fingerprint : undefined,
     inspectPicker: true,
@@ -3751,11 +4273,14 @@ const runPickerTargetsFixture = async (
     result,
     failure,
     collection: context.pickerTargetInspections,
+    inspection: context.pickerInspection,
     connected,
     closed,
     evaluated,
     sleeps,
     nativeChecks,
+    nativeDeadlines,
+    initialNativeDeadlines,
     binaryChecks,
   };
 };
@@ -3817,6 +4342,35 @@ test("picker inspection retains the early snapshot when the log fingerprint is a
   assert.deepEqual(fixture.sleeps, [500, 250]);
   assert.equal(fixture.evaluated.length, 1);
   assert.equal(fixture.closed.length, 1);
+});
+
+test("picker inspection does not publish the previous sweep if later ownership verification fails", async () => {
+  for (const fingerprintAvailableAtMs of [250, Infinity]) {
+    const fixture = await runPickerTargetsFixture(
+      [{ id: nativeTargetId(1), state: installedPickerState() }],
+      {
+        waitMs: 750,
+        fingerprintAvailableAtMs,
+        nativeFailure: "debug_port_identity_changed",
+        nativeFailureAt: 2,
+      },
+    );
+    assert.equal(fixture.result, undefined);
+    assert.equal(fixture.inspection, undefined);
+    if (fingerprintAvailableAtMs === Infinity) {
+      assert.equal(fixture.failure, "debug_port_identity_changed");
+      assert.equal(fixture.collection, undefined);
+      assert.equal(fixture.nativeDeadlines[1].remaining, 0);
+    } else {
+      assert.equal(fixture.failure, "picker_inspection_unavailable");
+      assert.equal(fixture.collection.selectedTargetRef, null);
+      assert.equal(fixture.collection.inspectedTargetCount, 0);
+      assert.equal(
+        Object.hasOwn(fixture.collection.targets[0], "inspection"),
+        false,
+      );
+    }
+  }
 });
 
 test("picker target sweep does not mistake the first absent renderer for every renderer and selects the best current snapshot deterministically", async () => {
@@ -4030,6 +4584,7 @@ test("picker inspection execution uses the existing monitor without a test threa
     startedAt: Date.now(),
     waitMs: 15000,
     checkBinary: async () => {},
+    checkNativeIdentity: () => {},
     sourceRuntimeBootstrapped: false,
     refreshFingerprint: async () => {},
     readNativeIdentity: () => ({
@@ -4295,7 +4850,7 @@ test("picker sampling keeps requested cadence on one pinned selected session wit
   assert.equal(fixture.result.readinessVerified, false);
 });
 
-test("picker sampling leaves the default one-shot receipt and connection behavior unchanged", async () => {
+test("one-shot picker inspection checks ownership and binary again without sampling or reconnecting", async () => {
   const fixture = await runPickerTargetsFixture([
     { id: nativeTargetId(1), state: installedPickerState() },
   ]);
@@ -4307,8 +4862,38 @@ test("picker sampling leaves the default one-shot receipt and connection behavio
   assert.equal(fixture.evaluated.length, 1);
   assert.equal(fixture.connected.length, 1);
   assert.equal(fixture.closed.length, 1);
-  assert.equal(fixture.nativeChecks, 0);
+  assert.equal(fixture.nativeChecks, 1);
+  assert.equal(fixture.binaryChecks, 2);
+  assert.equal(fixture.initialNativeDeadlines[0].remaining, 15000);
+  assert.deepEqual(fixture.nativeDeadlines, fixture.initialNativeDeadlines);
   assert.deepEqual(fixture.sleeps, []);
+});
+
+test("one-shot picker inspection discards observations from a changed owner and preserves earlier target failures", async () => {
+  const fixture = await runPickerTargetsFixture(
+    [
+      { id: nativeTargetId(1), state: installedPickerState() },
+      { id: nativeTargetId(2), connectFailure: "cdp_connect_failed" },
+    ],
+    { nativeFailure: "debug_port_identity_changed" },
+  );
+  assert.equal(fixture.failure, "picker_inspection_unavailable");
+  assert.equal(fixture.inspection, undefined);
+  assert.equal(fixture.collection.inspectedTargetCount, 0);
+  assert.equal(fixture.collection.selectedTargetId, null);
+  assert.equal(fixture.collection.selectedTargetRef, null);
+  assert.equal(fixture.collection.complete, false);
+  assert.equal(Object.hasOwn(fixture.collection, "sampling"), false);
+  const rows = new Map(
+    fixture.collection.targets.map((row) => [row.targetId, row]),
+  );
+  assert.equal(
+    rows.get(nativeTargetId(1)).failure,
+    "debug_port_identity_changed",
+  );
+  assert.equal(Object.hasOwn(rows.get(nativeTargetId(1)), "inspection"), false);
+  assert.equal(rows.get(nativeTargetId(2)).failure, "cdp_connect_failed");
+  assert.equal(rows.get(nativeTargetId(2)).failureStage, "connect");
 });
 
 test("picker sampling preserves the overall deadline without extending intervals or reconnecting", async () => {

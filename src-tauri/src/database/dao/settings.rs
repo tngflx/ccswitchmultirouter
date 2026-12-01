@@ -4,7 +4,7 @@
 
 use crate::database::{lock_conn, Database};
 use crate::error::AppError;
-use rusqlite::params;
+use rusqlite::{params, Connection, OptionalExtension};
 
 impl Database {
     const LEGACY_COMMON_CONFIG_MIGRATED_KEY: &'static str = "common_config_legacy_migrated_v1";
@@ -48,12 +48,44 @@ impl Database {
     /// 设置值
     pub fn set_setting(&self, key: &str, value: &str) -> Result<(), AppError> {
         let conn = lock_conn!(self.conn);
+        Self::write_setting(&conn, key, value)
+    }
+
+    fn write_setting(conn: &Connection, key: &str, value: &str) -> Result<(), AppError> {
         conn.execute(
             "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
             params![key, value],
         )
         .map_err(|e| AppError::Database(e.to_string()))?;
         Ok(())
+    }
+
+    pub(crate) fn publish_setting(
+        &self,
+        key: &str,
+        previous: Option<&str>,
+        value: &str,
+        commit: &mut dyn FnMut() -> Result<bool, AppError>,
+    ) -> Result<bool, AppError> {
+        let mut conn = lock_conn!(self.conn);
+        let transaction = conn.transaction()?;
+        let current: Option<String> = transaction
+            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        if current.as_deref() != previous {
+            return Err(AppError::Database(format!(
+                "Setting '{key}' changed before publication"
+            )));
+        }
+        Self::write_setting(&transaction, key, value)?;
+        if !commit()? {
+            transaction.rollback()?;
+            return Ok(false);
+        }
+        transaction.commit()?;
+        Ok(true)
     }
 
     /// 删除设置值（不存在时视为成功）。
@@ -191,23 +223,6 @@ impl Database {
             Some(value) => Ok(value == "true"),
             None => Ok(false),
         }
-    }
-
-    /// 设置指定应用的代理接管状态
-    ///
-    /// **已废弃**: 请使用 `proxy_config.enabled` 字段替代
-    #[deprecated(
-        since = "3.9.0",
-        note = "使用 update_proxy_config_for_app() 修改 enabled 字段"
-    )]
-    pub fn set_proxy_takeover_enabled(
-        &self,
-        app_type: &str,
-        enabled: bool,
-    ) -> Result<(), AppError> {
-        let key = format!("proxy_takeover_{app_type}");
-        let value = if enabled { "true" } else { "false" };
-        self.set_setting(&key, value)
     }
 
     /// 检查是否有任一应用开启了代理接管

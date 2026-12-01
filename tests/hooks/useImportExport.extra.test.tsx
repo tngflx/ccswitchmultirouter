@@ -1,6 +1,19 @@
 import { renderHook, act } from "@testing-library/react";
+import { QueryClientProvider } from "@tanstack/react-query";
+import type { PropsWithChildren } from "react";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { useImportExport } from "@/hooks/useImportExport";
+import { createTestQueryClient } from "../utils/testQueryClient";
+
+function renderImportExport() {
+  const client = createTestQueryClient();
+  const view = renderHook(useImportExport, {
+    wrapper: ({ children }: PropsWithChildren) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    ),
+  });
+  return { ...view, client };
+}
 
 const toastSuccessMock = vi.fn();
 const toastErrorMock = vi.fn();
@@ -50,7 +63,7 @@ describe("useImportExport Hook (edge cases)", () => {
 
   it("keeps state unchanged when file dialog resolves to null", async () => {
     openFileDialogMock.mockResolvedValue(null);
-    const { result } = renderHook(() => useImportExport());
+    const { result } = renderImportExport();
 
     await act(async () => {
       await result.current.selectImportFile();
@@ -64,7 +77,7 @@ describe("useImportExport Hook (edge cases)", () => {
   it("resetStatus clears errors but preserves selected file", async () => {
     openFileDialogMock.mockResolvedValue("/config.json");
     importConfigMock.mockResolvedValue({ success: false, message: "broken" });
-    const { result } = renderHook(() => useImportExport());
+    const { result } = renderImportExport();
 
     await act(async () => {
       await result.current.selectImportFile();
@@ -84,14 +97,14 @@ describe("useImportExport Hook (edge cases)", () => {
     expect(result.current.backupId).toBeNull();
   });
 
-  it("does not call onImportSuccess when import fails", async () => {
+  it("does not invalidate cached data when import fails", async () => {
     openFileDialogMock.mockResolvedValue("/config.json");
     importConfigMock.mockResolvedValue({
       success: false,
       message: "invalid",
     });
-    const onImportSuccess = vi.fn();
-    const { result } = renderHook(() => useImportExport({ onImportSuccess }));
+    const { result, client } = renderImportExport();
+    client.setQueryData(["profiles"], []);
 
     await act(async () => {
       await result.current.selectImportFile();
@@ -101,7 +114,7 @@ describe("useImportExport Hook (edge cases)", () => {
       await result.current.importConfig();
     });
 
-    expect(onImportSuccess).not.toHaveBeenCalled();
+    expect(client.getQueryState(["profiles"])?.isInvalidated).toBe(false);
     expect(result.current.status).toBe("error");
   });
 
@@ -111,7 +124,7 @@ describe("useImportExport Hook (edge cases)", () => {
       success: true,
       filePath: "/final/config.json",
     });
-    const { result } = renderHook(() => useImportExport());
+    const { result } = renderImportExport();
 
     await act(async () => {
       await result.current.exportConfig();

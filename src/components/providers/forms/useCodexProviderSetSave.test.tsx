@@ -124,7 +124,7 @@ describe("useCodexProviderSetSave", () => {
     const { result } = renderHook(() => useCodexProviderSetSave(), {
       wrapper: createWrapper(),
     });
-    let savePromise!: Promise<void>;
+    let savePromise!: Promise<CodexProviderSetCommitOutcome>;
 
     try {
       act(() => {
@@ -169,7 +169,7 @@ describe("useCodexProviderSetSave", () => {
     const { result } = renderHook(() => useCodexProviderSetSave(), {
       wrapper: createWrapper(),
     });
-    let savePromise!: Promise<void>;
+    let savePromise!: Promise<CodexProviderSetCommitOutcome>;
 
     try {
       act(() => {
@@ -393,7 +393,7 @@ describe("useCodexProviderSetSave", () => {
       const { result } = renderHook(() => useCodexProviderSetSave(), {
         wrapper: createWrapper(),
       });
-      let savePromise!: Promise<void>;
+      let savePromise!: Promise<CodexProviderSetCommitOutcome>;
 
       try {
         act(() => {

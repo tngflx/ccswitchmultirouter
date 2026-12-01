@@ -10,6 +10,17 @@ import {
 export const CODEX_OFFICIAL_PROVIDER_ID = "codex-official";
 export const GROKBUILD_OFFICIAL_PROVIDER_ID = "grokbuild-official";
 
+/** The stable ID identifies the canonical Codex provider across old metadata. */
+export function isCanonicalCodexOfficialProvider(
+  appId: AppId,
+  providerId?: string | null,
+): boolean {
+  return (
+    appId === "codex" &&
+    providerId?.trim().toLowerCase() === CODEX_OFFICIAL_PROVIDER_ID
+  );
+}
+
 /** Keep the UI capability rule aligned with the Rust takeover policy. */
 export function supportsOfficialProxyTakeover(
   appId: AppId,

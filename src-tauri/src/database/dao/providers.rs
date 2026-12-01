@@ -1,10 +1,21 @@
-use crate::database::{lock_conn, Database};
+use crate::database::{lock_conn, Database, ProviderRevision};
 use crate::error::AppError;
 use crate::protocol_compatibility::ProtocolCompatibilityRecord;
 use crate::provider::{Provider, ProviderMeta, UniversalProvider};
 use indexmap::IndexMap;
-use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::collections::{HashMap, HashSet};
+
+#[cfg(test)]
+thread_local! {
+    static CODEX_PROVIDER_LIST_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CurrentProviderSelection {
+    Stale,
+    Committed(Option<ProviderRevision>),
+}
 
 /// 将持久化的供应商配置规范化为 JSON 对象。
 ///
@@ -112,6 +123,90 @@ impl ProviderListRow {
     }
 }
 
+type ProviderEndpointRow = (String, String, Option<i64>);
+
+struct ProviderListRows {
+    providers: Vec<ProviderListRow>,
+    endpoints: Vec<ProviderEndpointRow>,
+}
+
+impl ProviderListRows {
+    fn read(conn: &Connection, app_type: &str, queued_only: bool) -> Result<Self, AppError> {
+        #[cfg(test)]
+        if app_type == "codex" {
+            CODEX_PROVIDER_LIST_READS.with(|count| count.set(count.get() + 1));
+        }
+        let provider_sql = if queued_only {
+            "SELECT id, name, settings_config, website_url, category, created_at, sort_index,
+                    notes, icon, icon_color, meta, in_failover_queue
+             FROM providers WHERE app_type = ?1 AND in_failover_queue = 1
+             ORDER BY COALESCE(sort_index, 999999), id ASC"
+        } else {
+            "SELECT id, name, settings_config, website_url, category, created_at, sort_index,
+                    notes, icon, icon_color, meta, in_failover_queue
+             FROM providers WHERE app_type = ?1
+             ORDER BY COALESCE(sort_index, 999999), created_at ASC, id ASC"
+        };
+        let mut statement = conn.prepare_cached(provider_sql)?;
+        let providers = statement
+            .query_map([app_type], ProviderListRow::read)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let endpoints = if providers.is_empty() {
+            Vec::new()
+        } else {
+            let mut statement = conn.prepare_cached(
+                "SELECT e.provider_id, e.url, e.added_at
+                 FROM provider_endpoints e
+                 JOIN providers p ON p.id = e.provider_id AND p.app_type = e.app_type
+                 WHERE e.app_type = ?1 AND (?2 = 0 OR p.in_failover_queue = 1)
+                 ORDER BY e.added_at ASC, e.url ASC",
+            )?;
+            let rows = statement.query_map(params![app_type, queued_only], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        Ok(Self {
+            providers,
+            endpoints,
+        })
+    }
+
+    fn into_providers(self, app_type: &str) -> impl Iterator<Item = Provider> + '_ {
+        let mut endpoints_by_provider = HashMap::<_, HashMap<_, _>>::new();
+        for (provider_id, url, added_at) in self.endpoints {
+            endpoints_by_provider
+                .entry(provider_id)
+                .or_default()
+                .insert(
+                    url.clone(),
+                    crate::settings::CustomEndpoint {
+                        url,
+                        added_at: added_at.unwrap_or(0),
+                        last_used: None,
+                    },
+                );
+        }
+        self.providers.into_iter().map(move |row| {
+            let mut provider = row.into_provider(app_type);
+            provider
+                .meta
+                .get_or_insert_with(ProviderMeta::default)
+                .custom_endpoints = endpoints_by_provider
+                .remove(&provider.id)
+                .unwrap_or_default();
+            provider
+        })
+    }
+}
+
+fn read_current_provider(conn: &Connection, app_type: &str) -> Result<Option<String>, AppError> {
+    Ok(conn
+        .prepare_cached("SELECT id FROM providers WHERE app_type = ?1 AND is_current = 1 LIMIT 1")?
+        .query_row([app_type], |row| row.get(0))
+        .optional()?)
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ProviderSetDatabaseMutation {
     pub app_type: String,
@@ -119,7 +214,7 @@ pub(crate) struct ProviderSetDatabaseMutation {
     pub provider: Option<Provider>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct ProviderSetDatabaseTransaction {
     pub mutations: Vec<ProviderSetDatabaseMutation>,
     pub profile_owner_ids: HashSet<String>,
@@ -130,6 +225,47 @@ pub(crate) struct ProviderSetDatabaseTransaction {
     pub universal_provider: Option<UniversalProvider>,
     pub current_provider_after: Option<(String, String)>,
     pub official_seed_current_after: Option<(String, String)>,
+}
+
+pub(crate) struct CodexProviderSetSnapshot {
+    pub providers: HashMap<String, Provider>,
+    pub current_provider: Option<String>,
+    revision: ProviderRevision,
+}
+
+impl CodexProviderSetSnapshot {
+    pub(crate) fn revision(&self) -> ProviderRevision {
+        self.revision
+    }
+
+    fn matches(&self, db: &Database, tx: &Transaction<'_>) -> Result<bool, AppError> {
+        if db.provider_revision_on_conn(tx)? == self.revision {
+            return Ok(true);
+        }
+        // An external write or a write to another app can advance the revision
+        // without changing the Codex graph used for planning.
+        if read_current_provider(tx, "codex")? != self.current_provider {
+            return Ok(false);
+        }
+        let rows = ProviderListRows::read(tx, "codex", false)?;
+        if rows.providers.len() != self.providers.len() {
+            return Ok(false);
+        }
+        let serialize = |provider: &Provider| {
+            serde_json::to_value(provider).map_err(|_| {
+                AppError::Database("Failed to compare Codex provider dependencies".to_string())
+            })
+        };
+        for provider in rows.into_providers("codex") {
+            let Some(expected) = self.providers.get(&provider.id) else {
+                return Ok(false);
+            };
+            if serialize(&provider)? != serialize(expected)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 /// Compare only fields persisted by a Provider mutation. Custom endpoints have
@@ -353,6 +489,11 @@ pub(super) fn save_provider_in_transaction(
 }
 
 impl Database {
+    #[cfg(test)]
+    pub(crate) fn codex_provider_list_read_count() -> usize {
+        CODEX_PROVIDER_LIST_READS.with(std::cell::Cell::get)
+    }
+
     pub fn get_all_providers(
         &self,
         app_type: &str,
@@ -373,101 +514,48 @@ impl Database {
         app_type: &'a str,
         queued_only: bool,
     ) -> Result<impl Iterator<Item = Provider> + 'a, AppError> {
-        let provider_sql = if queued_only {
-            "SELECT id, name, settings_config, website_url, category, created_at, sort_index,
-                    notes, icon, icon_color, meta, in_failover_queue
-             FROM providers WHERE app_type = ?1 AND in_failover_queue = 1
-             ORDER BY COALESCE(sort_index, 999999), id ASC"
-        } else {
-            "SELECT id, name, settings_config, website_url, category, created_at, sort_index,
-                    notes, icon, icon_color, meta, in_failover_queue
-             FROM providers WHERE app_type = ?1
-             ORDER BY COALESCE(sort_index, 999999), created_at ASC, id ASC"
-        };
-        let read_error = |e: rusqlite::Error| AppError::Database(e.to_string());
+        let read_error = |error: rusqlite::Error| AppError::Database(error.to_string());
         // Copy the raw rows under the shared connection lock; catalog parsing can be expensive.
-        let (provider_rows, endpoint_rows) = {
+        let rows = {
             let mut conn = lock_conn!(self.conn);
             let tx = conn.transaction().map_err(read_error)?;
-            let mut stmt = tx.prepare_cached(provider_sql).map_err(read_error)?;
-            let provider_rows = stmt
-                .query_map([app_type], ProviderListRow::read)
-                .map_err(read_error)?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(read_error)?;
-            drop(stmt);
-            let endpoint_rows = if provider_rows.is_empty() {
-                Vec::new()
-            } else {
-                let mut stmt = tx
-                    .prepare_cached(
-                        "SELECT e.provider_id, e.url, e.added_at
-                         FROM provider_endpoints e
-                         JOIN providers p ON p.id = e.provider_id AND p.app_type = e.app_type
-                         WHERE e.app_type = ?1 AND (?2 = 0 OR p.in_failover_queue = 1)
-                         ORDER BY e.added_at ASC, e.url ASC",
-                    )
-                    .map_err(read_error)?;
-                let rows = stmt
-                    .query_map(params![app_type, queued_only], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, Option<i64>>(2)?,
-                        ))
-                    })
-                    .map_err(read_error)?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(read_error)?
-            };
+            let rows = ProviderListRows::read(&tx, app_type, queued_only)?;
             tx.commit().map_err(read_error)?;
-            (provider_rows, endpoint_rows)
+            rows
         };
+        Ok(rows.into_providers(app_type))
+    }
 
-        let mut endpoints_by_provider = HashMap::<_, HashMap<_, _>>::new();
-        for (provider_id, url, added_at) in endpoint_rows {
-            endpoints_by_provider
-                .entry(provider_id)
-                .or_default()
-                .insert(
-                    url.clone(),
-                    crate::settings::CustomEndpoint {
-                        url,
-                        added_at: added_at.unwrap_or(0),
-                        last_used: None,
-                    },
-                );
-        }
-
-        Ok(provider_rows.into_iter().map(move |row| {
-            let mut provider = row.into_provider(app_type);
-            provider
-                .meta
-                .get_or_insert_with(ProviderMeta::default)
-                .custom_endpoints = endpoints_by_provider
-                .remove(&provider.id)
-                .unwrap_or_default();
-            provider
-        }))
+    /// The provider graph, endpoints and current selection must come from the
+    /// same SQLite read transaction.
+    pub(crate) fn read_codex_provider_set_snapshot(
+        &self,
+    ) -> Result<CodexProviderSetSnapshot, AppError> {
+        let (rows, current_provider, revision) = {
+            let mut conn = lock_conn!(self.conn);
+            let tx = conn
+                .transaction()
+                .map_err(|error| AppError::Database(error.to_string()))?;
+            let revision = self.provider_revision_on_conn(&tx)?;
+            let rows = ProviderListRows::read(&tx, "codex", false)?;
+            let current_provider = read_current_provider(&tx, "codex")?;
+            tx.commit()
+                .map_err(|error| AppError::Database(error.to_string()))?;
+            (rows, current_provider, revision)
+        };
+        Ok(CodexProviderSetSnapshot {
+            providers: rows
+                .into_providers("codex")
+                .map(|provider| (provider.id.clone(), provider))
+                .collect(),
+            current_provider,
+            revision,
+        })
     }
 
     pub fn get_current_provider(&self, app_type: &str) -> Result<Option<String>, AppError> {
         let conn = lock_conn!(self.conn);
-        let mut stmt = conn
-            .prepare("SELECT id FROM providers WHERE app_type = ?1 AND is_current = 1 LIMIT 1")
-            .map_err(|e| AppError::Database(e.to_string()))?;
-
-        let mut rows = stmt
-            .query(params![app_type])
-            .map_err(|e| AppError::Database(e.to_string()))?;
-
-        if let Some(row) = rows.next().map_err(|e| AppError::Database(e.to_string()))? {
-            Ok(Some(
-                row.get(0).map_err(|e| AppError::Database(e.to_string()))?,
-            ))
-        } else {
-            Ok(None)
-        }
+        read_current_provider(&conn, app_type)
     }
 
     /// Check provider existence without loading or parsing its full catalog row.
@@ -679,6 +767,42 @@ impl Database {
         mutation: ProviderSetDatabaseTransaction,
         expected_provider: Option<(&str, &Provider)>,
     ) -> Result<(), AppError> {
+        self.apply_provider_set_database_transaction_with_snapshot(
+            mutation,
+            expected_provider,
+            None,
+        )
+    }
+
+    pub(crate) fn apply_provider_set_database_transaction_with_snapshot(
+        &self,
+        mutation: ProviderSetDatabaseTransaction,
+        expected_provider: Option<(&str, &Provider)>,
+        snapshot: Option<&CodexProviderSetSnapshot>,
+    ) -> Result<(), AppError> {
+        self.apply_provider_set_database_transaction_inner(
+            mutation,
+            expected_provider,
+            snapshot,
+            None,
+        )
+    }
+
+    pub(crate) fn delete_universal_provider_set(
+        &self,
+        id: &str,
+        mutation: ProviderSetDatabaseTransaction,
+    ) -> Result<(), AppError> {
+        self.apply_provider_set_database_transaction_inner(mutation, None, None, Some(id))
+    }
+
+    fn apply_provider_set_database_transaction_inner(
+        &self,
+        mutation: ProviderSetDatabaseTransaction,
+        expected_provider: Option<(&str, &Provider)>,
+        snapshot: Option<&CodexProviderSetSnapshot>,
+        universal_provider_to_delete: Option<&str>,
+    ) -> Result<(), AppError> {
         if mutation.current_provider_after.is_some()
             && mutation.official_seed_current_after.is_some()
         {
@@ -733,6 +857,13 @@ impl Database {
             .map_err(|error| AppError::Database(error.to_string()))?;
         if let Some((app_type, expected)) = expected_provider {
             assert_provider_unchanged_in_transaction(&tx, app_type, expected)?;
+        }
+        if let Some(snapshot) = snapshot {
+            if !snapshot.matches(self, &tx)? {
+                return Err(AppError::InvalidInput(
+                    "codex_provider_set_dependency_changed".to_string(),
+                ));
+            }
         }
         if let Some(provider) = mutation.universal_provider.as_ref() {
             super::universal_providers::save_universal_provider_in_transaction(&tx, provider)?;
@@ -820,6 +951,9 @@ impl Database {
                 )));
             }
         }
+        if let Some(id) = universal_provider_to_delete {
+            super::universal_providers::delete_universal_provider_in_transaction(&tx, id)?;
+        }
         tx.commit()
             .map_err(|error| AppError::Database(error.to_string()))
     }
@@ -851,25 +985,62 @@ impl Database {
     }
 
     pub fn set_current_provider(&self, app_type: &str, id: &str) -> Result<(), AppError> {
+        self.set_current_provider_with_revision(app_type, id, None)?;
+        Ok(())
+    }
+
+    /// Select a provider and optionally prove that the selection was the only
+    /// database change since a projection was prepared.
+    ///
+    /// The conditional selection samples its revision inside an immediate
+    /// transaction to exclude external writers until commit. A stale revision
+    /// skips selection. A committed selection can lack a receipt if a trigger
+    /// changed provider inputs, and later writers invalidate the receipt at use.
+    pub(crate) fn set_current_provider_with_revision(
+        &self,
+        app_type: &str,
+        id: &str,
+        prepared: Option<ProviderRevision>,
+    ) -> Result<CurrentProviderSelection, AppError> {
         let mut conn = lock_conn!(self.conn);
-        let tx = conn
-            .transaction()
+        let tx = if prepared.is_some() {
+            conn.transaction_with_behavior(TransactionBehavior::Immediate)
+        } else {
+            conn.transaction()
+        }
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        if let Some(prepared) = prepared {
+            if self.provider_revision_on_conn(&tx)? != prepared {
+                return Ok(CurrentProviderSelection::Stale);
+            }
+        }
+
+        let reset_count = tx
+            .execute(
+                "UPDATE providers SET is_current = 0 WHERE app_type = ?1",
+                params![app_type],
+            )
             .map_err(|e| AppError::Database(e.to_string()))?;
 
-        tx.execute(
-            "UPDATE providers SET is_current = 0 WHERE app_type = ?1",
-            params![app_type],
-        )
-        .map_err(|e| AppError::Database(e.to_string()))?;
+        let select_count = tx
+            .execute(
+                "UPDATE providers SET is_current = 1 WHERE id = ?1 AND app_type = ?2",
+                params![id, app_type],
+            )
+            .map_err(|e| AppError::Database(e.to_string()))?;
 
-        tx.execute(
-            "UPDATE providers SET is_current = 1 WHERE id = ?1 AND app_type = ?2",
-            params![id, app_type],
-        )
-        .map_err(|e| AppError::Database(e.to_string()))?;
-
+        let receipt = prepared.and_then(|before| {
+            let after = self.provider_revision_on_conn(&tx).ok()?;
+            let expected_local = before
+                .local
+                .saturating_add((reset_count + select_count) as u64);
+            (select_count == 1
+                && after.external == before.external
+                && after.local == expected_local)
+                .then_some(after)
+        });
         tx.commit().map_err(|e| AppError::Database(e.to_string()))?;
-        Ok(())
+        Ok(CurrentProviderSelection::Committed(receipt))
     }
 
     pub fn update_provider_settings_config(
@@ -1417,6 +1588,97 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn current_provider_revision_receipt_covers_selection_only_writes() {
+        let db = Database::memory().expect("memory db");
+        db.save_provider("codex", &provider("first", "first"))
+            .expect("save first provider");
+        db.save_provider("codex", &provider("second", "second"))
+            .expect("save second provider");
+        db.set_current_provider("codex", "first")
+            .expect("select first provider");
+        let prepared = db.provider_revision().expect("read prepared revision");
+
+        let receipt = db
+            .set_current_provider_with_revision("codex", "second", Some(prepared))
+            .expect("select second provider");
+
+        assert_eq!(
+            receipt,
+            CurrentProviderSelection::Committed(Some(
+                db.provider_revision().expect("read receipt")
+            ))
+        );
+        assert_eq!(
+            db.get_current_provider("codex")
+                .expect("read current provider")
+                .as_deref(),
+            Some("second")
+        );
+    }
+
+    #[test]
+    fn current_provider_revision_receipt_rejects_stale_preparation() {
+        let db = Database::memory().expect("memory db");
+        db.save_provider("codex", &provider("first", "first"))
+            .expect("save first provider");
+        db.save_provider("codex", &provider("second", "second"))
+            .expect("save second provider");
+        db.set_current_provider("codex", "first")
+            .expect("select first provider");
+        let prepared = db.provider_revision().expect("read prepared revision");
+        db.update_provider_settings_config("codex", "second", &json!({"state": "changed"}))
+            .expect("change provider after preparation");
+
+        let receipt = db
+            .set_current_provider_with_revision("codex", "second", Some(prepared))
+            .expect("stale preparation should be reported");
+
+        assert_eq!(receipt, CurrentProviderSelection::Stale);
+        assert_eq!(
+            db.get_current_provider("codex")
+                .expect("read current provider")
+                .as_deref(),
+            Some("first")
+        );
+    }
+
+    #[test]
+    fn current_provider_selection_commits_without_receipt_when_trigger_changes_inputs() {
+        let db = Database::memory().expect("memory db");
+        db.save_provider("codex", &provider("first", "first"))
+            .expect("save first provider");
+        db.save_provider("codex", &provider("second", "second"))
+            .expect("save second provider");
+        db.set_current_provider("codex", "first")
+            .expect("select first provider");
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER change_provider_during_selection
+                 AFTER UPDATE OF is_current ON providers
+                 WHEN NEW.id = 'second' AND NEW.is_current = 1
+                 BEGIN
+                   UPDATE providers SET name = 'changed' WHERE id = 'first';
+                 END;",
+            )
+            .expect("install trigger for an extra provider write");
+        let prepared = db.provider_revision().expect("read prepared revision");
+
+        let outcome = db
+            .set_current_provider_with_revision("codex", "second", Some(prepared))
+            .expect("select second provider");
+
+        assert_eq!(outcome, CurrentProviderSelection::Committed(None));
+        assert_eq!(
+            db.get_current_provider("codex")
+                .expect("read current provider")
+                .as_deref(),
+            Some("second")
+        );
+    }
+
+    #[test]
     fn batch_provider_reads_use_the_shared_app_scoped_catalog_reader() {
         let db = Database::memory().unwrap();
         db.save_provider("codex", &provider("shared-id", "codex"))
@@ -1681,6 +1943,79 @@ mod tests {
             current_provider_after: None,
             official_seed_current_after: None,
         }
+    }
+
+    #[test]
+    fn provider_set_does_not_overwrite_a_concurrent_dependency_edit() {
+        let db = Database::memory().unwrap();
+        db.save_provider("codex", &provider("source", "original"))
+            .unwrap();
+        db.save_provider("codex", &provider("router", "original"))
+            .unwrap();
+        let snapshot = db.read_codex_provider_set_snapshot().unwrap();
+        db.update_provider_settings_config("codex", "router", &json!({"state": "other edit"}))
+            .unwrap();
+
+        let error = db
+            .apply_provider_set_database_transaction_with_snapshot(
+                database_transaction(vec![
+                    upsert(provider("source", "planned")),
+                    upsert(provider("router", "planned")),
+                ]),
+                None,
+                Some(&snapshot),
+            )
+            .expect_err("the provider set must be planned against the current router");
+
+        assert!(error
+            .to_string()
+            .contains("codex_provider_set_dependency_changed"));
+        assert_eq!(
+            db.get_provider_by_id("source", "codex")
+                .unwrap()
+                .unwrap()
+                .settings_config["state"],
+            "original"
+        );
+        assert_eq!(
+            db.get_provider_by_id("router", "codex")
+                .unwrap()
+                .unwrap()
+                .settings_config,
+            json!({"state": "other edit"})
+        );
+    }
+
+    #[test]
+    fn provider_set_commits_when_only_another_app_changed() {
+        let db = Database::memory().unwrap();
+        db.save_provider("codex", &provider("source", "original"))
+            .unwrap();
+        let snapshot = db.read_codex_provider_set_snapshot().unwrap();
+        db.save_provider("claude", &provider("source", "claude provider"))
+            .unwrap();
+
+        db.apply_provider_set_database_transaction_with_snapshot(
+            database_transaction(vec![upsert(provider("source", "planned"))]),
+            None,
+            Some(&snapshot),
+        )
+        .expect("another app's edits leave the Codex graph valid");
+
+        assert_eq!(
+            db.get_provider_by_id("source", "codex")
+                .unwrap()
+                .unwrap()
+                .settings_config["state"],
+            "planned"
+        );
+        assert_eq!(
+            db.get_provider_by_id("source", "claude")
+                .unwrap()
+                .unwrap()
+                .settings_config["state"],
+            "claude provider"
+        );
     }
 
     #[test]

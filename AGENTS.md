@@ -46,19 +46,28 @@ subtree, but must not silently weaken these repository invariants.
 
 ## Source-First Verification and Outputs
 
-- Do not run a resource-intensive compile, link, bundle, rebuild, or
-  build-producing test without the user's explicit approval in the current
-  conversation. This includes native Rust or C++ builds, renderer builds,
-  Tauri builds, release builds, and commands that implicitly rebuild a locked
-  or stale target. Delegation, an earlier approval for a different command, a
-  repository-required check, or an existing watcher does not provide approval.
-- Lightweight checks may run without approval when they should finish quickly
-  and do not create substantial artifacts. A small isolated compile is allowed
-  only when its low resource use and short duration are clear in advance and it
-  will not replace or launch a user-owned artifact. Source inspection,
+- Do not run a compile, link, bundle, rebuild, or release package that
+  produces, replaces, or relaunches a user-owned artifact (the application
+  binary, bundle, installer, or release output), or that a running dev
+  watcher would deploy and thereby close or restart the running app, without
+  the user's explicit approval in the current conversation. This includes
+  native Rust or C++ application builds, renderer builds, Tauri builds,
+  release builds, and commands that implicitly rebuild a locked or stale
+  application target. Delegation, an earlier approval for a different
+  command, a repository-required check, or an existing watcher does not
+  provide approval.
+- Test and diagnostic builds never need approval and are not a rebuild.
+  `cargo test` (scoped or full), `cargo clippy`, `cargo fmt`, `cargo check`,
+  `vitest`, `node --test`, and `tsc --noEmit` only build test or diagnostic
+  artifacts in the normal shared `target`/cache directories; they never
+  rebuild or replace the running application and do not restart it. Run them
+  without asking, through the repository's normal commands so its cache
+  maintenance runs.
+- Other lightweight checks may run without approval when they should finish
+  quickly and do not create substantial artifacts. Source inspection,
   `git diff --check`, formatting checks, and metadata-only validation are
   examples. If resource use, duration, or artifact impact is uncertain, ask
-  the user before running the command and treat it as resource-intensive.
+  the user before running the command.
 - Investigate the root cause and finish the fix across all affected layers,
   including regressions, before asking the user for an app rebuild. During
   source iteration, use source review, no-emit checks, formatting checks, and
@@ -114,8 +123,9 @@ subtree, but must not silently weaken these repository invariants.
   release roots, bundle folders, or installed-app folders. The user chooses
   the target and output folder and runs these operations.
 - Apply source changes directly in the current checkout, including when a
-  user-started dev watcher is active. Rebuilds scheduled by that watcher may
-  proceed under the user's existing dev settings.
+  user-started dev watcher is active. The watcher may react under the user's
+  existing settings. A watcher-triggered operation that replaces or relaunches
+  a user-owned artifact remains subject to the explicit approval rule above.
 - The retired build-confirmation mechanism stays removed. Agents and
   Sub-Agents must not reintroduce a build-confirmation flag, approval module,
   approval-only test, or persisted approval marker in source, scripts, tests,

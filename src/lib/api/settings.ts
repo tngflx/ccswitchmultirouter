@@ -92,6 +92,7 @@ export interface ConfigTransferResult {
   message: string;
   filePath?: string;
   backupId?: string;
+  warning?: string;
 }
 
 export interface WebDavTestResult {
@@ -108,6 +109,16 @@ export interface CodexUnifyHistoryRestoreResult {
 
 export interface WebDavSyncResult {
   status: string;
+}
+
+export interface CloudSyncDownloadResult extends WebDavSyncResult {
+  presetTableRestored: boolean;
+  warning?: string;
+}
+
+interface CloudSyncSaveResult {
+  success: boolean;
+  connectionError?: string | null;
 }
 
 const disabledEnvInjectionReport = (): EnvInjectionSyncReport => ({
@@ -285,14 +296,16 @@ export const settingsApi = {
     return await invoke("webdav_sync_upload");
   },
 
-  async webdavSyncDownload(): Promise<WebDavSyncResult> {
-    return await invoke("webdav_sync_download");
+  async webdavSyncDownload(
+    manifestRevision: string,
+  ): Promise<CloudSyncDownloadResult> {
+    return await invoke("webdav_sync_download", { manifestRevision });
   },
 
   async webdavSyncSaveSettings(
     settings: WebDavSyncSettings,
     passwordTouched = false,
-  ): Promise<{ success: boolean }> {
+  ): Promise<CloudSyncSaveResult> {
     return await invoke("webdav_sync_save_settings", {
       settings,
       passwordTouched,
@@ -321,14 +334,16 @@ export const settingsApi = {
     return await invoke("s3_sync_upload");
   },
 
-  async s3SyncDownload(): Promise<WebDavSyncResult> {
-    return await invoke("s3_sync_download");
+  async s3SyncDownload(
+    manifestRevision: string,
+  ): Promise<CloudSyncDownloadResult> {
+    return await invoke("s3_sync_download", { manifestRevision });
   },
 
   async s3SyncSaveSettings(
     settings: S3SyncSettings,
     passwordTouched: boolean,
-  ): Promise<{ success: boolean }> {
+  ): Promise<CloudSyncSaveResult> {
     return await invoke("s3_sync_save_settings", {
       settings,
       passwordTouched,

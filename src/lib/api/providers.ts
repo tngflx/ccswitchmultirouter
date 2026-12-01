@@ -1,6 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  CodexCatalogModel,
+  CodexModelDisplayStyle,
+  CodexReasoningEffort,
   Provider,
   CodexSubagentVersion,
   CodexSubagentReasoningEffort,
@@ -130,6 +133,18 @@ export interface CodexRoutingProjectionRouteDiagnostic {
   capabilitySources: CodexRoutingProjectionCapabilitySources;
 }
 
+export interface CodexMultiRouterModelCatalog {
+  routerProviderId: string;
+  modelCatalog: {
+    models: CodexCatalogModel[];
+    spawnAgentModels: string[];
+    displayNameStyle: CodexModelDisplayStyle;
+    defaultReasoningEffort?: CodexReasoningEffort;
+  };
+  sourceModelOrder: string[];
+  routes: CodexRoutingProjectionRouteDiagnostic[];
+}
+
 export interface CodexRoutingProjectionStatus {
   schemaVersion: number;
   routerProviderId: string;
@@ -245,6 +260,16 @@ export function normalizeProvidersPayload(
   return providers;
 }
 
+function retryCodexMultiRouterProjection(
+  providerId: string,
+): Promise<CodexRoutingProjectionStatus>;
+function retryCodexMultiRouterProjection(): Promise<CodexRoutingProjectionStatus | null>;
+function retryCodexMultiRouterProjection(
+  providerId?: string,
+): Promise<CodexRoutingProjectionStatus | null> {
+  return invoke("retry_codex_multirouter_projection", { providerId });
+}
+
 export const providersApi = {
   async updateCodexSubagentPolicy(
     providerId: string,
@@ -347,11 +372,13 @@ export const providersApi = {
   async updateCodexRouterIfUnchanged(
     provider: Provider,
     expectedProvider: Provider,
-  ): Promise<boolean> {
-    return await invoke("update_codex_router_if_unchanged", {
-      provider,
-      expectedProvider,
-    });
+  ): Promise<CodexRoutingProjectionStatus | null | undefined> {
+    const result = await invoke<CodexRoutingProjectionStatus | null | boolean>(
+      "update_codex_router_if_unchanged",
+      { provider, expectedProvider },
+    );
+    // Older backends acknowledged the write without returning its projection.
+    return typeof result === "boolean" ? undefined : result;
   },
 
   async getTeProviderDescriptor(
@@ -376,6 +403,12 @@ export const providersApi = {
     });
   },
 
+  async getCodexMultiRouterModelCatalog(
+    providerId: string,
+  ): Promise<CodexMultiRouterModelCatalog> {
+    return await invoke("get_codex_multirouter_model_catalog", { providerId });
+  },
+
   async inspectCodexMultiRouterProjection(
     providerId: string,
   ): Promise<CodexRoutingProjectionStatus> {
@@ -386,11 +419,7 @@ export const providersApi = {
     return await invoke("inspect_active_codex_multirouter_projection");
   },
 
-  async retryCodexMultiRouterProjection(
-    providerId: string,
-  ): Promise<CodexRoutingProjectionStatus> {
-    return await invoke("retry_codex_multirouter_projection", { providerId });
-  },
+  retryCodexMultiRouterProjection,
 
   async getCodexMultiRouterRevision(providerId: string): Promise<string> {
     return await invoke("get_codex_multirouter_revision", { providerId });

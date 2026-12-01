@@ -11,13 +11,15 @@ use serde_json::Value;
 use crate::error::AppError;
 use crate::services::s3::{self, S3Credentials};
 use crate::settings::{update_s3_sync_status, S3SyncSettings, WebDavSyncStatus};
+use crate::store::AppState;
 
-pub(crate) use super::sync_protocol::run_with_sync_lock;
 use super::sync_protocol::{
-    apply_snapshot, build_local_snapshot, localized, persist_sync_success_best_effort, sha256_hex,
-    validate_artifact_size_limit, validate_manifest_compat, verify_artifact, ArtifactMeta,
-    RemoteLayout, SyncManifest, DB_COMPAT_VERSION, MAX_MANIFEST_BYTES, MAX_SYNC_ARTIFACT_BYTES,
-    PROTOCOL_VERSION, REMOTE_DB_SQL, REMOTE_MANIFEST, REMOTE_PRESET_TABLE, REMOTE_SKILLS_ZIP,
+    apply_remote_snapshot, localized, manifest_revision, persist_sync_success_best_effort,
+    publish_local_snapshot, sha256_hex, upload_destination, validate_artifact_size_limit,
+    validate_manifest_compat, verify_artifact, verify_manifest_revision, ArtifactMeta,
+    LocalSnapshot, RemoteLayout, SyncManifest, DB_COMPAT_VERSION, MAX_MANIFEST_BYTES,
+    MAX_SYNC_ARTIFACT_BYTES, PROTOCOL_VERSION, REMOTE_DB_SQL, REMOTE_MANIFEST, REMOTE_PRESET_TABLE,
+    REMOTE_SKILLS_ZIP,
 };
 
 #[cfg(test)]
@@ -39,10 +41,48 @@ pub async fn upload(
     db: &crate::database::Database,
     settings: &mut S3SyncSettings,
 ) -> Result<Value, AppError> {
-    settings.validate()?;
-    let creds = creds_for(settings);
+    upload_snapshot(db, settings, false).await?;
+    Ok(serde_json::json!({ "status": "uploaded" }))
+}
 
-    let snapshot = build_local_snapshot(db, settings.include_keys_on_upload)?;
+pub(crate) async fn upload_automatically(
+    db: &crate::database::Database,
+    settings: &mut S3SyncSettings,
+) -> Result<bool, AppError> {
+    upload_snapshot(db, settings, true).await
+}
+
+async fn upload_snapshot(
+    db: &crate::database::Database,
+    settings: &mut S3SyncSettings,
+    automatic: bool,
+) -> Result<bool, AppError> {
+    settings.validate()?;
+    let include_keys = settings.include_keys_on_upload;
+    let destination = upload_destination(
+        include_keys,
+        &[
+            "s3",
+            &settings.endpoint,
+            &settings.region,
+            &settings.bucket,
+            &settings.remote_root,
+            &settings.profile,
+            &settings.access_key_id,
+            &settings.secret_access_key,
+        ],
+    );
+    publish_local_snapshot(db, destination, include_keys, automatic, |snapshot| {
+        upload_artifacts(settings, snapshot)
+    })
+    .await
+}
+
+async fn upload_artifacts(
+    settings: &mut S3SyncSettings,
+    snapshot: LocalSnapshot,
+) -> Result<(), AppError> {
+    let creds = creds_for(settings);
 
     // Upload order: artifacts first, manifest last (best-effort consistency)
     let db_key = s3_key(settings, REMOTE_DB_SQL);
@@ -52,34 +92,13 @@ pub async fn upload(
     s3::put_object(&creds, &skills_key, snapshot.skills_zip, "application/zip").await?;
 
     // 预设表是可选 artifact：本地存在才上传（manifest 已登记其 hash/size）。
-    if let Some(preset_bytes) = &snapshot.preset_table {
+    if let Some(preset_bytes) = snapshot.preset_table {
         let preset_key = s3_key(settings, REMOTE_PRESET_TABLE);
-        s3::put_object(
-            &creds,
-            &preset_key,
-            preset_bytes.clone(),
-            "application/json",
-        )
-        .await?;
+        s3::put_object(&creds, &preset_key, preset_bytes, "application/json").await?;
     }
 
     let manifest_key = s3_key(settings, REMOTE_MANIFEST);
-    s3::put_object(
-        &creds,
-        &manifest_key,
-        snapshot.manifest_bytes,
-        "application/json",
-    )
-    .await?;
-
-    // Fetch etag (best-effort, don't fail the upload)
-    let etag = match s3::head_object(&creds, &manifest_key).await {
-        Ok(e) => e,
-        Err(e) => {
-            log::debug!("[S3] Failed to fetch ETag after upload: {e}");
-            None
-        }
-    };
+    let etag = upload_manifest(&creds, &manifest_key, snapshot.manifest_bytes).await?;
 
     let _persisted = persist_sync_success_best_effort(
         settings,
@@ -87,14 +106,34 @@ pub async fn upload(
         etag,
         persist_sync_success,
     );
-    Ok(serde_json::json!({ "status": "uploaded" }))
+    Ok(())
+}
+
+async fn upload_manifest(
+    creds: &S3Credentials,
+    key: &str,
+    bytes: Vec<u8>,
+) -> Result<Option<String>, AppError> {
+    if let Some(etag) = s3::put_object(creds, key, bytes, "application/json").await? {
+        return Ok(Some(etag));
+    }
+
+    // Some servers omit the ETag on PUT. Keep the fallback best-effort.
+    match s3::head_object(creds, key).await {
+        Ok(etag) => Ok(etag),
+        Err(error) => {
+            log::debug!("[S3] Failed to fetch ETag after upload: {error}");
+            Ok(None)
+        }
+    }
 }
 
 /// Download remote snapshot and apply to local database + skills.
-pub async fn download(
-    db: &crate::database::Database,
+pub(crate) async fn download(
+    state: &AppState,
     settings: &mut S3SyncSettings,
-) -> Result<Value, AppError> {
+    expected_revision: &str,
+) -> Result<(Value, Result<(), AppError>), AppError> {
     settings.validate()?;
     let creds = creds_for(settings);
 
@@ -108,6 +147,9 @@ pub async fn download(
                 "No downloadable sync data found on the remote.",
             )
         })?;
+
+    let manifest_hash = sha256_hex(&manifest_bytes);
+    verify_manifest_revision(expected_revision, RemoteLayout::Current, &manifest_hash)?;
 
     let manifest: SyncManifest =
         serde_json::from_slice(&manifest_bytes).map_err(|e| AppError::Json {
@@ -130,12 +172,18 @@ pub async fn download(
     };
 
     // Apply snapshot
-    apply_snapshot(db, &db_sql, &skills_zip, preset_table.as_deref())?;
+    let (preset_table_restored, sync_result) =
+        apply_remote_snapshot(state, db_sql, skills_zip, preset_table).await?;
 
-    let manifest_hash = sha256_hex(&manifest_bytes);
     let _persisted =
         persist_sync_success_best_effort(settings, manifest_hash, etag, persist_sync_success);
-    Ok(serde_json::json!({ "status": "downloaded" }))
+    Ok((
+        serde_json::json!({
+            "status": "downloaded",
+            "presetTableRestored": preset_table_restored,
+        }),
+        sync_result,
+    ))
 }
 
 /// Fetch remote manifest info without downloading artifacts.
@@ -159,6 +207,7 @@ pub async fn fetch_remote_info(settings: &S3SyncSettings) -> Result<Option<Value
         "deviceName": manifest.device_name,
         "createdAt": manifest.created_at,
         "snapshotId": manifest.snapshot_id,
+        "manifestRevision": manifest_revision(RemoteLayout::Current, &sha256_hex(&bytes)),
         "version": manifest.version,
         "protocolVersion": manifest.version,
         "dbCompatVersion": manifest.db_compat_version,
@@ -257,6 +306,25 @@ fn creds_for(settings: &S3SyncSettings) -> S3Credentials {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn upload_manifest_reuses_put_etag_or_falls_back_to_head() {
+        crate::services::webdav_sync::manifest_upload_test_support::assert_manifest_upload(
+            |endpoint| async move {
+                let settings = S3SyncSettings {
+                    access_key_id: "test-access-key".to_string(),
+                    secret_access_key: "test-secret-key".to_string(),
+                    region: "us-east-1".to_string(),
+                    bucket: "test-bucket".to_string(),
+                    endpoint,
+                    ..test_settings()
+                };
+                let key = s3_key(&settings, REMOTE_MANIFEST);
+                upload_manifest(&creds_for(&settings), &key, b"{}".to_vec()).await
+            },
+        )
+        .await;
+    }
 
     fn test_settings() -> S3SyncSettings {
         S3SyncSettings {

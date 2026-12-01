@@ -8,6 +8,7 @@ use tauri::AppHandle;
 
 use crate::app_config::AppType;
 use crate::claude_mcp;
+use crate::services::mcp::McpBulkToggleResult;
 use crate::services::McpService;
 
 /// 获取 Claude MCP 状态
@@ -211,6 +212,21 @@ pub async fn toggle_mcp_app(
     let app_ty = AppType::from_str(&app).map_err(|e| e.to_string())?;
     super::run_app_state_blocking(&app_handle, move |state| {
         McpService::toggle_app(state, &server_id, app_ty, enabled).map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn bulk_toggle_mcp_app(
+    app_handle: AppHandle,
+    server_ids: Vec<String>,
+    app: String,
+    enabled: bool,
+) -> Result<McpBulkToggleResult, String> {
+    let app_type = AppType::from_str(&app).map_err(|error| error.to_string())?;
+    super::run_app_state_blocking(&app_handle, move |state| {
+        McpService::bulk_toggle_app(state, server_ids, app_type, enabled)
+            .map_err(|error| error.to_string())
     })
     .await
 }

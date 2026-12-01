@@ -2,7 +2,7 @@ use std::str::FromStr;
 use tauri::{Emitter, State};
 
 use crate::app_config::AppType;
-use crate::services::subscription::SubscriptionQuota;
+use crate::services::{quota_collaboration, subscription, subscription::SubscriptionQuota};
 use crate::store::AppState;
 
 /// 查询官方订阅额度
@@ -21,29 +21,54 @@ pub async fn get_subscription_quota(
     state: State<'_, AppState>,
     tool: String,
 ) -> Result<SubscriptionQuota, String> {
-    let inner = crate::services::subscription::get_subscription_quota(&tool).await;
-    if let Ok(snapshot) = &inner {
-        if let Ok(app_type) = AppType::from_str(&tool) {
-            let payload = serde_json::json!({
-                "kind": "subscription",
-                "appType": app_type.as_str(),
-                "data": snapshot,
-            });
-            if let Err(e) = app.emit("usage-cache-updated", payload) {
-                log::error!("emit usage-cache-updated (subscription) 失败: {e}");
+    if tool == "codex" {
+        let (scope, result) = refresh_codex_subscription_quota(&app, &state).await;
+        if let (Some(scope), Ok(quota)) = (scope, &result) {
+            if let Err(error) =
+                quota_collaboration::record_codex_quota_snapshot(&state.db, quota, &scope)
+            {
+                log::warn!("记录 Codex 多设备额度协作快照失败: {error}");
             }
-            state
-                .usage_cache
-                .put_subscription(app_type, snapshot.clone());
-            crate::tray::schedule_tray_refresh(&app);
         }
+        return result;
     }
-    if let Ok(quota) = &inner {
-        if let Err(error) =
-            crate::services::quota_collaboration::record_codex_quota_snapshot(&state.db, quota)
-        {
-            log::warn!("记录 Codex 多设备额度协作快照失败: {error}");
-        }
+    let result = subscription::get_subscription_quota(&tool).await;
+    if let (Ok(app_type), Ok(snapshot)) = (AppType::from_str(&tool), &result) {
+        publish_subscription_quota(&app, &state, app_type, snapshot);
     }
-    inner
+    result
+}
+
+pub(super) async fn refresh_codex_subscription_quota(
+    app: &tauri::AppHandle,
+    state: &AppState,
+) -> (Option<String>, Result<SubscriptionQuota, String>) {
+    let (account_id, result) = subscription::get_codex_subscription_quota().await;
+    if let Ok(snapshot) = &result {
+        publish_subscription_quota(app, state, AppType::Codex, snapshot);
+    }
+    let scope = account_id
+        .as_deref()
+        .and_then(quota_collaboration::account_scope_for_id);
+    (scope, result)
+}
+
+fn publish_subscription_quota(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    app_type: AppType,
+    snapshot: &SubscriptionQuota,
+) {
+    let payload = serde_json::json!({
+        "kind": "subscription",
+        "appType": app_type.as_str(),
+        "data": snapshot,
+    });
+    if let Err(e) = app.emit("usage-cache-updated", payload) {
+        log::error!("emit usage-cache-updated (subscription) 失败: {e}");
+    }
+    state
+        .usage_cache
+        .put_subscription(app_type, snapshot.clone());
+    crate::tray::schedule_tray_refresh(app);
 }

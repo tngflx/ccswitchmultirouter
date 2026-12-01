@@ -18,9 +18,8 @@ import { Label } from "@/components/ui/label";
 import { Input } from "@/components/ui/input";
 import { ToggleRow } from "@/components/ui/toggle-row";
 import { toast } from "sonner";
-import { useFailoverQueue } from "@/lib/query/failover";
+import { useFailoverQueue, useProviderHealth } from "@/lib/query/failover";
 import { ProviderHealthBadge } from "@/components/providers/ProviderHealthBadge";
-import { useProviderHealth } from "@/lib/query/failover";
 import {
   useProxyStatusQuery,
   useProxyTakeoverStatus,
@@ -30,7 +29,11 @@ import {
   proxyKeys,
 } from "@/lib/query/proxy";
 import { proxyApi } from "@/lib/api/proxy";
-import type { ProxyStatus, ProxyTakeoverStatus } from "@/types/proxy";
+import type {
+  ProviderHealth,
+  ProxyStatus,
+  ProxyTakeoverStatus,
+} from "@/types/proxy";
 import { useTranslation } from "react-i18next";
 import { AnimatePresence, motion } from "framer-motion";
 import { normalizeTakeoverListenAddress } from "@/lib/takeoverListenerAddress";
@@ -804,6 +807,7 @@ function ProviderQueueGroup({
   targets,
   status,
 }: ProviderQueueGroupProps) {
+  const { data: health } = useProviderHealth(appType);
   // 查找该应用类型的当前活跃目标
   const activeTarget = status.active_targets?.find(
     (t) => t.app_type === appType,
@@ -826,7 +830,7 @@ function ProviderQueueGroup({
             key={target.id}
             provider={target}
             priority={index + 1}
-            appType={appType}
+            health={health?.get(target.id)}
             isCurrent={activeTarget?.provider_id === target.id}
           />
         ))}
@@ -841,18 +845,17 @@ interface ProviderQueueItemProps {
     name: string;
   };
   priority: number;
-  appType: string;
+  health?: ProviderHealth;
   isCurrent: boolean;
 }
 
 function ProviderQueueItem({
   provider,
   priority,
-  appType,
+  health,
   isCurrent,
 }: ProviderQueueItemProps) {
   const { t } = useTranslation();
-  const { data: health } = useProviderHealth(provider.id, appType);
 
   return (
     <div

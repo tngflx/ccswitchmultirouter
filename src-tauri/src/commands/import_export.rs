@@ -2,18 +2,17 @@
 
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use tauri::State;
+use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
 
 use crate::commands::sync_support::{
-    attach_warning, post_sync_warning_from_result, run_post_import_sync,
-    success_payload_with_warning,
+    attach_warning, post_sync_warning_from_result, success_payload_with_warning,
 };
 use crate::database::backup::BackupEntry;
 use crate::database::Database;
 use crate::error::AppError;
 use crate::services::provider::ProviderService;
-use crate::services::sync_protocol::sync_mutex;
+use crate::services::sync_protocol::{replace_database_and_sync, sync_mutex};
 use crate::store::AppState;
 
 async fn run_with_database_restore_lock<T, Start, Fut>(start_operation: Start) -> T
@@ -51,17 +50,18 @@ pub async fn export_config_to_file(
 /// 从 SQL 备份导入数据库
 #[tauri::command]
 pub async fn import_config_from_file(
+    app: AppHandle,
     #[allow(non_snake_case)] filePath: String,
     state: State<'_, AppState>,
 ) -> Result<Value, String> {
-    let db = state.db.clone();
-    let live_usage_cache = state.usage_cache.clone();
+    let state = state.inner().clone();
     run_with_database_restore_lock(move || {
         tauri::async_runtime::spawn_blocking(move || {
             let path_buf = PathBuf::from(&filePath);
-            let backup_id = db.import_sql(&path_buf)?;
-            let warning =
-                post_sync_warning_from_result(Ok(run_post_import_sync(db, live_usage_cache)));
+            let (backup_id, sync_result) =
+                replace_database_and_sync(&state, || state.db.import_sql(&path_buf))?;
+            crate::tray::refresh_tray_menu(&app);
+            let warning = post_sync_warning_from_result(Ok(sync_result));
             if let Some(msg) = warning.as_ref() {
                 log::warn!("[Import] post-import sync warning: {msg}");
             }
@@ -75,10 +75,9 @@ pub async fn import_config_from_file(
 
 #[tauri::command]
 pub async fn sync_current_providers_live(state: State<'_, AppState>) -> Result<Value, String> {
-    let db = state.db.clone();
+    let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let app_state = AppState::new(db);
-        ProviderService::sync_current_to_live(&app_state)?;
+        ProviderService::sync_current_to_live(&state)?;
         Ok::<_, AppError>(json!({
             "success": true,
             "message": "Live configuration synchronized"
@@ -170,40 +169,34 @@ pub fn list_db_backups() -> Result<Vec<BackupEntry>, String> {
     Database::list_backups().map_err(|e| e.to_string())
 }
 
-fn restore_db_backup_with_sync<R, S>(restore: R, sync: S) -> Result<Value, AppError>
-where
-    R: FnOnce() -> Result<String, AppError>,
-    S: FnOnce() -> Result<(), AppError>,
-{
-    let safety_backup_id = restore()?;
-    let warning = post_sync_warning_from_result(Ok(sync()));
+fn restored_backup_payload(safety_backup_id: String, sync_result: Result<(), AppError>) -> Value {
+    let warning = post_sync_warning_from_result(Ok(sync_result));
     if let Some(message) = warning.as_ref() {
         log::warn!("[Restore] post-restore sync warning: {message}");
     }
-    Ok(attach_warning(
+    attach_warning(
         json!({
             "success": true,
             "safetyBackupId": safety_backup_id
         }),
         warning,
-    ))
+    )
 }
 
 /// Restore database from a backup file
 #[tauri::command]
 pub async fn restore_db_backup(
+    app: AppHandle,
     state: State<'_, AppState>,
     filename: String,
 ) -> Result<Value, String> {
-    let db = state.db.clone();
-    let live_usage_cache = state.usage_cache.clone();
+    let state = state.inner().clone();
     run_with_database_restore_lock(move || {
         tauri::async_runtime::spawn_blocking(move || {
-            let db_for_restore = db.clone();
-            restore_db_backup_with_sync(
-                || db_for_restore.restore_from_backup(&filename),
-                || run_post_import_sync(db, live_usage_cache),
-            )
+            let (backup_id, sync_result) =
+                replace_database_and_sync(&state, || state.db.restore_from_backup(&filename))?;
+            crate::tray::refresh_tray_menu(&app);
+            Ok::<_, AppError>(restored_backup_payload(backup_id, sync_result))
         })
     })
     .await
@@ -228,10 +221,9 @@ pub fn delete_db_backup(filename: String) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{restore_db_backup_with_sync, run_with_database_restore_lock};
+    use super::{restored_backup_payload, run_with_database_restore_lock};
     use crate::error::AppError;
     use crate::services::sync_protocol::sync_mutex;
-    use std::cell::Cell;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
@@ -264,24 +256,8 @@ mod tests {
     }
 
     #[test]
-    fn database_restore_runs_derived_state_sync_after_replacement() {
-        let restored = Cell::new(false);
-        let synced = Cell::new(false);
-
-        let result = restore_db_backup_with_sync(
-            || {
-                restored.set(true);
-                Ok("safety-123".to_string())
-            },
-            || {
-                assert!(restored.get(), "sync must run after database replacement");
-                synced.set(true);
-                Ok(())
-            },
-        )
-        .expect("restore result");
-
-        assert!(synced.get());
+    fn database_restore_reports_success_without_a_warning() {
+        let result = restored_backup_payload("safety-123".to_string(), Ok(()));
         assert_eq!(result["success"], true);
         assert_eq!(result["safetyBackupId"], "safety-123");
         assert!(result.get("warning").is_none());
@@ -289,11 +265,10 @@ mod tests {
 
     #[test]
     fn database_restore_reports_post_sync_failure_without_hiding_success() {
-        let result = restore_db_backup_with_sync(
-            || Ok("safety-456".to_string()),
-            || Err(AppError::Config("projection refresh failed".to_string())),
-        )
-        .expect("database replacement remains successful");
+        let result = restored_backup_payload(
+            "safety-456".to_string(),
+            Err(AppError::Config("projection refresh failed".to_string())),
+        );
 
         assert_eq!(result["success"], true);
         assert_eq!(result["safetyBackupId"], "safety-456");

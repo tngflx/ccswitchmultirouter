@@ -83,7 +83,14 @@ describe("provider background-refresh ownership", () => {
   });
 
   it("uses the router-specific compare-and-set command for Model order writes", async () => {
-    invokeMock.mockResolvedValueOnce(true);
+    const projection = {
+      schemaVersion: 1,
+      routerProviderId: provider.id,
+      state: "ready",
+      warnings: [],
+      routes: [],
+    };
+    invokeMock.mockResolvedValueOnce(projection);
     const next = {
       ...provider,
       settingsConfig: {
@@ -93,12 +100,26 @@ describe("provider background-refresh ownership", () => {
     };
     await expect(
       providersApi.updateCodexRouterIfUnchanged(next, provider),
-    ).resolves.toBe(true);
+    ).resolves.toBe(projection);
     expect(invokeMock).toHaveBeenCalledWith(
       "update_codex_router_if_unchanged",
       { provider: next, expectedProvider: provider },
     );
   });
+
+  it.each([
+    [true, undefined],
+    [null, null],
+  ] as const)(
+    "normalizes Router acknowledgements %s",
+    async (value, expected) => {
+      invokeMock.mockResolvedValueOnce(value);
+      await expect(
+        providersApi.updateCodexRouterIfUnchanged(provider, provider),
+      ).resolves.toBe(expected);
+      expect(invokeMock).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("leaves the ordinary manual update IPC contract unchanged", async () => {
     invokeMock.mockResolvedValueOnce(true);

@@ -9,6 +9,7 @@ use crate::services::pi_prompt_files::{
     PiPromptFileKind, PiPromptFileService, PiPromptFileSnapshot, PiPromptTemplate,
     PiPromptTemplateService,
 };
+use crate::services::prompt::PiGlobalPromptSnapshot;
 use crate::services::PromptService;
 use crate::store::AppState;
 
@@ -81,6 +82,16 @@ pub async fn get_current_prompt_file_content(app: String) -> Result<Option<Strin
     let app_type = AppType::from_str(&app).map_err(|e| e.to_string())?;
     super::run_command_blocking(move || {
         PromptService::get_current_file_content(app_type).map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_pi_global_prompt_snapshot(
+    state: State<'_, AppState>,
+) -> Result<PiGlobalPromptSnapshot, String> {
+    super::run_state_blocking(&state, |state| {
+        PromptService::get_pi_global_prompt_snapshot(state).map_err(|error| error.to_string())
     })
     .await
 }

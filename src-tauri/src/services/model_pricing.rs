@@ -99,6 +99,13 @@ pub struct ModelsDevSyncState {
     pub config_path: String,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalModelPricingReload {
+    pub pricing: Vec<ModelPricingInfo>,
+    pub sync_state: ModelsDevSyncState,
+}
+
 pub fn model_pricing_file_path() -> PathBuf {
     get_app_config_dir().join(MODEL_PRICING_FILE_NAME)
 }
@@ -295,14 +302,25 @@ fn apply_file_to_database(
 /// Built-in rows remain database-owned so application updates can repair them;
 /// the file contains only explicit overrides and deletion tombstones.
 pub fn sync_local_model_pricing(db: &Database) -> Result<usize, AppError> {
-    let (upserted, deleted) = {
+    let (_, changes) = sync_local_model_pricing_file(db)?;
+    Ok(changes)
+}
+
+fn sync_local_model_pricing_file(db: &Database) -> Result<(ModelPricingFile, usize), AppError> {
+    let (file, upserted, deleted) = {
         let _file_guard = file_lock()
             .lock()
             .map_err(|error| AppError::Config(format!("模型定价文件锁失败: {error}")))?;
         let file = load_or_create_file_unlocked()?;
-        apply_file_to_database(db, &file)?
+        let (upserted, deleted) = apply_file_to_database(db, &file)?;
+        (file, upserted, deleted)
     };
 
+    backfill_local_pricing_costs(db, upserted);
+    Ok((file, upserted + deleted))
+}
+
+fn backfill_local_pricing_costs(db: &Database, upserted: usize) {
     // Deleting pricing cannot make a zero-cost usage row calculable. In
     // particular, seeded rows covered by tombstones may be reinserted and
     // deleted on every startup; they must not trigger a full-table backfill.
@@ -311,19 +329,76 @@ pub fn sync_local_model_pricing(db: &Database) -> Result<usize, AppError> {
             log::warn!("本地模型定价同步后回填历史用量成本失败: {error}");
         }
     }
-    Ok(upserted + deleted)
+}
+
+fn models_dev_sync_state(file: ModelPricingFile) -> ModelsDevSyncState {
+    ModelsDevSyncState {
+        config: file.models_dev_sync,
+        config_path: model_pricing_file_path().display().to_string(),
+    }
 }
 
 pub fn get_models_dev_sync_state(db: &Database) -> Result<ModelsDevSyncState, AppError> {
-    sync_local_model_pricing(db)?;
-    let _file_guard = file_lock()
-        .lock()
-        .map_err(|error| AppError::Config(format!("模型定价文件锁失败: {error}")))?;
-    let file = load_or_create_file_unlocked()?;
-    Ok(ModelsDevSyncState {
-        config: file.models_dev_sync,
-        config_path: model_pricing_file_path().display().to_string(),
+    let (file, _) = sync_local_model_pricing_file(db)?;
+    Ok(models_dev_sync_state(file))
+}
+
+pub fn reload_local_model_pricing(db: &Database) -> Result<LocalModelPricingReload, AppError> {
+    let (file, pricing, upserted) = {
+        let _file_guard = file_lock()
+            .lock()
+            .map_err(|error| AppError::Config(format!("模型定价文件锁失败: {error}")))?;
+        db.ensure_model_pricing_seeded()?;
+        let file = load_or_create_file_unlocked()?;
+        let (upserted, _) = apply_file_to_database(db, &file)?;
+        (file, read_model_pricing(db), upserted)
+    };
+
+    backfill_local_pricing_costs(db, upserted);
+    Ok(LocalModelPricingReload {
+        pricing: pricing?,
+        sync_state: models_dev_sync_state(file),
     })
+}
+
+fn read_model_pricing(db: &Database) -> Result<Vec<ModelPricingInfo>, AppError> {
+    let conn = lock_conn!(db.conn);
+
+    let table_exists: bool = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='model_pricing'",
+            [],
+            |row| row.get::<_, i64>(0).map(|count| count > 0),
+        )
+        .unwrap_or(false);
+
+    if !table_exists {
+        log::error!("model_pricing 表不存在,可能需要重启应用以触发数据库迁移");
+        return Ok(Vec::new());
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT model_id, display_name, input_cost_per_million, output_cost_per_million,
+                cache_read_cost_per_million, cache_creation_cost_per_million
+         FROM model_pricing
+         ORDER BY display_name",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(ModelPricingInfo {
+            model_id: row.get(0)?,
+            display_name: row.get(1)?,
+            input_cost_per_million: row.get(2)?,
+            output_cost_per_million: row.get(3)?,
+            cache_read_cost_per_million: row.get(4)?,
+            cache_creation_cost_per_million: row.get(5)?,
+        })
+    })?;
+
+    let mut pricing = Vec::new();
+    for row in rows {
+        pricing.push(row?);
+    }
+    Ok(pricing)
 }
 
 pub fn save_models_dev_sync_config(
@@ -669,6 +744,58 @@ mod tests {
                 )
                 .expect("query deleted pricing");
             assert_eq!(count, 0);
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn local_reload_applies_one_file_and_returns_pricing_and_sync_state() {
+        with_test_home(|db, path| {
+            get_models_dev_sync_state(db).expect("create override file");
+            let pricing = sample_pricing();
+            let config = ModelsDevSyncConfig {
+                auto_sync_enabled: true,
+                selected_model_keys: vec!["relay/custom-model".to_string()],
+                ..ModelsDevSyncConfig::default()
+            };
+            let tombstone = "claude-sonnet-5";
+            let file = ModelPricingFile {
+                models: vec![pricing.clone()],
+                models_dev_sync: config.clone(),
+                deleted_model_ids: vec![tombstone.to_string()],
+                ..ModelPricingFile::default()
+            };
+            fs::write(
+                path,
+                serde_json::to_vec(&file).expect("serialize pricing file"),
+            )
+            .expect("write pricing file");
+            {
+                let conn = db.conn.lock().expect("lock test database");
+                conn.execute_batch(
+                    "CREATE TEMP TABLE pricing_apply_attempts (model_id TEXT);
+                     CREATE TEMP TRIGGER count_pricing_apply BEFORE INSERT ON model_pricing
+                     WHEN NEW.model_id = 'custom-model'
+                     BEGIN
+                         INSERT INTO pricing_apply_attempts VALUES (NEW.model_id);
+                     END;",
+                )
+                .expect("count attempts to apply the override");
+            }
+
+            let snapshot = reload_local_model_pricing(db).expect("reload pricing");
+
+            assert_eq!(snapshot.sync_state.config, config);
+            assert_eq!(snapshot.sync_state.config_path, path.display().to_string());
+            assert!(snapshot.pricing.contains(&pricing));
+            assert!(!snapshot.pricing.iter().any(|row| row.model_id == tombstone));
+            let conn = db.conn.lock().expect("lock test database");
+            let apply_attempts: u32 = conn
+                .query_row("SELECT COUNT(*) FROM pricing_apply_attempts", [], |row| {
+                    row.get(0)
+                })
+                .expect("read attempted override count");
+            assert_eq!(apply_attempts, 1);
         });
     }
 

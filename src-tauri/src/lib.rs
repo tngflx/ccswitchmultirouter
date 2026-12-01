@@ -1247,11 +1247,7 @@ pub fn run() {
             }
 
             let _tray = tray_builder.build(app)?;
-            crate::services::webdav_auto_sync::start_worker(
-                app_state.db.clone(),
-                app.handle().clone(),
-            );
-            crate::services::s3_auto_sync::start_worker(
+            crate::services::auto_sync::start_worker(
                 app_state.db.clone(),
                 app.handle().clone(),
             );
@@ -1591,6 +1587,7 @@ pub fn run() {
             commands::inspect_active_codex_multirouter_projection,
             commands::retry_codex_multirouter_projection,
             commands::refresh_codex_official_model_catalog,
+            commands::get_codex_multirouter_model_catalog,
             commands::get_codex_multirouter_revision,
             commands::preview_codex_multirouter_migration,
             commands::apply_codex_multirouter_migration,
@@ -1722,6 +1719,7 @@ pub fn run() {
             commands::upsert_mcp_server,
             commands::delete_mcp_server,
             commands::toggle_mcp_app,
+            commands::bulk_toggle_mcp_app,
             commands::import_mcp_from_apps,
             // Prompt management
             commands::get_prompts,
@@ -1730,6 +1728,7 @@ pub fn run() {
             commands::enable_prompt,
             commands::import_prompt_from_file,
             commands::get_current_prompt_file_content,
+            commands::get_pi_global_prompt_snapshot,
             commands::get_pi_prompt_file,
             commands::replace_pi_prompt_file,
             commands::delete_pi_prompt_file,
@@ -1823,6 +1822,7 @@ pub fn run() {
             commands::discover_available_skills,
             commands::check_skill_updates,
             commands::update_skill,
+            commands::update_skills,
             commands::migrate_skill_storage,
             commands::search_skills_sh,
             // Skill management (legacy API compatibility)
@@ -1856,6 +1856,8 @@ pub fn run() {
             commands::refresh_codex_usage_limit_resume_count,
             commands::sync_codex_history_to_multirouter,
             commands::repair_codex_history_visibility,
+            commands::preview_repository_push,
+            commands::execute_repository_push,
             commands::list_codex_history_sessions,
             commands::read_codex_history_session,
             commands::start_external_openai_api_server,
@@ -1905,6 +1907,7 @@ pub fn run() {
             commands::get_session_collection_status,
             commands::clear_usage_logs,
             commands::get_model_pricing,
+            commands::reload_local_model_pricing,
             commands::update_model_pricing,
             commands::update_model_pricing_batch,
             commands::delete_model_pricing,
@@ -2343,10 +2346,10 @@ async fn restore_proxy_state_on_startup(state: &store::AppState) -> bool {
     for app_type in apps_to_restore {
         match state
             .proxy_service
-            .set_takeover_for_app(app_type, true)
+            .restore_takeover_at_startup(app_type)
             .await
         {
-            Ok(()) => {
+            Ok(true) => {
                 log::info!("✓ 已恢复 {app_type} 的代理接管状态");
                 let mut outcome = services::recovery_outcome::RecoveryOutcome::for_app(
                     "startup_takeover_restore",
@@ -2357,6 +2360,7 @@ async fn restore_proxy_state_on_startup(state: &store::AppState) -> bool {
                 outcome.kept_fields = vec!["takeover".to_string()];
                 services::recovery_outcome::record_best_effort(outcome);
             }
+            Ok(false) => {}
             Err(e) => {
                 if app_type == AppType::Codex.as_str() {
                     codex_ready = false;
@@ -2379,23 +2383,6 @@ async fn restore_proxy_state_on_startup(state: &store::AppState) -> bool {
                     "openLogsOrRetryTakeover".to_string()
                 });
                 services::recovery_outcome::record_best_effort(outcome);
-                // 失败时清除该应用的状态，避免下次启动再次尝试
-                if let Err(clear_err) = state
-                    .proxy_service
-                    .set_takeover_for_app(app_type, false)
-                    .await
-                {
-                    log::error!("清除 {app_type} 代理状态失败: {clear_err}");
-                }
-                if port_blocked {
-                    state
-                        .proxy_service
-                        .schedule_pending_takeover_restore(
-                            app_type,
-                            crate::services::proxy::PENDING_TAKEOVER_RESTORE_WINDOW,
-                        )
-                        .await;
-                }
             }
         }
     }

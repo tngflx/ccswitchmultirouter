@@ -1,26 +1,31 @@
 use futures::future::join_all;
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, Mutex};
+use uuid::Uuid;
 
 use crate::codex_desktop::{
-    candidate_debug_ports, collect_native_usage_limit_candidates, deactivate_codex_model_picker,
+    candidate_debug_ports, codex_renderer_compatibility_probe_script,
+    collect_native_usage_limit_candidates, deactivate_codex_model_picker,
     detect_running_codex_main_process_for_guardian, discover_codex_page_targets_for_guardian,
-    inspect_codex_renderer_compatibility, load_cc_switch_model_catalog_projection_outcome,
-    try_inject_on_candidate_ports, CdpTarget, CodexModelCatalogLoadOutcome,
-    CodexModelCatalogProjection, CodexModelPickerDiagnosticsCounts, CodexModelPickerReadiness,
+    inspect_codex_renderer_compatibility, launch_codex_with_debug_port,
+    load_cc_switch_model_catalog_projection_outcome, resolve_codex_executable,
+    try_inject_on_guardian_targets, CdpTarget, CodexComposerEffortOptions,
+    CodexModelCatalogLoadOutcome, CodexModelPickerDiagnosticsCounts, CodexModelPickerReadiness,
     CodexRendererCompatibilityObservation, NativeUsageLimitSnapshot, DEFAULT_CODEX_DEBUG_PORT,
 };
 use crate::proxy::codex_turn_recovery::{
     clear_native_usage_limit_candidates, proxy_usage_limit_turns,
-    replace_native_usage_limit_candidates,
+    replace_native_usage_limit_candidates, ProxyUsageLimitTurn,
 };
 
 const GUARDIAN_CHECK_INTERVAL: Duration = Duration::from_secs(3);
 const GUARDIAN_IDLE_MAX_INTERVAL: Duration = Duration::from_secs(12);
+const GUARDIAN_LAUNCH_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+const GUARDIAN_LAUNCH_CHECK_WINDOW: Duration = Duration::from_secs(15);
 // Native usage-limit scans enumerate every loaded thread. Keep renderer and
 // picker verification at the normal cadence, but bound this heavier observer
 // to one scan per three guardian cycles unless its source set changes.
@@ -31,6 +36,7 @@ const NATIVE_USAGE_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GuardianCycleState {
     DesktopMissing,
+    DesktopLaunched,
     VerifiedRendererUnavailable,
     WatchingRenderer,
 }
@@ -38,14 +44,33 @@ enum GuardianCycleState {
 #[derive(Default)]
 struct GuardianCadence {
     previous: Option<(GuardianCycleState, Duration)>,
+    launch_check_until: Option<Instant>,
 }
 
 impl GuardianCadence {
-    fn after_cycle(&mut self, state: GuardianCycleState) -> Duration {
+    fn after_cycle(
+        &mut self,
+        state: GuardianCycleState,
+        management: PickerManagement,
+        now: Instant,
+    ) -> Duration {
+        if state == GuardianCycleState::WatchingRenderer || management != PickerManagement::Manage {
+            self.launch_check_until = None;
+        } else if state == GuardianCycleState::DesktopLaunched {
+            self.launch_check_until = Some(now + GUARDIAN_LAUNCH_CHECK_WINDOW);
+        }
+        if self.launch_check_until.is_some_and(|until| now < until) {
+            // A launch and its follow-up probes share one guardian loop. Keep
+            // the startup cadence bounded even if CDP never becomes available.
+            self.previous = None;
+            return GUARDIAN_LAUNCH_CHECK_INTERVAL;
+        }
+        self.launch_check_until = None;
+
         // Keep live renderer verification at full cadence. Only consecutive
         // equivalent idle checks back off the native process/listener probes.
-        let delay = match self.previous {
-            Some((previous, delay))
+        let delay = match (state, self.previous) {
+            (_, Some((previous, delay)))
                 if state != GuardianCycleState::WatchingRenderer && state == previous =>
             {
                 (delay * 2).min(GUARDIAN_IDLE_MAX_INTERVAL)
@@ -69,6 +94,7 @@ pub struct CodexGuardianStatus {
     pub picker_ready_target_count: usize,
     pub picker_status: CodexModelPickerReadiness,
     pub picker_diagnostics: Option<CodexModelPickerDiagnosticsCounts>,
+    pub composer_effort_options: Option<CodexComposerEffortOptions>,
     pub picker_verification_issues: Vec<String>,
     pub last_event: String,
     pub message: String,
@@ -76,7 +102,7 @@ pub struct CodexGuardianStatus {
 
 /// 守护内部持有的可变更状态。
 struct GuardianInner {
-    injected_target_ids: Vec<String>,
+    injected_target_urls: Vec<String>,
     injected_catalog_fingerprint: Option<String>,
     inject_generation: u64,
     last_picker_readiness_signature: Option<String>,
@@ -87,6 +113,7 @@ struct GuardianInner {
 struct NativeUsageScanCadence {
     next_due_at: Option<Instant>,
     source_signature: Vec<String>,
+    shared_scan_id: Option<Uuid>,
     expedited_incomplete: bool,
     source_set_shrank: bool,
 }
@@ -127,6 +154,7 @@ impl NativeUsageScanCadence {
             self.next_due_at = None;
         }
         if self.should_scan(sources, now) {
+            self.shared_scan_id.get_or_insert_with(Uuid::new_v4);
             NativeUsageScan::Scan
         } else {
             NativeUsageScan::Skip
@@ -150,6 +178,7 @@ impl NativeUsageScanCadence {
             .is_none_or(|next_due_at| now >= next_due_at);
         if source_changed || due {
             if source_changed {
+                self.shared_scan_id = None;
                 self.expedited_incomplete = false;
             }
             self.source_signature = signature;
@@ -177,6 +206,38 @@ impl NativeUsageScanCadence {
             self.next_due_at = None;
         }
     }
+
+    fn finish_source_scan(
+        &mut self,
+        snapshots: Vec<Option<NativeUsageLimitSnapshot>>,
+        source_enumeration_complete: bool,
+    ) -> Option<NativeUsageLimitSnapshot> {
+        let renderer_in_progress = snapshots
+            .iter()
+            .flatten()
+            .any(|snapshot| snapshot.scan_in_progress);
+        let combined = combine_native_usage_limit_snapshots(
+            snapshots,
+            source_enumeration_complete,
+            !self.source_set_shrank,
+        );
+        if combined
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.scan_in_progress)
+        {
+            // Pick up pending work at the next regular guardian tick.
+            self.expedite();
+        } else {
+            // Keep pending renderer work while unavailable peers back off.
+            if !renderer_in_progress {
+                self.shared_scan_id = None;
+            }
+            // Incomplete scans get one expedited retry before returning to
+            // the normal native scan interval.
+            self.finish_scan(combined.as_ref().is_some_and(|snapshot| snapshot.complete));
+        }
+        combined
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -190,6 +251,7 @@ enum PickerManagement {
 pub(crate) struct GuardianHandle {
     shutdown_tx: watch::Sender<bool>,
     picker_management: watch::Sender<PickerManagement>,
+    picker_repair: watch::Sender<bool>,
     native_usage_refresh: watch::Sender<Option<NativeUsageRefresh>>,
     pub(crate) status: Arc<Mutex<CodexGuardianStatus>>,
 }
@@ -216,6 +278,10 @@ fn take_native_usage_refresh(
         refresh.is_some()
     });
     refresh
+}
+
+fn take_picker_repair_request(pending: &watch::Sender<bool>) -> bool {
+    pending.send_if_modified(std::mem::take)
 }
 
 async fn wait_for_native_usage_refresh(
@@ -250,7 +316,7 @@ pub(crate) fn start_codex_guardian(manage_model_picker: bool) -> GuardianHandle 
     let (handle, shutdown_rx) = GuardianHandle::new(manage_model_picker);
     let native_usage_refresh = handle.native_usage_refresh.clone();
     let inner = Arc::new(Mutex::new(GuardianInner {
-        injected_target_ids: Vec::new(),
+        injected_target_urls: Vec::new(),
         injected_catalog_fingerprint: None,
         inject_generation: 0,
         last_picker_readiness_signature: None,
@@ -259,8 +325,17 @@ pub(crate) fn start_codex_guardian(manage_model_picker: bool) -> GuardianHandle 
 
     let status = handle.status.clone();
     let management = handle.picker_management.clone();
+    let picker_repair = handle.picker_repair.clone();
     tauri::async_runtime::spawn(async move {
-        guardian_loop(status, inner, shutdown_rx, management, native_usage_refresh).await;
+        guardian_loop(
+            status,
+            inner,
+            shutdown_rx,
+            management,
+            picker_repair,
+            native_usage_refresh,
+        )
+        .await;
     });
 
     handle
@@ -278,6 +353,7 @@ impl GuardianHandle {
             picker_ready_target_count: 0,
             picker_status: CodexModelPickerReadiness::Unverified,
             picker_diagnostics: None,
+            composer_effort_options: None,
             picker_verification_issues: Vec::new(),
             last_event: "守护已启动".into(),
             message: "守护已启动，等待 Codex Desktop...".into(),
@@ -290,6 +366,7 @@ impl GuardianHandle {
                 } else {
                     PickerManagement::Observe
                 }),
+                picker_repair: watch::Sender::new(false),
                 native_usage_refresh: watch::Sender::new(None),
                 status,
             },
@@ -315,6 +392,24 @@ impl GuardianHandle {
                 *mode = PickerManagement::ReleaseRestoredPicker;
             }
         });
+        if !enabled {
+            take_picker_repair_request(&self.picker_repair);
+        }
+    }
+
+    pub(crate) fn request_model_picker_repair(&self) {
+        if *self.picker_management.borrow() == PickerManagement::Manage {
+            self.picker_repair.send_if_modified(|pending| {
+                let changed = !*pending;
+                *pending = true;
+                changed
+            });
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_model_picker_repair(&self) -> bool {
+        *self.picker_repair.borrow()
     }
 
     pub(crate) fn request_native_usage_scan(
@@ -344,25 +439,28 @@ async fn guardian_loop(
     inner: Arc<Mutex<GuardianInner>>,
     mut shutdown: watch::Receiver<bool>,
     picker_management: watch::Sender<PickerManagement>,
+    picker_repair: watch::Sender<bool>,
     native_usage_refresh: watch::Sender<Option<NativeUsageRefresh>>,
 ) {
     let mut cadence = GuardianCadence::default();
     let mut refresh_requests = native_usage_refresh.subscribe();
+    let mut picker_repairs = picker_repair.subscribe();
     while !*shutdown.borrow() {
-        let delay = cadence.after_cycle(
-            run_guardian_cycle(
-                &status,
-                &inner,
-                &shutdown,
-                &picker_management,
-                &native_usage_refresh,
-            )
-            .await,
-        );
+        let state = run_guardian_cycle(
+            &status,
+            &inner,
+            &shutdown,
+            &picker_management,
+            &picker_repair,
+            &native_usage_refresh,
+        )
+        .await;
+        let delay = cadence.after_cycle(state, *picker_management.borrow(), Instant::now());
 
         tokio::select! {
             _ = tokio::time::sleep(delay) => {},
             _ = refresh_requests.wait_for(Option::is_some) => {},
+            _ = picker_repairs.wait_for(|pending| *pending) => {},
             _ = shutdown.changed() => break,
         }
     }
@@ -372,42 +470,61 @@ async fn guardian_loop(
     s.picker_ready_target_count = 0;
     s.picker_status = CodexModelPickerReadiness::Unverified;
     s.picker_diagnostics = None;
+    s.composer_effort_options = None;
     s.picker_verification_issues.clear();
     s.last_event = "守护已停止".into();
     s.message = "守护已停止".into();
 }
 
 struct GuardianTargetDestinations<'a> {
-    picker: Vec<(String, String)>,
-    native_usage: Vec<&'a str>,
+    websocket_urls: Vec<&'a str>,
     native_usage_enumeration_complete: bool,
+}
+
+/// Re-add `max` to Codex's hidden effort list when the live config lost it.
+/// Only writes when the list is incomplete, so idle cycles stay read-only.
+fn repair_codex_desktop_reasoning_efforts() {
+    let live = match crate::codex_config::read_codex_config_text() {
+        Ok(text) => text,
+        Err(error) => {
+            log::debug!("[Codex] Skipped desktop.enabled-reasoning-efforts check: {error}");
+            return;
+        }
+    };
+    if crate::codex_config::codex_desktop_reasoning_efforts_complete(&live) {
+        return;
+    }
+    match crate::codex_config::reconcile_codex_live_config_atomic(
+        crate::codex_config::ensure_codex_desktop_reasoning_efforts,
+    ) {
+        Ok(_) => log::info!(
+            "[Codex] Repaired desktop.enabled-reasoning-efforts so managed Max efforts stay visible"
+        ),
+        Err(error) => {
+            log::warn!("[Codex] Could not repair desktop.enabled-reasoning-efforts: {error}")
+        }
+    }
 }
 
 fn collect_guardian_target_destinations(
     verified_pages: &[CdpTarget],
 ) -> GuardianTargetDestinations<'_> {
-    let mut picker = Vec::new();
-    let mut native_usage = Vec::new();
+    let mut websocket_urls = Vec::new();
     let mut native_usage_enumeration_complete = true;
-    let mut seen_picker_ids = HashSet::new();
     let mut seen_websocket_urls = HashSet::new();
     for page in verified_pages {
         let Some(websocket_url) = page.web_socket_debugger_url.as_deref() else {
             native_usage_enumeration_complete = false;
             continue;
         };
-        if seen_picker_ids.insert(page.id.as_str()) {
-            picker.push((page.id.clone(), websocket_url.to_string()));
-        }
         // Different verified listeners can report the same target ID. Observe
         // each distinct WebSocket destination once, even across debug ports.
         if seen_websocket_urls.insert(websocket_url) {
-            native_usage.push(websocket_url);
+            websocket_urls.push(websocket_url);
         }
     }
     GuardianTargetDestinations {
-        picker,
-        native_usage,
+        websocket_urls,
         native_usage_enumeration_complete,
     }
 }
@@ -433,10 +550,14 @@ fn publish_native_usage_limit_candidates(
                 clear_native_usage_limit_candidates();
                 Err(error)
             }
-            Err(error) => {
-                replace_native_usage_limit_candidates(None);
-                Err(error)
-            }
+            // A renderer can be temporarily unavailable while discovery is
+            // still converging. Keep the last verified receipt until a later
+            // scan replaces it or the desktop is explicitly confirmed gone.
+            Err(
+                error @ (NativeUsageRefreshError::ObserverUnavailable
+                | NativeUsageRefreshError::ScanTimedOut
+                | NativeUsageRefreshError::ObserverStopped),
+            ) => Err(error),
         };
         if let Some(refresh) = refresh {
             refresh.send_replace(Some(result));
@@ -452,14 +573,15 @@ async fn scan_native_usage_limit_sources(
     force: bool,
     refresh: Option<&NativeUsageRefresh>,
 ) {
-    let scan = {
+    let (scan, shared_scan_id) = {
         let mut guard = inner.lock().await;
-        guard.native_usage_scan.next_scan(
+        let scan = guard.native_usage_scan.next_scan(
             sources,
             source_enumeration_complete,
             force || refresh.is_some(),
             Instant::now(),
-        )
+        );
+        (scan, guard.native_usage_scan.shared_scan_id)
     };
     let result = match scan {
         NativeUsageScan::Skip => return,
@@ -471,21 +593,19 @@ async fn scan_native_usage_limit_sources(
             );
             let authorize = |_| !*shutdown.borrow();
             let snapshots = join_all(sources.iter().copied().map(|source| {
-                collect_native_usage_limit_candidates(source, &proxy_turns_json, &authorize)
+                collect_native_usage_limit_candidates(
+                    source,
+                    &proxy_turns_json,
+                    shared_scan_id,
+                    &authorize,
+                )
             }))
             .await;
             let mut guard = inner.lock().await;
-            let combined = combine_native_usage_limit_snapshots(
-                snapshots,
-                source_enumeration_complete,
-                !guard.native_usage_scan.source_set_shrank,
-            );
-            // An incomplete bridge install gets one expedited retry. Consecutive
-            // partial scans return to the normal cadence.
             guard
                 .native_usage_scan
-                .finish_scan(combined.as_ref().is_some_and(|snapshot| snapshot.complete));
-            combined.ok_or(NativeUsageRefreshError::ObserverUnavailable)
+                .finish_source_scan(snapshots, source_enumeration_complete)
+                .ok_or(NativeUsageRefreshError::ObserverUnavailable)
         }
     };
     publish_native_usage_limit_candidates(shutdown, result, refresh);
@@ -496,14 +616,32 @@ fn combine_native_usage_limit_snapshots(
     source_enumeration_complete: bool,
     source_set_complete: bool,
 ) -> Option<NativeUsageLimitSnapshot> {
-    let all_sources_responded = snapshots.iter().all(Option::is_some);
+    let complete = source_enumeration_complete
+        && source_set_complete
+        && snapshots
+            .iter()
+            .all(|snapshot| snapshot.as_ref().is_some_and(|snapshot| snapshot.complete));
+    let all_sources_progressing = snapshots.iter().all(|snapshot| {
+        snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.complete || snapshot.scan_in_progress)
+    });
+    let completed_proxy_turns = if complete {
+        agreed_completed_proxy_turns(&snapshots)
+    } else {
+        Vec::new()
+    };
     let mut snapshots = snapshots.into_iter().flatten();
     let mut combined = snapshots.next()?;
-    combined.complete &=
-        all_sources_responded && source_enumeration_complete && source_set_complete;
+    combined.complete = complete;
+    combined.completed_proxy_turns.clear();
+    combined.unlisted_proxy_turns.clear();
     for snapshot in snapshots {
-        combined.complete &= snapshot.complete;
         combined.candidates.extend(snapshot.candidates);
+        combined
+            .main_chat_proxy_turns
+            .extend(snapshot.main_chat_proxy_turns);
+        combined.unready_turns.extend(snapshot.unready_turns);
         combined
             .conflicting_thread_ids
             .extend(snapshot.conflicting_thread_ids);
@@ -511,7 +649,72 @@ fn combine_native_usage_limit_snapshots(
             .stale_proxy_turns
             .extend(snapshot.stale_proxy_turns);
     }
+    combined.stale_proxy_turns.extend(completed_proxy_turns);
+    combined.scan_in_progress =
+        !combined.complete && source_enumeration_complete && all_sources_progressing;
     Some(combined)
+}
+
+fn proxy_turn_key(turn: &ProxyUsageLimitTurn) -> (&str, &str, i64) {
+    (&turn.thread_id, &turn.turn_id, turn.observed_at_ms)
+}
+
+fn agreed_completed_proxy_turns(
+    snapshots: &[Option<NativeUsageLimitSnapshot>],
+) -> Vec<ProxyUsageLimitTurn> {
+    let mut agreements = HashMap::new();
+    for snapshot in snapshots.iter().flatten() {
+        for turn in &snapshot.completed_proxy_turns {
+            agreements.insert(proxy_turn_key(turn), (turn, 0, None));
+        }
+    }
+    if agreements.is_empty() {
+        return Vec::new();
+    }
+
+    let mut dissenting_threads = HashSet::new();
+    for (source_index, snapshot) in snapshots.iter().enumerate() {
+        let Some(snapshot) = snapshot else { continue };
+        dissenting_threads.extend(snapshot.conflicting_thread_ids.iter().map(String::as_str));
+        dissenting_threads.extend(
+            snapshot
+                .candidates
+                .iter()
+                .chain(&snapshot.main_chat_proxy_turns)
+                .map(|turn| turn.thread_id()),
+        );
+        dissenting_threads.extend(
+            snapshot
+                .unready_turns
+                .iter()
+                .map(|turn| turn.thread_id.as_str()),
+        );
+
+        for turn in snapshot
+            .completed_proxy_turns
+            .iter()
+            .chain(&snapshot.unlisted_proxy_turns)
+        {
+            let Some((_, source_count, last_source)) = agreements.get_mut(&proxy_turn_key(turn))
+            else {
+                continue;
+            };
+            if last_source.replace(source_index) != Some(source_index) {
+                *source_count += 1;
+            }
+        }
+    }
+
+    // A completed head retires the ticket only after every window accounts
+    // for it, with no contradictory observation for the same thread.
+    agreements
+        .into_values()
+        .filter(|(turn, source_count, _)| {
+            *source_count == snapshots.len()
+                && !dissenting_threads.contains(turn.thread_id.as_str())
+        })
+        .map(|(turn, _, _)| turn.clone())
+        .collect()
 }
 
 fn finish_restored_picker_release(picker_management: &watch::Sender<PickerManagement>) {
@@ -527,6 +730,7 @@ async fn run_guardian_cycle(
     inner: &Arc<Mutex<GuardianInner>>,
     shutdown: &watch::Receiver<bool>,
     picker_management: &watch::Sender<PickerManagement>,
+    picker_repair: &watch::Sender<bool>,
     native_usage_refresh: &watch::Sender<Option<NativeUsageRefresh>>,
 ) -> GuardianCycleState {
     // A request can only be fulfilled by discovery that starts after the click.
@@ -536,6 +740,9 @@ async fn run_guardian_cycle(
 
     // 1. 检查 Codex 主进程是否在运行。
     let running = detect_running_codex_main_process_for_guardian().await;
+    // This cycle already owns renderer discovery and repair. Any takeover
+    // requests queued before the process check finished share that work.
+    let picker_repair_requested = take_picker_repair_request(picker_repair);
     if !matches!(running, Ok(Some(_))) {
         let confirmed_missing = matches!(running, Ok(None));
         if confirmed_missing {
@@ -557,6 +764,7 @@ async fn run_guardian_cycle(
         s.picker_ready_target_count = 0;
         s.picker_status = CodexModelPickerReadiness::Unverified;
         s.picker_diagnostics = None;
+        s.composer_effort_options = None;
         s.picker_verification_issues.clear();
         if !confirmed_missing {
             s.last_event = "Codex 运行状态未核验".into();
@@ -567,11 +775,28 @@ async fn run_guardian_cycle(
         s.message = "Codex Desktop 未运行，等待用户启动...".into();
         // 进程消失时清理已知 target，下次启动不会跳过新 target。
         let mut guard = inner.lock().await;
-        guard.injected_target_ids.clear();
+        guard.injected_target_urls.clear();
         guard.injected_catalog_fingerprint = None;
         guard.last_picker_readiness_signature = None;
         guard.native_usage_scan.reset();
+        drop(guard);
+        drop(s);
+        if picker_repair_requested
+            && *picker_management.borrow() == PickerManagement::Manage
+            && !*shutdown.borrow()
+            && launch_desktop_for_picker_repair(picker_management, shutdown).await
+        {
+            return GuardianCycleState::DesktopLaunched;
+        }
         return GuardianCycleState::DesktopMissing;
+    }
+
+    // Codex Desktop strips `max` from every model unless its hidden
+    // `desktop.enabled-reasoning-efforts` list contains it, and the built-in
+    // default omits it. Repair a drifted live config before the picker is
+    // re-injected so a Codex restart or a fresh machine keeps managed `max`.
+    if *picker_management.borrow() != PickerManagement::Observe {
+        repair_codex_desktop_reasoning_efforts();
     }
 
     // 2. 保留 websocket 地址，以便同一 target 重载后核验 renderer 状态。
@@ -592,15 +817,11 @@ async fn run_guardian_cycle(
     let destinations = collect_guardian_target_destinations(&verified_pages);
     let native_usage_enumeration_complete =
         discovery.complete && destinations.native_usage_enumeration_complete;
-    let GuardianTargetDestinations {
-        picker: current_targets,
-        native_usage: native_usage_sources,
-        ..
-    } = destinations;
+    let current_targets = destinations.websocket_urls;
     scan_native_usage_limit_sources(
         inner,
         shutdown,
-        &native_usage_sources,
+        &current_targets,
         native_usage_enumeration_complete,
         false,
         refresh,
@@ -616,6 +837,7 @@ async fn run_guardian_cycle(
         s.picker_ready_target_count = 0;
         s.picker_status = CodexModelPickerReadiness::Unverified;
         s.picker_diagnostics = None;
+        s.composer_effort_options = None;
         s.picker_verification_issues.clear();
         if discovery.complete {
             s.last_event = "Codex 运行中但无 CDP".into();
@@ -625,7 +847,7 @@ async fn run_guardian_cycle(
             s.message = "无法核验 Codex Desktop 调试端口，等待下次检查...".into();
         }
         let mut guard = inner.lock().await;
-        guard.injected_target_ids.clear();
+        guard.injected_target_urls.clear();
         guard.injected_catalog_fingerprint = None;
         guard.last_picker_readiness_signature = None;
         return GuardianCycleState::VerifiedRendererUnavailable;
@@ -664,7 +886,7 @@ async fn run_guardian_cycle(
     };
     let Some(catalog) = catalog else {
         let mut guard = inner.lock().await;
-        guard.injected_target_ids.clear();
+        guard.injected_target_urls.clear();
         guard.injected_catalog_fingerprint = None;
         guard.last_picker_readiness_signature = None;
         drop(guard);
@@ -676,48 +898,37 @@ async fn run_guardian_cycle(
         s.picker_ready_target_count = 0;
         s.picker_status = CodexModelPickerReadiness::NotRequired;
         s.picker_diagnostics = None;
+        s.composer_effort_options = None;
         s.picker_verification_issues.clear();
         s.last_event = "已核验 Codex 恢复观察目标".into();
         s.message = "正在观察 Codex Desktop 中断的会话。".into();
         return GuardianCycleState::WatchingRenderer;
     };
-    // 3. 同时比较 target 和目录。renderer 补丁持有模型目录状态，因此 Provider
-    // 目录变化时，即使 target ID 不变也必须重新注入。
     let catalog_fingerprint = catalog.fingerprint();
-    let mut guard = inner.lock().await;
-    guard.injected_target_ids.retain(|id| {
-        current_targets
-            .iter()
-            .any(|(current_id, _)| current_id == id)
-    });
-    let new_ids: Vec<String> = current_targets
-        .iter()
-        .filter(|(id, _)| !guard.injected_target_ids.contains(id))
-        .map(|(id, _)| id.clone())
-        .collect();
-    let injected_catalog_fingerprint = guard.injected_catalog_fingerprint.clone();
-    let catalog_changed =
-        injected_catalog_fingerprint.as_deref() != Some(catalog_fingerprint.as_str());
-    drop(guard);
-
     // New-document CDP scripts belong to the installing connection. Its socket
     // is short-lived, so an unchanged target ID cannot prove a reloaded page is
     // still patched. Check every current renderer before reporting it healthy.
-    let observations = if new_ids.is_empty() && !catalog_changed {
-        current_renderer_targets(&current_targets, &catalog).await
-    } else {
-        RendererTargetsObservation::default()
+    let probe_script = codex_renderer_compatibility_probe_script(&catalog);
+    let mut probes = probe_renderer_targets(&current_targets, &probe_script).await;
+    let (catalog_changed, mut previous_injections) = {
+        let guard = inner.lock().await;
+        let catalog_changed =
+            guard.injected_catalog_fingerprint.as_deref() != Some(catalog_fingerprint.as_str());
+        let previous_injections = if catalog_changed {
+            Vec::new()
+        } else {
+            guard.injected_target_urls.clone()
+        };
+        (catalog_changed, previous_injections)
     };
-    let renderers_current = observations.installed_target_ids.len() == current_targets.len();
+    let install_targets = renderer_install_targets(&probes, &previous_injections);
 
-    if !guardian_should_inject(
-        &new_ids,
-        injected_catalog_fingerprint.as_deref(),
-        &catalog_fingerprint,
-        renderers_current,
-    ) {
+    if install_targets.is_empty() {
+        let observations = summarize_renderer_probes(probes);
         let mut guard = inner.lock().await;
-        guard.injected_target_ids = observations.installed_target_ids.clone();
+        guard.injected_target_urls =
+            retain_unverified_injections(&previous_injections, &observations);
+        guard.injected_catalog_fingerprint = Some(catalog_fingerprint);
         record_picker_readiness_transition(&mut guard, &observations);
         drop(guard);
         let s = &mut *status.lock().await;
@@ -731,6 +942,9 @@ async fn run_guardian_cycle(
         }
         return GuardianCycleState::WatchingRenderer;
     }
+
+    // A stale probe invalidates the installation we recorded before the reload.
+    previous_injections.retain(|url| !install_targets.contains(&url.as_str()));
 
     // 4. 有新 target、目录变化或 renderer 状态丢失时尝试注入。
     // The renderer can reload without changing its target ID or websocket URL.
@@ -751,22 +965,17 @@ async fn run_guardian_cycle(
         let mut s = status.lock().await;
         s.codex_running = true;
         s.cdp_available = true;
-        apply_renderer_observation(&mut s, &observations);
         s.last_event = if catalog_changed {
             format!("检测到模型目录变化，发起注入 (gen {gen})")
-        } else if new_ids.is_empty() {
-            format!("检测到 renderer 兼容层失效，发起注入 (gen {gen})")
         } else {
-            format!("检测到新 CDP target，发起注入 (gen {gen})")
+            format!("检测到 renderer 兼容层需要更新，发起注入 (gen {gen})")
         };
         s.message = if catalog_changed {
             "Provider 模型目录已更新，正在刷新现有 Codex Desktop renderer...".into()
-        } else if new_ids.is_empty() {
-            "Codex Desktop renderer 已重载或状态无法核验，正在恢复模型菜单兼容层...".into()
         } else {
             format!(
-                "检测到 {} 个新 CDP renderer target，正在注入...",
-                new_ids.len()
+                "正在更新 {} 个 CDP renderer target 的模型菜单兼容层...",
+                install_targets.len()
             )
         };
     }
@@ -776,21 +985,29 @@ async fn run_guardian_cycle(
         if *picker_management.borrow() != management || *shutdown.borrow() {
             return GuardianCycleState::WatchingRenderer;
         }
-        if let Some(result) = try_inject_on_candidate_ports(&catalog, &[port]).await {
+        if let Some(result) = try_inject_on_guardian_targets(&catalog, port, &install_targets).await
+        {
             if result.injected || injection.is_none() {
                 injection = Some(result);
             }
         }
     }
-    let observations = current_renderer_targets(&current_targets, &catalog).await;
-    let injected_target_count = observations.installed_target_ids.len();
+    for (target, observation) in &mut probes {
+        if install_targets.contains(target) {
+            *observation = probe_renderer_target(target, &probe_script).await;
+        }
+    }
+    let observations = summarize_renderer_probes(probes);
+    let injected_target_count = observations.installed_target_urls.len();
+    let injection_succeeded = injection.as_ref().is_some_and(|result| result.injected);
     {
         let mut guard = inner.lock().await;
-        // A successful port-level attempt does not prove every discovered
-        // target was injected. Unconfirmed targets must be retried next cycle.
-        guard.injected_target_ids = observations.installed_target_ids.clone();
-        guard.injected_catalog_fingerprint =
-            (injected_target_count > 0).then_some(catalog_fingerprint);
+        // Successful port-level installation cannot prove every selected
+        // renderer is current. Preserve only prior evidence for unreadable
+        // siblings, and retry the unconfirmed repairs on the next cycle.
+        guard.injected_target_urls =
+            retain_unverified_injections(&previous_injections, &observations);
+        guard.injected_catalog_fingerprint = Some(catalog_fingerprint);
         record_picker_readiness_transition(&mut guard, &observations);
     }
     {
@@ -799,7 +1016,6 @@ async fn run_guardian_cycle(
         s.cdp_available = true;
         apply_renderer_observation(&mut s, &observations);
     }
-    let injection_succeeded = injection.as_ref().is_some_and(|result| result.injected);
     match injection {
         Some(result) if result.injected => {
             let mut s = status.lock().await;
@@ -843,7 +1059,7 @@ async fn run_guardian_cycle(
         scan_native_usage_limit_sources(
             inner,
             shutdown,
-            &native_usage_sources,
+            &current_targets,
             native_usage_enumeration_complete,
             true,
             None,
@@ -851,6 +1067,39 @@ async fn run_guardian_cycle(
         .await;
     }
     GuardianCycleState::WatchingRenderer
+}
+
+async fn launch_desktop_for_picker_repair(
+    picker_management: &watch::Sender<PickerManagement>,
+    shutdown: &watch::Receiver<bool>,
+) -> bool {
+    let picker_management = picker_management.clone();
+    let shutdown = shutdown.clone();
+    match tauri::async_runtime::spawn_blocking(move || {
+        if *picker_management.borrow() != PickerManagement::Manage || *shutdown.borrow() {
+            return Ok(false);
+        }
+        load_cc_switch_model_catalog_projection_outcome()?;
+        let executable = resolve_codex_executable()
+            .ok_or_else(|| "Codex Desktop executable could not be located".to_string())?;
+        if *picker_management.borrow() != PickerManagement::Manage || *shutdown.borrow() {
+            return Ok(false);
+        }
+        launch_codex_with_debug_port(&executable, DEFAULT_CODEX_DEBUG_PORT)?;
+        Ok::<bool, String>(true)
+    })
+    .await
+    {
+        Ok(Ok(launched)) => launched,
+        Ok(Err(error)) => {
+            log::warn!("[Codex] Desktop picker repair could not launch Codex: {error}");
+            false
+        }
+        Err(error) => {
+            log::warn!("[Codex] Desktop picker repair launch check did not complete: {error}");
+            false
+        }
+    }
 }
 
 /// Update the live failure status every time, but log only a new failure.
@@ -863,6 +1112,7 @@ fn report_catalog_load_failure(status: &mut CodexGuardianStatus, error: &str) ->
     status.picker_ready_target_count = 0;
     status.picker_status = CodexModelPickerReadiness::Unverified;
     status.picker_diagnostics = None;
+    status.composer_effort_options = None;
     status.picker_verification_issues.clear();
     status.last_event = EVENT.into();
     status.message = message;
@@ -870,13 +1120,13 @@ fn report_catalog_load_failure(status: &mut CodexGuardianStatus, error: &str) ->
 }
 
 async fn release_unmanaged_picker(
-    targets: &[(String, String)],
+    targets: &[&str],
     model_provider: Option<&str>,
     status: &Arc<Mutex<CodexGuardianStatus>>,
     inner: &Arc<Mutex<GuardianInner>>,
 ) -> bool {
     let mut failed = 0;
-    for (_, websocket_url) in targets {
+    for websocket_url in targets {
         match deactivate_codex_model_picker(websocket_url, model_provider).await {
             Ok(true) => {}
             Ok(false) => failed += 1,
@@ -888,7 +1138,7 @@ async fn release_unmanaged_picker(
     }
     {
         let mut guard = inner.lock().await;
-        guard.injected_target_ids.clear();
+        guard.injected_target_urls.clear();
         guard.injected_catalog_fingerprint = None;
         guard.last_picker_readiness_signature = None;
     }
@@ -899,6 +1149,7 @@ async fn release_unmanaged_picker(
     s.injected_target_count = 0;
     s.picker_ready_target_count = 0;
     s.picker_diagnostics = None;
+    s.composer_effort_options = None;
     s.picker_verification_issues.clear();
     s.picker_status = if failed == 0 {
         CodexModelPickerReadiness::NotRequired
@@ -920,23 +1171,52 @@ async fn release_unmanaged_picker(
 /// Readiness is a projection of this cycle's live diagnostics, not another
 /// persisted flag or a reason to reinstall an otherwise current runtime.
 struct RendererTargetsObservation {
-    installed_target_ids: Vec<String>,
+    installed_target_urls: Vec<String>,
+    // Targets whose verification probe could not be read (CDP timeout, closed
+    // socket, unreadable observation). Prior evidence for the same destination
+    // and revision survives until a probe explicitly reports a stale renderer.
+    unverified_target_urls: Vec<String>,
     picker_ready_target_count: usize,
     picker_status: CodexModelPickerReadiness,
     picker_diagnostics: Option<CodexModelPickerDiagnosticsCounts>,
+    composer_effort_options: Option<CodexComposerEffortOptions>,
     picker_verification_issues: Vec<String>,
 }
 
 impl Default for RendererTargetsObservation {
     fn default() -> Self {
         Self {
-            installed_target_ids: Vec::new(),
+            installed_target_urls: Vec::new(),
+            unverified_target_urls: Vec::new(),
             picker_ready_target_count: 0,
             picker_status: CodexModelPickerReadiness::Unverified,
             picker_diagnostics: None,
+            composer_effort_options: None,
             picker_verification_issues: Vec::new(),
         }
     }
+}
+
+/// Carry a still-unknown renderer's prior injection forward. Without this a
+/// single failed probe would drop the target from the installed set and the
+/// next cycle would mistake it for a new renderer, reinstalling the runtime
+/// and tearing down a healthy in-renderer observer.
+fn retain_unverified_injections(
+    previous: &[String],
+    observations: &RendererTargetsObservation,
+) -> Vec<String> {
+    let mut retained = observations.installed_target_urls.clone();
+    for id in previous {
+        if observations
+            .unverified_target_urls
+            .iter()
+            .any(|unknown| unknown == id)
+            && !retained.iter().any(|current| current == id)
+        {
+            retained.push(id.clone());
+        }
+    }
+    retained
 }
 
 const PICKER_VERIFICATION_ISSUE_ORDER: [&str; 12] = [
@@ -1019,13 +1299,24 @@ fn summarize_renderer_observations(
     observations: Vec<(String, CodexRendererCompatibilityObservation)>,
 ) -> RendererTargetsObservation {
     let mut summary = RendererTargetsObservation::default();
+    // The status presents one observation. Conflicting composer readings across
+    // windows provide no basis for choosing which window the user is looking at.
+    let mut composer_options = observations
+        .iter()
+        .filter(|(_, observation)| observation.current)
+        .filter_map(|(_, observation)| observation.composer_effort_options.as_ref());
+    if let Some(first) = composer_options.next() {
+        if composer_options.all(|options| options == first) {
+            summary.composer_effort_options = Some(first.clone());
+        }
+    }
     let mut statuses = Vec::new();
     let mut aggregate_diagnostics = CodexModelPickerDiagnosticsCounts::default();
     let mut has_diagnostics = false;
     let mut verified_empty_targets = 0;
     for (id, observation) in observations {
         if observation.current {
-            summary.installed_target_ids.push(id);
+            summary.installed_target_urls.push(id);
         } else {
             push_picker_verification_issue(
                 &mut summary.picker_verification_issues,
@@ -1179,57 +1470,97 @@ fn record_picker_readiness_transition(
     true
 }
 
-async fn current_renderer_targets(
-    targets: &[(String, String)],
-    catalog: &CodexModelCatalogProjection,
-) -> RendererTargetsObservation {
-    let mut observations = Vec::new();
-    for (id, websocket_url) in targets {
-        let observation = match inspect_codex_renderer_compatibility(websocket_url, catalog).await {
-            Ok(observation) => observation,
-            Err(error) => {
-                log::debug!("Codex guardian renderer verification failed: {error}");
-                CodexRendererCompatibilityObservation::default()
-            }
-        };
-        observations.push((id.clone(), observation));
+type RendererProbe<'a> = (&'a str, Option<CodexRendererCompatibilityObservation>);
+
+async fn probe_renderer_targets<'a>(
+    targets: &[&'a str],
+    probe_script: &str,
+) -> Vec<RendererProbe<'a>> {
+    let mut probes = Vec::with_capacity(targets.len());
+    for &url in targets {
+        probes.push((url, probe_renderer_target(url, probe_script).await));
     }
-    summarize_renderer_observations(observations)
+    probes
+}
+
+async fn probe_renderer_target(
+    url: &str,
+    probe_script: &str,
+) -> Option<CodexRendererCompatibilityObservation> {
+    match inspect_codex_renderer_compatibility(url, probe_script).await {
+        Ok(observation) => Some(observation),
+        Err(error) => {
+            log::debug!("Codex guardian renderer verification failed: {error}");
+            None
+        }
+    }
+}
+
+fn renderer_install_targets<'a>(
+    probes: &[RendererProbe<'a>],
+    previously_installed: &[String],
+) -> Vec<&'a str> {
+    probes
+        .iter()
+        .filter(|(url, observation)| match observation {
+            Some(observation) => !observation.current,
+            // An unreadable probe preserves any evidence for this exact
+            // destination and catalog revision.
+            None => !previously_installed
+                .iter()
+                .any(|previous| previous.as_str() == *url),
+        })
+        .map(|(url, _)| *url)
+        .collect()
+}
+
+fn summarize_renderer_probes(probes: Vec<RendererProbe<'_>>) -> RendererTargetsObservation {
+    let mut observations = Vec::new();
+    let mut unverified_target_urls = Vec::new();
+    for (url, observation) in probes {
+        match observation {
+            Some(observation) => observations.push((url.to_string(), observation)),
+            None => unverified_target_urls.push(url.to_string()),
+        }
+    }
+    let mut summary = summarize_renderer_observations(observations);
+    summary.unverified_target_urls = unverified_target_urls;
+    if !summary.unverified_target_urls.is_empty()
+        && matches!(
+            summary.picker_status,
+            CodexModelPickerReadiness::Ready | CodexModelPickerReadiness::NotRequired
+        )
+    {
+        // An unreadable renderer cannot be hidden behind a ready peer, but it
+        // also must not be reported as a stale runtime.
+        summary.picker_status = CodexModelPickerReadiness::Unverified;
+    }
+    summary
 }
 
 fn apply_renderer_observation(
     status: &mut CodexGuardianStatus,
     observations: &RendererTargetsObservation,
 ) {
-    status.injected_target_count = observations.installed_target_ids.len();
+    status.injected_target_count = observations.installed_target_urls.len();
     status.injected = status.injected_target_count > 0;
     status.picker_ready_target_count = observations.picker_ready_target_count;
     status.picker_status = observations.picker_status;
     status.picker_diagnostics = observations.picker_diagnostics.clone();
+    status.composer_effort_options = observations.composer_effort_options.clone();
     status.picker_verification_issues = observations.picker_verification_issues.clone();
 }
 
 fn renderer_observation_message(observations: &RendererTargetsObservation) -> String {
-    if observations.installed_target_ids.is_empty() {
+    if observations.installed_target_urls.is_empty() {
         return "CDP 可用但兼容层安装状态尚未核验（可能 target 启动中）".into();
     }
     format!(
-        "已安装 {} 个 renderer target 的兼容层；模型选择器已核验就绪 {} 个，状态 {:?}。安装状态不代表模型选择器已就绪；守护将继续检查，不会因查询未就绪而重新注入。",
-        observations.installed_target_ids.len(),
+        "已安装 {} 个 renderer target 的兼容层；模型选择器查询已核验就绪 {} 个，状态 {:?}。守护将继续检查查询状态。",
+        observations.installed_target_urls.len(),
         observations.picker_ready_target_count,
         observations.picker_status,
     )
-}
-
-fn guardian_should_inject(
-    new_target_ids: &[String],
-    injected_catalog_fingerprint: Option<&str>,
-    current_catalog_fingerprint: &str,
-    renderers_current: bool,
-) -> bool {
-    !new_target_ids.is_empty()
-        || injected_catalog_fingerprint != Some(current_catalog_fingerprint)
-        || !renderers_current
 }
 
 #[cfg(test)]
@@ -1240,7 +1571,11 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio_tungstenite::{accept_async, tungstenite::Message};
 
-    use crate::proxy::codex_turn_recovery::ObservedUsageLimitTurn;
+    use crate::codex_desktop::CodexModelCatalogProjection;
+    use crate::proxy::codex_turn_recovery::{
+        clear_native_usage_limit_candidates, codex_usage_limit_resume_count,
+        replace_native_usage_limit_candidates, ObservedUsageLimitTurn, UnreadyUsageLimitTurn,
+    };
 
     #[test]
     fn native_usage_sources_keep_shared_target_ids_and_dedupe_websocket_aliases() {
@@ -1264,16 +1599,8 @@ mod tests {
         ];
 
         let destinations = collect_guardian_target_destinations(&verified_pages);
-        assert_eq!(destinations.native_usage, [first, second, third]);
+        assert_eq!(destinations.websocket_urls, [first, second, third]);
         assert!(destinations.native_usage_enumeration_complete);
-        assert_eq!(
-            destinations.picker,
-            [
-                ("shared-id".to_string(), first.to_string()),
-                ("first-alias".to_string(), first.to_string()),
-                ("second-page".to_string(), second.to_string()),
-            ],
-        );
     }
 
     #[test]
@@ -1288,8 +1615,31 @@ mod tests {
         }];
 
         let destinations = collect_guardian_target_destinations(&verified_pages);
-        assert!(destinations.native_usage.is_empty());
+        assert!(destinations.websocket_urls.is_empty());
         assert!(!destinations.native_usage_enumeration_complete);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn transient_native_usage_refresh_failure_preserves_the_last_verified_receipt() {
+        clear_native_usage_limit_candidates();
+        replace_native_usage_limit_candidates(Some(NativeUsageLimitSnapshot {
+            complete: true,
+            ..Default::default()
+        }));
+        let (_shutdown, shutdown) = watch::channel(false);
+
+        publish_native_usage_limit_candidates(
+            &shutdown,
+            Err(NativeUsageRefreshError::ObserverUnavailable),
+            None,
+        );
+
+        let count = codex_usage_limit_resume_count().expect("read recovery scan receipt");
+        let count = serde_json::to_value(count).expect("serialize recovery scan receipt");
+        assert_eq!(count["scanState"], "complete");
+        assert!(count["scanVerifiedAtMs"].is_number());
+        clear_native_usage_limit_candidates();
     }
 
     #[test]
@@ -1453,6 +1803,263 @@ mod tests {
     }
 
     #[test]
+    fn native_usage_scan_retains_shared_id_while_all_renderers_make_progress() {
+        let start = Instant::now();
+        let first = "ws://127.0.0.1:9229/devtools/page/1";
+        let second = "ws://127.0.0.1:9229/devtools/page/2";
+        let mut cadence = NativeUsageScanCadence::default();
+        let complete = || {
+            Some(NativeUsageLimitSnapshot {
+                complete: true,
+                ..Default::default()
+            })
+        };
+        let progressing = || {
+            Some(NativeUsageLimitSnapshot {
+                scan_in_progress: true,
+                ..Default::default()
+            })
+        };
+
+        assert_eq!(
+            cadence.next_scan(&[first, second], true, false, start),
+            NativeUsageScan::Scan
+        );
+        let shared_id = cadence
+            .shared_scan_id
+            .expect("multiple renderers share a scan ID");
+        let combined = cadence
+            .finish_source_scan(vec![complete(), progressing()], true)
+            .unwrap();
+        assert!(!combined.complete);
+        assert!(combined.scan_in_progress);
+        assert_eq!(
+            cadence.next_scan(
+                &[second, first],
+                true,
+                false,
+                start + GUARDIAN_CHECK_INTERVAL
+            ),
+            NativeUsageScan::Scan
+        );
+        assert_eq!(cadence.shared_scan_id, Some(shared_id));
+
+        let combined = cadence
+            .finish_source_scan(vec![complete(), complete()], true)
+            .unwrap();
+        assert!(combined.complete);
+        assert!(!combined.scan_in_progress);
+        assert_eq!(cadence.shared_scan_id, None);
+        assert_eq!(
+            cadence.next_scan(
+                &[first, second],
+                true,
+                true,
+                start + GUARDIAN_CHECK_INTERVAL
+            ),
+            NativeUsageScan::Scan
+        );
+        assert!(cadence.shared_scan_id.is_some());
+        assert_ne!(cadence.shared_scan_id, Some(shared_id));
+    }
+
+    #[test]
+    fn native_usage_scan_continues_single_renderer_progress_at_each_guardian_tick() {
+        let start = Instant::now();
+        let sources = ["ws://127.0.0.1:9229/devtools/page/1"];
+        let mut cadence = NativeUsageScanCadence::default();
+        assert_eq!(
+            cadence.next_scan(&sources, true, false, start),
+            NativeUsageScan::Scan
+        );
+        let scan_id = cadence.shared_scan_id.expect("one renderer gets a scan ID");
+        for tick in 1..=3 {
+            let progress = Some(NativeUsageLimitSnapshot {
+                scan_in_progress: true,
+                ..Default::default()
+            });
+            cadence.finish_source_scan(vec![progress], true);
+            let next_tick = start + GUARDIAN_CHECK_INTERVAL * tick;
+            assert_eq!(
+                cadence.next_scan(&sources, true, false, next_tick),
+                NativeUsageScan::Scan
+            );
+            assert_eq!(cadence.shared_scan_id, Some(scan_id));
+        }
+
+        let stalled = Some(NativeUsageLimitSnapshot::default());
+        cadence.finish_source_scan(vec![stalled], true);
+        assert_eq!(cadence.shared_scan_id, None);
+        let retry = start + GUARDIAN_CHECK_INTERVAL * 4;
+        assert_eq!(
+            cadence.next_scan(&sources, true, false, retry),
+            NativeUsageScan::Scan
+        );
+        assert!(cadence.shared_scan_id.is_some());
+        assert_ne!(cadence.shared_scan_id, Some(scan_id));
+        cadence.finish_source_scan(vec![None], true);
+
+        assert_eq!(
+            cadence.next_scan(&sources, true, false, retry + GUARDIAN_CHECK_INTERVAL),
+            NativeUsageScan::Skip
+        );
+        assert_eq!(
+            cadence.next_scan(&sources, true, false, retry + NATIVE_USAGE_SCAN_INTERVAL),
+            NativeUsageScan::Scan
+        );
+    }
+
+    #[test]
+    fn native_usage_scan_retains_renderer_progress_across_peer_failures() {
+        let start = Instant::now();
+        let sources = [
+            "ws://127.0.0.1:9229/devtools/page/1",
+            "ws://127.0.0.1:9229/devtools/page/2",
+        ];
+        let mut cadence = NativeUsageScanCadence::default();
+        let progressing = || {
+            Some(NativeUsageLimitSnapshot {
+                scan_in_progress: true,
+                ..Default::default()
+            })
+        };
+        let complete = || {
+            Some(NativeUsageLimitSnapshot {
+                complete: true,
+                ..Default::default()
+            })
+        };
+
+        assert_eq!(
+            cadence.next_scan(&sources, true, false, start),
+            NativeUsageScan::Scan
+        );
+        let scan_id = cadence.shared_scan_id.expect("renderers get a scan ID");
+        let expedited_retry = start + GUARDIAN_CHECK_INTERVAL;
+        let regular_retry = expedited_retry + NATIVE_USAGE_SCAN_INTERVAL;
+        for (peer, retry_at) in [
+            (None, expedited_retry),
+            (Some(NativeUsageLimitSnapshot::default()), regular_retry),
+        ] {
+            let combined = cadence
+                .finish_source_scan(vec![progressing(), peer], true)
+                .expect("partial renderer result");
+            assert!(!combined.complete);
+            assert!(!combined.scan_in_progress);
+            assert_eq!(cadence.shared_scan_id, Some(scan_id));
+            if retry_at == regular_retry {
+                assert_eq!(
+                    cadence.next_scan(
+                        &sources,
+                        true,
+                        false,
+                        expedited_retry + GUARDIAN_CHECK_INTERVAL,
+                    ),
+                    NativeUsageScan::Skip
+                );
+            }
+            assert_eq!(
+                cadence.next_scan(&sources, true, false, retry_at),
+                NativeUsageScan::Scan
+            );
+            assert_eq!(cadence.shared_scan_id, Some(scan_id));
+        }
+
+        assert!(
+            cadence
+                .finish_source_scan(vec![complete(), complete()], true)
+                .expect("both renderers completed")
+                .complete
+        );
+        assert_eq!(cadence.shared_scan_id, None);
+    }
+
+    #[test]
+    fn native_usage_scan_retains_renderer_progress_across_incomplete_discovery() {
+        let start = Instant::now();
+        let sources = ["ws://127.0.0.1:9229/devtools/page/1"];
+        let mut cadence = NativeUsageScanCadence::default();
+
+        assert_eq!(
+            cadence.next_scan(&sources, false, false, start),
+            NativeUsageScan::Scan
+        );
+        let scan_id = cadence.shared_scan_id.expect("renderer gets a scan ID");
+        let expedited_retry = start + GUARDIAN_CHECK_INTERVAL;
+        let regular_retry = expedited_retry + NATIVE_USAGE_SCAN_INTERVAL;
+        for (discovery_complete, force, retry_at) in [
+            (false, false, expedited_retry),
+            (false, true, expedited_retry),
+            (false, false, regular_retry),
+            (true, false, regular_retry + NATIVE_USAGE_SCAN_INTERVAL),
+        ] {
+            let progress = Some(NativeUsageLimitSnapshot {
+                scan_in_progress: true,
+                ..Default::default()
+            });
+            let combined = cadence.finish_source_scan(vec![progress], false).unwrap();
+            assert!(!combined.complete);
+            assert!(!combined.scan_in_progress);
+            assert_eq!(cadence.shared_scan_id, Some(scan_id));
+            if force {
+                assert_eq!(
+                    cadence.next_scan(&sources, false, false, retry_at),
+                    NativeUsageScan::Skip
+                );
+            }
+            assert_eq!(
+                cadence.next_scan(&sources, discovery_complete, force, retry_at),
+                NativeUsageScan::Scan
+            );
+            assert_eq!(cadence.shared_scan_id, Some(scan_id));
+        }
+
+        let complete = Some(NativeUsageLimitSnapshot {
+            complete: true,
+            ..Default::default()
+        });
+        let combined = cadence.finish_source_scan(vec![complete], true).unwrap();
+        assert!(combined.complete);
+        assert_eq!(cadence.shared_scan_id, None);
+    }
+
+    #[test]
+    fn native_usage_scan_discards_shared_id_when_known_sources_change() {
+        let start = Instant::now();
+        let first = "ws://127.0.0.1:9229/devtools/page/1";
+        let second = "ws://127.0.0.1:9229/devtools/page/2";
+        let replacement = "ws://127.0.0.1:9229/devtools/page/replacement";
+        let mut cadence = NativeUsageScanCadence::default();
+        let progressing = || {
+            Some(NativeUsageLimitSnapshot {
+                scan_in_progress: true,
+                ..Default::default()
+            })
+        };
+
+        assert_eq!(
+            cadence.next_scan(&[first, second], true, false, start),
+            NativeUsageScan::Scan
+        );
+        let shared_id = cadence.shared_scan_id.expect("renderers get a scan ID");
+        cadence
+            .finish_source_scan(vec![progressing(), progressing()], true)
+            .unwrap();
+        assert_eq!(
+            cadence.next_scan(&[first, replacement], true, false, start),
+            NativeUsageScan::Scan
+        );
+        let replacement_id = cadence.shared_scan_id.expect("new sources get a scan ID");
+        assert_ne!(replacement_id, shared_id);
+        assert_eq!(
+            cadence.next_scan(&[first], true, false, start),
+            NativeUsageScan::Scan
+        );
+        assert!(cadence.shared_scan_id.is_some());
+        assert_ne!(cadence.shared_scan_id, Some(replacement_id));
+    }
+
+    #[test]
     fn incomplete_native_source_inventory_keeps_candidates_in_a_partial_snapshot() {
         let candidate: ObservedUsageLimitTurn = serde_json::from_value(json!({
             "threadId": "thread-1",
@@ -1474,6 +2081,230 @@ mod tests {
 
         assert!(!combined.complete);
         assert_eq!(combined.candidates, vec![candidate]);
+    }
+
+    #[test]
+    fn native_usage_scan_keeps_main_chat_proxy_confirmations_and_peer_conflicts() {
+        use crate::proxy::codex_turn_recovery::UnreadyUsageLimitTurn;
+
+        let confirmation = |thread_id: &str, turn_id: &str, observed_at_ms: i64| {
+            serde_json::from_value::<ObservedUsageLimitTurn>(json!({
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "model": "gpt-test",
+                "observedAtMs": observed_at_ms,
+            }))
+            .expect("valid proxy confirmation fixture")
+        };
+        let first = confirmation("thread-1", "turn-1", 1);
+        let unready = UnreadyUsageLimitTurn {
+            thread_id: "thread-2".into(),
+            turn_id: "turn-2".into(),
+            read_at_ms: 3,
+        };
+        let second = confirmation(&unready.thread_id, &unready.turn_id, 2);
+        let combined = combine_native_usage_limit_snapshots(
+            vec![
+                Some(NativeUsageLimitSnapshot {
+                    main_chat_proxy_turns: vec![first.clone()],
+                    complete: true,
+                    ..Default::default()
+                }),
+                Some(NativeUsageLimitSnapshot {
+                    main_chat_proxy_turns: vec![second.clone()],
+                    unready_turns: vec![unready.clone()],
+                    conflicting_thread_ids: vec!["thread-1".into()],
+                    scan_in_progress: true,
+                    ..Default::default()
+                }),
+            ],
+            true,
+            true,
+        )
+        .unwrap();
+
+        assert!(!combined.complete);
+        assert!(combined.scan_in_progress);
+        assert_eq!(combined.main_chat_proxy_turns, vec![first, second]);
+        assert_eq!(combined.unready_turns, vec![unready]);
+        assert_eq!(combined.conflicting_thread_ids, vec!["thread-1"]);
+    }
+
+    fn proxy_completion_ticket() -> ProxyUsageLimitTurn {
+        ProxyUsageLimitTurn {
+            thread_id: "thread-1".into(),
+            turn_id: "turn-1".into(),
+            observed_at_ms: 1000,
+        }
+    }
+
+    #[test]
+    fn native_usage_scan_retires_exact_completed_ticket_with_fresh_peer_absence() {
+        let ticket = proxy_completion_ticket();
+        let completion = || NativeUsageLimitSnapshot {
+            completed_proxy_turns: vec![ticket.clone(), ticket.clone()],
+            complete: true,
+            ..Default::default()
+        };
+        let absence = || NativeUsageLimitSnapshot {
+            unlisted_proxy_turns: vec![ticket.clone()],
+            complete: true,
+            ..Default::default()
+        };
+        for (first, second) in [
+            (completion(), absence()),
+            (absence(), completion()),
+            (completion(), completion()),
+        ] {
+            let combined =
+                combine_native_usage_limit_snapshots(vec![Some(first), Some(second)], true, true)
+                    .unwrap();
+            assert!(combined.complete);
+            assert_eq!(combined.stale_proxy_turns, vec![ticket.clone()]);
+        }
+
+        let combined = combine_native_usage_limit_snapshots(
+            vec![Some(absence()), Some(absence())],
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(combined.complete);
+        assert!(combined.stale_proxy_turns.is_empty());
+    }
+
+    #[test]
+    fn native_usage_scan_withholds_completion_for_dissenting_windows_or_unverified_inventory() {
+        let ticket = proxy_completion_ticket();
+        let direct = ProxyUsageLimitTurn {
+            thread_id: "directly-stale-thread".into(),
+            ..ticket.clone()
+        };
+        let positive: ObservedUsageLimitTurn = serde_json::from_value(json!({
+            "threadId": &ticket.thread_id,
+            "turnId": &ticket.turn_id,
+            "model": "gpt-test",
+            "observedAtMs": ticket.observed_at_ms,
+        }))
+        .unwrap();
+        let otherwise_absent = || NativeUsageLimitSnapshot {
+            unlisted_proxy_turns: vec![ticket.clone()],
+            complete: true,
+            ..Default::default()
+        };
+        let peers = [
+            (
+                "positive proxy confirmation",
+                Some(NativeUsageLimitSnapshot {
+                    main_chat_proxy_turns: vec![positive.clone()],
+                    ..otherwise_absent()
+                }),
+                true,
+                true,
+            ),
+            (
+                "positive native candidate",
+                Some(NativeUsageLimitSnapshot {
+                    candidates: vec![positive],
+                    ..otherwise_absent()
+                }),
+                true,
+                true,
+            ),
+            (
+                "unready turn",
+                Some(NativeUsageLimitSnapshot {
+                    unready_turns: vec![UnreadyUsageLimitTurn {
+                        thread_id: ticket.thread_id.clone(),
+                        turn_id: ticket.turn_id.clone(),
+                        read_at_ms: ticket.observed_at_ms + 1,
+                    }],
+                    ..otherwise_absent()
+                }),
+                true,
+                true,
+            ),
+            (
+                "ambiguous thread",
+                Some(NativeUsageLimitSnapshot {
+                    conflicting_thread_ids: vec![ticket.thread_id.clone()],
+                    ..otherwise_absent()
+                }),
+                true,
+                true,
+            ),
+            (
+                "no evidence for the ticket",
+                Some(NativeUsageLimitSnapshot {
+                    complete: true,
+                    ..Default::default()
+                }),
+                true,
+                true,
+            ),
+            (
+                "another turn ID",
+                Some(NativeUsageLimitSnapshot {
+                    unlisted_proxy_turns: vec![ProxyUsageLimitTurn {
+                        turn_id: "another-turn".into(),
+                        ..ticket.clone()
+                    }],
+                    ..otherwise_absent()
+                }),
+                true,
+                true,
+            ),
+            (
+                "another observation of the same turn",
+                Some(NativeUsageLimitSnapshot {
+                    completed_proxy_turns: vec![ProxyUsageLimitTurn {
+                        observed_at_ms: ticket.observed_at_ms + 1,
+                        ..ticket.clone()
+                    }],
+                    complete: true,
+                    ..Default::default()
+                }),
+                true,
+                true,
+            ),
+            (
+                "incomplete window",
+                Some(NativeUsageLimitSnapshot {
+                    complete: false,
+                    scan_in_progress: true,
+                    ..otherwise_absent()
+                }),
+                true,
+                true,
+            ),
+            ("missing window", None, true, true),
+            (
+                "incomplete inventory",
+                Some(otherwise_absent()),
+                false,
+                true,
+            ),
+            ("changed inventory", Some(otherwise_absent()), true, false),
+        ];
+        for (scenario, peer, enumeration_complete, source_set_complete) in peers {
+            let completion = Some(NativeUsageLimitSnapshot {
+                completed_proxy_turns: vec![ticket.clone(), ticket.clone()],
+                stale_proxy_turns: vec![direct.clone()],
+                complete: true,
+                ..Default::default()
+            });
+            let combined = combine_native_usage_limit_snapshots(
+                vec![completion, peer],
+                enumeration_complete,
+                source_set_complete,
+            )
+            .unwrap();
+            assert_eq!(
+                combined.stale_proxy_turns,
+                vec![direct.clone()],
+                "{scenario}"
+            );
+        }
     }
 
     #[test]
@@ -1539,6 +2370,7 @@ mod tests {
         use GuardianCycleState::*;
 
         let mut cadence = GuardianCadence::default();
+        let now = Instant::now();
         let seconds = [
             DesktopMissing,
             DesktopMissing,
@@ -1554,10 +2386,94 @@ mod tests {
             VerifiedRendererUnavailable,
             DesktopMissing,
         ]
-        .map(|state| cadence.after_cycle(state).as_secs());
+        .map(|state| {
+            cadence
+                .after_cycle(state, PickerManagement::Manage, now)
+                .as_secs()
+        });
 
         // No unbounded idle wait or inherited delay after a state transition.
         assert_eq!(seconds, [3, 6, 12, 12, 3, 6, 12, 12, 3, 3, 3, 3, 3]);
+    }
+
+    #[test]
+    fn guardian_keeps_launch_checks_fast_until_renderer_or_deadline() {
+        use GuardianCycleState::*;
+        use PickerManagement::*;
+
+        let now = Instant::now();
+        let mut cadence = GuardianCadence::default();
+        assert_eq!(
+            cadence.after_cycle(DesktopLaunched, Manage, now),
+            GUARDIAN_LAUNCH_CHECK_INTERVAL
+        );
+        assert_eq!(
+            cadence.after_cycle(DesktopMissing, Manage, now + Duration::from_secs(1)),
+            GUARDIAN_LAUNCH_CHECK_INTERVAL
+        );
+        assert_eq!(
+            cadence.after_cycle(
+                VerifiedRendererUnavailable,
+                Manage,
+                now + Duration::from_secs(5)
+            ),
+            GUARDIAN_LAUNCH_CHECK_INTERVAL
+        );
+        assert_eq!(
+            cadence.after_cycle(
+                VerifiedRendererUnavailable,
+                Manage,
+                now + GUARDIAN_LAUNCH_CHECK_WINDOW
+            ),
+            GUARDIAN_CHECK_INTERVAL
+        );
+
+        cadence.after_cycle(DesktopLaunched, Manage, now);
+        assert_eq!(
+            cadence.after_cycle(WatchingRenderer, Manage, now + Duration::from_secs(1)),
+            GUARDIAN_CHECK_INTERVAL
+        );
+        assert_eq!(
+            cadence.after_cycle(
+                VerifiedRendererUnavailable,
+                Manage,
+                now + Duration::from_secs(2)
+            ),
+            GUARDIAN_CHECK_INTERVAL
+        );
+
+        cadence.after_cycle(DesktopLaunched, Manage, now);
+        assert_eq!(
+            cadence.after_cycle(
+                DesktopMissing,
+                ReleaseRestoredPicker,
+                now + Duration::from_secs(1)
+            ),
+            GUARDIAN_CHECK_INTERVAL
+        );
+    }
+
+    #[test]
+    fn guardian_coalesces_takeover_repair_requests_and_cancels_them_when_disabled() {
+        let handle = GuardianHandle::for_test(false);
+        let mut wake = handle.picker_repair.subscribe();
+
+        handle.request_model_picker_repair();
+        assert!(!wake.has_changed().unwrap());
+        handle.set_model_picker_management(true);
+        assert!(!wake.has_changed().unwrap());
+
+        handle.request_model_picker_repair();
+        assert!(wake.has_changed().unwrap());
+        assert!(*wake.borrow_and_update());
+        handle.request_model_picker_repair();
+        assert!(!wake.has_changed().unwrap());
+        assert!(take_picker_repair_request(&handle.picker_repair));
+        assert!(!take_picker_repair_request(&handle.picker_repair));
+
+        handle.request_model_picker_repair();
+        handle.set_model_picker_management(false);
+        assert!(!take_picker_repair_request(&handle.picker_repair));
     }
 
     #[test]
@@ -1571,6 +2487,7 @@ mod tests {
             picker_ready_target_count: 1,
             picker_status: CodexModelPickerReadiness::Ready,
             picker_diagnostics: Some(CodexModelPickerDiagnosticsCounts::default()),
+            composer_effort_options: Some(observed_composer_options(&["high", "max"])),
             picker_verification_issues: vec!["stale".into()],
             last_event: "Verified".into(),
             message: "Picker is ready".into(),
@@ -1581,6 +2498,7 @@ mod tests {
         assert_eq!(status.picker_ready_target_count, 0);
         assert_eq!(status.picker_status, CodexModelPickerReadiness::Unverified);
         assert!(status.picker_diagnostics.is_none());
+        assert!(status.composer_effort_options.is_none());
         assert!(status.picker_verification_issues.is_empty());
         assert!(status.message.contains("invalid JSON"));
         assert!(report_catalog_load_failure(&mut status, "catalog missing"));
@@ -1593,7 +2511,7 @@ mod tests {
     #[tokio::test]
     async fn unmanaged_catalog_release_clears_previous_guardian_ownership() {
         let inner = Arc::new(Mutex::new(GuardianInner {
-            injected_target_ids: vec!["previous-renderer".to_string()],
+            injected_target_urls: vec!["previous-renderer".to_string()],
             injected_catalog_fingerprint: Some("previous-catalog".to_string()),
             inject_generation: 7,
             last_picker_readiness_signature: Some("previous-readiness".to_string()),
@@ -1608,6 +2526,7 @@ mod tests {
             picker_ready_target_count: 1,
             picker_status: CodexModelPickerReadiness::Ready,
             picker_diagnostics: Some(CodexModelPickerDiagnosticsCounts::default()),
+            composer_effort_options: Some(observed_composer_options(&["high", "max"])),
             picker_verification_issues: vec!["native_visibility_unverified".to_string()],
             last_event: "previous injection".to_string(),
             message: "previous managed catalog".to_string(),
@@ -1616,7 +2535,7 @@ mod tests {
         release_unmanaged_picker(&[], Some("openai"), &status, &inner).await;
 
         let guard = inner.lock().await;
-        assert!(guard.injected_target_ids.is_empty());
+        assert!(guard.injected_target_urls.is_empty());
         assert!(guard.injected_catalog_fingerprint.is_none());
         assert_eq!(guard.inject_generation, 7);
         let current = status.lock().await;
@@ -1631,6 +2550,7 @@ mod tests {
         assert_eq!(serialized["pickerReadyTargetCount"], 0);
         assert_eq!(serialized["pickerStatus"], "not_required");
         assert_eq!(serialized["pickerDiagnostics"], serde_json::Value::Null);
+        assert_eq!(serialized["composerEffortOptions"], serde_json::Value::Null);
         assert_eq!(serialized["pickerVerificationIssues"], json!([]));
         assert!(guard.last_picker_readiness_signature.is_none());
         assert!(current.active);
@@ -1764,29 +2684,75 @@ mod tests {
                     success_observer_count: 1,
                     ..Default::default()
                 }),
+                composer_effort_options: None,
                 picker_verification_issues: Vec::new(),
             },
         )
     }
 
+    fn observed_composer_options(efforts: &[&str]) -> CodexComposerEffortOptions {
+        CodexComposerEffortOptions {
+            model: "relay".into(),
+            efforts: efforts.iter().map(|effort| (*effort).into()).collect(),
+            catalog_declares_max: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn guardian_reports_fresh_composer_options_and_clears_them_when_they_disappear() {
+        let (handle, _shutdown) = GuardianHandle::new(true);
+        let mut first = observed_target("first", true, CodexModelPickerReadiness::Ready, false);
+        let mut stale = observed_target("stale", false, CodexModelPickerReadiness::Ready, false);
+        first.1.composer_effort_options = Some(observed_composer_options(&["low", "high"]));
+        stale.1.composer_effort_options = Some(observed_composer_options(&["low", "high", "max"]));
+
+        let mut status = handle.status.lock().await;
+        let observed = summarize_renderer_observations(vec![first.clone(), stale.clone()]);
+        apply_renderer_observation(&mut status, &observed);
+        let wire_status = serde_json::to_value(&*status).expect("serialize current status");
+        assert_eq!(
+            wire_status["composerEffortOptions"],
+            json!({"model": "relay", "efforts": ["low", "high"], "catalogDeclaresMax": true})
+        );
+
+        first.1.composer_effort_options = None;
+        let unobserved = summarize_renderer_observations(vec![first, stale]);
+        apply_renderer_observation(&mut status, &unobserved);
+        assert!(status.injected);
+        assert!(status.composer_effort_options.is_none());
+    }
+
+    #[test]
+    fn guardian_withholds_conflicting_fresh_composer_options() {
+        let mut first = observed_target("first", true, CodexModelPickerReadiness::Ready, false);
+        let mut second = observed_target("second", true, CodexModelPickerReadiness::Ready, false);
+        first.1.composer_effort_options = Some(observed_composer_options(&["high", "max"]));
+        second.1.composer_effort_options = first.1.composer_effort_options.clone();
+        let agreed = summarize_renderer_observations(vec![first.clone(), second.clone()]);
+        assert_eq!(
+            agreed.composer_effort_options,
+            first.1.composer_effort_options
+        );
+
+        second.1.composer_effort_options = Some(observed_composer_options(&["high"]));
+        let conflict = summarize_renderer_observations(vec![first, second]);
+        assert_eq!(conflict.picker_status, CodexModelPickerReadiness::Ready);
+        assert!(conflict.composer_effort_options.is_none());
+    }
+
     #[test]
     fn guardian_does_not_reinject_current_runtime_while_picker_discovery_is_pending() {
-        let observations = summarize_renderer_observations(vec![
-            observed_target("pending", true, CodexModelPickerReadiness::Pending, false),
-            observed_target("ready", true, CodexModelPickerReadiness::Ready, true),
-        ]);
-        assert_eq!(observations.installed_target_ids, vec!["pending", "ready"]);
+        let pending = observed_target("pending", true, CodexModelPickerReadiness::Pending, false);
+        let ready = observed_target("ready", true, CodexModelPickerReadiness::Ready, true);
+        let probes = vec![("pending", Some(pending.1)), ("ready", Some(ready.1))];
+        assert!(renderer_install_targets(&probes, &[]).is_empty());
+        let observations = summarize_renderer_probes(probes);
+        assert_eq!(observations.installed_target_urls, vec!["pending", "ready"]);
         assert_eq!(observations.picker_ready_target_count, 1);
         assert_eq!(
             observations.picker_status,
             CodexModelPickerReadiness::Pending
         );
-        assert!(!guardian_should_inject(
-            &[],
-            Some("current-catalog"),
-            "current-catalog",
-            observations.installed_target_ids.len() == 2,
-        ));
     }
 
     #[test]
@@ -1825,7 +2791,7 @@ mod tests {
             CodexModelPickerReadiness::Ready,
             false,
         )]);
-        assert_eq!(observations.installed_target_ids, vec!["cache-only"]);
+        assert_eq!(observations.installed_target_urls, vec!["cache-only"]);
         assert_eq!(observations.picker_status, CodexModelPickerReadiness::Ready);
         assert_eq!(observations.picker_ready_target_count, 1);
     }
@@ -1878,7 +2844,7 @@ mod tests {
             summary.picker_status,
             CodexModelPickerReadiness::NotRequired
         );
-        assert_eq!(summary.installed_target_ids, ["ready", "empty"]);
+        assert_eq!(summary.installed_target_urls, ["ready", "empty"]);
         assert_eq!(summary.picker_ready_target_count, 1);
         assert!(summary.picker_verification_issues.is_empty());
         assert_eq!(
@@ -1928,7 +2894,7 @@ mod tests {
         });
         observation.picker_verification_issues = vec!["native_visibility_unverified".to_string()];
         let summary = summarize_renderer_observations(vec![(id, observation)]);
-        assert_eq!(summary.installed_target_ids.len(), 1);
+        assert_eq!(summary.installed_target_urls.len(), 1);
         assert_eq!(summary.picker_ready_target_count, 0);
         assert_eq!(summary.picker_status, CodexModelPickerReadiness::Unverified);
         assert_eq!(
@@ -1940,12 +2906,6 @@ mod tests {
         assert_eq!(counts.success_observer_count, 3);
         assert_eq!(counts.native_visibility_unverified_observer_count, 3);
         assert_eq!(counts.selected_max_model_count, 13);
-        assert!(!guardian_should_inject(
-            &[],
-            Some("catalog"),
-            "catalog",
-            true
-        ));
     }
 
     #[test]
@@ -1989,12 +2949,6 @@ mod tests {
             summary.picker_verification_issues,
             vec!["runtime_not_current", "boolean_control_unverified"]
         );
-        assert!(!guardian_should_inject(
-            &[],
-            Some("catalog"),
-            "catalog",
-            true
-        ));
 
         let (id, mut inconsistent_ready) =
             observed_target("inconsistent", true, CodexModelPickerReadiness::Ready, true);
@@ -2076,7 +3030,7 @@ mod tests {
     #[test]
     fn guardian_readiness_logging_is_transition_only_and_ignores_target_identity() {
         let mut inner = GuardianInner {
-            injected_target_ids: Vec::new(),
+            injected_target_urls: Vec::new(),
             injected_catalog_fingerprint: None,
             inject_generation: 0,
             last_picker_readiness_signature: None,
@@ -2093,7 +3047,7 @@ mod tests {
             &mut inner,
             &observation
         ));
-        observation.installed_target_ids = vec!["different-target".to_string()];
+        observation.installed_target_urls = vec!["different-target".to_string()];
         assert!(!record_picker_readiness_transition(
             &mut inner,
             &observation
@@ -2115,71 +3069,39 @@ mod tests {
     }
 
     #[test]
-    fn guardian_reinjects_existing_targets_when_catalog_changes() {
-        let no_new_targets = Vec::<String>::new();
-
-        assert!(guardian_should_inject(
-            &no_new_targets,
-            Some("catalog-v1"),
-            "catalog-v2",
-            true,
-        ));
+    fn guardian_selects_new_and_stale_renderers_but_preserves_current_renderers() {
+        let stale = observed_target("stale", false, CodexModelPickerReadiness::Unverified, false);
+        let current = observed_target("current", true, CodexModelPickerReadiness::Ready, true);
+        let probes = vec![
+            ("stale", Some(stale.1)),
+            ("current", Some(current.1)),
+            ("unreadable", None),
+            ("new", None),
+        ];
+        let previous = ["stale".to_string(), "unreadable".to_string()];
+        assert_eq!(
+            renderer_install_targets(&probes, &previous),
+            ["stale", "new"]
+        );
+        // Evidence for an older catalog cannot justify skipping an unreadable destination.
+        assert_eq!(
+            renderer_install_targets(&probes, &[]),
+            ["stale", "unreadable", "new"]
+        );
     }
 
-    #[test]
-    fn guardian_keeps_unchanged_catalog_injection_idempotent() {
-        let no_new_targets = Vec::<String>::new();
-
-        assert!(!guardian_should_inject(
-            &no_new_targets,
-            Some("catalog-v2"),
-            "catalog-v2",
-            true,
-        ));
-    }
-
-    #[test]
-    fn guardian_injects_new_targets_even_when_catalog_is_unchanged() {
-        let new_targets = vec!["renderer-2".to_string()];
-
-        assert!(guardian_should_inject(
-            &new_targets,
-            Some("catalog-v2"),
-            "catalog-v2",
-            true,
-        ));
-    }
-
-    #[test]
-    fn guardian_reinjects_unchanged_targets_after_renderer_reload() {
-        assert!(guardian_should_inject(
-            &[],
-            Some("catalog-v2"),
-            "catalog-v2",
-            false,
-        ));
-    }
-
-    #[test]
-    fn guardian_does_not_treat_prior_injection_as_current_renderer_evidence() {
-        for fingerprint in [None, Some("catalog-v2")] {
-            assert!(guardian_should_inject(
-                &[],
-                fingerprint,
-                "catalog-v2",
-                false,
-            ));
-        }
-    }
-
-    #[tokio::test]
-    async fn guardian_tracks_only_renderers_with_successful_current_payload_probes() {
+    /// One CDP websocket connection per probe. `None` answers the
+    /// Runtime.evaluate with a protocol error, as a closed or timed-out
+    /// renderer session does.
+    async fn spawn_renderer_probe_server(
+        probes: Vec<Option<serde_json::Value>>,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind fake CDP listener");
         let address = listener.local_addr().expect("fake CDP address");
         let server = tokio::spawn(async move {
-            for current in [Some(true), Some(false), None] {
+            for probe in probes {
                 let (stream, _) = listener.accept().await.expect("accept CDP connection");
                 let mut socket = accept_async(stream).await.expect("accept CDP websocket");
                 while let Some(message) = socket.next().await {
@@ -2191,14 +3113,12 @@ mod tests {
                         serde_json::from_str(text.as_str()).expect("parse CDP request");
                     let evaluating = request["method"] == "Runtime.evaluate";
                     let response = if evaluating {
-                        match current {
-                            Some(current) => json!({
+                        // Borrow: the same probe serves the preceding
+                        // Runtime.enable round trip without being consumed.
+                        match &probe {
+                            Some(value) => json!({
                                 "id": request["id"],
-                                "result": {"result": {"type": "object", "value": {
-                                    "current": current,
-                                    "pickerStatus": "pending",
-                                    "appServerReady": false
-                                }}}
+                                "result": {"result": {"type": "object", "value": value}}
                             }),
                             None => json!({
                                 "id": request["id"],
@@ -2218,29 +3138,156 @@ mod tests {
                 }
             }
         });
-        let targets = ["current", "reloaded", "unreachable"]
-            .into_iter()
-            .map(|id| (id.to_string(), format!("ws://{address}/devtools/page/{id}")))
-            .collect::<Vec<_>>();
+        (address, server)
+    }
+
+    fn pending_probe(current: bool) -> serde_json::Value {
+        json!({
+            "current": current,
+            "pickerStatus": "pending",
+            "appServerReady": false
+        })
+    }
+
+    fn ready_probe() -> serde_json::Value {
+        json!({
+            "current": true,
+            "pickerStatus": "ready",
+            "appServerReady": true,
+            "pickerDiagnostics": {
+                "pickerObserverCount": 1,
+                "successObserverCount": 1,
+                "errorObserverCount": 0,
+                "pendingObserverCount": 0,
+                "unsupportedObserverCount": 0,
+                "unreadableObserverCount": 0,
+                "nativeVisibilityUnverifiedObserverCount": 0,
+                "effortMismatchCount": 0,
+                "flagMismatchCount": 0,
+                "missingMaxModelCount": 0,
+                "missingUltraModelCount": 0,
+                "selectedMaxModelCount": 0,
+                "selectedUltraModelCount": 0
+            }
+        })
+    }
+
+    fn renderer_targets(address: std::net::SocketAddr, ids: &[&str]) -> Vec<String> {
+        ids.iter()
+            .map(|id| format!("ws://{address}/devtools/page/{id}"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn guardian_selects_only_the_stale_renderer_on_a_shared_port() {
+        let (address, server) = spawn_renderer_probe_server(vec![
+            Some(pending_probe(true)),
+            Some(pending_probe(false)),
+            None,
+        ])
+        .await;
+        let targets = renderer_targets(address, &["current", "reloaded", "unreachable"]);
         let catalog = CodexModelCatalogProjection::empty();
 
-        let observations = current_renderer_targets(&targets, &catalog).await;
+        let urls: Vec<_> = targets.iter().map(String::as_str).collect();
+        let probe_script = codex_renderer_compatibility_probe_script(&catalog);
+        let probes = probe_renderer_targets(&urls, &probe_script).await;
         tokio::time::timeout(Duration::from_secs(10), server)
             .await
             .expect("all renderer probes must finish")
             .expect("complete fake CDP server");
 
-        assert_eq!(observations.installed_target_ids, vec!["current"]);
+        assert_eq!(renderer_install_targets(&probes, &targets), [urls[1]]);
+        let observations = summarize_renderer_probes(probes);
+        assert_eq!(observations.installed_target_urls, [urls[0]]);
+        assert_eq!(observations.unverified_target_urls, [urls[2]]);
         assert_eq!(observations.picker_ready_target_count, 0);
         assert_eq!(
             observations.picker_status,
             CodexModelPickerReadiness::Unverified
         );
-        assert!(guardian_should_inject(
-            &[],
-            Some("catalog-v2"),
-            "catalog-v2",
-            observations.installed_target_ids.len() == targets.len(),
-        ));
+    }
+
+    #[tokio::test]
+    async fn guardian_does_not_reinstall_the_runtime_when_only_a_probe_failed() {
+        let (address, server) =
+            spawn_renderer_probe_server(vec![Some(pending_probe(true)), None]).await;
+        let targets = renderer_targets(address, &["current", "unreachable"]);
+        let catalog = CodexModelCatalogProjection::empty();
+
+        let urls: Vec<_> = targets.iter().map(String::as_str).collect();
+        let probe_script = codex_renderer_compatibility_probe_script(&catalog);
+        let probes = probe_renderer_targets(&urls, &probe_script).await;
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("all renderer probes must finish")
+            .expect("complete fake CDP server");
+
+        assert!(renderer_install_targets(&probes, &targets).is_empty());
+        let observations = summarize_renderer_probes(probes);
+        assert_eq!(observations.installed_target_urls, [urls[0]]);
+        assert_eq!(observations.unverified_target_urls, [urls[1]]);
+        assert!(
+            !observations
+                .picker_verification_issues
+                .iter()
+                .any(|issue| issue == "runtime_not_current"),
+            "an unreadable probe must not be reported as a stale runtime"
+        );
+        // Its prior injection record survives so the next cycle does not
+        // mistake the same renderer for a new target.
+        assert_eq!(
+            retain_unverified_injections(&targets, &observations),
+            targets
+        );
+    }
+
+    #[tokio::test]
+    async fn guardian_keeps_an_unreadable_renderer_from_claiming_ready_status() {
+        let (address, server) = spawn_renderer_probe_server(vec![Some(ready_probe()), None]).await;
+        let targets = renderer_targets(address, &["ready", "unreachable"]);
+        let catalog = CodexModelCatalogProjection::empty();
+
+        let urls: Vec<_> = targets.iter().map(String::as_str).collect();
+        let probe_script = codex_renderer_compatibility_probe_script(&catalog);
+        let observations =
+            summarize_renderer_probes(probe_renderer_targets(&urls, &probe_script).await);
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("all renderer probes must finish")
+            .expect("complete fake CDP server");
+
+        assert_eq!(observations.installed_target_urls, [urls[0]]);
+        assert_eq!(observations.picker_ready_target_count, 1);
+        assert_eq!(
+            observations.picker_status,
+            CodexModelPickerReadiness::Unverified
+        );
+    }
+
+    #[test]
+    fn guardian_retains_only_unreadable_renderers_from_the_previous_injection() {
+        let mut observations = RendererTargetsObservation::default();
+        observations.installed_target_urls = vec!["current".into()];
+        observations.unverified_target_urls = vec!["unknown".into()];
+        let previous = vec![
+            "current".to_string(),
+            "unknown".to_string(),
+            "reloaded".to_string(),
+        ];
+        let mut retained = retain_unverified_injections(&previous, &observations);
+        retained.sort();
+        // "reloaded" is absent from both lists: it answered "not current" and
+        // must be re-injected, so it is not carried forward.
+        assert_eq!(retained, vec!["current", "unknown"]);
+        assert_eq!(
+            retain_unverified_injections(&[], &observations),
+            vec!["current"]
+        );
+        // Retention is idempotent across repeated failed probes.
+        assert_eq!(
+            retain_unverified_injections(&retained, &observations),
+            vec!["current", "unknown"]
+        );
     }
 }

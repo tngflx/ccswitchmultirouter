@@ -5,10 +5,13 @@
 //! 大部分认证命令通过通用 `auth_*` 命令（参见 `commands::auth`）暴露给前端，
 //! 此处定义 State wrapper 以及 Codex OAuth 专属的订阅额度和模型列表查询命令。
 
+use crate::codex_multirouter::projection::{CodexRoutingProjectionStatus, ProjectionState};
 use crate::proxy::providers::codex_oauth_auth::{
     CodexAccountPoolPolicy, CodexOAuthError, CodexOAuthManager,
 };
+use crate::services::codex_oauth_models::OfficialCatalogRefreshResult;
 use crate::services::model_fetch::FetchedModel;
+use crate::services::proxy::{OfficialCatalogPublication, ProxyService};
 use crate::services::subscription::{query_codex_quota, CredentialStatus, SubscriptionQuota};
 use crate::store::AppState;
 use std::sync::Arc;
@@ -33,16 +36,22 @@ pub struct ManualOfficialCatalogRefreshStatus {
     used_stale_cache: bool,
     projection_applied: bool,
     projection_reason: Option<String>,
+    projection_error: Option<String>,
+    projection_status: Option<CodexRoutingProjectionStatus>,
     refresh_error: Option<String>,
 }
 
 pub(crate) async fn reproject_current_official_catalog_if_owned(
     state: &AppState,
+    publication: &OfficialCatalogPublication,
 ) -> Result<bool, &'static str> {
-    state
+    let status = state
         .proxy_service
-        .reproject_official_codex_catalog_if_owned()
+        .reconcile_official_codex_catalog_projection(None, Some(publication))
         .await?;
+    if status.is_some_and(|status| status.state != ProjectionState::Ready) {
+        return Err("projection_outputs_unconfirmed");
+    }
     Ok(true)
 }
 
@@ -258,15 +267,44 @@ pub async fn get_codex_official_fallback_models() -> Result<Vec<FetchedModel>, S
     crate::services::codex_oauth_models::fetch_official_fallback_models().await
 }
 
-/// Force-refresh the public official catalog, then rebuild the generated Codex
-/// catalog only when the current live configuration is an active CCSM takeover.
-/// User-managed directories are intentionally left untouched.
+/// Force-refresh the public official catalog, then reconcile the generated Codex
+/// catalog for the requested active Router or an existing CCSM takeover.
+/// Reconciliation uses the database and available local catalog inputs even
+/// when the public refresh fails.
 #[tauri::command]
 pub async fn refresh_codex_official_model_catalog(
     state: State<'_, AppState>,
+    router_provider_id: Option<String>,
 ) -> Result<ManualOfficialCatalogRefreshStatus, String> {
-    let refresh =
-        crate::services::codex_oauth_models::refresh_public_official_catalog_force().await;
+    let proxy_service = state.proxy_service.clone();
+    // The snapshot commit may finish after the caller stops waiting. Keep the
+    // explicitly requested reconciliation with it, including its router scope.
+    tauri::async_runtime::spawn(async move {
+        let (refresh, manual_projection) =
+            crate::services::codex_oauth_models::refresh_public_official_catalog_force().await;
+        let status = complete_official_catalog_refresh(
+            &proxy_service,
+            refresh,
+            router_provider_id.as_deref(),
+        )
+        .await;
+        if status.projection_applied {
+            manual_projection.send_replace(true);
+        }
+        status
+    })
+    .await
+    .map_err(|error| {
+        log::error!("official catalog refresh task failed: {error}");
+        "Unable to complete the official catalog refresh".to_string()
+    })
+}
+
+pub(crate) async fn complete_official_catalog_refresh(
+    proxy_service: &ProxyService,
+    refresh: OfficialCatalogRefreshResult,
+    router_provider_id: Option<&str>,
+) -> ManualOfficialCatalogRefreshStatus {
     let mut status = ManualOfficialCatalogRefreshStatus {
         source: refresh.source,
         fetched_at: refresh.fetched_at,
@@ -274,41 +312,56 @@ pub async fn refresh_codex_official_model_catalog(
         used_stale_cache: refresh.used_stale_cache,
         projection_applied: false,
         projection_reason: None,
+        projection_error: None,
+        projection_status: None,
         refresh_error: refresh.refresh_error,
     };
 
-    if !refresh.refreshed {
-        status.projection_reason = Some("refresh_not_fresh".to_string());
-        return Ok(status);
-    }
-
-    match state
-        .proxy_service
-        .reproject_official_codex_catalog_if_owned()
+    match proxy_service
+        .reconcile_official_codex_catalog_projection(
+            router_provider_id,
+            refresh.publication.as_deref(),
+        )
         .await
     {
-        Ok(()) => status.projection_applied = true,
+        Ok(Some(projection)) => {
+            status.projection_applied = projection.state == ProjectionState::Ready;
+            status.projection_reason = projection.last_error_code.clone();
+            status.projection_error = projection.last_error.clone();
+            status.projection_status = Some(projection);
+        }
+        Ok(None) => status.projection_applied = true,
         Err(reason) => {
             status.projection_reason = Some(reason.to_string());
-            let projection_error = match reason {
+            status.projection_error = match reason {
+                "takeover_not_active" => Some("Codex takeover is inactive"),
                 "takeover_status_unavailable" => {
-                    Some("Unable to determine whether Codex takeover is active".to_string())
+                    Some("Unable to determine whether Codex takeover is active")
                 }
                 "codex_config_unreadable" => {
-                    Some("Unable to read Codex configuration for safe projection".to_string())
+                    Some("Unable to read Codex configuration for safe projection")
                 }
-                "projection_outputs_unconfirmed" => Some(
-                    "Official catalog refreshed, but CCSM could not confirm synchronized generated catalog outputs"
-                        .to_string(),
-                ),
+                "catalog_not_cc_switch_owned" => {
+                    Some("The live Codex catalog is outside CCSwitchMulti management")
+                }
+                "provider_not_cc_switch_router" => {
+                    Some("The live Codex configuration is using a different model provider")
+                }
+                "active_provider_unavailable" => Some("Unable to read the active Codex provider"),
+                "active_provider_changed" => {
+                    Some("The active Codex provider changed during catalog publication")
+                }
+                "no_active_codex_provider" => Some("There is no active Codex MultiRouter"),
+                "requested_router_not_active" => Some("The selected Codex MultiRouter is inactive"),
+                "projection_outputs_unconfirmed" => {
+                    Some("CCSwitchMulti could not confirm the generated Codex catalog outputs")
+                }
                 _ => None,
-            };
-            if let Some(error) = projection_error {
-                status.refresh_error.get_or_insert(error);
             }
+            .map(str::to_string);
         }
     }
-    Ok(status)
+    status
 }
 
 #[cfg(test)]
@@ -347,7 +400,9 @@ mod tests {
             used_stale_cache: false,
             projection_applied: false,
             projection_reason: Some("projection_outputs_unconfirmed".to_string()),
-            refresh_error: Some("projection failed".to_string()),
+            projection_error: Some("projection failed".to_string()),
+            projection_status: None,
+            refresh_error: Some("upstream unavailable".to_string()),
         })
         .expect("serialize status");
 
@@ -357,6 +412,8 @@ mod tests {
         assert_eq!(value["usedStaleCache"], false);
         assert_eq!(value["projectionApplied"], false);
         assert_eq!(value["projectionReason"], "projection_outputs_unconfirmed");
-        assert_eq!(value["refreshError"], "projection failed");
+        assert_eq!(value["projectionError"], "projection failed");
+        assert!(value["projectionStatus"].is_null());
+        assert_eq!(value["refreshError"], "upstream unavailable");
     }
 }

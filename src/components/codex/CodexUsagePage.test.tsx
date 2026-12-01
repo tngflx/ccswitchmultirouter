@@ -13,10 +13,11 @@ import { useSettingsQuery } from "@/lib/query";
 import { settingsApi } from "@/lib/api";
 
 const invalidateQueries = vi.fn();
+const cancelQueries = vi.fn();
 
 vi.mock("@tanstack/react-query", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@tanstack/react-query")>()),
-  useQueryClient: () => ({ invalidateQueries }),
+  useQueryClient: () => ({ invalidateQueries, cancelQueries }),
 }));
 
 vi.mock("@/lib/query", () => ({
@@ -34,7 +35,8 @@ vi.mock("@/lib/query/subscription", () => ({
   useSubscriptionQuota: vi.fn(),
 }));
 
-vi.mock("@/lib/query/usage", () => ({
+vi.mock("@/lib/query/usage", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/query/usage")>()),
   useUsageSummary: vi.fn(),
   useModelStats: vi.fn(),
   useQuotaCollaborationOverview: vi.fn(),
@@ -52,19 +54,22 @@ const mockedUseSettingsQuery = vi.mocked(useSettingsQuery);
 const mockedSettingsApi = vi.mocked(settingsApi);
 
 /** 生成测试用的 quota query 返回值，避免每条用例重复声明 React Query 字段。 */
-function mockQuotaResult(data: unknown, isFetching = false) {
+function mockQuotaResult(data: unknown, isFetching = false, refetch = vi.fn()) {
   mockedUseSubscriptionQuota.mockReturnValue({
     data,
     isFetching,
-    refetch: vi.fn(),
+    refetch,
   } as any);
 }
 
 /** 提供空的多设备协作数据，保证额度页测试只聚焦声明的场景。 */
-function mockEmptyQuotaCollaboration() {
+function mockEmptyQuotaCollaboration(
+  configured = false,
+  mutateAsync = vi.fn().mockResolvedValue(undefined),
+) {
   mockedUseQuotaCollaborationOverview.mockReturnValue({
     data: {
-      configured: false,
+      configured,
       mode: "observe",
       enforceRemainingPercent: 20,
       deviceId: "test-device",
@@ -77,7 +82,7 @@ function mockEmptyQuotaCollaboration() {
     refetch: vi.fn(),
   } as any);
   mockedUseSyncQuotaCollaboration.mockReturnValue({
-    mutateAsync: vi.fn(),
+    mutateAsync,
     isPending: false,
   } as any);
 }
@@ -132,6 +137,7 @@ describe("CodexUsagePage", () => {
     mockedSettingsApi.patch.mockReset();
     mockedSettingsApi.openExternal.mockReset();
     invalidateQueries.mockReset();
+    cancelQueries.mockReset();
     mockEmptyLocalUsage();
     mockEmptyQuotaCollaboration();
     mockSettings();
@@ -196,24 +202,63 @@ describe("CodexUsagePage", () => {
     ).toBeInTheDocument();
   });
 
-  it("shows a visible problem state when Codex credentials are unavailable", () => {
-    mockQuotaResult({
-      tool: "codex",
-      credentialStatus: "not_found",
-      credentialMessage: "未找到 Codex 登录文件",
-      success: false,
-      tiers: [],
-      extraUsage: null,
-      resetCredits: null,
-      resetCreditsError: null,
-      error: null,
-      queriedAt: null,
+  it("uses the header refresh to recover from quota problems and reloads reports after quota", async () => {
+    const user = userEvent.setup();
+    let completeQuotaRefresh!: () => void;
+    const quotaRefresh = new Promise<void>((resolve) => {
+      completeQuotaRefresh = resolve;
     });
+    const refetchQuota = vi.fn(() => quotaRefresh);
+    mockQuotaResult(
+      {
+        tool: "codex",
+        credentialStatus: "not_found",
+        credentialMessage: "未找到 Codex 登录文件",
+        success: false,
+        tiers: [],
+        extraUsage: null,
+        resetCredits: null,
+        resetCreditsError: null,
+        error: null,
+        queriedAt: null,
+      },
+      false,
+      refetchQuota,
+    );
+    const refetchTodayUsage = vi.fn().mockRejectedValue(new Error("DB busy"));
+    const refetchModels = vi.fn();
+    const refetchCollaboration = vi.fn();
+    mockedUseUsageSummary.mockReturnValue({
+      refetch: refetchTodayUsage,
+    } as any);
+    mockedUseModelStats.mockReturnValue({ refetch: refetchModels } as any);
+    mockedUseQuotaCollaborationOverview.mockReturnValue({
+      refetch: refetchCollaboration,
+    } as any);
 
     render(<CodexUsagePage />);
 
     expect(screen.getByText("Codex login unavailable")).toBeInTheDocument();
     expect(screen.getByText("未找到 Codex 登录文件")).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: /^refresh/i })).toHaveLength(
+      1,
+    );
+
+    const refresh = screen.getByRole("button", { name: /^refresh$/i });
+    await user.click(refresh);
+    expect(refresh).toBeDisabled();
+    expect(refetchQuota).toHaveBeenCalledTimes(1);
+    expect(refetchTodayUsage).toHaveBeenCalledTimes(1);
+    expect(refetchModels).toHaveBeenCalledTimes(1);
+    expect(refetchCollaboration).not.toHaveBeenCalled();
+
+    completeQuotaRefresh();
+    await waitFor(() => expect(refresh).toBeEnabled());
+    expect(cancelQueries).toHaveBeenCalledWith({
+      queryKey: ["usage", "quota-collaboration"],
+      exact: true,
+    });
+    expect(refetchCollaboration).toHaveBeenCalledTimes(1);
   });
 
   it("renders token pace and model distribution without treating it as official quota", () => {
@@ -276,6 +321,25 @@ describe("CodexUsagePage", () => {
     ).toBeInTheDocument();
   });
 
+  it("can sync a configured device before it has any quota reports", async () => {
+    const user = userEvent.setup();
+    const sync = vi.fn().mockResolvedValue(undefined);
+    const refetchQuota = vi.fn();
+    mockQuotaResult(undefined, false, refetchQuota);
+    mockEmptyQuotaCollaboration(true, sync);
+
+    render(<CodexUsagePage />);
+
+    expect(
+      screen.getByText(/Sync device reports to add this device/),
+    ).toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", { name: "Sync device reports" }),
+    );
+    expect(sync).toHaveBeenCalledTimes(1);
+    expect(refetchQuota).not.toHaveBeenCalled();
+  });
+
   it("guides an unconfigured device and saves enforce only after acknowledgement", async () => {
     const user = userEvent.setup();
     mockedSettingsApi.patch.mockResolvedValue(undefined);
@@ -300,7 +364,9 @@ describe("CodexUsagePage", () => {
       ),
     ).toBeInTheDocument();
     expect(
-      screen.getByText("1. Enable the same WebDAV or S3 on each device"),
+      screen.getByText(
+        "Device reports appear here after collaboration is configured and synced.",
+      ),
     ).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Enforce" }));

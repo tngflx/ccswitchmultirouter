@@ -737,18 +737,7 @@ export const handlers = [
   http.post(`${TAURI_ENDPOINT}/update_circuit_breaker_config`, () =>
     success(true),
   ),
-  http.post(`${TAURI_ENDPOINT}/get_provider_health`, () =>
-    success({
-      provider_id: "mock-provider",
-      app_type: "claude",
-      is_healthy: true,
-      consecutive_failures: 0,
-      last_success_at: null,
-      last_failure_at: null,
-      last_error: null,
-      updated_at: new Date().toISOString(),
-    }),
-  ),
+  http.post(`${TAURI_ENDPOINT}/get_provider_health`, () => success([])),
   http.post(`${TAURI_ENDPOINT}/reset_circuit_breaker`, () => success(true)),
   http.post(`${TAURI_ENDPOINT}/get_circuit_breaker_stats`, () => success(null)),
 ];

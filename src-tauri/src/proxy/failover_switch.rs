@@ -7,6 +7,7 @@
 
 use crate::database::Database;
 use crate::error::AppError;
+use crate::services::proxy::{AutomaticSwitchReason, ProxyService};
 use std::collections::HashSet;
 use std::sync::Arc;
 use tauri::{Emitter, Manager};
@@ -36,7 +37,7 @@ impl FailoverSwitchManager {
     ///
     /// # Returns
     /// - `Ok(true)` - 切换成功执行
-    /// - `Ok(false)` - 切换已在进行中，跳过
+    /// - `Ok(false)` - 当前状态无需或不允许这次切换
     /// - `Err(e)` - 切换过程中发生错误
     pub async fn try_switch(
         &self,
@@ -59,7 +60,13 @@ impl FailoverSwitchManager {
 
         // 执行切换（确保最后清理 pending 标记）
         let result = self
-            .do_switch(app_handle, app_type, provider_id, provider_name)
+            .do_switch(
+                app_handle,
+                app_type,
+                provider_id,
+                provider_name,
+                AutomaticSwitchReason::Failover,
+            )
             .await;
 
         // 清理 pending 标记
@@ -71,65 +78,86 @@ impl FailoverSwitchManager {
         result
     }
 
+    pub(crate) async fn try_recovery_switch(
+        &self,
+        app_handle: &tauri::AppHandle,
+        app_type: &str,
+        provider_id: &str,
+    ) -> Result<bool, AppError> {
+        self.do_switch(
+            Some(app_handle),
+            app_type,
+            provider_id,
+            provider_id,
+            AutomaticSwitchReason::Recovery,
+        )
+        .await
+    }
+
     async fn do_switch(
         &self,
         app_handle: Option<&tauri::AppHandle>,
         app_type: &str,
         provider_id: &str,
         provider_name: &str,
+        reason: AutomaticSwitchReason,
     ) -> Result<bool, AppError> {
-        // 检查该应用是否已被代理接管（enabled=true）
-        // 只有被接管的应用才允许执行故障转移切换
-        let app_enabled = match self.db.get_proxy_config_for_app(app_type).await {
-            Ok(config) => config.enabled,
+        let Some(app) = app_handle else {
+            return Ok(false);
+        };
+        let Some(app_state) = app.try_state::<crate::store::AppState>() else {
+            return Ok(false);
+        };
+        let switched = self
+            .try_switch_active_takeover(&app_state.proxy_service, app_type, provider_id, reason)
+            .await?;
+        if !switched {
+            return Ok(false);
+        }
+
+        log::info!("[FO-001] 切换: {app_type} → {provider_name}");
+        if let Ok(new_menu) = crate::tray::create_tray_menu(app, app_state.inner()) {
+            if let Some(tray) = app.tray_by_id(crate::tray::TRAY_ID) {
+                if let Err(e) = tray.set_menu(Some(new_menu)) {
+                    log::error!("[Failover] 更新托盘菜单失败: {e}");
+                }
+            }
+        }
+
+        let event_data = serde_json::json!({
+            "appType": app_type,
+            "providerId": provider_id,
+            "source": "failover"
+        });
+        if let Err(e) = app.emit("provider-switched", event_data) {
+            log::error!("[Failover] 发射事件失败: {e}");
+        }
+        Ok(true)
+    }
+
+    pub(crate) async fn try_switch_active_takeover(
+        &self,
+        proxy_service: &ProxyService,
+        app_type: &str,
+        provider_id: &str,
+        reason: AutomaticSwitchReason,
+    ) -> Result<bool, AppError> {
+        let _guard = proxy_service.lock_switch_for_app(app_type).await;
+        let (taken_over, failover_enabled) = match self.db.try_get_proxy_flags_sync(app_type) {
+            Ok(flags) => flags,
             Err(e) => {
                 log::warn!("[FO-002] 无法读取 {app_type} 配置: {e}，跳过切换");
                 return Ok(false);
             }
         };
-
-        if !app_enabled {
-            log::debug!("[Failover] {app_type} 未启用代理，跳过切换");
+        if !taken_over || !failover_enabled {
             return Ok(false);
         }
 
-        log::info!("[FO-001] 切换: {app_type} → {provider_name}");
-
-        let mut switched = false;
-
-        if let Some(app) = app_handle {
-            if let Some(app_state) = app.try_state::<crate::store::AppState>() {
-                switched = app_state
-                    .proxy_service
-                    .hot_switch_provider(app_type, provider_id)
-                    .await
-                    .map_err(AppError::Message)?
-                    .logical_target_changed;
-
-                if !switched {
-                    return Ok(false);
-                }
-
-                if let Ok(new_menu) = crate::tray::create_tray_menu(app, app_state.inner()) {
-                    if let Some(tray) = app.tray_by_id(crate::tray::TRAY_ID) {
-                        if let Err(e) = tray.set_menu(Some(new_menu)) {
-                            log::error!("[Failover] 更新托盘菜单失败: {e}");
-                        }
-                    }
-                }
-            }
-
-            // 发射事件到前端
-            let event_data = serde_json::json!({
-                "appType": app_type,
-                "providerId": provider_id,
-                "source": "failover"  // 标识来源是故障转移
-            });
-            if let Err(e) = app.emit("provider-switched", event_data) {
-                log::error!("[Failover] 发射事件失败: {e}");
-            }
-        }
-
-        Ok(switched)
+        proxy_service
+            .hot_switch_failover_provider_after_switch_lock(app_type, provider_id, reason)
+            .await
+            .map(|outcome| outcome.logical_target_changed)
+            .map_err(AppError::Message)
     }
 }

@@ -14,6 +14,84 @@ const codexContinuationOwnData = (value, key) => {
     ? descriptor.value
     : undefined;
 };
+const codexUsageLimitThreadOwnership = (thread) => {
+  let unreadable = false;
+  const read = (object, key) => {
+    if (!object || typeof object !== "object") return undefined;
+    const field = Object.getOwnPropertyDescriptor(object, key);
+    if (!field) return undefined;
+    if (Object.hasOwn(field, "value")) return field.value;
+    unreadable = true;
+  };
+  const source = read(thread, "source");
+  const classifications = [
+    read(thread, "threadSource"),
+    read(thread, "thread_source"),
+  ];
+  const exclusionFlags = [
+    "archived",
+    "ephemeral",
+    "isSubagent",
+    "isSubAgent",
+    "is_subagent",
+  ].map((key) => read(thread, key));
+  const isWorkerSource = (value) => {
+    if (typeof value !== "string") return false;
+    const normalized = value
+      .replaceAll("_", "")
+      .replaceAll("-", "")
+      .toLowerCase();
+    return (
+      normalized === "worker" ||
+      normalized === "subagent" ||
+      normalized === "subagentreview" ||
+      normalized === "subagentcompact" ||
+      normalized === "subagentmemoryconsolidation" ||
+      normalized === "subagentother" ||
+      normalized.startsWith("subagentthreadspawn")
+    );
+  };
+  // Fork lineage is separate from sub-agent and attachment ownership.
+  if (
+    exclusionFlags.includes(true) ||
+    isWorkerSource(source) ||
+    isWorkerSource(read(source, "type")) ||
+    isWorkerSource(read(source, "kind")) ||
+    [
+      "parentThreadId",
+      "parent_thread_id",
+      "attachedToThreadId",
+      "attached_to_thread_id",
+      "agentRole",
+      "agent_role",
+      "agentNickname",
+      "agent_nickname",
+    ].some((key) => read(thread, key) != null) ||
+    ["subAgent", "subagent", "sub_agent", "threadSpawn", "thread_spawn"].some(
+      (key) => read(source, key) != null,
+    ) ||
+    classifications.some(
+      (kind) => typeof kind === "string" && kind.length > 0 && kind !== "user",
+    )
+  )
+    return "excluded";
+  if (
+    unreadable ||
+    (source != null && typeof source !== "string") ||
+    source === "unknown" ||
+    exclusionFlags.some((flag) => flag != null && typeof flag !== "boolean") ||
+    classifications.some((kind) => kind != null && kind !== "user")
+  )
+    return "unknown";
+  if (
+    classifications.includes("user") ||
+    source === "appServer" ||
+    source === "cli" ||
+    source === "vscode"
+  )
+    return "main";
+  return "unknown";
+};
 const codexContinuationPageCursor = (response, allowMissingCursor = false) => {
   if (!response || typeof response !== "object") return undefined;
   const cursor = Object.getOwnPropertyDescriptor(response, "nextCursor");
@@ -828,37 +906,46 @@ const classifyCodexContinuationThread = (
   thread,
   threadId,
   expectedModel,
-  { temporaryUsageLimitVerified = false } = {},
+  { temporaryUsageLimitVerified = false, latestTurn } = {},
 ) => {
   const requestedModel = String(expectedModel || "").trim();
   if (!requestedModel || requestedModel.toLowerCase() === "unknown") {
     return { ready: false, reason: "The interrupted Codex model is required" };
   }
-  if (String(thread?.id || "").trim() !== threadId) {
+  if (
+    String(codexContinuationOwnData(thread, "id") || "").trim() !== threadId
+  ) {
     return { ready: false, reason: "Codex returned a different thread" };
   }
-  if (continuationStatus(thread?.status) === "active") {
+  if (
+    continuationStatus(codexContinuationOwnData(thread, "status")) === "active"
+  ) {
     return {
       ready: false,
       reason: "The interrupted Codex thread is still active",
     };
   }
-  const turns = Array.isArray(thread?.turns) ? thread.turns : [];
-  const turn = turns.at(-1);
-  const turnId = String(turn?.id || "").trim();
+  const turns = codexContinuationOwnData(thread, "turns");
+  const turn =
+    latestTurn ??
+    (Array.isArray(turns) && turns.length
+      ? codexContinuationOwnData(turns, String(turns.length - 1))
+      : null);
+  const turnId = String(codexContinuationOwnData(turn, "id") || "").trim();
   if (!turnId)
     return {
       ready: false,
       reason: "Codex did not identify the interrupted turn",
     };
-  const status = continuationStatus(turn?.status);
+  const status = continuationStatus(codexContinuationOwnData(turn, "status"));
   if (status !== "failed" && status !== "interrupted") {
     return {
       ready: false,
       reason: `The latest Codex turn is ${status || "not terminal"}`,
     };
   }
-  const error = JSON.stringify(turn?.error || "");
+  const turnError = codexContinuationOwnData(turn, "error");
+  const error = JSON.stringify(turnError || "");
   if (
     /cancel(?:led|ed|lation)?|user.?abort|turn.?abort|user.?interrupt/i.test(
       error,
@@ -868,7 +955,7 @@ const classifyCodexContinuationThread = (
   }
   if (
     !temporaryUsageLimitVerified &&
-    codexContinuationTerminalErrorCode("", { error: turn?.error })
+    codexContinuationTerminalErrorCode("", { error: turnError })
   ) {
     return {
       ready: false,
@@ -890,8 +977,12 @@ const classifyCodexContinuationThread = (
         "The latest Codex turn was interrupted without a recoverable error",
     };
   }
-  const threadModel = String(thread?.model || "").trim();
-  const turnModel = String(turn?.model || "").trim();
+  const threadModel = String(
+    codexContinuationOwnData(thread, "model") || "",
+  ).trim();
+  const turnModel = String(
+    codexContinuationOwnData(turn, "model") || "",
+  ).trim();
   if (!threadModel && !turnModel) {
     return {
       ready: false,
@@ -919,9 +1010,10 @@ const classifyCodexContinuationThread = (
 // eligible only when its exact latest turn failed/interrupted and no pending
 // operation is reported. It remains an error for display, never inferred idle;
 // missing, active, unloaded or unfamiliar state cannot authorize submission.
-const codexOwnerContinuationPendingStateIsClear = (thread) => {
+const codexOwnerContinuationPendingState = (thread) => {
   const status = codexContinuationOwnData(thread, "status");
-  if (!status || typeof status !== "object") return false;
+  if (!status || typeof status !== "object") return "unknown";
+  let blocked = false;
   for (const [source, key, expectsList] of [
     [status, "activeFlags", true],
     [thread, "pendingApprovals", true],
@@ -934,17 +1026,16 @@ const codexOwnerContinuationPendingStateIsClear = (thread) => {
   ]) {
     const descriptor = Object.getOwnPropertyDescriptor(source, key);
     if (!descriptor) continue;
-    if (!Object.hasOwn(descriptor, "value")) return false;
+    if (!Object.hasOwn(descriptor, "value")) return "unknown";
     const value = descriptor.value;
-    if (
-      expectsList
-        ? !Array.isArray(value) || value.length !== 0
-        : value !== false
-    )
-      return false;
+    if (expectsList ? !Array.isArray(value) : typeof value !== "boolean")
+      return "unknown";
+    blocked ||= expectsList ? value.length !== 0 : value;
   }
-  return true;
+  return blocked ? "blocked" : "clear";
 };
+const codexOwnerContinuationPendingStateIsClear = (thread) =>
+  codexOwnerContinuationPendingState(thread) === "clear";
 const codexContinuationIsGenericDesktopFailure = (error) => {
   if (!error || typeof error !== "object") return false;
   const prototype = Object.getPrototypeOf(error);
@@ -967,18 +1058,17 @@ const codexContinuationIsGenericDesktopFailure = (error) => {
 };
 const classifyCodexUsageLimitContinuationThread = (
   thread,
+  turn,
   threadId,
   expectedModel,
   expectedTurnId,
   nativeObservation,
+  isMainChat,
 ) => {
   if (codexContinuationOwnData(thread, "archived") === true)
     return { ready: false, reason: "The Codex thread was archived" };
-  const turns = codexContinuationOwnData(thread, "turns");
-  const turn =
-    Array.isArray(turns) && turns.length
-      ? codexContinuationOwnData(turns, String(turns.length - 1))
-      : null;
+  if (!isMainChat)
+    return { ready: false, reason: "The Codex thread is not a main chat" };
   if (
     codexContinuationOwnData(thread, "id") !== threadId ||
     codexContinuationOwnData(turn, "id") !== expectedTurnId
@@ -1046,6 +1136,7 @@ const classifyCodexUsageLimitContinuationThread = (
   }
   return classifyCodexContinuationThread(thread, threadId, expectedModel, {
     temporaryUsageLimitVerified: true,
+    latestTurn: turn,
   });
 };
 const classifyCodexOwnerContinuationThread = (thread, binding) => {
@@ -1228,6 +1319,7 @@ const readExactCodexContinuationThread = async (
   const readState = readStateDescriptor
     ? readStateDescriptor.value
     : fallbackReadState;
+  const readStateOmitted = !readStateDescriptor;
   const anchor = codexContinuationOwnData(readState, "firstUnread");
   const turnId = codexContinuationOwnData(anchor, "turnId");
   const revision = codexContinuationOwnData(readState, "revision");
@@ -1240,7 +1332,7 @@ const readExactCodexContinuationThread = async (
     revision.length <= 256
       ? { turnId, revision }
       : null;
-  return { thread, request, unreadTurn };
+  return { thread, request, unreadTurn, readStateOmitted };
 };
 // Read only metadata and the latest turn. Readiness polling must not load
 // conversation items, including when the interrupted thread is still active.
@@ -1249,10 +1341,16 @@ const readBoundedCodexContinuationThread = async (
   threadId,
   ensureCurrent = () => {},
   retainTerminalError = true,
+  fallbackReadState = undefined,
 ) => {
   ensureCurrent();
-  const { thread, request, unreadTurn } =
-    await readExactCodexContinuationThread(client, threadId, false);
+  const { thread, request, unreadTurn, readStateOmitted } =
+    await readExactCodexContinuationThread(
+      client,
+      threadId,
+      false,
+      fallbackReadState,
+    );
   ensureCurrent(request);
   const page = await readOwnedCodexContinuationRequest(
     client,
@@ -1322,7 +1420,13 @@ const readBoundedCodexContinuationThread = async (
     }
     snapshot.turns.push(latest);
   }
-  return { thread: snapshot, request, unreadTurn };
+  return {
+    thread: snapshot,
+    request,
+    unreadTurn,
+    readStateOmitted,
+    isMainChat: codexUsageLimitThreadOwnership(thread) === "main",
+  };
 };
 const readExactCodexOwnerContinuationThread = (
   client,
@@ -1496,6 +1600,15 @@ const prepareCodexContinuation = async (
   const nativeObservation = requireNativeObservation
     ? readNativeObservation()
     : null;
+  const nativeReadStateFallback =
+    isUsageLimitResume &&
+    nativeObservation?.unreadRevision &&
+    typeof expectedTurnId === "string"
+      ? {
+          firstUnread: { type: "turn", turnId: expectedTurnId },
+          revision: nativeObservation.unreadRevision,
+        }
+      : undefined;
   const nativeObservationIsCurrent = (client) => {
     const current = readNativeObservation(client);
     return (
@@ -1518,7 +1631,7 @@ const prepareCodexContinuation = async (
         threadId,
         ownerTarget?.userActionEvidence,
       ));
-  const classifyThread = ({ thread, unreadTurn }, client) => {
+  const classifyThread = ({ thread, unreadTurn, isMainChat }, client) => {
     if (
       nativeObservation?.unreadRevision &&
       (unreadTurn?.turnId !== expectedTurnId ||
@@ -1538,10 +1651,12 @@ const prepareCodexContinuation = async (
     if (isUsageLimitResume)
       return classifyCodexUsageLimitContinuationThread(
         thread,
+        codexContinuationOwnData(thread.turns, "0"),
         threadId,
         expectedModel,
         expectedTurnId,
         nativeObservation,
+        isMainChat,
       );
     return classifyCodexContinuationThread(thread, threadId, expectedModel);
   };
@@ -1553,7 +1668,13 @@ const prepareCodexContinuation = async (
           ownerTarget,
           ownerReferenceIsCurrent,
         )
-      : readBoundedCodexContinuationThread(client, threadId);
+      : readBoundedCodexContinuationThread(
+          client,
+          threadId,
+          undefined,
+          true,
+          nativeReadStateFallback,
+        );
   const unavailableRead = (reason, tryAnotherRenderer = false) => {
     if (
       isUsageLimitResume &&
@@ -1656,12 +1777,42 @@ const prepareCodexContinuation = async (
         reason: "The owner Codex view is no longer current",
       };
     const before = classifyThread(binding, client);
-    if (!before.ready)
+    if (!before.ready) {
+      // A renderer can acknowledge the exact proxy failure while exposing the
+      // thread as notLoaded. Let another verified renderer try the same main
+      // chat, provided the bounded turn/model/error proof remains current.
+      // This fallback is limited to the initial usage-limit read. The exact
+      // confirmation read below remains authoritative for the selected client.
+      const threadStatus = continuationStatus(
+        codexContinuationOwnData(binding.thread, "status"),
+      );
+      const latestTurn = codexContinuationOwnData(
+        codexContinuationOwnData(binding.thread, "turns"),
+        "0",
+      );
+      const proxyBoundNotLoaded =
+        isUsageLimitResume &&
+        !nativeObservation &&
+        binding.isMainChat === true &&
+        threadStatus === "notloaded" &&
+        before.usageLimitDeferred === true &&
+        codexOwnerContinuationPendingStateIsClear(binding.thread) &&
+        classifyCodexContinuationThread(
+          binding.thread,
+          threadId,
+          expectedModel,
+          {
+            temporaryUsageLimitVerified: true,
+            latestTurn,
+          },
+        ).ready;
+      if (proxyBoundNotLoaded) continue;
       return {
         submitted: false,
         reason: before.reason,
         usageLimitDeferred: before.usageLimitDeferred === true,
       };
+    }
     // A second read prevents a cached failure from resuming after the user has
     // already started a newer turn. No action is taken on active user work.
     let current;

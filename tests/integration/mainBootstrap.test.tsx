@@ -88,42 +88,51 @@ vi.mock("@/lib/windowActivity", () => ({
   initializeWindowActivity: mocks.initializeWindowActivity,
 }));
 
-async function bootstrap() {
-  await act(async () => {
-    await import("@/main");
-  });
-}
-
 describe("application initialization bootstrap", () => {
-  beforeEach(() => {
+  let container: HTMLDivElement;
+  let startup: Promise<void>;
+  let resolveInitialization: (result: { kind: string } | null) => void;
+
+  beforeEach(async () => {
     vi.resetModules();
     vi.useFakeTimers();
-    mocks.invoke.mockReset().mockResolvedValue(null);
+    const initialization = new Promise<{ kind: string } | null>((resolve) => {
+      resolveInitialization = resolve;
+    });
+    mocks.invoke.mockReset().mockReturnValue(initialization);
     mocks.syncModelsDevPricingOnStartup
       .mockReset()
       .mockResolvedValue({ skipped: true });
-    document.body.innerHTML = '<div id="root"></div>';
+    container = document.createElement("div");
+    container.id = "root";
+    document.body.append(container);
+
+    startup = Promise.resolve(
+      act(async () => {
+        await import("@/main");
+      }),
+    );
+    await startup;
   });
 
   afterEach(async () => {
-    await act(async () => {
-      for (const root of mocks.roots.splice(0)) root.unmount();
-    });
-    document.getElementById("root")?.remove();
-    vi.clearAllTimers();
-    vi.useRealTimers();
+    try {
+      // The runner can time out without cancelling the entrypoint import.
+      await startup.catch(() => undefined);
+      await act(async () => {
+        resolveInitialization(null);
+      });
+      await act(async () => {
+        for (const root of mocks.roots.splice(0)) root.unmount();
+      });
+    } finally {
+      container.remove();
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
   });
 
   it("shows loading while initialization hangs and keeps App blocked after timeout and a late reply", async () => {
-    let resolveInitialization!: (value: null) => void;
-    mocks.invoke.mockReturnValue(
-      new Promise<null>((resolve) => {
-        resolveInitialization = resolve;
-      }),
-    );
-
-    await bootstrap();
-
     expect(mocks.invoke).toHaveBeenCalledWith("get_init_error");
     expect(screen.getByRole("status")).toHaveTextContent("Loading...");
     expect(screen.queryByTestId("app")).not.toBeInTheDocument();
@@ -158,7 +167,9 @@ describe("application initialization bootstrap", () => {
   });
 
   it("mounts App after a clean initialization result", async () => {
-    await bootstrap();
+    await act(async () => {
+      resolveInitialization(null);
+    });
 
     expect(screen.getByTestId("app")).toBeInTheDocument();
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
@@ -175,9 +186,9 @@ describe("application initialization bootstrap", () => {
   });
 
   it("renders database upgrade recovery without mounting App", async () => {
-    mocks.invoke.mockResolvedValue({ kind: "db_version_too_new" });
-
-    await bootstrap();
+    await act(async () => {
+      resolveInitialization({ kind: "db_version_too_new" });
+    });
 
     expect(screen.getByTestId("database-upgrade")).toHaveTextContent(
       "db_version_too_new",

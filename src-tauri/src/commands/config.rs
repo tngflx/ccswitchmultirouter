@@ -7,6 +7,8 @@ use tauri_plugin_opener::OpenerExt;
 use crate::app_config::AppType;
 use crate::codex_config;
 use crate::config::{self, get_claude_settings_path, ConfigStatus};
+use crate::error::AppError;
+use crate::services::provider::ProviderService;
 use crate::settings;
 use crate::store::AppState;
 
@@ -353,80 +355,93 @@ pub async fn set_common_config_snippet(
     app_handle: AppHandle,
 ) -> Result<(), String> {
     super::run_app_state_blocking(&app_handle, move |state| {
-        let is_cleared = snippet.trim().is_empty();
-        let old_snippet = state
-            .db
-            .get_config_snippet(&app_type)
-            .map_err(|e| e.to_string())?;
-
-        validate_common_config_snippet(&app_type, &snippet)?;
-
-        let value = if is_cleared { None } else { Some(snippet) };
-
-        if matches!(app_type.as_str(), "claude" | "codex" | "gemini") {
-            if let Some(legacy_snippet) = old_snippet
-                .as_deref()
-                .filter(|value| !value.trim().is_empty())
-            {
-                let app = AppType::from_str(&app_type).map_err(|e| e.to_string())?;
-                crate::services::provider::ProviderService::migrate_legacy_common_config_usage(
-                    state,
-                    app,
-                    legacy_snippet,
-                )
-                .map_err(|e| e.to_string())?;
+        set_common_config_snippet_with_sync(state, app_type, snippet, |state, app| {
+            if app == AppType::Codex {
+                ProviderService::sync_current_codex_provider_after_switch_lock(state)
+            } else {
+                ProviderService::sync_current_provider_for_app(state, app)
             }
-        }
-
-        state
-            .db
-            .set_config_snippet(&app_type, value)
-            .map_err(|e| e.to_string())?;
-        state
-            .db
-            .set_config_snippet_cleared(&app_type, is_cleared)
-            .map_err(|e| e.to_string())?;
-
-        if matches!(app_type.as_str(), "claude" | "codex" | "gemini") {
-            let app = AppType::from_str(&app_type).map_err(|e| e.to_string())?;
-            crate::services::provider::ProviderService::sync_current_provider_for_app(state, app)
-                .map_err(|e| e.to_string())?;
-        }
-
-        if app_type == "omo"
-            && state
-                .db
-                .get_current_omo_provider("opencode", "omo")
-                .map_err(|e| e.to_string())?
-                .is_some()
-        {
-            crate::services::OmoService::write_config_to_file(
-                state,
-                &crate::services::omo::STANDARD,
-            )
-            .map_err(|e| e.to_string())?;
-        }
-        if app_type == "omo-slim"
-            && state
-                .db
-                .get_current_omo_provider("opencode", "omo-slim")
-                .map_err(|e| e.to_string())?
-                .is_some()
-        {
-            crate::services::OmoService::write_config_to_file(state, &crate::services::omo::SLIM)
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(())
+        })
     })
     .await
+}
+
+fn set_common_config_snippet_with_sync(
+    state: &AppState,
+    app_type: String,
+    snippet: String,
+    sync_current_provider: impl FnOnce(&AppState, AppType) -> Result<(), AppError>,
+) -> Result<(), String> {
+    // Legacy migration can rewrite provider rows, and sync publishes for the
+    // active provider. Serialize both with Provider Set commits and switches.
+    let is_codex = app_type == AppType::Codex.as_str();
+    let _commit_guard = is_codex.then(|| state.lock_codex_provider_set_commit());
+    let _switch_guard = is_codex.then(|| ProviderService::lock_codex_provider_switch(state));
+
+    let is_cleared = snippet.trim().is_empty();
+    let old_snippet = state
+        .db
+        .get_config_snippet(&app_type)
+        .map_err(|e| e.to_string())?;
+
+    validate_common_config_snippet(&app_type, &snippet)?;
+
+    let value = if is_cleared { None } else { Some(snippet) };
+
+    if matches!(app_type.as_str(), "claude" | "codex" | "gemini") {
+        if let Some(legacy_snippet) = old_snippet
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            let app = AppType::from_str(&app_type).map_err(|e| e.to_string())?;
+            ProviderService::migrate_legacy_common_config_usage(state, app, legacy_snippet)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
+    state
+        .db
+        .set_config_snippet(&app_type, value)
+        .map_err(|e| e.to_string())?;
+    state
+        .db
+        .set_config_snippet_cleared(&app_type, is_cleared)
+        .map_err(|e| e.to_string())?;
+
+    if matches!(app_type.as_str(), "claude" | "codex" | "gemini") {
+        let app = AppType::from_str(&app_type).map_err(|e| e.to_string())?;
+        sync_current_provider(state, app).map_err(|e| e.to_string())?;
+    }
+
+    if app_type == "omo"
+        && state
+            .db
+            .get_current_omo_provider("opencode", "omo")
+            .map_err(|e| e.to_string())?
+            .is_some()
+    {
+        crate::services::OmoService::write_config_to_file(state, &crate::services::omo::STANDARD)
+            .map_err(|e| e.to_string())?;
+    }
+    if app_type == "omo-slim"
+        && state
+            .db
+            .get_current_omo_provider("opencode", "omo-slim")
+            .map_err(|e| e.to_string())?
+            .is_some()
+    {
+        crate::services::OmoService::write_config_to_file(state, &crate::services::omo::SLIM)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         get_app_config_path, get_claude_code_config_path, get_claude_common_config_snippet,
-        get_claude_config_status, get_common_config_snippet, update_toml_common_config_snippet,
-        validate_common_config_snippet,
+        get_claude_config_status, get_common_config_snippet, set_common_config_snippet_with_sync,
+        update_toml_common_config_snippet, validate_common_config_snippet,
     };
     use std::future::Future;
     use tauri::AppHandle;
@@ -475,6 +490,53 @@ mod tests {
             err.contains("TOML") || err.contains("toml") || err.contains("格式"),
             "expected TOML validation error, got {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn codex_common_config_holds_the_switch_lock_through_live_sync() {
+        use crate::app_config::AppType;
+        use crate::database::Database;
+        use crate::services::provider::block_on_tauri_runtime;
+        use crate::store::AppState;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        const SNIPPET: &str = "model_verbosity = \"low\"\n";
+        let state = AppState::new(Arc::new(Database::memory().unwrap()));
+        let switch_guard = state.proxy_service.lock_switch_for_app("codex").await;
+        let worker_state = state.clone();
+        let (starting_tx, starting_rx) = tokio::sync::oneshot::channel();
+        let mut worker = tokio::task::spawn_blocking(move || {
+            starting_tx.send(()).unwrap();
+            set_common_config_snippet_with_sync(
+                &worker_state,
+                "codex".to_owned(),
+                SNIPPET.to_owned(),
+                |state, app| {
+                    assert_eq!(app, AppType::Codex);
+                    assert!(block_on_tauri_runtime(
+                        state.proxy_service.is_switch_in_progress_for_app("codex")
+                    ));
+                    assert_eq!(
+                        state.db.get_config_snippet("codex").unwrap().as_deref(),
+                        Some(SNIPPET)
+                    );
+                    Ok(())
+                },
+            )
+        });
+        starting_rx.await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(40), &mut worker)
+            .await
+            .is_err());
+        assert_eq!(state.db.get_config_snippet("codex").unwrap(), None);
+
+        drop(switch_guard);
+        tokio::time::timeout(Duration::from_secs(3), worker)
+            .await
+            .expect("snippet save should complete after the switch")
+            .unwrap()
+            .unwrap();
     }
 }
 

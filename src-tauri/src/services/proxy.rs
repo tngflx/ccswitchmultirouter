@@ -3,9 +3,17 @@
 //! 提供代理服务器的启动、停止和配置管理
 
 use crate::app_config::AppType;
+use crate::codex_config::{
+    legacy_codex_catalog_revisions, LegacyCodexCatalogRevisions, OfficialCatalogRefreshScope,
+};
 use crate::codex_guardian::{self, GuardianHandle};
+use crate::codex_multirouter::projection::{
+    ensure_projection_after_official_catalog_refresh, ActivationProjection,
+    CodexRoutingProjectionArtifact, CodexRoutingProjectionStatus,
+};
+use crate::codex_multirouter::schema::CodexRoutingDocument;
 use crate::config::{get_claude_settings_path, read_json_file, write_json_file};
-use crate::database::Database;
+use crate::database::{Database, ProviderRevision};
 use crate::provider::Provider;
 use crate::proxy::providers::codex_route_auth_source;
 use crate::proxy::switch_lock::SwitchLockManager;
@@ -19,7 +27,7 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use tauri::Emitter;
 use tokio::sync::{Mutex, RwLock};
 use toml_edit::{DocumentMut, Item, TableLike};
@@ -29,6 +37,13 @@ const PROXY_TOKEN_PLACEHOLDER: &str = "PROXY_MANAGED";
 const PORT_OWNERSHIP_GUARD_PREFIX: &str = "PORT_OWNERSHIP_GUARD";
 /// Codex 接管时暴露给官方客户端的本地代理入口名称。
 const CODEX_LOCAL_PROXY_PROVIDER_NAME: &str = "CCSwitch MultiRouter";
+const CODEX_BACKUP_CATALOG_SNAPSHOT: &str = "codexModelCatalogSnapshot";
+const TAKEOVER_APPS: [AppType; 4] = [
+    AppType::Claude,
+    AppType::Codex,
+    AppType::Gemini,
+    AppType::GrokBuild,
+];
 
 fn codex_remote_compaction_capability_for_provider(provider: Option<&Provider>) -> Option<Item> {
     let config = provider?
@@ -53,6 +68,7 @@ fn codex_remote_compaction_capability_for_provider(provider: Option<&Provider>) 
 enum LiveRestorePolicy {
     RestoreBackup,
     PreserveCurrentUnowned,
+    PreserveCurrentUnownedWhenDisabled,
 }
 
 pub(crate) fn parse_local_proxy_app(app_type: &str) -> Result<AppType, String> {
@@ -358,6 +374,10 @@ pub struct ProxyService {
     /// AppHandle，用于传递给 ProxyServer 以支持故障转移时的 UI 更新
     app_handle: Arc<RwLock<Option<tauri::AppHandle>>>,
     switch_locks: SwitchLockManager,
+    // Enabling takeover needs a listener before it can commit the enabled flag.
+    // Keep automatic shutdown out of that interval across all supported apps.
+    // When both locks are needed, take the app switch lock first.
+    takeover_transition: Arc<RwLock<()>>,
     codex_guardian: Arc<Mutex<CodexGuardianLifecycle>>,
     pub(crate) codex_guardian_status: Arc<Mutex<codex_guardian::CodexGuardianStatus>>,
     /// 启动恢复失败但端口只是被临时占用时保留的接管意图。
@@ -366,6 +386,46 @@ pub struct ProxyService {
     /// 直接清除 takeover 状态，于是占用者消失后也没有任何重试，用户只能手动
     /// 重新启用。这里保留一个有期限的待恢复意图，交给 5 秒监听守护重试。
     pending_takeover_restore: Arc<Mutex<Option<PendingTakeoverRestore>>>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct OfficialCatalogPublication {
+    pub(crate) snapshot_changed: bool,
+    completed: std::sync::Mutex<Option<LegacyCatalogPublicationStamp>>,
+}
+
+impl OfficialCatalogPublication {
+    pub(crate) fn new(snapshot_changed: bool) -> Self {
+        Self {
+            snapshot_changed,
+            completed: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct LegacyCatalogPublicationStamp {
+    db: Weak<Database>,
+    provider_id: String,
+    provider_revision: ProviderRevision,
+    revisions: LegacyCodexCatalogRevisions,
+}
+
+impl LegacyCatalogPublicationStamp {
+    fn matches_current(
+        &self,
+        db: &Arc<Database>,
+        provider_id: &str,
+        provider_revision: ProviderRevision,
+        read_revisions: impl FnOnce() -> Option<LegacyCodexCatalogRevisions>,
+    ) -> bool {
+        Weak::ptr_eq(&self.db, &Arc::downgrade(db))
+            && self.provider_id == provider_id
+            && self.provider_revision == provider_revision
+            && read_revisions().as_ref() == Some(&self.revisions)
+            // An external SQLite writer is independent of the publication lock.
+            && db.provider_revision().ok() == Some(provider_revision)
+    }
 }
 
 /// 有期限的「端口释放后自动恢复接管」意图。
@@ -391,6 +451,12 @@ pub struct HotSwitchOutcome {
     pub logical_target_changed: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum AutomaticSwitchReason {
+    Failover,
+    Recovery,
+}
+
 #[derive(Debug, Clone, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexAuthFacadeReprojectionOutcome {
@@ -409,6 +475,7 @@ impl ProxyService {
             external_openai_api_server: Arc::new(RwLock::new(None)),
             app_handle: Arc::new(RwLock::new(None)),
             switch_locks: SwitchLockManager::new(),
+            takeover_transition: Arc::new(RwLock::new(())),
             codex_guardian: Arc::new(Mutex::new(CodexGuardianLifecycle::default())),
             codex_guardian_status: Arc::new(Mutex::new(codex_guardian::CodexGuardianStatus {
                 active: false,
@@ -419,6 +486,7 @@ impl ProxyService {
                 picker_ready_target_count: 0,
                 picker_status: crate::codex_desktop::CodexModelPickerReadiness::Unverified,
                 picker_diagnostics: None,
+                composer_effort_options: None,
                 picker_verification_issues: Vec::new(),
                 last_event: String::new(),
                 message: String::new(),
@@ -754,6 +822,16 @@ impl ProxyService {
         &self,
         provider: &Provider,
     ) -> Result<(), String> {
+        self.sync_codex_live_from_provider_while_proxy_active_inner(provider, false)
+            .await
+            .map(|_| ())
+    }
+
+    async fn sync_codex_live_from_provider_while_proxy_active_inner(
+        &self,
+        provider: &Provider,
+        capture_activation: bool,
+    ) -> Result<Option<ActivationProjection>, String> {
         let existing_live = self.read_codex_live().ok();
         let mut effective_settings = build_effective_settings_with_common_config(
             self.db.as_ref(),
@@ -778,8 +856,11 @@ impl ProxyService {
             self.codex_respect_system_proxy_enabled(),
         )?;
 
-        self.write_codex_takeover_live_for_provider(&effective_settings, Some(provider))?;
-        Ok(())
+        self.write_codex_takeover_live_for_activation(
+            &effective_settings,
+            provider,
+            capture_activation,
+        )
     }
 
     pub async fn sync_grok_live_from_provider_while_proxy_active(
@@ -906,75 +987,189 @@ impl ProxyService {
         });
     }
 
-    pub(crate) async fn reproject_official_codex_catalog_if_owned(
+    pub(crate) async fn reconcile_official_codex_catalog_projection(
         &self,
-    ) -> Result<(), &'static str> {
+        router_provider_id: Option<&str>,
+        publication: Option<&OfficialCatalogPublication>,
+    ) -> Result<Option<CodexRoutingProjectionStatus>, &'static str> {
         let _guard = self.lock_switch_for_app(AppType::Codex.as_str()).await;
         let takeover_enabled = self
             .db
             .get_proxy_config_for_app(AppType::Codex.as_str())
             .await
-            .map_err(|_| "takeover_status_unavailable")?
-            .enabled;
-        let live_config =
-            crate::codex_config::read_codex_config_text().map_err(|_| "codex_config_unreadable")?;
-        crate::codex_config::manual_official_catalog_projection_eligibility(
-            takeover_enabled,
-            &live_config,
-            &crate::codex_config::get_codex_config_dir(),
-        )
-        .map_err(|reason| match reason {
-            "takeover_not_active" => "takeover_not_active",
-            _ => "catalog_not_cc_switch_owned",
-        })?;
-        let document = live_config
-            .parse::<toml_edit::DocumentMut>()
-            .map_err(|_| "codex_config_unreadable")?;
-        if document
-            .get("model_provider")
-            .and_then(|item| item.as_str())
-            != Some(crate::codex_config::CC_SWITCH_CODEX_ROUTER_MODEL_PROVIDER_ID)
-        {
-            return Err("provider_not_cc_switch_router");
+            .map(|config| config.enabled)
+            .map_err(|_| "takeover_status_unavailable");
+        let reconcile = || {
+            self.reconcile_locked_official_codex_catalog_projection(
+                router_provider_id,
+                publication,
+                takeover_enabled,
+            )
+        };
+        match reconcile() {
+            Err("active_provider_changed") => reconcile(),
+            result => result,
         }
+    }
+
+    fn reconcile_locked_official_codex_catalog_projection(
+        &self,
+        router_provider_id: Option<&str>,
+        publication: Option<&OfficialCatalogPublication>,
+        takeover_enabled: Result<bool, &'static str>,
+    ) -> Result<Option<CodexRoutingProjectionStatus>, &'static str> {
+        // Resolve the provider and its revision after waiting for the public
+        // snapshot commit. Keep the lock through legacy reuse or publication.
+        let publish_guard = crate::codex_multirouter::projection::lock_projection_publication();
+        // An explicit workspace repair has the same active V2 scope as the
+        // projection retry command. Legacy and background refreshes may only
+        // update a catalog that an active takeover already owns.
+        if router_provider_id.is_none() {
+            Self::verify_current_official_catalog_takeover_ownership(takeover_enabled)?;
+        }
+        let provider_revision = self.db.provider_revision();
         let provider_id = crate::codex_multirouter::active_codex_router_id(&self.db)
             .map_err(|_| "active_provider_unavailable")?
             .ok_or("no_active_codex_provider")?;
+        let explicitly_requested = router_provider_id == Some(provider_id.as_str());
+        if router_provider_id.is_some()
+            && !explicitly_requested
+            && !publication.is_some_and(|publication| publication.snapshot_changed)
+        {
+            return Err("requested_router_not_active");
+        }
         let provider = self
             .db
             .get_provider_by_id(&provider_id, AppType::Codex.as_str())
             .map_err(|_| "active_provider_unavailable")?
             .ok_or("no_active_codex_provider")?;
 
-        let is_schema_v2_router = provider
+        let routing = provider
             .settings_config
             .get("codexRouting")
-            .and_then(|routing| {
-                crate::codex_multirouter::schema::CodexRoutingDocument::parse(routing).ok()
-            })
-            .is_some_and(|routing| {
-                matches!(
-                    routing,
-                    crate::codex_multirouter::schema::CodexRoutingDocument::V2(_)
-                )
-            });
+            .and_then(|routing| CodexRoutingDocument::parse(routing).ok());
 
-        if is_schema_v2_router {
-            let status = crate::codex_multirouter::projection::ensure_codex_multirouter_projection(
-                &self.db,
-                &provider.id,
-                true,
-            )
-            .map_err(|_| "projection_outputs_unconfirmed")?;
-            if status.state != crate::codex_multirouter::projection::ProjectionState::Ready {
-                return Err("projection_outputs_unconfirmed");
+        match routing {
+            Some(CodexRoutingDocument::V2(_)) => {
+                // The shared V2 publisher takes this lock around compilation
+                // and live verification.
+                drop(publish_guard);
+                let scope = if explicitly_requested {
+                    OfficialCatalogRefreshScope::ActiveRouter
+                } else {
+                    OfficialCatalogRefreshScope::Takeover
+                };
+                if router_provider_id.is_some() {
+                    // A changed shared snapshot also affects the Router that
+                    // took ownership during the fetch. It must already own the
+                    // live catalog if it differs from the requested Router.
+                    Self::verify_current_official_catalog_live_ownership(scope)?;
+                }
+                // The same fetch may wake both a workspace caller and the automatic
+                // publisher. Only the first successful publish should rewrite the
+                // outputs. Read-back compares them to the current public snapshot.
+                let status =
+                    ensure_projection_after_official_catalog_refresh(&self.db, &provider.id, scope)
+                        .map_err(|error| match error {
+                            crate::error::AppError::Conflict(_) => "active_provider_changed",
+                            _ => "projection_outputs_unconfirmed",
+                        })?;
+                if status.last_error_code.is_some() {
+                    Self::verify_current_official_catalog_live_ownership(scope)?;
+                }
+                return Ok(Some(status));
             }
-            return Ok(());
+            None if explicitly_requested => return Err("provider_not_cc_switch_router"),
+            _ => {}
         }
 
-        crate::services::provider::build_codex_live_config_for_provider(&self.db, &provider)
+        if router_provider_id.is_some() {
+            Self::verify_current_official_catalog_takeover_ownership(takeover_enabled)?;
+        }
+        let provider_revision = provider_revision.map_err(|_| "active_provider_unavailable")?;
+        // Two callers can share an upstream fetch without sharing their
+        // authorization. Once ownership is confirmed, avoid republishing the
+        // same legacy outputs unless the database or live files changed.
+        let mut completed = publication.and_then(|publication| publication.completed.lock().ok());
+        if completed
+            .as_deref()
+            .and_then(Option::as_ref)
+            .is_some_and(|stamp| {
+                stamp.matches_current(
+                    &self.db,
+                    &provider_id,
+                    provider_revision,
+                    legacy_codex_catalog_revisions,
+                )
+            })
+        {
+            return Ok(None);
+        }
+        let verify_provider_revision = || {
+            if self.db.provider_revision().ok() != Some(provider_revision) {
+                return Err(crate::error::AppError::Conflict(
+                    "Codex providers changed during official catalog refresh".to_string(),
+                ));
+            }
+            Ok(())
+        };
+        verify_provider_revision().map_err(|_| "active_provider_changed")?;
+        let settings = Self::codex_settings_for_model_catalog_projection(
+            &provider.settings_config,
+            Some(&provider),
+        );
+        let profile = crate::proxy::providers::resolve_codex_catalog_tool_profile(&provider);
+        let provider_context = crate::codex_config::codex_provider_classification_context(&self.db)
             .map_err(|_| "projection_outputs_unconfirmed")?;
-        Ok(())
+        // Apply just the catalog projection to the current takeover config. The
+        // config-only reconciler preserves the login and retries a concurrent edit.
+        crate::codex_config::reconcile_codex_live_catalog_atomic(
+            &settings,
+            profile,
+            &provider_context,
+            crate::codex_config::CodexCatalogOwner {
+                logical_provider: Some(&provider.id),
+                is_official: crate::codex_config::codex_provider_record_is_official(&provider),
+            },
+            |live_config| {
+                OfficialCatalogRefreshScope::Takeover
+                    .verify_live_config(live_config, &crate::codex_config::get_codex_config_dir())
+                    .map_err(|reason| crate::error::AppError::Config(reason.to_string()))
+            },
+            &verify_provider_revision,
+        )
+        .map_err(|error| match error {
+            crate::error::AppError::Conflict(_) => "active_provider_changed",
+            _ => "projection_outputs_unconfirmed",
+        })?;
+        verify_provider_revision().map_err(|_| "active_provider_changed")?;
+        if let Some(completed) = completed.as_deref_mut() {
+            *completed =
+                legacy_codex_catalog_revisions().map(|revisions| LegacyCatalogPublicationStamp {
+                    db: Arc::downgrade(&self.db),
+                    provider_id,
+                    provider_revision,
+                    revisions,
+                });
+        }
+        Ok(None)
+    }
+
+    fn verify_current_official_catalog_takeover_ownership(
+        takeover_enabled: Result<bool, &'static str>,
+    ) -> Result<(), &'static str> {
+        if !takeover_enabled? {
+            return Err("takeover_not_active");
+        }
+        Self::verify_current_official_catalog_live_ownership(OfficialCatalogRefreshScope::Takeover)
+    }
+
+    fn verify_current_official_catalog_live_ownership(
+        scope: OfficialCatalogRefreshScope,
+    ) -> Result<(), &'static str> {
+        let live_config =
+            crate::codex_config::read_codex_config_text().map_err(|_| "codex_config_unreadable")?;
+        scope.verify_live_config(&live_config, &crate::codex_config::get_codex_config_dir())
     }
 
     pub(crate) async fn lock_switch_for_app(
@@ -1254,12 +1449,21 @@ impl ProxyService {
     /// - 关闭：仅恢复当前 app 的 Live 配置；若无其它接管，则自动停止代理服务
     pub async fn set_takeover_for_app(&self, app_type: &str, enabled: bool) -> Result<(), String> {
         let app = parse_local_proxy_app(app_type)?;
-        let app_type_str = app.as_str();
         if enabled && app == AppType::Codex {
             crate::codex_config::prewarm_codex_projection_processes().await;
         }
-        let _guard = self.switch_locks.lock_for_app(app_type_str).await;
+        let _guard = self.lock_switch_for_app(app.as_str()).await;
+        self.set_takeover_for_app_after_switch_lock(app, enabled)
+            .await
+    }
 
+    /// The caller must hold this app's switch lock through the takeover update.
+    pub(crate) async fn set_takeover_for_app_after_switch_lock(
+        &self,
+        app: AppType,
+        enabled: bool,
+    ) -> Result<(), String> {
+        let app_type_str = app.as_str();
         if enabled && app == AppType::Codex {
             if let Some(current_id) =
                 crate::settings::get_effective_current_provider(&self.db, &AppType::Codex)
@@ -1277,6 +1481,7 @@ impl ProxyService {
         }
 
         if enabled {
+            let _transition = self.takeover_transition.read().await;
             // 1) 代理服务未运行则自动启动
             if !self.is_running().await {
                 if let Err(start_error) = self.start().await {
@@ -1439,15 +1644,8 @@ impl ProxyService {
             }
 
             // 6) 设置 proxy_config.enabled = true
-            let mut updated_config = self
-                .db
-                .get_proxy_config_for_app(app_type_str)
-                .await
-                .map_err(|e| format!("获取 {app_type_str} 配置失败: {e}"))?;
-            updated_config.enabled = true;
             self.db
-                .update_proxy_config_for_app(updated_config)
-                .await
+                .set_proxy_takeover_enabled(app_type_str, true)
                 .map_err(|e| format!("设置 {app_type_str} enabled 状态失败: {e}"))?;
 
             // 7) 兼容旧逻辑：写入 any-of 标志（失败不影响功能）
@@ -1516,15 +1714,8 @@ impl ProxyService {
             .map_err(|e| format!("删除 {app_type_str} Live 备份失败: {e}"))?;
 
         // 3) 设置 proxy_config.enabled = false
-        let mut updated_config = self
-            .db
-            .get_proxy_config_for_app(app_type_str)
-            .await
-            .map_err(|e| format!("获取 {app_type_str} 配置失败: {e}"))?;
-        updated_config.enabled = false;
         self.db
-            .update_proxy_config_for_app(updated_config)
-            .await
+            .set_proxy_takeover_enabled(app_type_str, false)
             .map_err(|e| format!("清除 {app_type_str} enabled 状态失败: {e}"))?;
         if app == AppType::Codex {
             self.on_codex_takeover_disabled(false).await;
@@ -1536,24 +1727,7 @@ impl ProxyService {
             .await
             .map_err(|e| format!("清除 {app_type_str} 健康状态失败: {e}"))?;
 
-        // 5) 若无其它接管，更新旧标志，并停止代理服务
-        // 检查是否还有其它 app 的 enabled = true
-        let any_enabled = self
-            .db
-            .is_live_takeover_active()
-            .await
-            .map_err(|e| format!("检查接管状态失败: {e}"))?;
-
-        if !any_enabled {
-            let _ = self.db.set_live_takeover_active(false).await;
-
-            if self.is_running().await {
-                // 此时没有任何 app 处于接管状态，停止服务即可
-                let _ = self.stop().await;
-            }
-        }
-
-        Ok(())
+        self.stop_if_no_takeover().await
     }
 
     /// Safely replace a verified previous CCSwitchMulti listener and restore takeover.
@@ -1636,12 +1810,13 @@ impl ProxyService {
     }
 
     /// 残留监听被释放后端口已经变空：直接完成接管恢复。
-    async fn complete_forced_recovery_without_owner(
+    async fn complete_forced_recovery_without_owner_under_switch_lock(
         &self,
         app: &AppType,
         port: u16,
     ) -> Result<ForcedPortRecoveryResult, String> {
-        self.set_takeover_for_app(app.as_str(), true).await?;
+        self.set_takeover_for_app_after_switch_lock(app.clone(), true)
+            .await?;
         let running = self.is_running().await;
         let live_matches = self.live_takeover_matches_current_proxy(app).await?;
         if !running || !live_matches {
@@ -1661,6 +1836,18 @@ impl ProxyService {
         app_type: &str,
     ) -> Result<ForcedPortRecoveryResult, String> {
         let app = parse_local_proxy_app(app_type)?;
+        if app == AppType::Codex {
+            crate::codex_config::prewarm_codex_projection_processes().await;
+        }
+        let _guard = self.lock_switch_for_app(app.as_str()).await;
+        self.recover_listener_under_switch_lock(app, true).await
+    }
+
+    async fn recover_listener_under_switch_lock(
+        &self,
+        app: AppType,
+        restart_current_listener: bool,
+    ) -> Result<ForcedPortRecoveryResult, String> {
         let port = self
             .db
             .get_proxy_config()
@@ -1689,7 +1876,9 @@ impl ProxyService {
                                     "端口 {port} 的残留监听（PID {owner_pid} 已退出）已释放：终止了 {released} 个本产品残留子进程"
                                 );
                                 return self
-                                    .complete_forced_recovery_without_owner(&app, port)
+                                    .complete_forced_recovery_without_owner_under_switch_lock(
+                                        &app, port,
+                                    )
                                     .await;
                             }
                             Ok(_) => {}
@@ -1747,7 +1936,7 @@ impl ProxyService {
                     // proxy server so restore-takeover can bind the port again;
                     // otherwise start() sees its own listener as an owner and
                     // refuses with portOwnedByUnknownOwner.
-                    if self.is_running().await {
+                    if restart_current_listener && self.is_running().await {
                         self.stop()
                             .await
                             .map_err(|error| format!("释放当前代理端口 {port} 失败: {error}"))?;
@@ -1797,7 +1986,8 @@ impl ProxyService {
             }
         }
 
-        self.set_takeover_for_app(app.as_str(), true).await?;
+        self.set_takeover_for_app_after_switch_lock(app.clone(), true)
+            .await?;
         let running = self.is_running().await;
         let live_matches = self.live_takeover_matches_current_proxy(&app).await?;
         if !running || !live_matches {
@@ -1832,7 +2022,21 @@ impl ProxyService {
             return Ok(None);
         };
 
-        self.force_release_proxy_port_and_restore_takeover(app.as_str())
+        if app == AppType::Codex {
+            crate::codex_config::prewarm_codex_projection_processes().await;
+        }
+        let _guard = self.lock_switch_for_app(app.as_str()).await;
+        let enabled = self
+            .db
+            .get_proxy_config_for_app(app.as_str())
+            .await
+            .map_err(|error| format!("读取 {} 接管状态失败: {error}", app.as_str()))?
+            .enabled;
+        if !enabled || self.is_running().await {
+            return Ok(None);
+        }
+
+        self.recover_listener_under_switch_lock(app, false)
             .await
             .map(Some)
     }
@@ -1875,15 +2079,46 @@ impl ProxyService {
         });
     }
 
+    /// Recheck persisted startup intent under the same lock used by manual
+    /// shutdown, including the handoff from a blocked activation to its retry.
+    pub(crate) async fn restore_takeover_at_startup(&self, app_type: &str) -> Result<bool, String> {
+        let app = parse_local_proxy_app(app_type)?;
+        if app == AppType::Codex {
+            crate::codex_config::prewarm_codex_projection_processes().await;
+        }
+        let _guard = self.lock_switch_for_app(app.as_str()).await;
+        let config = self
+            .db
+            .get_proxy_config_for_app(app.as_str())
+            .await
+            .map_err(|error| format!("读取 {app_type} 接管状态失败: {error}"))?;
+        if !config.enabled {
+            return Ok(false);
+        }
+        if let Err(error) = self
+            .set_takeover_for_app_after_switch_lock(app.clone(), true)
+            .await
+        {
+            if let Err(clear_error) = self
+                .set_takeover_for_app_after_switch_lock(app, false)
+                .await
+            {
+                log::error!("清除 {app_type} 代理状态失败: {clear_error}");
+            }
+            if is_port_ownership_guard_error(&error) {
+                self.schedule_pending_takeover_restore(app_type, PENDING_TAKEOVER_RESTORE_WINDOW)
+                    .await;
+            }
+            return Err(error);
+        }
+        Ok(true)
+    }
+
     /// 记录一个「端口释放后自动恢复接管」意图。
     ///
     /// 只有端口占用类失败才会走到这里：其它失败（配置损坏、备份缺失等）重复
     /// 重试没有意义，仍然由启动流程一次性报错。
-    pub async fn schedule_pending_takeover_restore(
-        &self,
-        app_type: &str,
-        window: std::time::Duration,
-    ) {
+    async fn schedule_pending_takeover_restore(&self, app_type: &str, window: std::time::Duration) {
         let mut pending = self.pending_takeover_restore.lock().await;
         let deadline = std::time::Instant::now() + window;
         match pending.as_mut() {
@@ -1916,7 +2151,28 @@ impl ProxyService {
 
     /// 每 5 秒由监听守护调用一次；在窗口期内重试端口占用导致的启动恢复失败。
     async fn retry_pending_takeover_restore(&self) {
-        let pending = { self.pending_takeover_restore.lock().await.clone() };
+        let app_type = {
+            self.pending_takeover_restore
+                .lock()
+                .await
+                .as_ref()
+                .map(|pending| pending.app_type.clone())
+        };
+        let Some(app) = app_type.and_then(|app_type| parse_local_proxy_app(&app_type).ok()) else {
+            return;
+        };
+        if app == AppType::Codex {
+            crate::codex_config::prewarm_codex_projection_processes().await;
+        }
+        let _guard = self.lock_switch_for_app(app.as_str()).await;
+        let pending = {
+            self.pending_takeover_restore
+                .lock()
+                .await
+                .as_ref()
+                .filter(|pending| pending.app_type == app.as_str())
+                .cloned()
+        };
         let Some(pending) = pending else {
             return;
         };
@@ -1946,7 +2202,7 @@ impl ProxyService {
             return;
         }
 
-        match self.set_takeover_for_app(&pending.app_type, true).await {
+        match self.set_takeover_for_app_after_switch_lock(app, true).await {
             Ok(()) => {
                 self.clear_pending_takeover_restore().await;
                 log::info!(
@@ -2025,15 +2281,8 @@ impl ProxyService {
             .await
             .map_err(|e| format!("删除 {app_type_str} Live 备份失败: {e}"))?;
 
-        let mut updated_config = self
-            .db
-            .get_proxy_config_for_app(app_type_str)
-            .await
-            .map_err(|e| format!("获取 {app_type_str} 配置失败: {e}"))?;
-        updated_config.enabled = false;
         self.db
-            .update_proxy_config_for_app(updated_config)
-            .await
+            .set_proxy_takeover_enabled(app_type_str, false)
             .map_err(|e| format!("清除 {app_type_str} enabled 状态失败: {e}"))?;
         if *app == AppType::Codex {
             self.on_codex_takeover_disabled(false).await;
@@ -2044,21 +2293,7 @@ impl ProxyService {
             .await
             .map_err(|e| format!("清除 {app_type_str} 健康状态失败: {e}"))?;
 
-        let any_enabled = self
-            .db
-            .is_live_takeover_active()
-            .await
-            .map_err(|e| format!("妫€鏌ユ帴绠＄姸鎬佸け璐? {e}"))?;
-
-        if !any_enabled {
-            let _ = self.db.set_live_takeover_active(false).await;
-
-            if self.is_running().await {
-                let _ = self.stop().await;
-            }
-        }
-
-        Ok(())
+        self.stop_if_no_takeover().await
     }
 
     /// 在 ProviderService 已经持有 app 切换锁时启用单应用接管，并切到指定 provider。
@@ -2070,7 +2305,8 @@ impl ProxyService {
         &self,
         app_type: &AppType,
         provider_id: &str,
-    ) -> Result<(), String> {
+    ) -> Result<Option<ActivationProjection>, String> {
+        let _transition = self.takeover_transition.read().await;
         let app_type_str = app_type.as_str();
         let previous_current = crate::settings::get_effective_current_provider(&self.db, app_type)
             .map_err(|e| format!("读取当前 provider 失败: {e}"))?;
@@ -2113,14 +2349,17 @@ impl ProxyService {
         crate::settings::set_current_provider(app_type, Some(provider_id))
             .map_err(|e| format!("更新本地当前 provider 失败: {e}"))?;
 
-        if let Err(e) = self.takeover_live_config_strict(app_type).await {
-            if let Some(previous_id) = previous_current.as_deref() {
-                let _ = self.db.set_current_provider(app_type_str, previous_id);
-                let _ = crate::settings::set_current_provider(app_type, Some(previous_id));
+        let projection = match self.takeover_live_config_strict_inner(app_type, true).await {
+            Ok(projection) => projection,
+            Err(e) => {
+                if let Some(previous_id) = previous_current.as_deref() {
+                    let _ = self.db.set_current_provider(app_type_str, previous_id);
+                    let _ = crate::settings::set_current_provider(app_type, Some(previous_id));
+                }
+                let _ = self.restore_live_config_for_app_inner(app_type).await;
+                return Err(e);
             }
-            let _ = self.restore_live_config_for_app_inner(app_type).await;
-            return Err(e);
-        }
+        };
         let provider = self
             .db
             .get_provider_by_id(provider_id, app_type_str)
@@ -2129,15 +2368,8 @@ impl ProxyService {
         self.update_live_backup_from_provider_inner(app_type_str, &provider)
             .await?;
 
-        let mut updated_config = self
-            .db
-            .get_proxy_config_for_app(app_type_str)
-            .await
-            .map_err(|e| format!("读取 {app_type_str} 接管配置失败: {e}"))?;
-        updated_config.enabled = true;
         self.db
-            .update_proxy_config_for_app(updated_config)
-            .await
+            .set_proxy_takeover_enabled(app_type_str, true)
             .map_err(|e| format!("设置 {app_type_str} 接管状态失败: {e}"))?;
         let _ = self.db.set_live_takeover_active(true).await;
 
@@ -2155,16 +2387,13 @@ impl ProxyService {
                 let _ = self.db.set_current_provider(app_type_str, previous_id);
                 let _ = crate::settings::set_current_provider(app_type, Some(previous_id));
             }
-            if let Ok(mut config) = self.db.get_proxy_config_for_app(app_type_str).await {
-                config.enabled = false;
-                let _ = self.db.update_proxy_config_for_app(config).await;
-            }
+            let _ = self.db.set_proxy_takeover_enabled(app_type_str, false);
             let _ = self.restore_live_config_for_app_inner(app_type).await;
             return Err(e);
         }
 
         self.run_post_takeover_lifecycle(app_type).await;
-        Ok(())
+        Ok(projection)
     }
 
     pub fn disable_takeover_for_app_sync(&self, app_type: &AppType) -> Result<(), String> {
@@ -2174,14 +2403,9 @@ impl ProxyService {
         futures::executor::block_on(self.db.delete_live_backup(app_type_str))
             .map_err(|e| format!("删除 {app_type_str} Live 备份失败: {e}"))?;
 
-        let mut config =
-            futures::executor::block_on(self.db.get_proxy_config_for_app(app_type_str))
-                .map_err(|e| format!("获取 {app_type_str} 配置失败: {e}"))?;
-        if config.enabled {
-            config.enabled = false;
-            futures::executor::block_on(self.db.update_proxy_config_for_app(config))
-                .map_err(|e| format!("清除 {app_type_str} enabled 状态失败: {e}"))?;
-        }
+        self.db
+            .set_proxy_takeover_enabled(app_type_str, false)
+            .map_err(|e| format!("清除 {app_type_str} enabled 状态失败: {e}"))?;
 
         futures::executor::block_on(self.db.clear_provider_health_for_app(app_type_str))
             .map_err(|e| format!("清除 {app_type_str} 健康状态失败: {e}"))?;
@@ -2491,6 +2715,29 @@ impl ProxyService {
 
     /// 停止代理服务器
     pub async fn stop(&self) -> Result<(), String> {
+        if self.stop_listener().await? {
+            Ok(())
+        } else {
+            Err("代理服务器未运行".to_string())
+        }
+    }
+
+    pub(crate) async fn stop_if_no_takeover(&self) -> Result<(), String> {
+        let _transition = self.takeover_transition.write().await;
+        let any_enabled = self
+            .db
+            .is_live_takeover_active()
+            .await
+            .map_err(|e| format!("检查接管状态失败: {e}"))?;
+        if !any_enabled {
+            if let Err(error) = self.stop_listener().await {
+                log::warn!("无应用接管时停止代理服务失败: {error}");
+            }
+        }
+        Ok(())
+    }
+
+    async fn stop_listener(&self) -> Result<bool, String> {
         if let Some(server) = self.server.write().await.take() {
             server
                 .stop()
@@ -2512,9 +2759,9 @@ impl ProxyService {
             }
 
             log::info!("代理服务器已停止");
-            Ok(())
+            Ok(true)
         } else {
-            Err("代理服务器未运行".to_string())
+            Ok(false)
         }
     }
 
@@ -2523,6 +2770,7 @@ impl ProxyService {
     /// Live config is not ownership proof after takeover has been disabled, so
     /// it must never trigger a new projection into the user's catalog.
     pub(crate) async fn reconcile_codex_owned_projection_on_startup(&self) -> Result<bool, String> {
+        let _guard = self.lock_switch_for_app(AppType::Codex.as_str()).await;
         let takeover_config = self
             .db
             .get_proxy_config_for_app(AppType::Codex.as_str())
@@ -2554,42 +2802,42 @@ impl ProxyService {
     ///
     /// 会清除 settings 表中的代理状态，下次启动不会自动恢复。
     pub async fn stop_with_restore(&self) -> Result<(), String> {
+        // Activation takes its app switch lock before the transition lock.
+        // Hold all four app locks until restoration and backup retirement
+        // finish so a new activation cannot be erased by this shutdown.
+        let _switch_guards = self.lock_takeover_apps().await;
+        let _transition = self.takeover_transition.write().await;
+        self.clear_pending_takeover_restore().await;
+
         // 1. 停止代理服务器（即使未运行也继续执行恢复逻辑）
         if let Err(e) = self.stop().await {
             log::warn!("停止代理服务器失败（将继续恢复 Live 配置）: {e}");
         }
 
         // 2. 恢复原始 Live 配置
-        self.restore_live_configs().await?;
+        self.restore_live_configs_under_switch_locks(
+            LiveRestorePolicy::PreserveCurrentUnownedWhenDisabled,
+        )
+        .await?;
 
-        // 3. 清除 proxy_config 表中的接管状态（兼容旧版）
-        self.db
-            .set_live_takeover_active(false)
-            .await
-            .map_err(|e| format!("清除接管状态失败: {e}"))?;
-
-        // 4. 清除所有应用的 enabled 状态（用户手动关闭，不需要下次自动恢复）
-        for app_type in ["claude", "codex", "gemini", "grokbuild"] {
-            let _guard = self.switch_locks.lock_for_app(app_type).await;
-            if let Ok(mut config) = self.db.get_proxy_config_for_app(app_type).await {
-                if config.enabled {
-                    config.enabled = false;
-                    if let Err(e) = self.db.update_proxy_config_for_app(config).await {
-                        log::warn!("清除 {app_type} enabled 状态失败: {e}");
-                        continue;
-                    }
-                }
-                if app_type == AppType::Codex.as_str() {
-                    self.on_codex_takeover_disabled(false).await;
-                }
+        // Retain each backup until its authoritative takeover flag is cleared.
+        let mut errors = Vec::new();
+        for app in TAKEOVER_APPS {
+            let app_type = app.as_str();
+            if let Err(e) = self.db.set_proxy_takeover_enabled(app_type, false) {
+                errors.push(format!("清除 {app_type} enabled 状态失败: {e}"));
+                continue;
+            }
+            if app == AppType::Codex {
+                self.on_codex_takeover_disabled(false).await;
+            }
+            if let Err(e) = self.db.delete_live_backup(app_type).await {
+                errors.push(format!("删除 {app_type} 备份失败: {e}"));
             }
         }
-
-        // 5. 删除备份
-        self.db
-            .delete_all_live_backups()
-            .await
-            .map_err(|e| format!("删除备份失败: {e}"))?;
+        if !errors.is_empty() {
+            return Err(errors.join("；"));
+        }
 
         // 6. 重置健康状态（让健康徽章恢复为正常）
         self.db
@@ -2642,10 +2890,7 @@ impl ProxyService {
                     log::error!(
                         "退出时无法保留 {app_type_str} 干净 Live 备份；已停用该应用的自动接管，避免下次启动覆盖用户配置: {error}"
                     );
-                    if let Ok(mut config) = self.db.get_proxy_config_for_app(app_type_str).await {
-                        config.enabled = false;
-                        let _ = self.db.update_proxy_config_for_app(config).await;
-                    }
+                    let _ = self.db.set_proxy_takeover_enabled(app_type_str, false);
                 }
             } else if let Err(error) = self.db.delete_live_backup(app_type_str).await {
                 log::warn!("删除 {app_type_str} Live 备份失败: {error}");
@@ -2687,6 +2932,7 @@ impl ProxyService {
             if Self::live_has_proxy_placeholder_for_app(&AppType::Codex, &config) {
                 log::warn!("codex Live 已被代理接管，不备份（避免把代理配置固化进备份槽）；下次 stop 会从 SSOT 重建 Live");
             } else {
+                let config = Self::capture_live_backup_catalog(&AppType::Codex, config)?;
                 let json_str = serde_json::to_string(&config)
                     .map_err(|e| format!("序列化 Codex 配置失败: {e}"))?;
                 self.db
@@ -2750,6 +2996,7 @@ impl ProxyService {
                 .map(|_| ());
         }
 
+        let config = Self::capture_live_backup_catalog(app_type, config)?;
         let json_str = serde_json::to_string(&config)
             .map_err(|e| format!("序列化 {app_type_str} 配置失败: {e}"))?;
         self.db
@@ -2784,16 +3031,19 @@ impl ProxyService {
             }
         }
 
-        if let Ok(config) = self.read_live_config_for_app(app_type) {
-            if !Self::live_has_proxy_placeholder_for_app(app_type, &config) {
-                let json = serde_json::to_string(&config)
-                    .map_err(|e| format!("序列化 {app_type_str} 配置失败: {e}"))?;
-                self.db
-                    .save_live_backup(app_type_str, &json)
-                    .await
-                    .map_err(|e| format!("备份 {app_type_str} 配置失败: {e}"))?;
-                return Ok(true);
-            }
+        let live_backup = self
+            .read_live_config_for_app(app_type)
+            .ok()
+            .filter(|config| !Self::live_has_proxy_placeholder_for_app(app_type, config))
+            .and_then(|config| Self::capture_live_backup_catalog(app_type, config).ok());
+        if let Some(config) = live_backup {
+            let json = serde_json::to_string(&config)
+                .map_err(|e| format!("序列化 {app_type_str} 配置失败: {e}"))?;
+            self.db
+                .save_live_backup(app_type_str, &json)
+                .await
+                .map_err(|e| format!("备份 {app_type_str} 配置失败: {e}"))?;
+            return Ok(true);
         }
 
         let provider = self.require_current_provider_for_app(app_type)?;
@@ -2981,8 +3231,19 @@ impl ProxyService {
 
     /// 接管指定应用的 Live 配置（严格模式：目标配置不存在则返回错误）
     async fn takeover_live_config_strict(&self, app_type: &AppType) -> Result<(), String> {
+        self.takeover_live_config_strict_inner(app_type, false)
+            .await
+            .map(|_| ())
+    }
+
+    async fn takeover_live_config_strict_inner(
+        &self,
+        app_type: &AppType,
+        capture_activation: bool,
+    ) -> Result<Option<ActivationProjection>, String> {
         let (proxy_url, proxy_codex_base_url) = self.build_proxy_urls().await?;
         let proxy_grok_base_url = format!("{}/grokbuild/v1", proxy_url.trim_end_matches('/'));
+        let mut activation_projection = None;
 
         match app_type {
             AppType::Claude => {
@@ -3010,7 +3271,11 @@ impl ProxyService {
                     self.codex_respect_system_proxy_enabled(),
                 )?;
 
-                self.write_codex_takeover_live_for_provider(&live_config, Some(&codex_provider))?;
+                activation_projection = self.write_codex_takeover_live_for_activation(
+                    &live_config,
+                    &codex_provider,
+                    capture_activation,
+                )?;
                 log::info!("Codex Live 配置已接管，代理地址: {proxy_codex_base_url}");
             }
             AppType::Gemini => {
@@ -3046,7 +3311,7 @@ impl ProxyService {
             _ => return Err("该应用不支持代理功能".to_string()),
         }
 
-        Ok(())
+        Ok(activation_projection)
     }
 
     /// 接管指定应用的 Live 配置（尽力而为：配置不存在/读取失败则跳过）
@@ -3198,16 +3463,27 @@ impl ProxyService {
         &self,
         policy: LiveRestorePolicy,
     ) -> Result<(), String> {
+        let _switch_guards = self.lock_takeover_apps().await;
+        self.restore_live_configs_under_switch_locks(policy).await
+    }
+
+    async fn lock_takeover_apps(&self) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
+        let mut guards = Vec::with_capacity(TAKEOVER_APPS.len());
+        for app in TAKEOVER_APPS {
+            guards.push(self.switch_locks.lock_for_app(app.as_str()).await);
+        }
+        guards
+    }
+
+    async fn restore_live_configs_under_switch_locks(
+        &self,
+        policy: LiveRestorePolicy,
+    ) -> Result<(), String> {
         let mut errors = Vec::new();
 
-        for app_type in [
-            AppType::Claude,
-            AppType::Codex,
-            AppType::Gemini,
-            AppType::GrokBuild,
-        ] {
+        for app_type in TAKEOVER_APPS {
             if let Err(e) = self
-                .restore_live_config_for_app_with_policy(&app_type, policy)
+                .restore_live_config_under_switch_lock(&app_type, policy)
                 .await
             {
                 let mut outcome = crate::services::recovery_outcome::RecoveryOutcome::for_app(
@@ -3230,21 +3506,39 @@ impl ProxyService {
         }
     }
 
+    #[cfg(test)]
     async fn restore_live_config_for_app_with_policy(
         &self,
         app_type: &AppType,
         policy: LiveRestorePolicy,
     ) -> Result<(), String> {
         let _guard = self.switch_locks.lock_for_app(app_type.as_str()).await;
-        // A previous takeover backup can outlive the takeover itself. During
-        // crash recovery, a valid current native/direct configuration belongs
-        // to the user and must not be replaced by that older snapshot. Keep the
-        // decision under the same lock as restore and provider switching.
-        if policy == LiveRestorePolicy::PreserveCurrentUnowned
-            && self.current_unowned_live_can_be_preserved(app_type)
-        {
+        self.restore_live_config_under_switch_lock(app_type, policy)
+            .await
+    }
+
+    async fn restore_live_config_under_switch_lock(
+        &self,
+        app_type: &AppType,
+        policy: LiveRestorePolicy,
+    ) -> Result<(), String> {
+        // A previous takeover backup can outlive the takeover itself. Evaluate
+        // both persisted and live ownership under the app's switch lock.
+        let preserve_unowned = match policy {
+            LiveRestorePolicy::RestoreBackup => false,
+            LiveRestorePolicy::PreserveCurrentUnowned => true,
+            LiveRestorePolicy::PreserveCurrentUnownedWhenDisabled => {
+                let app = app_type.as_str();
+                let (enabled, _) = self
+                    .db
+                    .try_get_proxy_flags_sync(app)
+                    .map_err(|error| format!("读取 {app} 接管状态失败: {error}"))?;
+                !enabled
+            }
+        };
+        if preserve_unowned && self.current_unowned_live_can_be_preserved(app_type) {
             log::debug!(
-                "{} current Live is valid and no longer taken over; preserving it during crash recovery",
+                "{} current Live is valid and unowned; preserving it during restore",
                 app_type.as_str()
             );
             return Ok(());
@@ -3600,6 +3894,37 @@ impl ProxyService {
             }
             _ => Ok(false),
         }
+    }
+
+    /// Called while profile apply holds the Codex switch lock.
+    pub(crate) async fn can_hot_switch_codex_for_profile_apply_locked(&self) -> bool {
+        let app = AppType::Codex;
+        if !self.is_running().await
+            || !self
+                .db
+                .get_proxy_config_for_app(app.as_str())
+                .await
+                .is_ok_and(|config| config.enabled)
+            || !self
+                .live_takeover_matches_current_proxy(&app)
+                .await
+                .unwrap_or(false)
+        {
+            return false;
+        }
+
+        let Ok(Some(backup)) = self.db.get_live_backup(app.as_str()).await else {
+            return false;
+        };
+        let Ok(config) = serde_json::from_str::<Value>(&backup.original_config) else {
+            return false;
+        };
+        config
+            .get("config")
+            .and_then(Value::as_str)
+            .is_some_and(|text| crate::codex_config::validate_config_toml(text).is_ok())
+            && config.get("auth").is_none_or(Value::is_object)
+            && !Self::live_has_proxy_placeholder_for_app(&app, &config)
     }
 
     /// 校验刚写入的接管配置是否真的能被客户端命中。
@@ -3969,7 +4294,7 @@ impl ProxyService {
     }
 
     /// 仅供已持有 per-app 切换锁的调用方使用。
-    async fn update_live_backup_from_provider_inner(
+    pub(crate) async fn update_live_backup_from_provider_inner(
         &self,
         app_type: &str,
         provider: &Provider,
@@ -4082,12 +4407,52 @@ impl ProxyService {
         app_type: &str,
         provider_id: &str,
     ) -> Result<HotSwitchOutcome, String> {
+        self.hot_switch_provider_with_policy(app_type, provider_id, None, false)
+            .await
+            .map(|(outcome, _)| outcome)
+    }
+
+    pub(crate) async fn hot_switch_provider_capturing_activation(
+        &self,
+        app_type: &str,
+        provider_id: &str,
+    ) -> Result<Option<ActivationProjection>, String> {
+        self.hot_switch_provider_with_policy(app_type, provider_id, None, true)
+            .await
+            .map(|(_, projection)| projection)
+    }
+
+    pub(crate) async fn hot_switch_failover_provider_after_switch_lock(
+        &self,
+        app_type: &str,
+        provider_id: &str,
+        reason: AutomaticSwitchReason,
+    ) -> Result<HotSwitchOutcome, String> {
+        self.hot_switch_provider_with_policy(app_type, provider_id, Some(reason), false)
+            .await
+            .map(|(outcome, _)| outcome)
+    }
+
+    async fn hot_switch_provider_with_policy(
+        &self,
+        app_type: &str,
+        provider_id: &str,
+        automatic_reason: Option<AutomaticSwitchReason>,
+        capture_activation: bool,
+    ) -> Result<(HotSwitchOutcome, Option<ActivationProjection>), String> {
         let app_type_enum = parse_local_proxy_app(app_type)?;
         let provider = self
             .db
             .get_provider_by_id(provider_id, app_type)
-            .map_err(|e| format!("读取供应商失败: {e}"))?
-            .ok_or_else(|| format!("供应商不存在: {provider_id}"))?;
+            .map_err(|e| format!("读取供应商失败: {e}"))?;
+        let provider = match provider {
+            Some(provider) => provider,
+            None if automatic_reason.is_some() => return Ok((HotSwitchOutcome::default(), None)),
+            None => return Err(format!("供应商不存在: {provider_id}")),
+        };
+        if automatic_reason.is_some() && !provider.in_failover_queue {
+            return Ok((HotSwitchOutcome::default(), None));
+        }
 
         // Defense-in-depth: only the built-in Codex official provider supports
         // native OpenAI auth passthrough during takeover.
@@ -4106,8 +4471,32 @@ impl ProxyService {
         let previous_provider_id =
             crate::settings::get_effective_current_provider(&self.db, &app_type_enum)
                 .map_err(|e| format!("读取当前供应商失败: {e}"))?;
-        let previous_local_provider_id = crate::settings::get_current_provider(&app_type_enum);
         let logical_target_changed = previous_provider_id.as_deref() != Some(provider_id);
+        if automatic_reason.is_some() && !logical_target_changed {
+            return Ok((HotSwitchOutcome::default(), None));
+        }
+        if matches!(automatic_reason, Some(AutomaticSwitchReason::Recovery)) {
+            let queue = self
+                .db
+                .get_failover_queue(app_type)
+                .map_err(|error| error.to_string())?;
+            let queue_priority = |id: &str| {
+                queue
+                    .iter()
+                    .find(|item| item.provider_id == id)
+                    .and_then(|item| item.sort_index)
+            };
+            let recovered_order = queue_priority(provider_id);
+            let current_order = previous_provider_id.as_deref().and_then(queue_priority);
+            let higher_priority = matches!(
+                (recovered_order, current_order),
+                (Some(recovered), Some(current)) if recovered < current
+            );
+            if !higher_priority {
+                return Ok((HotSwitchOutcome::default(), None));
+            }
+        }
+        let previous_local_provider_id = crate::settings::get_current_provider(&app_type_enum);
 
         let has_backup = self
             .db
@@ -4130,17 +4519,20 @@ impl ProxyService {
         } else {
             None
         };
-        let previous_live_before_direct_write =
-            if has_backup && !live_taken_over && matches!(app_type_enum, AppType::Codex) {
-                Some(
-                    self.read_codex_live()
-                        .map_err(|error| format!("读取 Codex 原 Live 配置失败: {error}"))?,
-                )
-            } else {
-                None
-            };
+        let previous_live_before_direct_write = if has_backup
+            && !live_taken_over
+            && matches!(app_type_enum, AppType::Codex)
+        {
+            Some(
+                self.read_codex_live()
+                    .and_then(|config| Self::capture_live_backup_catalog(&AppType::Codex, config))
+                    .map_err(|error| format!("读取 Codex 原 Live 配置失败: {error}"))?,
+            )
+        } else {
+            None
+        };
 
-        let prepare_result: Result<(), String> = async {
+        let prepare_result: Result<Option<ActivationProjection>, String> = async {
             if should_sync_backup {
                 self.update_live_backup_from_provider_inner(app_type, &provider)
                     .await?;
@@ -4149,8 +4541,12 @@ impl ProxyService {
                     self.sync_claude_live_from_provider_while_proxy_active(&provider)
                         .await?;
                 } else if live_taken_over && matches!(app_type_enum, AppType::Codex) {
-                    self.sync_codex_live_from_provider_while_proxy_active(&provider)
-                        .await?;
+                    return self
+                        .sync_codex_live_from_provider_while_proxy_active_inner(
+                            &provider,
+                            capture_activation,
+                        )
+                        .await;
                 } else if live_taken_over && matches!(app_type_enum, AppType::GrokBuild) {
                     self.sync_grok_live_from_provider_while_proxy_active(&provider)
                         .await?;
@@ -4214,22 +4610,25 @@ impl ProxyService {
                 .map_err(|e| format!("写入 Codex 配置失败: {e}"))?;
             }
 
-            Ok(())
+            Ok(None)
         }
         .await;
 
-        if let Err(error) = prepare_result {
-            self.rollback_hot_switch_preparation(
-                &app_type_enum,
-                previous_backup.as_ref(),
-                previous_provider_id.as_deref(),
-                should_sync_backup,
-                live_taken_over,
-                previous_live_before_direct_write.as_ref(),
-            )
-            .await;
-            return Err(error);
-        }
+        let written_projection = match prepare_result {
+            Ok(projection) => projection,
+            Err(error) => {
+                self.rollback_hot_switch_preparation(
+                    &app_type_enum,
+                    previous_backup.as_ref(),
+                    previous_provider_id.as_deref(),
+                    should_sync_backup,
+                    live_taken_over,
+                    previous_live_before_direct_write.as_ref(),
+                )
+                .await;
+                return Err(error);
+            }
+        };
 
         if let Err(error) = crate::settings::set_current_provider(&app_type_enum, Some(provider_id))
         {
@@ -4244,27 +4643,31 @@ impl ProxyService {
             .await;
             return Err(format!("更新本地当前供应商失败: {error}"));
         }
-        if let Err(error) = self
-            .db
-            .set_current_provider(app_type_enum.as_str(), provider_id)
-        {
-            if let Err(rollback_error) = crate::settings::set_current_provider(
-                &app_type_enum,
-                previous_local_provider_id.as_deref(),
-            ) {
-                log::error!("数据库切换失败后恢复本地当前供应商失败: {rollback_error}");
+        let prepared_revision = written_projection
+            .as_ref()
+            .and_then(ActivationProjection::provider_revision);
+        let selection = self.commit_hot_switch_provider(app_type, provider_id, prepared_revision);
+        let selection_revision = match selection {
+            Ok(revision) => revision,
+            Err(error) => {
+                if let Err(rollback_error) = crate::settings::set_current_provider(
+                    &app_type_enum,
+                    previous_local_provider_id.as_deref(),
+                ) {
+                    log::error!("数据库切换失败后恢复本地当前供应商失败: {rollback_error}");
+                }
+                self.rollback_hot_switch_preparation(
+                    &app_type_enum,
+                    previous_backup.as_ref(),
+                    previous_provider_id.as_deref(),
+                    should_sync_backup,
+                    live_taken_over,
+                    previous_live_before_direct_write.as_ref(),
+                )
+                .await;
+                return Err(format!("更新当前供应商失败: {error}"));
             }
-            self.rollback_hot_switch_preparation(
-                &app_type_enum,
-                previous_backup.as_ref(),
-                previous_provider_id.as_deref(),
-                should_sync_backup,
-                live_taken_over,
-                previous_live_before_direct_write.as_ref(),
-            )
-            .await;
-            return Err(format!("更新当前供应商失败: {error}"));
-        }
+        };
 
         if let Some(server) = self.server.read().await.as_ref() {
             server
@@ -4272,9 +4675,33 @@ impl ProxyService {
                 .await;
         }
 
-        Ok(HotSwitchOutcome {
-            logical_target_changed,
-        })
+        let written_projection = written_projection
+            .zip(selection_revision)
+            .map(|(projection, revision)| projection.after_provider_selection(revision));
+        Ok((
+            HotSwitchOutcome {
+                logical_target_changed,
+            },
+            written_projection,
+        ))
+    }
+
+    fn commit_hot_switch_provider(
+        &self,
+        app_type: &str,
+        provider_id: &str,
+        prepared_revision: Option<crate::database::ProviderRevision>,
+    ) -> Result<Option<crate::database::ProviderRevision>, crate::error::AppError> {
+        if let Some(prepared) = prepared_revision {
+            if let crate::database::CurrentProviderSelection::Committed(receipt) = self
+                .db
+                .set_current_provider_with_revision(app_type, provider_id, Some(prepared))?
+            {
+                return Ok(receipt);
+            }
+        }
+        self.db.set_current_provider(app_type, provider_id)?;
+        Ok(None)
     }
 
     #[cfg(test)]
@@ -4498,31 +4925,156 @@ impl ProxyService {
         &self,
         pool_policy: &crate::proxy::providers::codex_oauth_auth::CodexAccountPoolPolicy,
     ) -> Result<CodexAuthFacadeReprojectionOutcome, String> {
-        self.reproject_current_codex_auth_facade_with_policy(Some(pool_policy), true)
+        let Some(provider) = self.get_current_provider_for_app(&AppType::Codex)? else {
+            return Ok(CodexAuthFacadeReprojectionOutcome::default());
+        };
+        self.reproject_current_codex_auth_facade_with_policy(&provider, Some(pool_policy), true)
     }
 
-    /// Rebuild the current Codex authentication facade after the canonical
-    /// OpenAI Official Provider changes. This covers both direct takeover and
-    /// an active MultiRouter that references the Provider.
+    /// Rebuild direct and legacy takeover authentication when the canonical
+    /// OpenAI Official Provider changes. V2 finalizes this with the catalog.
     pub fn reproject_current_codex_auth_facade_for_provider_change(
         &self,
     ) -> Result<CodexAuthFacadeReprojectionOutcome, String> {
+        let Some(provider) = self.get_current_provider_for_app(&AppType::Codex)? else {
+            return Ok(CodexAuthFacadeReprojectionOutcome::default());
+        };
+        if crate::services::provider::ProviderService::is_codex_schema_v2_router(
+            &AppType::Codex,
+            &provider,
+        ) {
+            return Ok(CodexAuthFacadeReprojectionOutcome::default());
+        }
         let pool_policy =
             crate::proxy::providers::codex_oauth_auth::read_persisted_account_pool_policy(
                 &crate::config::get_app_config_dir(),
             )
             .map_err(|error| format!("读取 Codex OAuth 账号池策略失败: {error}"))?;
-        self.reproject_current_codex_auth_facade_with_policy(pool_policy.as_ref(), false)
+        self.reproject_current_codex_auth_facade_with_policy(&provider, pool_policy.as_ref(), false)
+    }
+
+    /// Plan the authentication portion of an active schema-v2 Router's live
+    /// projection. Recheck the live ownership markers on each config retry.
+    pub(crate) fn plan_codex_v2_takeover_auth_config(
+        db: &Database,
+        artifact: &crate::codex_multirouter::projection::CodexRoutingProjectionArtifact,
+        live_config: &str,
+        providers_by_id: &HashMap<String, Provider>,
+    ) -> Result<Option<String>, crate::error::AppError> {
+        use crate::error::AppError;
+        use crate::proxy::providers::CodexMultiRouterAuthFacade;
+
+        let router_provider_id = &artifact.router_provider_id;
+        if !artifact.compiled.routes.iter().any(|route| {
+            route.enabled && route.target_provider_id == crate::database::CODEX_OFFICIAL_PROVIDER_ID
+        }) {
+            return Ok(None);
+        }
+        let provider_id = crate::codex_config::CC_SWITCH_CODEX_ROUTER_MODEL_PROVIDER_ID;
+        let mut document = live_config.parse::<DocumentMut>().map_err(|error| {
+            AppError::Config(format!("解析当前 Codex config.toml 失败: {error}"))
+        })?;
+        if document.get("model_provider").and_then(Item::as_str) != Some(provider_id) {
+            return Ok(None);
+        }
+        let Some(live_provider) = document
+            .get("model_providers")
+            .and_then(|providers| providers.get(provider_id))
+        else {
+            return Ok(None);
+        };
+        let local_base_url = live_provider
+            .get("base_url")
+            .and_then(Item::as_str)
+            .and_then(|url| url::Url::parse(url).ok())
+            .is_some_and(|url| {
+                url.scheme() == "http"
+                    && url.host_str().is_some_and(|host| {
+                        crate::proxy::listener_address::takeover_listen_ip(host).is_ok()
+                    })
+            });
+        if !local_base_url {
+            return Ok(None);
+        }
+        let bearer_token = live_provider
+            .get("experimental_bearer_token")
+            .and_then(Item::as_str);
+        let has_router_marker = live_provider
+            .get("http_headers")
+            .and_then(|headers| headers.get("x-cc-switch-proxy-mode"))
+            .and_then(Item::as_str)
+            == Some("router");
+        if bearer_token != Some(PROXY_TOKEN_PLACEHOLDER) && !has_router_marker {
+            return Ok(None);
+        }
+        if crate::codex_multirouter::active_codex_router_id(db)?.as_ref()
+            != Some(router_provider_id)
+        {
+            return Ok(None);
+        }
+
+        let provider = providers_by_id
+            .get(router_provider_id)
+            .ok_or_else(|| AppError::Config("当前 Codex Router 认证上下文不可用".to_string()))?;
+        let pool_policy = if Self::codex_provider_uses_account_pool(provider, Some(providers_by_id))
+        {
+            crate::proxy::providers::codex_oauth_auth::read_persisted_account_pool_policy(
+                &crate::config::get_app_config_dir(),
+            )
+            .map_err(|error| {
+                AppError::Config(format!("读取 Codex OAuth 账号池策略失败: {error}"))
+            })?
+        } else {
+            None
+        };
+        let target = crate::proxy::providers::classify_codex_provider_auth_facade(
+            provider,
+            Some(providers_by_id),
+            pool_policy.as_ref(),
+        );
+        let (expected_marker, expected_bearer) = match target {
+            CodexMultiRouterAuthFacade::NativeMixed => (Some("router"), None),
+            CodexMultiRouterAuthFacade::FullyManaged => (None, Some(PROXY_TOKEN_PLACEHOLDER)),
+            CodexMultiRouterAuthFacade::LegacyPreserved => return Ok(None),
+        };
+        let matches_target = |provider: &Item| {
+            let requires_openai_auth =
+                provider.get("requires_openai_auth").and_then(Item::as_bool) == Some(true);
+            let bearer = provider
+                .get("experimental_bearer_token")
+                .and_then(Item::as_str);
+            let marker = provider
+                .get("http_headers")
+                .and_then(|headers| headers.get("x-cc-switch-proxy-mode"))
+                .and_then(Item::as_str);
+            requires_openai_auth && marker == expected_marker && bearer == expected_bearer
+        };
+        let can_install_alias = document["model_providers"].is_table() && live_provider.is_table();
+        let alias_matches = document["model_providers"]
+            .get(crate::codex_config::CC_SWITCH_CODEX_MODEL_PROVIDER_ID)
+            .is_some_and(|alias| {
+                !crate::codex_config::codex_provider_table_has_custom_history_alias_marker(alias)
+                    || matches_target(alias)
+            });
+        if matches_target(live_provider) && (!can_install_alias || alias_matches) {
+            return Ok(None);
+        }
+        Self::apply_codex_multirouter_auth_facade_to_doc(&mut document, provider_id, target);
+        if let Some(providers) = document["model_providers"]
+            .as_table_mut()
+            .filter(|_| can_install_alias)
+        {
+            crate::codex_config::install_codex_custom_history_proxy_alias(providers, provider_id)?;
+        }
+        Ok(Some(document.to_string()))
     }
 
     fn reproject_current_codex_auth_facade_with_policy(
         &self,
+        provider: &Provider,
         pool_policy: Option<&crate::proxy::providers::codex_oauth_auth::CodexAccountPoolPolicy>,
         only_if_account_pool: bool,
     ) -> Result<CodexAuthFacadeReprojectionOutcome, String> {
-        let Some(provider) = self.get_current_provider_for_app(&AppType::Codex)? else {
-            return Ok(CodexAuthFacadeReprojectionOutcome::default());
-        };
         let providers_by_id = self
             .db
             .get_all_providers(AppType::Codex.as_str())
@@ -4530,13 +5082,13 @@ impl ProxyService {
             .into_iter()
             .collect::<HashMap<_, _>>();
         if only_if_account_pool
-            && !Self::codex_provider_uses_account_pool(&provider, Some(&providers_by_id))
+            && !Self::codex_provider_uses_account_pool(provider, Some(&providers_by_id))
         {
             return Ok(CodexAuthFacadeReprojectionOutcome::default());
         }
 
         let target = crate::proxy::providers::classify_codex_provider_auth_facade(
-            &provider,
+            provider,
             Some(&providers_by_id),
             pool_policy,
         );
@@ -4561,7 +5113,7 @@ impl ProxyService {
         let current_doc = config_text
             .parse::<DocumentMut>()
             .map_err(|error| format!("解析当前 Codex config.toml 失败: {error}"))?;
-        let is_multirouter = Self::codex_provider_has_enabled_routing(Some(&provider));
+        let is_multirouter = Self::codex_provider_has_enabled_routing(Some(provider));
         let provider_id = if is_multirouter {
             crate::codex_config::CC_SWITCH_CODEX_ROUTER_MODEL_PROVIDER_ID
         } else if crate::settings::unify_codex_session_history() {
@@ -4575,7 +5127,7 @@ impl ProxyService {
         let updated = Self::apply_codex_proxy_toml_config_with_pool_policy_and_system_proxy_policy(
             config_text,
             &base_url,
-            Some(&provider),
+            Some(provider),
             Some(&providers_by_id),
             pool_policy,
             self.codex_respect_system_proxy_enabled(),
@@ -4589,7 +5141,7 @@ impl ProxyService {
             Self::apply_codex_auth_facade_to_doc(&mut updated_doc, provider_id, target, None);
         }
         live["config"] = json!(updated_doc.to_string());
-        self.write_codex_takeover_live_for_provider(&live, Some(&provider))?;
+        self.write_codex_takeover_live_for_provider(&live, Some(provider))?;
 
         let facade_changed = current != target;
         if facade_changed {
@@ -4622,27 +5174,38 @@ impl ProxyService {
 
     /// Apply the user-selected Codex system-proxy policy immediately when the
     /// local Codex config is already owned by takeover.
+    /// The caller holds the Codex switch lock across the database update.
     pub(crate) fn sync_codex_system_proxy_policy_while_takeover_active(
         &self,
     ) -> Result<(), String> {
+        use crate::codex_config::{self, get_codex_auth_path};
+
         if !self.detect_takeover_in_live_config_for_app(&AppType::Codex) {
             return Ok(());
         }
-        let mut live = self.read_codex_live()?;
-        let config_text = live
-            .get("config")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "Codex Live 配置缺少 config 字段".to_string())?;
-        let mut doc = config_text
-            .parse::<DocumentMut>()
-            .map_err(|error| format!("解析 Codex Live config.toml 失败: {error}"))?;
-        crate::codex_config::set_codex_respect_system_proxy(
-            &mut doc,
-            self.codex_respect_system_proxy_enabled(),
-        )
-        .map_err(|error| format!("更新 Codex 系统代理策略失败: {error}"))?;
-        live["config"] = json!(doc.to_string());
-        self.write_codex_live_verbatim(&live)
+        let enabled = self.codex_respect_system_proxy_enabled();
+        let auth_path = get_codex_auth_path();
+        codex_config::reconcile_codex_live_config_if(|config_text| {
+            let auth = if auth_path.exists() {
+                let Ok(auth) = read_json_file::<Value>(&auth_path) else {
+                    return Ok(None);
+                };
+                auth
+            } else {
+                Value::Null
+            };
+            if !Self::is_codex_live_taken_over(&json!({"auth": auth, "config": config_text})) {
+                return Ok(None);
+            }
+            let mut doc = config_text.parse::<DocumentMut>().map_err(|error| {
+                crate::error::AppError::Config(format!("解析 Codex Live config.toml 失败: {error}"))
+            })?;
+            codex_config::set_codex_respect_system_proxy(&mut doc, enabled)?;
+            let updated = doc.to_string();
+            Ok((updated != config_text).then_some(updated))
+        })
+        .map(|_| ())
+        .map_err(|error| format!("更新 Codex 系统代理策略失败: {error}"))
     }
 
     /// 更新 TOML 字符串中的 base_url（委托给 codex_config 共享实现）
@@ -5161,6 +5724,22 @@ impl ProxyService {
             .map_err(|e| format!("读取 Codex Live 配置失败: {e}"))
     }
 
+    fn capture_live_backup_catalog(app_type: &AppType, mut config: Value) -> Result<Value, String> {
+        if matches!(app_type, AppType::Codex) {
+            let config_text = config
+                .get("config")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Codex Live 备份缺少 config.toml 内容".to_string())?;
+            if let Some(catalog) =
+                crate::codex_config::read_codex_model_catalog_snapshot(config_text)
+                    .map_err(|e| format!("读取 Codex Live 模型目录备份失败: {e}"))?
+            {
+                config[CODEX_BACKUP_CATALOG_SNAPSHOT] = catalog;
+            }
+        }
+        Ok(config)
+    }
+
     fn write_codex_live(&self, config: &Value) -> Result<(), String> {
         self.write_codex_live_verbatim(config)
     }
@@ -5361,9 +5940,49 @@ impl ProxyService {
     ) -> Result<(), String> {
         let (projected_provider, projection_artifact) =
             self.codex_provider_with_projected_model_catalog(provider)?;
-        let provider = projected_provider.as_ref();
+        self.write_codex_takeover_live_with_projection(
+            config,
+            projected_provider.as_ref(),
+            projection_artifact.as_ref(),
+        )
+    }
+
+    fn write_codex_takeover_live_for_activation(
+        &self,
+        config: &Value,
+        provider: &Provider,
+        capture_activation: bool,
+    ) -> Result<Option<ActivationProjection>, String> {
+        if !capture_activation
+            || !crate::services::provider::ProviderService::is_codex_schema_v2_router(
+                &AppType::Codex,
+                provider,
+            )
+        {
+            self.write_codex_takeover_live_for_provider(config, Some(provider))?;
+            return Ok(None);
+        }
+
+        let _publish_guard = crate::codex_multirouter::projection::lock_projection_publication();
+        let written = ActivationProjection::build(&self.db, &provider.id)
+            .map_err(|error| format!("构建 Codex MultiRouter 模型目录投影失败: {error}"))?;
+        let projected_provider = Self::codex_provider_with_projection(provider, &written.artifact);
+        self.write_codex_takeover_live_with_projection(
+            config,
+            Some(&projected_provider),
+            Some(&written.artifact),
+        )?;
+        Ok(Some(written))
+    }
+
+    fn write_codex_takeover_live_with_projection(
+        &self,
+        config: &Value,
+        provider: Option<&Provider>,
+        projection_artifact: Option<&CodexRoutingProjectionArtifact>,
+    ) -> Result<(), String> {
         let mut live_config = config.clone();
-        if let Some(artifact) = projection_artifact.as_ref() {
+        if let Some(artifact) = projection_artifact {
             // Replace both inventory and provenance, never reuse a stale marker
             // from an earlier takeover snapshot.
             crate::codex_multirouter::projection::apply_projection_owned_settings(
@@ -5393,54 +6012,56 @@ impl ProxyService {
                 .get("config")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let profile = crate::codex_config::CodexCatalogToolProfile::from_api_format(
-                provider.and_then(|p| p.meta.as_ref()?.api_format.as_deref()),
-            );
+            // A loaded Provider owns catalog release; an unloaded snapshot with
+            // no inline inventory must preserve its existing generated files.
+            if provider.is_none()
+                && crate::codex_multirouter::catalog::read_catalog(&config_for_projection).is_none()
+            {
+                let cfg = Self::align_codex_takeover_login(config_str, provider)?;
+                return crate::codex_config::write_codex_live_config_atomic(Some(&cfg))
+                    .map_err(|e| format!("写入 Codex 配置失败: {e}"));
+            }
+            let profile = provider
+                .map(crate::proxy::providers::resolve_codex_catalog_tool_profile)
+                .unwrap_or(crate::codex_config::CodexCatalogToolProfile::ProxyChat);
             let provider_context =
                 crate::codex_config::codex_provider_classification_context(self.db.as_ref())
                     .map_err(|e| format!("读取 Codex Provider 分类上下文失败: {e}"))?;
-            // A loaded Provider owns catalog release; an unloaded snapshot with
-            // no inline inventory must preserve its existing generated files.
-            let prepared_config = if provider.is_some()
-                || crate::codex_multirouter::catalog::read_catalog(&config_for_projection).is_some()
-            {
-                if let Some(artifact) = projection_artifact.as_ref() {
-                    crate::codex_config::prepare_codex_config_text_with_model_catalog_and_projection_artifact(
-                        &config_for_projection,
+            let is_official =
+                provider.is_some_and(crate::codex_config::codex_provider_record_is_official);
+            let logical_provider = provider.map(|provider| provider.id.as_str());
+            return crate::codex_config::reconcile_codex_catalog_plan(
+                &config_for_projection,
+                Some(&provider_context),
+                true,
+                None,
+                |_| {
+                    // The takeover TOML already contains its auth facade. Apply
+                    // provider migration using the credentials in that TOML.
+                    let cfg = crate::codex_config::prepare_codex_provider_live_config(
+                        &Value::Null,
                         config_str,
+                    )?;
+                    let cfg = Self::align_codex_takeover_login(&cfg, provider)
+                        .map_err(crate::error::AppError::Config)?;
+                    crate::codex_config::plan_codex_config_with_model_catalog(
+                        &config_for_projection,
+                        &cfg,
                         profile,
                         Some(&provider_context),
-                        artifact,
+                        projection_artifact,
+                        crate::codex_config::CodexCatalogOwner {
+                            logical_provider,
+                            is_official,
+                        },
                     )
-                } else {
-                    crate::codex_config::prepare_codex_config_text_with_model_catalog_and_provider_context(
-                        &config_for_projection,
-                        config_str,
-                        profile,
-                        &provider_context,
-                    )
-                }
-                .map_err(|e| format!("写入 Codex 配置失败: {e}"))?
-            } else {
-                config_str.to_string()
-            };
-            let prepared_config = Self::align_codex_takeover_login(&prepared_config, provider)?;
-            let prepared_config = crate::codex_config::official_catalog_context_config_for_live(
-                &prepared_config,
-                &prepared_config,
-                provider.is_some_and(crate::codex_config::codex_provider_record_is_official),
+                },
             )
-            .map_err(|e| format!("Prepare official model context: {e}"))?;
-            crate::codex_config::write_codex_live_config_atomic(Some(&prepared_config))
-                .map_err(|e| format!("写入 Codex 配置失败: {e}"))?;
-            return Ok(());
+            .map(|_| ())
+            .map_err(|e| format!("写入 Codex 配置失败: {e}"));
         }
 
-        self.write_codex_live_for_provider_with_projection(
-            config,
-            provider,
-            projection_artifact.as_ref(),
-        )
+        self.write_codex_live_for_provider_with_projection(config, provider, projection_artifact)
     }
 
     /// V2 MultiRouter 的 live catalog 与依赖指纹必须来自当前 Provider 目录重新编译的投影。
@@ -5478,12 +6099,20 @@ impl ProxyService {
             &provider.id,
         )
         .map_err(|error| format!("构建 Codex MultiRouter 模型目录投影失败: {error}"))?;
+        let projected = Self::codex_provider_with_projection(provider, &artifact);
+        Ok((Some(projected), Some(artifact)))
+    }
+
+    fn codex_provider_with_projection(
+        provider: &Provider,
+        artifact: &CodexRoutingProjectionArtifact,
+    ) -> Provider {
         let mut projected = provider.clone();
         crate::codex_multirouter::projection::apply_projection_owned_settings(
             &mut projected.settings_config,
             &artifact.projection_settings,
         );
-        Ok((Some(projected), Some(artifact)))
+        projected
     }
 
     /// 根据 provider meta 决定 `modelCatalog` 是否参与 live 投射；目录元数据仍保存在 DB。
@@ -5524,35 +6153,17 @@ impl ProxyService {
         next
     }
 
-    /// Codex Desktop renderer 可能会用远端 Statsig 白名单过滤本地 catalog。
-    ///
-    /// 接管写入完成后做一次 best-effort 注入：若 Codex 未运行，会用 CDP 参数启动；
-    /// 若 Codex 已经普通启动且没有 CDP，只记录明确提示，不影响路由链路。
-    fn try_repair_codex_model_picker_after_takeover(&self) {
-        run_automatic_codex_desktop_effect(|| {
-            tauri::async_runtime::spawn(async {
-                match crate::codex_desktop::unlock_codex_model_picker().await {
-                    Ok(result) if result.injected => log::info!(
-                        "Codex Desktop 模型菜单白名单已注入，models={}",
-                        result.model_count
-                    ),
-                    Ok(result) => {
-                        log::warn!("Codex Desktop 模型菜单白名单未注入: {}", result.message)
-                    }
-                    Err(error) => log::warn!("Codex Desktop 模型菜单白名单注入失败: {error}"),
-                }
-            });
-        });
-    }
-
     /// 只在接管已经写入并验证成功后启动 Codex Desktop 的 best-effort 收尾。
     /// guardian/CDP 不属于 HTTP 路由事务，失败只记录诊断，不能反向破坏已验证接管。
     async fn run_post_takeover_lifecycle(&self, app_type: &AppType) {
         if !should_run_codex_post_takeover(app_type) {
             return;
         }
-        self.ensure_managed_codex_guardian_started().await;
-        self.try_repair_codex_model_picker_after_takeover();
+        let mut lifecycle = self.codex_guardian.lock().await;
+        self.ensure_codex_guardian_started(&mut lifecycle, true);
+        if let Some(handle) = lifecycle.handle.as_ref() {
+            handle.request_model_picker_repair();
+        }
     }
 
     async fn ensure_managed_codex_guardian_started(&self) {
@@ -5639,103 +6250,83 @@ impl ProxyService {
         config: &Value,
         merge_existing_config: bool,
     ) -> Result<(), String> {
-        use crate::codex_config::{get_codex_auth_path, get_codex_config_path};
+        use crate::codex_config::{self, get_codex_auth_path, get_codex_config_path};
 
         let auth = config.get("auth");
         let config_str = config.get("config").and_then(|v| v.as_str());
-        let live_oauth_auth = read_json_file(&get_codex_auth_path())
+        let catalog_snapshot = config.get(CODEX_BACKUP_CATALOG_SNAPSHOT);
+        let has_inline_catalog = crate::codex_multirouter::catalog::read_catalog(config).is_some();
+        if catalog_snapshot.is_some() && (config_str.is_none() || has_inline_catalog) {
+            return Err("Codex 模型目录备份需要对应的原始 config.toml".to_string());
+        }
+        let preserve_oauth = read_json_file(&get_codex_auth_path())
             .ok()
-            .filter(crate::codex_config::codex_auth_has_oauth_login_material);
-
-        // Decide the config.toml text ONCE, before splitting on auth. A stored
-        // Codex backup comes in two shapes needing opposite handling:
-        //  - snapshot backup (`read_codex_live_settings`): no inline `modelCatalog`;
-        //    the config text already carries the live `model_catalog_json` pointer
-        //    → keep raw, or projection would strip it.
-        //  - provider-rebuilt backup (`update_live_backup_from_provider`): inline
-        //    `modelCatalog` (DB SSOT) with a pointer-less config text → project,
-        //    or the mapping is lost on restore.
-        // The projection decision is orthogonal to auth: a provider-rebuilt backup
-        // can pair an inline `modelCatalog` with empty/absent `auth.json` (the key
-        // living in the config's `experimental_bearer_token`). Computing it up here
-        // keeps every config-writing branch — write-auth, delete-auth, no-auth —
-        // consistent instead of letting the empty-auth path skip projection.
-        // Verbatim restore has no Provider in hand (we only have the stored
-        // backup config), so the catalog tool profile can't be recovered here.
-        // Default to ProxyChat: a restored native-direct backup keeps its inline
-        // modelCatalog but would not get apply_patch re-stripped until the next
-        // provider switch rewrites it via write_live_snapshot. Acceptable known
-        // limitation (restore-of-deleted-provider-backup only).
-        let prepared_cfg = config_str
-            .map(|cfg| {
-                crate::codex_config::prepare_codex_live_config_text_for_verbatim_restore_without_provider_context(
-                    config,
-                    cfg,
-                    crate::codex_config::CodexCatalogToolProfile::ProxyChat,
-                )
-            })
-            .transpose()
-            .map_err(|e| format!("写入 Codex 配置失败: {e}"))?;
-        let prepared_cfg = if merge_existing_config {
-            prepared_cfg
-                .map(|cfg| crate::codex_config::merge_codex_provider_config_with_live(&cfg))
-                .transpose()
-                .map_err(|e| format!("写入 Codex 配置失败: {e}"))?
-        } else {
-            prepared_cfg
-        };
-
-        match (auth, prepared_cfg.as_deref()) {
-            (Some(auth), Some(cfg)) => {
-                // Codex Desktop 的 ChatGPT 登录态归 live `auth.json` 所有。崩溃恢复、
-                // 关机恢复和接管关闭只应该恢复 provider/config 投影；如果当前机器已经有
-                // OAuth 登录材料，就不能用旧备份里的空 auth、API key auth 或过期 OAuth
-                // 覆盖它，否则 Codex 先于 CCSwitchMulti 启动时会表现为 app 登录丢失。
-                if live_oauth_auth.is_some() {
-                    let cfg = if crate::codex_config::extract_codex_auth_api_key(auth).is_some()
-                        && !cfg.trim().is_empty()
-                    {
-                        crate::codex_config::prepare_codex_provider_live_config(auth, cfg)
-                            .map_err(|e| format!("写入 Codex 配置失败: {e}"))?
-                    } else {
-                        cfg.to_string()
-                    };
-                    let config_path = get_codex_config_path();
-                    crate::config::write_text_file(&config_path, &cfg)
-                        .map_err(|e| format!("写入 Codex config 失败: {e}"))?;
-                    return Ok(());
-                }
-
-                if auth.as_object().is_some_and(|obj| obj.is_empty()) {
-                    // An empty provider snapshot must not destroy an existing
-                    // Codex login. This is especially important when takeover
-                    // switches from an API-key-backed official session to the
-                    // built-in empty `codex-official` seed.
-                    let config_path = get_codex_config_path();
-                    crate::config::write_text_file(&config_path, cfg)
-                        .map_err(|e| format!("写入 Codex config 失败: {e}"))?;
-                } else {
-                    crate::codex_config::write_codex_live_atomic(auth, Some(cfg))
-                        .map_err(|e| format!("写入 Codex 配置失败: {e}"))?;
-                }
-            }
-            (Some(auth), None) => {
-                if live_oauth_auth.is_some() {
-                    return Ok(());
-                }
-                let auth_path = get_codex_auth_path();
-                write_json_file(&auth_path, auth)
+            .is_some_and(|auth| codex_config::codex_auth_has_oauth_login_material(&auth));
+        let Some(config_str) = config_str else {
+            if let Some(auth) = auth.filter(|_| !preserve_oauth) {
+                write_json_file(&get_codex_auth_path(), auth)
                     .map_err(|e| format!("写入 Codex auth 失败: {e}"))?;
             }
-            (None, Some(cfg)) => {
-                let config_path = get_codex_config_path();
-                crate::config::write_text_file(&config_path, cfg)
-                    .map_err(|e| format!("写入 Codex config 失败: {e}"))?;
+            return Ok(());
+        };
+
+        let build_config = |live: Option<&str>| {
+            let cfg = match (live, has_inline_catalog) {
+                (Some(live), true) => {
+                    codex_config::merge_codex_provider_config_texts(live, config_str)?
+                }
+                (Some(live), false) => {
+                    codex_config::merge_codex_provider_config_texts_preserving_desktop_settings(
+                        live, config_str,
+                    )?
+                }
+                (None, _) => config_str.to_string(),
+            };
+            // Keep the working login in auth.json and restore the backed-up
+            // API key as a bearer token on its provider.
+            if let Some(auth) = auth.filter(|auth| {
+                preserve_oauth
+                    && codex_config::extract_codex_auth_api_key(auth).is_some()
+                    && !cfg.trim().is_empty()
+            }) {
+                return codex_config::prepare_codex_provider_live_config(auth, &cfg);
             }
-            (None, None) => {}
+            Ok(cfg)
+        };
+        let auth = auth
+            .filter(|auth| !preserve_oauth && !auth.as_object().is_some_and(|obj| obj.is_empty()));
+
+        // Provider-rebuilt backups contain inventory, including an empty
+        // catalog. Project from the merged config after auth and provider
+        // migration, even when the restore leaves auth.json alone.
+        if has_inline_catalog {
+            return codex_config::reconcile_codex_catalog_for_verbatim_restore_without_provider_context(
+                config,
+                auth,
+                |live| build_config(merge_existing_config.then_some(live)),
+            )
+            .map_err(|e| format!("写入 Codex 配置失败: {e}"));
         }
 
-        Ok(())
+        // Raw snapshots carry the existing catalog pointer. Prefer the
+        // matching captured catalog when a backup includes it.
+        let live = merge_existing_config
+            .then(codex_config::read_codex_config_text)
+            .transpose()
+            .map_err(|e| format!("读取 Codex 配置失败: {e}"))?;
+        let cfg = build_config(live.as_deref()).map_err(|e| format!("写入 Codex 配置失败: {e}"))?;
+        if let Some(catalog) = catalog_snapshot {
+            return codex_config::restore_codex_model_catalog_snapshot(catalog, &cfg, auth)
+                .map_err(|e| format!("写入 Codex 模型目录备份失败: {e}"));
+        }
+
+        if let Some(auth) = auth {
+            codex_config::write_codex_live_atomic(auth, Some(&cfg))
+                .map_err(|e| format!("写入 Codex 配置失败: {e}"))
+        } else {
+            crate::config::write_text_file(&get_codex_config_path(), &cfg)
+                .map_err(|e| format!("写入 Codex config 失败: {e}"))
+        }
     }
 
     fn read_gemini_live(&self) -> Result<Value, String> {
@@ -5794,6 +6385,12 @@ impl ProxyService {
 
     /// 更新代理配置
     pub async fn update_config(&self, config: &ProxyConfig) -> Result<(), String> {
+        // A listener change republishes the new port into each enabled app's
+        // Live config. Use the same lock order as Stop and Restore so this
+        // cannot republish proxy settings after a concurrent app disables it.
+        let _switch_guards = self.lock_takeover_apps().await;
+        let _transition = self.takeover_transition.write().await;
+
         // 记录旧配置用于判定是否需要重启
         let previous = self
             .db
@@ -5944,6 +6541,7 @@ impl ProxyService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codex_multirouter::projection::ensure_codex_multirouter_projection;
     use crate::provider::ProviderMeta;
     use serial_test::serial;
     use std::env;
@@ -6085,7 +6683,7 @@ mod tests {
 
         assert_eq!(
             service
-                .reproject_official_codex_catalog_if_owned()
+                .reconcile_official_codex_catalog_projection(None, None)
                 .await
                 .expect_err("inactive takeover must not publish generated catalogs"),
             "takeover_not_active"
@@ -6185,14 +6783,37 @@ mod tests {
         crate::settings::set_current_provider(&AppType::Codex, Some("codex-third"))
             .expect("set local current provider");
 
-        let error = service
-            .set_takeover_for_app("codex", true)
-            .await
-            .expect_err("a blocked port must fail closed");
+        db.set_proxy_takeover_enabled("codex", true)
+            .expect("seed persisted startup intent");
+        let pending_slot = service.pending_takeover_restore.lock().await;
+        let startup = service.restore_takeover_at_startup("codex");
+        tokio::pin!(startup);
+        // Block just the intent registration. The DB flag is cleared when
+        // startup reaches the handoff, while the switch lock must remain held.
+        let disabled = async {
+            while db.get_proxy_config_for_app("codex").await.unwrap().enabled {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            result = startup.as_mut() => panic!("startup bypassed the pending slot: {result:?}"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(15), disabled) => {
+                result.expect("startup reached the retry handoff");
+            }
+        }
+        assert!(service.is_switch_in_progress_for_app("codex").await);
+        let shutdown = service.stop_with_restore();
+        tokio::pin!(shutdown);
+        assert!(futures::poll!(shutdown.as_mut()).is_pending());
+        drop(pending_slot);
+
+        let error = startup.await.expect_err("a blocked port must fail closed");
         assert!(
             is_port_ownership_guard_error(&error),
             "unexpected startup error: {error}"
         );
+        shutdown.await.expect("stop after the startup handoff");
+        assert!(service.pending_takeover_restore.lock().await.is_none());
         assert!(!service.is_running().await);
 
         service
@@ -6288,6 +6909,19 @@ mod tests {
             let handle = lifecycle.handle.as_ref().expect("guardian");
             assert!(Arc::ptr_eq(&handle.status, &observer_status));
             assert!(handle.manages_model_picker());
+            assert!(!handle.has_pending_model_picker_repair());
+        }
+        service.run_post_takeover_lifecycle(&AppType::Claude).await;
+        {
+            let lifecycle = service.codex_guardian.lock().await;
+            let handle = lifecycle.handle.as_ref().expect("guardian");
+            assert!(!handle.has_pending_model_picker_repair());
+        }
+        service.run_post_takeover_lifecycle(&AppType::Codex).await;
+        {
+            let lifecycle = service.codex_guardian.lock().await;
+            let handle = lifecycle.handle.as_ref().expect("guardian");
+            assert!(handle.has_pending_model_picker_repair());
         }
 
         service.on_codex_takeover_disabled(false).await;
@@ -6299,6 +6933,288 @@ mod tests {
         let handle = lifecycle.handle.as_ref().expect("retained observer");
         assert!(Arc::ptr_eq(&handle.status, &observer_status));
         assert!(!handle.manages_model_picker());
+        assert!(!handle.has_pending_model_picker_repair());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn conditional_stop_waits_for_takeover_commit_and_checks_current_state() {
+        let _home = TempHome::new();
+        let db = Arc::new(Database::memory().expect("initialize database"));
+        let mut config = db.get_proxy_config().await.expect("read listener settings");
+        config.listen_port = 0;
+        db.update_proxy_config(config)
+            .await
+            .expect("configure an ephemeral port");
+        let service = ProxyService::new(db.clone());
+        service.start().await.expect("start test listener");
+
+        // An ongoing activation has selected the listener but has yet to
+        // commit its enabled flag. The queued shutdown must see the commit.
+        let transition = service.takeover_transition.read().await;
+        let shutdown = service.stop_if_no_takeover();
+        tokio::pin!(shutdown);
+        assert!(futures::poll!(shutdown.as_mut()).is_pending());
+
+        let mut app_config = db
+            .get_proxy_config_for_app("gemini")
+            .await
+            .expect("read takeover settings");
+        app_config.enabled = true;
+        db.update_proxy_config_for_app(app_config.clone())
+            .await
+            .expect("commit takeover");
+        drop(transition);
+        shutdown.await.expect("check committed takeover");
+        assert!(service.is_running().await);
+
+        app_config.enabled = false;
+        db.update_proxy_config_for_app(app_config)
+            .await
+            .expect("release takeover");
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch("ALTER TABLE proxy_config RENAME TO failed_proxy_config")
+            .expect("simulate an unavailable takeover table");
+        assert!(service.stop_if_no_takeover().await.is_err());
+        assert!(service.is_running().await);
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch("ALTER TABLE failed_proxy_config RENAME TO proxy_config")
+            .expect("restore the takeover table");
+
+        service
+            .stop_if_no_takeover()
+            .await
+            .expect("stop idle listener");
+        assert!(!service.is_running().await);
+        service.stop_if_no_takeover().await.expect("already idle");
+        assert!(service.stop().await.is_err());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn stop_and_restore_holds_codex_ownership_through_backup_retirement() {
+        let _home = TempHome::new();
+        let db = Arc::new(Database::memory().expect("initialize database"));
+        let service = ProxyService::new(db.clone());
+        let original = json!({
+            "auth": { "OPENAI_API_KEY": "native-test-key" },
+            "config": "model = \"native-model\"\n",
+        });
+        let taken_over = json!({
+            "auth": { "OPENAI_API_KEY": PROXY_TOKEN_PLACEHOLDER },
+            "config": "model = \"proxy-model\"\n",
+        });
+        db.save_live_backup("codex", &original.to_string())
+            .await
+            .expect("save original Codex configuration");
+        service
+            .write_codex_live_verbatim(&taken_over)
+            .expect("seed taken-over Codex configuration");
+        let live_before_stop = service.read_codex_live().expect("read the seeded config");
+        db.set_proxy_takeover_enabled("codex", true)
+            .expect("mark takeover enabled");
+
+        // Gemini follows Codex in the shutdown lock order. Without an enclosing
+        // switch lock, Codex has already been restored and can switch again as
+        // shutdown waits for Gemini, before Codex's flag and backup are retired.
+        let gemini_switch = service.lock_switch_for_app("gemini").await;
+        let shutdown = service.stop_with_restore();
+        tokio::pin!(shutdown);
+        assert!(futures::poll!(shutdown.as_mut()).is_pending());
+
+        let codex_switch = service.lock_switch_for_app("codex");
+        tokio::pin!(codex_switch);
+        assert!(futures::poll!(codex_switch.as_mut()).is_pending());
+        assert_eq!(service.read_codex_live().unwrap(), live_before_stop);
+
+        drop(gemini_switch);
+        shutdown.await.expect("restore Codex and retire its backup");
+        let _codex_switch = codex_switch.await;
+        let restored = service.read_codex_live().expect("read the restored config");
+        let config = restored["config"]
+            .as_str()
+            .expect("restored TOML")
+            .parse::<DocumentMut>()
+            .expect("parse restored TOML");
+        assert_eq!(config["model"].as_str(), Some("native-model"));
+        assert_eq!(restored["auth"], original["auth"]);
+        assert!(!db.get_proxy_config_for_app("codex").await.unwrap().enabled);
+        assert!(db.get_live_backup("codex").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn stop_and_restore_preserves_healthy_disabled_codex_with_stale_backup() {
+        let _home = TempHome::new();
+        let db = Arc::new(Database::memory().expect("initialize database"));
+        let service = ProxyService::new(db.clone());
+        let stale_codex = json!({ "auth": {}, "config": "model = \"stale\"\n" });
+        let current_codex = json!({
+            "auth": { "OPENAI_API_KEY": "native-test-key" },
+            "config": "model = \"current\"\n",
+        });
+        service
+            .write_codex_live_verbatim(&current_codex)
+            .expect("seed healthy Codex live config");
+        let codex_before = service
+            .read_codex_live()
+            .expect("read current Codex config");
+        db.save_live_backup("codex", &stale_codex.to_string())
+            .await
+            .expect("save stale Codex backup");
+
+        let original_claude = json!({ "env": { "ANTHROPIC_MODEL": "original" } });
+        let current_claude = json!({ "env": { "ANTHROPIC_MODEL": "changed" } });
+        service
+            .write_claude_live(&current_claude)
+            .expect("seed Claude live without a takeover marker");
+        db.save_live_backup("claude", &original_claude.to_string())
+            .await
+            .expect("save original Claude config");
+        db.set_proxy_takeover_enabled("claude", true)
+            .expect("mark Claude takeover enabled");
+
+        service.stop_with_restore().await.expect("stop and restore");
+
+        assert_eq!(service.read_codex_live().unwrap(), codex_before);
+        assert_eq!(service.read_claude_live().unwrap(), original_claude);
+        for app in ["codex", "claude"] {
+            assert!(db.get_live_backup(app).await.unwrap().is_none());
+            assert!(!db.try_get_proxy_flags_sync(app).unwrap().0);
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn stop_and_restore_keeps_live_and_backup_when_takeover_flag_is_unreadable() {
+        let _home = TempHome::new();
+        let db = Arc::new(Database::memory().expect("initialize database"));
+        let service = ProxyService::new(db.clone());
+        let stale_codex = json!({ "auth": {}, "config": "model = \"stale\"\n" }).to_string();
+        let current_codex = json!({ "auth": {}, "config": "model = \"current\"\n" });
+        service
+            .write_codex_live_verbatim(&current_codex)
+            .expect("seed healthy Codex live config");
+        let codex_before = service
+            .read_codex_live()
+            .expect("read current Codex config");
+        db.save_live_backup("codex", &stale_codex)
+            .await
+            .expect("save stale Codex backup");
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE proxy_config SET enabled = 'invalid' WHERE app_type = 'codex'",
+                [],
+            )
+            .expect("make the Codex flag unreadable");
+
+        let error = service
+            .stop_with_restore()
+            .await
+            .expect_err("ownership read fails");
+        assert!(error.contains("读取 codex 接管状态失败"), "{error}");
+        assert_eq!(service.read_codex_live().unwrap(), codex_before);
+        let backup = db.get_live_backup("codex").await.unwrap().unwrap();
+        assert_eq!(backup.original_config, stale_codex);
+    }
+
+    #[tokio::test]
+    async fn listener_config_update_waits_for_codex_switch() {
+        let db = Arc::new(Database::memory().expect("initialize database"));
+        let service = ProxyService::new(db.clone());
+        let old_config = db.get_proxy_config().await.expect("read listener config");
+        let mut new_config = old_config.clone();
+        new_config.listen_port = 0;
+
+        let switch = service.lock_switch_for_app("codex").await;
+        let update = service.update_config(&new_config);
+        tokio::pin!(update);
+        assert!(futures::poll!(update.as_mut()).is_pending());
+        assert_eq!(
+            db.get_proxy_config().await.unwrap().listen_port,
+            old_config.listen_port
+        );
+        drop(switch);
+
+        update.await.expect("update listener settings");
+        assert_eq!(db.get_proxy_config().await.unwrap().listen_port, 0);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn configured_listener_recovery_rechecks_enabled_after_waiting_for_switch() {
+        let _home = TempHome::new();
+        let db = Arc::new(Database::memory().expect("initialize database"));
+        let service = ProxyService::new(db.clone());
+        use_ephemeral_proxy_port(&db).await;
+        db.set_proxy_takeover_enabled("codex", true)
+            .expect("mark takeover enabled");
+
+        let switch = service.lock_switch_for_app("codex").await;
+        let recovery = service.restore_configured_proxy_listener();
+        tokio::pin!(recovery);
+        assert!(futures::poll!(recovery.as_mut()).is_pending());
+        db.set_proxy_takeover_enabled("codex", false)
+            .expect("simulate takeover being stopped under the switch lock");
+        drop(switch);
+
+        assert!(recovery.await.expect("check current takeover").is_none());
+        assert!(!service.is_running().await);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn startup_restore_rechecks_enabled_after_waiting_for_switch() {
+        let _home = TempHome::new();
+        let db = Arc::new(Database::memory().expect("initialize database"));
+        let service = ProxyService::new(db.clone());
+        use_ephemeral_proxy_port(&db).await;
+        db.set_proxy_takeover_enabled("codex", true)
+            .expect("seed persisted startup intent");
+
+        let switch = service.lock_switch_for_app("codex").await;
+        let startup = service.restore_takeover_at_startup("codex");
+        tokio::pin!(startup);
+        assert!(futures::poll!(startup.as_mut()).is_pending());
+        db.set_proxy_takeover_enabled("codex", false)
+            .expect("clear takeover under the switch lock");
+        drop(switch);
+
+        assert!(!startup.await.expect("check the current startup intent"));
+        assert!(!service.is_running().await);
+        assert!(service.pending_takeover_restore.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn pending_listener_retry_rechecks_cancellation_after_waiting_for_switch() {
+        let _home = TempHome::new();
+        let db = Arc::new(Database::memory().expect("initialize database"));
+        let service = ProxyService::new(db.clone());
+        use_ephemeral_proxy_port(&db).await;
+        service
+            .schedule_pending_takeover_restore("codex", PENDING_TAKEOVER_RESTORE_WINDOW)
+            .await;
+
+        let switch = service.lock_switch_for_app("codex").await;
+        let retry = service.retry_pending_takeover_restore();
+        tokio::pin!(retry);
+        assert!(futures::poll!(retry.as_mut()).is_pending());
+        assert_eq!(
+            service.clear_pending_takeover_restore().await.as_deref(),
+            Some("codex")
+        );
+        drop(switch);
+
+        retry.await;
+        assert!(!service.is_running().await);
+        assert!(!db.get_proxy_config_for_app("codex").await.unwrap().enabled);
     }
 
     #[test]
@@ -7059,6 +7975,50 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn disabling_takeover_updates_only_its_owned_proxy_flag() {
+        let _home = TempHome::new();
+        crate::settings::reload_settings().expect("reload settings");
+        let db = Arc::new(Database::memory().expect("init db"));
+        let service = ProxyService::new(db.clone());
+
+        let mut config = db
+            .get_proxy_config_for_app("claude")
+            .await
+            .expect("read proxy settings");
+        config.enabled = true;
+        config.auto_failover_enabled = true;
+        config.max_retries = 11;
+        db.update_proxy_config_for_app(config)
+            .await
+            .expect("seed checkout-independent proxy settings");
+        db.conn
+            .lock()
+            .expect("lock database")
+            .execute_batch(
+                "CREATE TRIGGER reject_unowned_proxy_settings_write
+                 BEFORE UPDATE OF auto_failover_enabled, max_retries ON proxy_config
+                 WHEN OLD.app_type = 'claude'
+                 BEGIN
+                    SELECT RAISE(ABORT, 'takeover must only write its own flag');
+                 END;",
+            )
+            .expect("install proxy settings write guard");
+
+        service
+            .disable_takeover_for_app_sync(&AppType::Claude)
+            .expect("disable takeover");
+
+        let saved = db
+            .get_proxy_config_for_app("claude")
+            .await
+            .expect("read saved settings");
+        assert!(!saved.enabled);
+        assert!(saved.auto_failover_enabled);
+        assert_eq!(saved.max_retries, 11);
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn start_with_takeover_ephemeral_port_writes_actual_live_url() {
         let _home = TempHome::new();
         crate::settings::reload_settings().expect("reload settings");
@@ -7741,6 +8701,48 @@ wire_api = "responses"
 
     #[test]
     #[serial]
+    fn codex_takeover_uses_the_managed_provider_catalog_profile() {
+        let _home = TempHome::new();
+        crate::settings::reload_settings().unwrap();
+        let service = ProxyService::new(Arc::new(Database::memory().unwrap()));
+        let settings = json!({
+            "auth": {"OPENAI_API_KEY": PROXY_TOKEN_PLACEHOLDER},
+            "config": concat!(
+                "model_provider = \"openai\"\nmodel = \"fixture-model\"\n",
+                "[model_providers.openai]\n",
+                "name = \"Legacy proxy\"\nbase_url = \"http://127.0.0.1:15721/v1\"\n",
+                "wire_api = \"responses\"\nexperimental_bearer_token = \"PROXY_MANAGED\"\n"
+            ),
+            "modelCatalog": {"models": [{"model": "fixture-model"}]}
+        });
+        let mut provider = Provider::with_id(
+            "managed".into(),
+            "Managed provider".into(),
+            settings.clone(),
+            None,
+        );
+        provider.meta = Some(crate::provider::ProviderMeta {
+            provider_type: Some("xai_oauth".into()),
+            api_format: Some("anthropic".into()),
+            ..Default::default()
+        });
+
+        service
+            .write_codex_takeover_live_for_provider(&settings, Some(&provider))
+            .unwrap();
+
+        let written = crate::codex_config::read_codex_config_text().unwrap();
+        let config: toml::Value = written.parse().unwrap();
+        assert_eq!(config["model_provider"].as_str(), Some("cc-switch"));
+        assert_eq!(config["web_search"].as_str(), Some("live"));
+        let catalog = crate::codex_config::read_codex_model_catalog_snapshot(&written)
+            .expect("catalog must match the migrated provider")
+            .expect("projected catalog");
+        assert_eq!(catalog["models"][0]["slug"], "fixture-model");
+    }
+
+    #[test]
+    #[serial]
     fn upstream_v3202_auth_stamp_never_replaces_router_or_official_facades() {
         let _home = TempHome::new();
         crate::settings::reload_settings().unwrap();
@@ -7781,7 +8783,7 @@ wire_api = "responses"
 
     #[tokio::test]
     #[serial]
-    async fn codex_multirouter_resync_stays_verified_after_takeover_rewrites() {
+    async fn codex_multirouter_manual_refresh_repairs_drift_without_public_snapshot() {
         let _home = TempHome::new();
         crate::settings::reload_settings().expect("reload isolated settings");
         let db = Arc::new(Database::memory().expect("memory database"));
@@ -7803,11 +8805,7 @@ wire_api = "responses"
                     [model_providers.codex_model_router_v2]\n\
                     base_url = \"http://127.0.0.1:15721/v1\"\nwire_api = \"responses\"\n";
         crate::codex_config::write_codex_live_config_atomic(Some(live)).unwrap();
-        crate::config::write_json_file(
-            &crate::codex_config::get_codex_config_dir().join("models_cache.json"),
-            &json!({"client_version": "0.140.0", "etag": "official-cache", "models": []}),
-        )
-        .unwrap();
+        let cache_path = crate::codex_config::get_codex_models_cache_path();
         let mut proxy_config = db
             .get_proxy_config_for_app("codex")
             .await
@@ -7848,16 +8846,90 @@ wire_api = "responses"
             let artifact =
                 crate::codex_multirouter::projection::build_projection_artifact(&db, &router.id)
                     .unwrap();
-            let manual = crate::codex_config::publish_codex_multirouter_projection_for_database(
-                &db, &artifact,
-            )
-            .expect("manual catalog resync");
-            assert!(manual.catalog_verified && manual.config_verified && manual.cache_verified);
+            let manual = ensure_codex_multirouter_projection(&db, &router.id, true)
+                .expect("initial catalog projection");
+            assert_eq!(
+                manual.state,
+                crate::codex_multirouter::projection::ProjectionState::Ready
+            );
 
-            service
-                .reproject_official_codex_catalog_if_owned()
-                .await
-                .expect("official catalog refresh must complete the router projection");
+            if api_format.is_none() {
+                assert!(!cache_path.exists(), "first publish needs no client cache");
+                write_json_file(
+                    &cache_path,
+                    &json!({"client_version": "0.140.0", "etag": "official-cache", "models": []}),
+                )
+                .expect("simulate Codex writing its first versioned cache");
+            } else {
+                write_json_file(
+                    &crate::codex_config::get_codex_model_catalog_path(),
+                    &json!({"models": []}),
+                )
+                .expect("seed drift in the managed catalog");
+            }
+            let drifted =
+                crate::codex_multirouter::projection::inspect_codex_multirouter_projection(
+                    &db, &router.id,
+                )
+                .expect("inspect the drifted projection");
+            assert_eq!(
+                drifted.last_error_code.as_deref(),
+                Some("projection_live_drift")
+            );
+
+            let external_edit = format!(
+                "\n[mcp_servers.external_{}]\ncommand = \"keep\"\n",
+                api_format.unwrap_or("default")
+            );
+            let concurrent_live =
+                crate::codex_config::read_codex_config_text().unwrap() + &external_edit;
+            crate::codex_config::set_test_codex_reconcile_mutations(vec![
+                concurrent_live.into_bytes()
+            ]);
+            let publications = crate::codex_config::codex_catalog_publication_count();
+            let provider_reads = Database::codex_provider_list_read_count();
+            let (classifications, reasoning_derivations) =
+                crate::codex_config::codex_projection_input_work_counts();
+            let refresh = crate::commands::complete_official_catalog_refresh(
+                &service,
+                crate::services::codex_oauth_models::OfficialCatalogRefreshResult {
+                    source: "unavailable".to_string(),
+                    fetched_at: None,
+                    model_count: 0,
+                    used_stale_cache: false,
+                    refresh_error: Some("upstream unavailable".to_string()),
+                    publication: None,
+                },
+                Some(&router.id),
+            )
+            .await;
+            assert_eq!(
+                Database::codex_provider_list_read_count() - provider_reads,
+                1
+            );
+            assert_eq!(
+                crate::codex_config::codex_projection_input_work_counts(),
+                (classifications + 1, reasoning_derivations + 1),
+                "read-back and publication must share their projection inputs"
+            );
+            let response =
+                serde_json::to_value(refresh).expect("serialize manual refresh response");
+            assert_eq!(response["source"], "unavailable");
+            assert_eq!(response["refreshError"], "upstream unavailable");
+            assert_eq!(response["projectionApplied"], true);
+            assert!(response["projectionError"].is_null());
+            assert!(response["projectionReason"].is_null());
+            assert_eq!(response["projectionStatus"]["state"], "ready");
+            assert_eq!(response["projectionStatus"]["routerProviderId"], router.id);
+            assert_eq!(
+                crate::codex_config::codex_catalog_publication_count(),
+                publications + 1,
+                "retrying after an external edit must publish one catalog"
+            );
+            assert!(crate::codex_config::read_codex_config_text()
+                .unwrap()
+                .contains(external_edit.trim()));
+
             let refreshed =
                 crate::codex_multirouter::projection::inspect_codex_multirouter_projection(
                     &db, &router.id,
@@ -7867,6 +8939,65 @@ wire_api = "responses"
                 refreshed.state,
                 crate::codex_multirouter::projection::ProjectionState::Ready
             );
+
+            // Keep a byte-level marker that leaves the verified catalog
+            // equivalent. Another publication would remove the whitespace.
+            let catalog_path = crate::codex_config::get_codex_model_catalog_path();
+            let mut catalog_bytes = std::fs::read(&catalog_path).expect("read repaired catalog");
+            catalog_bytes.extend_from_slice(b"\n  \n");
+            std::fs::write(&catalog_path, &catalog_bytes).expect("mark unchanged catalog");
+            let provider_reads = Database::codex_provider_list_read_count();
+            let (classifications, reasoning_derivations) =
+                crate::codex_config::codex_projection_input_work_counts();
+            let automatic = service
+                .reconcile_official_codex_catalog_projection(None, None)
+                .await
+                .expect("automatic reconciliation after manual refresh")
+                .expect("V2 projection status");
+            assert_eq!(
+                Database::codex_provider_list_read_count() - provider_reads,
+                1
+            );
+            assert_eq!(
+                crate::codex_config::codex_projection_input_work_counts(),
+                (classifications + 1, reasoning_derivations + 1)
+            );
+            assert_eq!(
+                serde_json::to_value(&automatic).unwrap(),
+                response["projectionStatus"]
+            );
+            assert_eq!(std::fs::read(&catalog_path).unwrap(), catalog_bytes);
+
+            // The live files can already be current after takeover, even
+            // when the saved projection receipt is absent or unreadable.
+            let key = format!("codex_multirouter_projection:{}", router.id);
+            for receipt in [None, Some("{bad-json")] {
+                match receipt {
+                    Some(receipt) => db.set_setting(&key, receipt).expect("corrupt the receipt"),
+                    None => db.delete_setting(&key).expect("remove the receipt"),
+                }
+                let publications = crate::codex_config::codex_catalog_publication_count();
+                let verified = service
+                    .reconcile_official_codex_catalog_projection(None, None)
+                    .await
+                    .expect("reconcile without a readable receipt")
+                    .expect("V2 projection status");
+                assert_eq!(verified.state, automatic.state);
+                assert_eq!(
+                    verified.dependency_fingerprint,
+                    automatic.dependency_fingerprint
+                );
+                assert_eq!(
+                    crate::codex_multirouter::projection::read_projection_status(&db, &router.id)
+                        .expect("read the recovered receipt"),
+                    Some(verified)
+                );
+                assert_eq!(
+                    crate::codex_config::codex_catalog_publication_count(),
+                    publications
+                );
+                assert_eq!(std::fs::read(&catalog_path).unwrap(), catalog_bytes);
+            }
 
             for _ in 0..3 {
                 service
@@ -7896,6 +9027,440 @@ wire_api = "responses"
                 assert!(status.last_error_code.is_none());
             }
         }
+
+        let mut inactive = router.clone();
+        inactive.id = "inactive-router".into();
+        db.save_provider("codex", &inactive).unwrap();
+        let unchanged = OfficialCatalogPublication::new(false);
+        assert_eq!(
+            service
+                .reconcile_official_codex_catalog_projection(Some(&inactive.id), Some(&unchanged))
+                .await
+                .unwrap_err(),
+            "requested_router_not_active"
+        );
+
+        // The active Router can change while the workspace waits for the public
+        // fetch. Apply a changed snapshot to the live owner outside takeover.
+        let mut proxy_config = db.get_proxy_config_for_app("codex").await.unwrap();
+        proxy_config.enabled = false;
+        db.update_proxy_config_for_app(proxy_config.clone())
+            .await
+            .unwrap();
+        let models = [json!({"slug": "public-refresh-regression", "context_window": 262144})];
+        let (changed, _) = crate::codex_config::store_codex_public_official_models_cache(&models)
+            .expect("commit a changed public catalog");
+        assert!(changed);
+        let publication = Arc::new(OfficialCatalogPublication::new(changed));
+        write_json_file(
+            &cache_path,
+            &json!({"client_version": "0.140.0", "etag": "official-cache", "models": []}),
+        )
+        .expect("simulate Codex replacing the live cache");
+        let publications = crate::codex_config::codex_catalog_publication_count();
+        assert_eq!(
+            service
+                .reconcile_official_codex_catalog_projection(None, Some(&publication))
+                .await
+                .unwrap_err(),
+            "takeover_not_active"
+        );
+        let refresh = crate::commands::complete_official_catalog_refresh(
+            &service,
+            crate::services::codex_oauth_models::OfficialCatalogRefreshResult {
+                source: "openai_codex_models_json".to_string(),
+                fetched_at: None,
+                model_count: models.len(),
+                used_stale_cache: false,
+                refresh_error: None,
+                publication: Some(publication.clone()),
+            },
+            Some(&inactive.id),
+        )
+        .await;
+        let response = serde_json::to_value(refresh).unwrap();
+        assert_eq!(response["projectionApplied"], true);
+        assert_eq!(response["projectionStatus"]["routerProviderId"], router.id);
+        assert_eq!(response["projectionStatus"]["state"], "ready");
+        assert_eq!(
+            crate::codex_config::codex_catalog_publication_count(),
+            publications + 1
+        );
+
+        proxy_config.enabled = true;
+        db.update_proxy_config_for_app(proxy_config).await.unwrap();
+        let owned_config = crate::codex_config::read_codex_config_text().unwrap();
+        let user_catalog_path =
+            crate::codex_config::get_codex_config_dir().join("user-models.json");
+        let user_catalog = json!({"models": [{"slug": "user-owned"}]});
+        write_json_file(&user_catalog_path, &user_catalog).unwrap();
+        let external_catalog_config = format!("model_catalog_json = \"user-models.json\"\n{live}");
+        crate::codex_config::write_codex_live_config_atomic(Some(&external_catalog_config))
+            .expect("switch to a user-owned catalog");
+        let config_path = crate::codex_config::get_codex_config_path();
+        let external_config_bytes = std::fs::read(&config_path).unwrap();
+        let catalog_path = crate::codex_config::get_codex_model_catalog_path();
+        let catalog_before = std::fs::read(&catalog_path).unwrap();
+        let publications = crate::codex_config::codex_catalog_publication_count();
+        for (requested, publication) in [
+            (None, None),
+            (Some(router.id.as_str()), None),
+            (Some(inactive.id.as_str()), Some(publication.as_ref())),
+        ] {
+            assert_eq!(
+                service
+                    .reconcile_official_codex_catalog_projection(requested, publication)
+                    .await
+                    .unwrap_err(),
+                "catalog_not_cc_switch_owned"
+            );
+        }
+        assert_eq!(std::fs::read(&config_path).unwrap(), external_config_bytes);
+        assert_eq!(std::fs::read(&catalog_path).unwrap(), catalog_before);
+        assert_eq!(
+            crate::codex_config::codex_catalog_publication_count(),
+            publications
+        );
+        assert_eq!(
+            read_json_file::<Value>(&user_catalog_path).unwrap(),
+            user_catalog
+        );
+
+        let foreign_config =
+            b"model_provider = \"openai\"\nmodel_catalog_json = \"user-models.json\"\n";
+        let drifted_catalog = b"{\"models\":[]}";
+        std::fs::write(&catalog_path, drifted_catalog).unwrap();
+        for (requested, publication) in [
+            (None, None),
+            (Some(router.id.as_str()), None),
+            (Some(inactive.id.as_str()), Some(publication.as_ref())),
+        ] {
+            crate::codex_config::write_codex_live_config_atomic(Some(&owned_config)).unwrap();
+            crate::codex_config::set_test_codex_reconcile_mutations(vec![foreign_config.to_vec()]);
+            assert_eq!(
+                service
+                    .reconcile_official_codex_catalog_projection(requested, publication)
+                    .await
+                    .unwrap_err(),
+                "provider_not_cc_switch_router"
+            );
+            assert_eq!(std::fs::read(&config_path).unwrap(), foreign_config);
+            assert_eq!(std::fs::read(&catalog_path).unwrap(), drifted_catalog);
+            assert_eq!(
+                crate::codex_config::codex_catalog_publication_count(),
+                publications
+            );
+        }
+
+        let mut proxy_config = db.get_proxy_config_for_app("codex").await.unwrap();
+        proxy_config.enabled = false;
+        db.update_proxy_config_for_app(proxy_config).await.unwrap();
+        crate::codex_config::write_codex_live_config_atomic(Some(live))
+            .expect("simulate lost catalog pointer outside takeover");
+        let config_before_repair = crate::codex_config::read_codex_config_text().unwrap();
+        assert_eq!(
+            service
+                .reconcile_official_codex_catalog_projection(None, None)
+                .await
+                .unwrap_err(),
+            "takeover_not_active"
+        );
+        assert_eq!(
+            service
+                .reconcile_official_codex_catalog_projection(Some(&inactive.id), None)
+                .await
+                .unwrap_err(),
+            "requested_router_not_active"
+        );
+        assert_eq!(
+            service
+                .reconcile_official_codex_catalog_projection(Some(&inactive.id), Some(&publication))
+                .await
+                .unwrap_err(),
+            "catalog_not_cc_switch_owned"
+        );
+        assert_eq!(
+            crate::codex_config::read_codex_config_text().unwrap(),
+            config_before_repair
+        );
+
+        let refresh = crate::commands::complete_official_catalog_refresh(
+            &service,
+            crate::services::codex_oauth_models::OfficialCatalogRefreshResult {
+                source: "unavailable".to_string(),
+                fetched_at: None,
+                model_count: 0,
+                used_stale_cache: false,
+                refresh_error: Some("upstream unavailable".to_string()),
+                publication: None,
+            },
+            Some(&router.id),
+        )
+        .await;
+        let response = serde_json::to_value(refresh).unwrap();
+        assert_eq!(response["projectionApplied"], true);
+        assert_eq!(response["projectionStatus"]["state"], "ready");
+        assert_eq!(response["projectionStatus"]["routerProviderId"], router.id);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn legacy_codex_router_manual_refresh_updates_live_config_and_preserves_login() {
+        let _home = TempHome::new();
+        crate::settings::reload_settings().expect("reload isolated settings");
+        let db = Arc::new(Database::memory().expect("memory database"));
+        let service = ProxyService::new(db.clone());
+        let router = Provider::with_id(
+            "legacy-router".into(),
+            "Legacy Router".into(),
+            json!({
+                "config": "model = \"saved-default\"\n",
+                "apiFormat": "anthropic",
+                "modelCatalog": {"models": [{"model": "legacy-model", "contextWindow": 262144}]},
+                "codexRouting": {"schemaVersion": 1, "enabled": true, "routes": [{
+                    "id": "legacy-route",
+                    "match": {"models": ["legacy-model"]},
+                    "upstream": {"targetProviderId": "legacy-source", "auth": {"source": "provider_config"}}
+                }]}
+            }),
+            None,
+        );
+        db.save_provider("codex", &router).unwrap();
+        db.set_current_provider("codex", &router.id).unwrap();
+        let mut proxy_config = db.get_proxy_config_for_app("codex").await.unwrap();
+        proxy_config.enabled = true;
+        db.update_proxy_config_for_app(proxy_config).await.unwrap();
+
+        let live = format!(
+            r#"model_provider = "codex_model_router_v2"
+model = "legacy-model"
+model_catalog_json = "{}"
+model_context_window = 8192
+web_search = "live"
+
+[model_providers.codex_model_router_v2]
+base_url = "http://127.0.0.1:15721/v1"
+wire_api = "responses"
+requires_openai_auth = true
+
+[mcp_servers.user]
+command = "keep"
+"#,
+            crate::codex_config::CC_SWITCH_CODEX_MODEL_CATALOG_FILENAME,
+        );
+        crate::codex_config::write_codex_live_config_atomic(Some(&live)).unwrap();
+        let auth_path = crate::codex_config::get_codex_auth_path();
+        write_json_file(&auth_path, &json!({"auth_mode": "chatgpt"})).unwrap();
+        let login = std::fs::read(&auth_path).unwrap();
+        let catalog_path = crate::codex_config::get_codex_model_catalog_path();
+        write_json_file(&catalog_path, &json!({"models": []})).unwrap();
+        let cache_path = crate::codex_config::get_codex_models_cache_path();
+        let original_cache = json!({"client_version": "0.140.0", "models": []});
+        write_json_file(&cache_path, &original_cache).unwrap();
+
+        let mut inactive_router = router.clone();
+        inactive_router.id = "inactive-legacy-router".into();
+        db.save_provider("codex", &inactive_router).unwrap();
+        let outputs_before = legacy_codex_catalog_revisions().unwrap();
+        let offline_refresh = crate::services::codex_oauth_models::OfficialCatalogRefreshResult {
+            source: "unavailable".to_string(),
+            fetched_at: None,
+            model_count: 0,
+            used_stale_cache: false,
+            refresh_error: Some("upstream unavailable".to_string()),
+            publication: None,
+        };
+        let inactive_result = crate::commands::complete_official_catalog_refresh(
+            &service,
+            offline_refresh.clone(),
+            Some(&inactive_router.id),
+        )
+        .await;
+        let inactive_response = serde_json::to_value(inactive_result).unwrap();
+        assert_eq!(inactive_response["projectionApplied"], false);
+        assert_eq!(
+            inactive_response["projectionReason"],
+            "requested_router_not_active"
+        );
+        assert_eq!(legacy_codex_catalog_revisions(), Some(outputs_before));
+
+        let concurrent_live = live.replace("command = \"keep\"", "command = \"external\"");
+        crate::codex_config::set_test_codex_reconcile_mutations(vec![concurrent_live.into_bytes()]);
+        crate::codex_config::set_test_codex_reconcile_observer(
+            crate::codex_multirouter::projection::assert_projection_publication_locked,
+        );
+        let publications = crate::codex_config::codex_catalog_publication_count();
+        let result = crate::commands::complete_official_catalog_refresh(
+            &service,
+            offline_refresh.clone(),
+            Some(&router.id),
+        )
+        .await;
+        let response = serde_json::to_value(result).unwrap();
+        assert_eq!(response["projectionApplied"], true);
+        assert_eq!(
+            crate::codex_config::codex_catalog_publication_count(),
+            publications + 1,
+            "retrying after an external edit must publish one catalog"
+        );
+        assert_eq!(response["refreshError"], "upstream unavailable");
+
+        let live = crate::codex_config::read_codex_config_text().unwrap();
+        let config: toml::Value = toml::from_str(&live).unwrap();
+        assert!(config.get("model_context_window").is_none());
+        assert_eq!(config["web_search"].as_str(), Some("disabled"));
+        assert_eq!(config["model"].as_str(), Some("legacy-model"));
+        assert_eq!(
+            config["mcp_servers"]["user"]["command"].as_str(),
+            Some("external")
+        );
+        let facade = &config["model_providers"]["codex_model_router_v2"];
+        assert_eq!(
+            facade["base_url"].as_str(),
+            Some("http://127.0.0.1:15721/v1")
+        );
+        assert_eq!(facade["requires_openai_auth"].as_bool(), Some(true));
+        assert_eq!(std::fs::read(&auth_path).unwrap(), login);
+        let catalog: Value = read_json_file(&catalog_path).unwrap();
+        assert_eq!(catalog["models"][0]["slug"], "legacy-model");
+        assert_eq!(catalog["models"][0]["context_window"], 262144);
+
+        let publication = Arc::new(OfficialCatalogPublication::new(false));
+        let mut proxy_config = db.get_proxy_config_for_app("codex").await.unwrap();
+        proxy_config.enabled = false;
+        db.update_proxy_config_for_app(proxy_config.clone())
+            .await
+            .unwrap();
+        for requested in [None, Some(router.id.as_str())] {
+            assert_eq!(
+                service
+                    .reconcile_official_codex_catalog_projection(requested, Some(&publication))
+                    .await
+                    .unwrap_err(),
+                "takeover_not_active",
+            );
+        }
+
+        proxy_config.enabled = true;
+        db.update_proxy_config_for_app(proxy_config).await.unwrap();
+        let before = legacy_codex_catalog_revisions().unwrap();
+        service
+            .reconcile_official_codex_catalog_projection(None, Some(&publication))
+            .await
+            .unwrap();
+        let published = legacy_codex_catalog_revisions().unwrap();
+        assert_ne!(published, before, "the successful retry must publish");
+
+        let refresh = crate::services::codex_oauth_models::OfficialCatalogRefreshResult {
+            source: "openai_codex_models_json".to_string(),
+            fetched_at: None,
+            model_count: 1,
+            used_stale_cache: false,
+            refresh_error: None,
+            publication: Some(publication.clone()),
+        };
+        let result = crate::commands::complete_official_catalog_refresh(
+            &service,
+            refresh.clone(),
+            Some(&router.id),
+        )
+        .await;
+        assert_eq!(
+            serde_json::to_value(result).unwrap()["projectionApplied"],
+            true
+        );
+        assert_eq!(
+            legacy_codex_catalog_revisions(),
+            Some(published),
+            "the manual caller joining this fetch must reuse its confirmed publication",
+        );
+
+        write_json_file(&cache_path, &original_cache).unwrap();
+        let result = crate::commands::complete_official_catalog_refresh(
+            &service,
+            refresh.clone(),
+            Some(&router.id),
+        )
+        .await;
+        assert_eq!(
+            serde_json::to_value(result).unwrap()["projectionApplied"],
+            true
+        );
+        let repaired_cache: Value = read_json_file(&cache_path).unwrap();
+        assert_eq!(repaired_cache["models"][0]["slug"], "legacy-model");
+
+        let role_path = crate::codex_config::get_codex_agents_dir().join("legacy-model.toml");
+        let original_role = std::fs::read(&role_path).unwrap();
+        std::fs::remove_file(&role_path).unwrap();
+        let result = crate::commands::complete_official_catalog_refresh(
+            &service,
+            refresh.clone(),
+            Some(&router.id),
+        )
+        .await;
+        assert_eq!(
+            serde_json::to_value(result).unwrap()["projectionApplied"],
+            true
+        );
+        assert_eq!(std::fs::read(&role_path).unwrap(), original_role);
+
+        std::fs::remove_file(&catalog_path).unwrap();
+        let result =
+            crate::commands::complete_official_catalog_refresh(&service, refresh, Some(&router.id))
+                .await;
+        assert_eq!(
+            serde_json::to_value(result).unwrap()["projectionApplied"],
+            true
+        );
+        let repaired: Value = read_json_file(&catalog_path).unwrap();
+        assert_eq!(repaired["models"][0]["slug"], "legacy-model");
+
+        let mut updated = router.clone();
+        updated.settings_config["modelCatalog"]["models"][0]["contextWindow"] = json!(131072);
+        {
+            let completed = publication.completed.lock().unwrap();
+            let stamp = completed.as_ref().expect("confirmed legacy publication");
+            let previous_revision = db.provider_revision().unwrap();
+            assert!(
+                !stamp.matches_current(&db, &router.id, previous_revision, || {
+                    let revisions = legacy_codex_catalog_revisions();
+                    db.save_provider("codex", &updated)
+                        .expect("update Provider during the live revision check");
+                    revisions
+                }),
+                "matching file revisions must not certify an older Provider revision"
+            );
+        }
+        service
+            .reconcile_official_codex_catalog_projection(Some(&router.id), Some(&publication))
+            .await
+            .expect("reconcile the updated Provider");
+        let repaired: Value = read_json_file(&catalog_path).unwrap();
+        assert_eq!(repaired["models"][0]["context_window"], 131072);
+
+        updated.settings_config["modelCatalog"]["models"][0]["contextWindow"] = json!(196608);
+        let provider_db = db.clone();
+        crate::codex_config::set_test_codex_reconcile_observer(move || {
+            provider_db
+                .save_provider("codex", &updated)
+                .expect("update Provider during offline catalog repair");
+        });
+        let publications = crate::codex_config::codex_catalog_publication_count();
+        let result = crate::commands::complete_official_catalog_refresh(
+            &service,
+            offline_refresh,
+            Some(&router.id),
+        )
+        .await;
+        let response = serde_json::to_value(result).unwrap();
+        assert_eq!(response["refreshError"], "upstream unavailable");
+        assert_eq!(response["projectionApplied"], true);
+        assert_eq!(
+            crate::codex_config::codex_catalog_publication_count(),
+            publications + 1
+        );
+        let repaired: Value = read_json_file(&catalog_path).unwrap();
+        assert_eq!(repaired["models"][0]["context_window"], 196608);
     }
 
     #[test]
@@ -8245,15 +9810,6 @@ wire_api = "responses"
             .set_takeover_for_app("codex", true)
             .await
             .expect("enable Codex takeover");
-        let mut proxy_config = db
-            .get_proxy_config_for_app("codex")
-            .await
-            .expect("read proxy config");
-        proxy_config.enabled = false;
-        db.update_proxy_config_for_app(proxy_config)
-            .await
-            .expect("simulate drifted takeover flag");
-
         let catalog_path = crate::codex_config::get_codex_model_catalog_path();
         let mut stale_catalog: Value =
             crate::config::read_json_file(&catalog_path).expect("read generated catalog");
@@ -8268,8 +9824,14 @@ wire_api = "responses"
         crate::config::write_json_file(&catalog_path, &stale_catalog)
             .expect("seed stale generated catalog");
 
-        assert!(!service
-            .reconcile_codex_owned_projection_on_startup()
+        let switch = service.lock_switch_for_app("codex").await;
+        let reconcile = service.reconcile_codex_owned_projection_on_startup();
+        tokio::pin!(reconcile);
+        assert!(futures::poll!(reconcile.as_mut()).is_pending());
+        db.set_proxy_takeover_enabled("codex", false)
+            .expect("disable takeover under the switch lock");
+        drop(switch);
+        assert!(!reconcile
             .await
             .expect("skip owned startup projection when takeover is disabled"));
         let refreshed: Value =
@@ -9271,6 +10833,58 @@ respect_system_proxy = false
             parsed["features"]["respect_system_proxy"].as_bool(),
             Some(true)
         );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn codex_system_proxy_toggle_reconciles_the_current_takeover_config() {
+        let _home = TempHome::new();
+        crate::settings::reload_settings().unwrap();
+        let db = Arc::new(Database::memory().unwrap());
+        let service = ProxyService::new(db.clone());
+        let _codex_switch = service.lock_switch_for_app("codex").await;
+        let mut proxy_config = db.get_global_proxy_config().await.unwrap();
+        proxy_config.codex_respect_system_proxy = true;
+        db.update_global_proxy_config(proxy_config).await.unwrap();
+        let auth = json!({"tokens": {"access_token": "fixture-login"}});
+        let previous = "model = \"model-a\"\nexperimental_bearer_token = \"PROXY_MANAGED\"\n";
+        let current = concat!(
+            "model = \"model-b\"\n",
+            "experimental_bearer_token = \"PROXY_MANAGED\"\n",
+            "model_catalog_json = \"model-b-catalog.json\"\n",
+            "[features]\nmulti_agent_v2 = true\n"
+        );
+        let direct = "model = \"direct\"\nmodel_catalog_json = \"user-catalog.json\"\n";
+        let auth_path = crate::codex_config::get_codex_auth_path();
+        crate::codex_config::write_codex_live_atomic(&auth, Some(previous)).unwrap();
+
+        crate::codex_config::set_test_codex_reconcile_mutations(vec![current.as_bytes().to_vec()]);
+        let result = service.sync_codex_system_proxy_policy_while_takeover_active();
+        crate::codex_config::set_test_codex_reconcile_mutations(Vec::new());
+        result.unwrap();
+        let written = crate::codex_config::read_codex_config_text().unwrap();
+        let written: toml::Value = written.parse().unwrap();
+        assert_eq!(written["model"].as_str(), Some("model-b"));
+        assert_eq!(
+            written["model_catalog_json"].as_str(),
+            Some("model-b-catalog.json")
+        );
+        assert_eq!(written["features"]["multi_agent_v2"].as_bool(), Some(true));
+        assert_eq!(
+            written["features"]["respect_system_proxy"].as_bool(),
+            Some(true)
+        );
+
+        db.set_codex_respect_system_proxy(false).unwrap();
+        crate::codex_config::set_test_codex_reconcile_mutations(vec![direct.as_bytes().to_vec()]);
+        let result = service.sync_codex_system_proxy_policy_while_takeover_active();
+        crate::codex_config::set_test_codex_reconcile_mutations(Vec::new());
+        result.unwrap();
+        assert_eq!(
+            crate::codex_config::read_codex_config_text().unwrap(),
+            direct
+        );
+        assert_eq!(read_json_file::<Value>(&auth_path).unwrap(), auth);
     }
 
     fn codex_multirouter_provider(auth_source: &str) -> Provider {
@@ -10680,6 +12294,233 @@ model = "gpt-5.1-codex"
 
     #[tokio::test]
     #[serial]
+    async fn automatic_failover_rechecks_takeover_flag_and_queue_after_waiting() {
+        use crate::proxy::failover_switch::FailoverSwitchManager;
+
+        let _home = TempHome::new();
+        crate::settings::reload_settings().expect("reload settings");
+
+        let db = Arc::new(Database::memory().expect("init db"));
+        let service = ProxyService::new(db.clone());
+        let manager = FailoverSwitchManager::new(db.clone());
+        for id in ["a", "b"] {
+            let provider = Provider::with_id(
+                id.to_string(),
+                id.to_string(),
+                json!({ "env": { "ANTHROPIC_MODEL": id } }),
+                None,
+            );
+            db.save_provider("claude", &provider)
+                .expect("save provider");
+        }
+        db.set_current_provider("claude", "a")
+            .expect("set current provider");
+        crate::settings::set_current_provider(&AppType::Claude, Some("a"))
+            .expect("set local current provider");
+        let original_backup = r#"{ "env": { "ANTHROPIC_MODEL": "a" } }"#;
+        db.save_live_backup("claude", original_backup)
+            .await
+            .expect("seed live backup");
+        let live_path = crate::config::get_claude_settings_path();
+        service
+            .write_claude_live(&json!({
+                "env": {
+                    "ANTHROPIC_BASE_URL": "http://127.0.0.1:15721",
+                    "ANTHROPIC_API_KEY": PROXY_TOKEN_PLACEHOLDER,
+                    "ANTHROPIC_MODEL": "a"
+                }
+            }))
+            .expect("seed taken-over live file");
+        let original_live = std::fs::read(&live_path).expect("read original live bytes");
+
+        for (takeover, failover, queued) in [
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            let guard = service.lock_switch_for_test("claude").await;
+            db.set_proxy_takeover_enabled("claude", true)
+                .expect("enable takeover");
+            db.set_auto_failover_enabled("claude", true)
+                .expect("enable failover");
+            db.add_to_failover_queue("claude", "b")
+                .expect("enqueue standby");
+            let switch = manager.try_switch_active_takeover(
+                &service,
+                "claude",
+                "b",
+                AutomaticSwitchReason::Failover,
+            );
+            tokio::pin!(switch);
+            assert!(futures::poll!(switch.as_mut()).is_pending());
+
+            db.set_proxy_takeover_enabled("claude", takeover)
+                .expect("update takeover");
+            db.set_auto_failover_enabled("claude", failover)
+                .expect("update failover");
+            if !queued {
+                db.remove_from_failover_queue("claude", "b")
+                    .expect("dequeue standby");
+            }
+            drop(guard);
+
+            assert!(!switch.await.expect("recheck failover eligibility"));
+            assert_eq!(
+                db.get_current_provider("claude")
+                    .expect("db current")
+                    .as_deref(),
+                Some("a")
+            );
+            assert_eq!(
+                crate::settings::get_current_provider(&AppType::Claude).as_deref(),
+                Some("a")
+            );
+            assert_eq!(
+                db.get_live_backup("claude")
+                    .await
+                    .expect("get live backup")
+                    .expect("backup exists")
+                    .original_config,
+                original_backup
+            );
+            assert_eq!(
+                std::fs::read(&live_path).expect("read retained live bytes"),
+                original_live
+            );
+        }
+
+        db.add_to_failover_queue("claude", "b")
+            .expect("reenqueue standby");
+        assert!(manager
+            .try_switch_active_takeover(&service, "claude", "b", AutomaticSwitchReason::Failover)
+            .await
+            .expect("switch to eligible standby"));
+        assert_eq!(
+            db.get_current_provider("claude")
+                .expect("db current")
+                .as_deref(),
+            Some("b")
+        );
+
+        let marked_backup = r#"{ "env": { "ANTHROPIC_MODEL": "backed-up-model" } }"#;
+        db.save_live_backup("claude", marked_backup)
+            .await
+            .expect("mark live backup");
+        let mut marked_live = std::fs::read(&live_path).expect("read switched live bytes");
+        marked_live.push(b' ');
+        std::fs::write(&live_path, &marked_live).expect("mark live bytes");
+        assert!(!manager
+            .try_switch_active_takeover(&service, "claude", "b", AutomaticSwitchReason::Failover)
+            .await
+            .expect("skip already current standby"));
+        assert_eq!(
+            db.get_live_backup("claude")
+                .await
+                .expect("get live backup")
+                .expect("backup exists")
+                .original_config,
+            marked_backup
+        );
+        assert_eq!(
+            std::fs::read(&live_path).expect("read retained live bytes"),
+            marked_live
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn circuit_breaker_recovery_rechecks_current_provider_and_priority_after_waiting() {
+        use crate::proxy::failover_switch::FailoverSwitchManager;
+
+        let _home = TempHome::new();
+        crate::settings::reload_settings().expect("reload settings");
+
+        let db = Arc::new(Database::memory().expect("init db"));
+        let service = ProxyService::new(db.clone());
+        let manager = FailoverSwitchManager::new(db.clone());
+        for (id, priority) in [("a", 1), ("b", 2), ("c", 3)] {
+            let mut provider = Provider::with_id(
+                id.to_string(),
+                id.to_string(),
+                json!({ "env": { "ANTHROPIC_MODEL": id } }),
+                None,
+            );
+            provider.sort_index = Some(priority);
+            provider.in_failover_queue = true;
+            db.save_provider("claude", &provider)
+                .expect("save provider");
+        }
+        db.set_current_provider("claude", "c")
+            .expect("set db current provider");
+        crate::settings::set_current_provider(&AppType::Claude, Some("c"))
+            .expect("set local current provider");
+        db.set_proxy_takeover_enabled("claude", true)
+            .expect("enable takeover");
+        db.set_auto_failover_enabled("claude", true)
+            .expect("enable failover");
+
+        let guard = service.lock_switch_for_test("claude").await;
+        let recovery = manager.try_switch_active_takeover(
+            &service,
+            "claude",
+            "b",
+            AutomaticSwitchReason::Recovery,
+        );
+        tokio::pin!(recovery);
+        assert!(futures::poll!(recovery.as_mut()).is_pending());
+        crate::settings::set_current_provider(&AppType::Claude, Some("a"))
+            .expect("select higher-priority local provider");
+        drop(guard);
+        assert!(!recovery.await.expect("recheck effective current provider"));
+        assert_eq!(
+            crate::settings::get_current_provider(&AppType::Claude).as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            db.get_current_provider("claude")
+                .expect("db current")
+                .as_deref(),
+            Some("c")
+        );
+
+        crate::settings::set_current_provider(&AppType::Claude, Some("c"))
+            .expect("select lower-priority local provider");
+        let guard = service.lock_switch_for_test("claude").await;
+        let recovery = manager.try_switch_active_takeover(
+            &service,
+            "claude",
+            "b",
+            AutomaticSwitchReason::Recovery,
+        );
+        tokio::pin!(recovery);
+        assert!(futures::poll!(recovery.as_mut()).is_pending());
+        let mut standby = db
+            .get_provider_by_id("b", "claude")
+            .expect("read standby")
+            .expect("standby exists");
+        standby.sort_index = Some(3);
+        db.save_provider("claude", &standby)
+            .expect("reorder standby to the current priority");
+        drop(guard);
+        assert!(!recovery.await.expect("recheck queue priority"));
+
+        standby.sort_index = Some(2);
+        db.save_provider("claude", &standby)
+            .expect("restore higher standby priority");
+        assert!(manager
+            .try_switch_active_takeover(&service, "claude", "b", AutomaticSwitchReason::Recovery)
+            .await
+            .expect("switch to higher-priority standby"));
+        assert_eq!(
+            db.get_current_provider("claude")
+                .expect("db current")
+                .as_deref(),
+            Some("b")
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn restore_waits_for_hot_switch_and_restores_latest_backup() {
         use tokio::time::{sleep, Duration};
 
@@ -11877,7 +13718,7 @@ supports_websockets = false
 
     #[tokio::test]
     #[serial]
-    async fn provider_switch_with_restored_codex_backup_propagates_catalog_write_errors() {
+    async fn provider_switch_with_restored_codex_backup_rejects_unreadable_live_catalog() {
         let _home = TempHome::new();
         crate::settings::reload_settings().expect("reload settings");
         seed_codex_model_template();
@@ -11958,27 +13799,61 @@ requires_openai_auth = true
             "seeded live config should not be proxy-taken-over"
         );
 
-        db.save_live_backup(
-            "codex",
-            &serde_json::to_string(&provider_a.settings_config).expect("serialize backup"),
-        )
-        .await
-        .expect("seed restored backup");
+        let backup_before =
+            serde_json::to_string(&provider_a.settings_config).expect("serialize backup");
+        db.save_live_backup("codex", &backup_before)
+            .await
+            .expect("seed restored backup");
 
         let catalog_path = crate::codex_config::get_codex_model_catalog_path();
         if catalog_path.exists() {
             std::fs::remove_file(&catalog_path).expect("remove catalog file");
         }
         std::fs::create_dir_all(&catalog_path).expect("turn catalog path into directory");
+        let live_before = state
+            .proxy_service
+            .read_codex_live()
+            .expect("read original live config");
 
         let err = crate::services::provider::ProviderService::switch(&state, AppType::Codex, "b")
-            .expect_err("provider switch should fail when catalog cannot be written");
+            .expect_err("provider switch should fail when the live catalog cannot be backed up");
         state.proxy_service.stop().await.expect("stop proxy server");
 
-        let message = err.to_string();
+        let resolved_catalog_path =
+            std::fs::canonicalize(&catalog_path).expect("resolve obstructed catalog path");
+        let expected_cause = format!(
+            "读取 Codex Live 模型目录备份失败: IO 错误: {}:",
+            resolved_catalog_path.display()
+        );
         assert!(
-            message.contains("写入 Codex 配置失败") || message.contains("原子替换失败"),
-            "switch should surface catalog write failure, got: {message}"
+            matches!(&err, crate::error::AppError::Message(message)
+                if message.contains(&expected_cause)),
+            "switch should surface the backup read failure for the obstructed catalog, got: {err}"
+        );
+        assert_eq!(
+            state
+                .proxy_service
+                .read_codex_live()
+                .expect("read live config after failure"),
+            live_before,
+        );
+        assert_eq!(
+            db.get_live_backup("codex")
+                .await
+                .expect("read saved backup after failure")
+                .expect("retain the original backup")
+                .original_config,
+            backup_before,
+        );
+        assert_eq!(
+            db.get_current_provider("codex")
+                .expect("read current provider in database")
+                .as_deref(),
+            Some("a"),
+        );
+        assert_eq!(
+            crate::settings::get_current_provider(&AppType::Codex).as_deref(),
+            Some("a"),
         );
     }
 
@@ -12349,6 +14224,131 @@ wire_api = "responses"
         );
     }
 
+    fn codex_bound_backup_fixture(model: &str, revision: &str) -> (String, Value) {
+        let pointer = crate::codex_config::get_codex_model_catalog_path();
+        let pointer = pointer.to_string_lossy().replace('\\', "/");
+        let config = format!(
+            "model_provider = \"custom\"\n\
+             model = \"{model}\"\n\
+             model_catalog_json = \"{pointer}\" # ccswitch-model-catalog-revision: {revision}\n\
+             [model_providers.custom]\n\
+             name = \"Custom\"\n\
+             base_url = \"https://codex-backup.example/v1\"\n\
+             wire_api = \"responses\"\n"
+        );
+        let catalog = json!({
+            "ccSwitchModelProvider": "custom",
+            "ccSwitchModelCatalogRevision": revision,
+            "models": [{"slug": model, "base_instructions": "Test instructions"}],
+        });
+        (config, catalog)
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn codex_raw_backup_restores_bound_catalog_after_same_key_switch() {
+        let _home = TempHome::new();
+        crate::settings::reload_settings().expect("reload settings");
+        let db = Arc::new(Database::memory().expect("init db"));
+        let service = ProxyService::new(db.clone());
+        let catalog_path = crate::codex_config::get_codex_model_catalog_path();
+        let cache_path = crate::codex_config::get_codex_models_cache_path();
+        let config_path = crate::codex_config::get_codex_config_path();
+        let revision_a = format!("sha256-{}", "a".repeat(64));
+        let revision_b = format!("sha256-{}", "b".repeat(64));
+        let (original_config, original_catalog) =
+            codex_bound_backup_fixture("original-model", &revision_a);
+        let (next_config, next_catalog) = codex_bound_backup_fixture("next-model", &revision_b);
+
+        crate::config::write_text_file(&config_path, &original_config).expect("seed live config");
+        write_json_file(&catalog_path, &original_catalog).expect("seed live model catalog");
+        service
+            .backup_live_config_strict(&AppType::Codex)
+            .await
+            .expect("capture live backup");
+        let backup = db
+            .get_live_backup("codex")
+            .await
+            .expect("read live backup")
+            .expect("live backup exists");
+        let backup: Value = serde_json::from_str(&backup.original_config).expect("parse backup");
+        assert_eq!(backup[CODEX_BACKUP_CATALOG_SNAPSHOT], original_catalog);
+
+        crate::config::write_text_file(&config_path, &next_config).expect("replace live config");
+        write_json_file(&catalog_path, &next_catalog).expect("overwrite shared model catalog");
+        let mut next_cache = next_catalog;
+        next_cache["etag"] = json!("cc-switch-model-catalog");
+        next_cache["client_version"] = json!("0.140.0");
+        write_json_file(&cache_path, &next_cache).expect("overwrite shared model cache");
+
+        service
+            .restore_live_config_for_app_with_policy(
+                &AppType::Codex,
+                LiveRestorePolicy::RestoreBackup,
+            )
+            .await
+            .expect("restore raw backup");
+        let restored = std::fs::read_to_string(&config_path).expect("read restored config");
+        assert_eq!(
+            crate::codex_config::codex_model_catalog_revision_from_config(&restored).as_deref(),
+            Some(revision_a.as_str())
+        );
+        assert_eq!(
+            read_json_file::<Value>(&catalog_path).expect("read restored catalog"),
+            original_catalog
+        );
+        let cache: Value = read_json_file(&cache_path).expect("read restored cache");
+        assert_eq!(cache["etag"], "cc-switch-model-catalog");
+        assert_eq!(cache["ccSwitchModelCatalogRevision"], revision_a.as_str());
+        let cached_models = cache["models"].as_array().expect("cache model rows");
+        assert!(cached_models
+            .iter()
+            .any(|model| model["slug"] == "original-model"));
+        assert!(cached_models
+            .iter()
+            .all(|model| model["slug"] != "next-model"));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn codex_raw_backup_rejects_bound_catalog_from_another_revision() {
+        let _home = TempHome::new();
+        crate::settings::reload_settings().expect("reload settings");
+        let db = Arc::new(Database::memory().expect("init db"));
+        let service = ProxyService::new(db.clone());
+        let config_path = crate::codex_config::get_codex_config_path();
+        let catalog_path = crate::codex_config::get_codex_model_catalog_path();
+        let revision_a = format!("sha256-{}", "a".repeat(64));
+        let revision_b = format!("sha256-{}", "b".repeat(64));
+        let (old_config, _) = codex_bound_backup_fixture("old-model", &revision_a);
+        let (new_config, new_catalog) = codex_bound_backup_fixture("new-model", &revision_b);
+        crate::config::write_text_file(&config_path, &old_config).expect("seed old live config");
+        write_json_file(&catalog_path, &new_catalog).expect("publish different live catalog");
+
+        assert!(service
+            .backup_live_config_strict(&AppType::Codex)
+            .await
+            .is_err());
+        assert!(db
+            .get_live_backup("codex")
+            .await
+            .expect("read backup")
+            .is_none());
+
+        crate::config::write_text_file(&config_path, &new_config).expect("commit new live config");
+        let mut invalid = json!({"config": old_config, "auth": {}});
+        invalid[CODEX_BACKUP_CATALOG_SNAPSHOT] = new_catalog.clone();
+        assert!(service.write_codex_live_snapshot(&invalid, false).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&config_path).expect("read current config"),
+            new_config
+        );
+        assert_eq!(
+            read_json_file::<Value>(&catalog_path).expect("read current catalog"),
+            new_catalog
+        );
+    }
+
     /// Regression: a hot-switch during takeover rebuilds the backup from the DB
     /// provider (`update_live_backup_from_provider`), so the backup carries an
     /// inline `modelCatalog` (DB SSOT) but a `config.toml` text WITHOUT a
@@ -12423,6 +14423,72 @@ wire_api = "responses"
             slugs.contains(&"deepseek-v4-flash"),
             "generated catalog must contain the inline model, got slugs: {slugs:?}"
         );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn codex_inline_backup_catalog_matches_the_restored_native_provider() {
+        let _home = TempHome::new();
+        crate::settings::reload_settings().unwrap();
+        let db = Arc::new(Database::memory().unwrap());
+        let service = ProxyService::new(db.clone());
+        let oauth = json!({"auth_mode": "chatgpt", "tokens": {"access_token": "fixture-login"}});
+        crate::codex_config::write_codex_live_atomic(
+            &oauth,
+            Some("model_provider = \"custom\"\n[desktop]\nshow_notifications = false\n"),
+        )
+        .unwrap();
+        let cache_path = crate::codex_config::get_codex_models_cache_path();
+        write_json_file(
+            &cache_path,
+            &json!({"client_version": "0.140.0", "models": [{
+                "slug": "gpt-5.5", "base_instructions": "fixture instructions"
+            }]}),
+        )
+        .unwrap();
+
+        let backup = json!({
+            "auth": {"OPENAI_API_KEY": "fixture-key"},
+            "config": concat!(
+                "model_provider = \"openai\"\nmodel = \"backup-model\"\n",
+                "[model_providers.openai]\n",
+                "name = \"Legacy gateway\"\nbase_url = \"https://legacy.example/v1\"\n",
+                "wire_api = \"responses\"\nrequires_openai_auth = true\n"
+            ),
+            "modelCatalog": {"models": [{"model": "backup-model"}]}
+        });
+        db.save_live_backup("codex", &backup.to_string())
+            .await
+            .unwrap();
+
+        service
+            .restore_live_config_for_app_with_policy(
+                &AppType::Codex,
+                LiveRestorePolicy::RestoreBackup,
+            )
+            .await
+            .unwrap();
+
+        let restored = crate::codex_config::read_codex_config_text().unwrap();
+        let config: toml::Value = restored.parse().unwrap();
+        assert_eq!(config["model_provider"].as_str(), Some("cc-switch"));
+        assert_eq!(
+            config["desktop"]["show_notifications"].as_bool(),
+            Some(false)
+        );
+        let catalog = crate::codex_config::read_codex_model_catalog_snapshot(&restored)
+            .expect("catalog must match the restored provider and revision")
+            .expect("restored catalog");
+        let cache: Value = read_json_file(&cache_path).unwrap();
+        assert_eq!(catalog["models"][0]["slug"], "backup-model");
+        assert_eq!(cache["ccSwitchModelProvider"], "cc-switch");
+        assert_eq!(
+            cache["ccSwitchModelCatalogRevision"],
+            catalog["ccSwitchModelCatalogRevision"]
+        );
+        let written_auth: Value =
+            read_json_file(&crate::codex_config::get_codex_auth_path()).unwrap();
+        assert_eq!(written_auth, oauth);
     }
 
     /// Regression: a provider-rebuilt backup can pair an inline `modelCatalog`

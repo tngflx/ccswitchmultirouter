@@ -50,6 +50,68 @@ describe("codexSpawnAgentCandidates", () => {
       ),
     ).toMatchObject({ missingSelectedModels: [], missingPriorityModels: [] });
   });
+
+  it("keeps saved aliases in candidate order using the current public ID", () => {
+    const models = [
+      { model: "other" },
+      { model: "current", aliases: ["previous"], upstreamModel: "wire" },
+    ];
+    const provider = providerWithModelCatalog({
+      models,
+      spawnAgentModels: [" Previous ", "wire", "other"],
+    });
+
+    expect(readCodexModelCatalog(provider).spawnAgentModels).toEqual([
+      "current",
+      "other",
+    ]);
+    expect(
+      normalizeSpawnAgentCandidateSelection(
+        ["previous", "wire", "current"],
+        models,
+      ),
+    ).toEqual(["current"]);
+  });
+
+  it("checks the full inventory before exposing picker rows or candidates", () => {
+    const models = [
+      { model: "shared" },
+      { model: "SHARED", enabled: false },
+      { model: "disabled", enabled: false },
+      { model: "available", aliases: ["shared", "disabled"] },
+    ];
+    const provider = providerWithModelCatalog({
+      models,
+      spawnAgentModels: ["shared", "disabled"],
+    });
+
+    expect(readCodexModelCatalog(provider).models).toEqual(models);
+    expect(readIncludedCodexModelCatalog(provider)).toEqual({
+      models: [models[3]],
+      spawnAgentModels: ["available"],
+    });
+    expect(
+      normalizeSpawnAgentCandidateSelection(["shared", "disabled"], models),
+    ).toEqual([]);
+  });
+
+  it("compares selected and live candidates by canonical identity", () => {
+    const result = validateSpawnAgentCandidates(
+      {
+        models: [{ model: "canonical", aliases: ["legacy"] }],
+        spawnAgentModels: ["canonical"],
+      },
+      ["legacy"],
+      ["legacy"],
+    );
+
+    expect(result).toMatchObject({
+      visibleModels: ["legacy"],
+      missingSelectedModels: [],
+      missingPriorityModels: [],
+    });
+  });
+
   it("读取 camelCase 子 Agent 候选并限制为前五个", () => {
     const provider = providerWithModelCatalog({
       models: catalogModels,

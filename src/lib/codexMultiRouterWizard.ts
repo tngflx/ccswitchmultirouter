@@ -36,6 +36,7 @@ import { readCodexCatalogSettings } from "@/lib/codexCatalogSchema";
 import { isGeneratedCodexApiKeyGroupModel } from "@/lib/codexApiKeyGroup";
 import {
   buildCodexModelReferenceIndex,
+  canonicalizeCodexModelReferences,
   resolveCodexRouteModelReference,
 } from "@/lib/codexConfigSanitizer";
 
@@ -387,6 +388,7 @@ export function getWizardConfigIssues(
 
 export interface MergeFetchedWizardModelsOptions {
   preserveExistingSelection?: boolean;
+  completeRemoteCatalog?: boolean;
 }
 
 // 把 /models 返回值合并进 provider modelCatalog；可选择把已有目录当作用户保留列表，只刷新元数据不追加已删除模型。
@@ -395,9 +397,6 @@ export function mergeFetchedModelsIntoWizardProvider(
   fetchedModels: FetchedModel[],
   options: MergeFetchedWizardModelsOptions = {},
 ): Provider {
-  // Kept for API compatibility; refreshes now always retain the full
-  // inventory while new rows remain excluded when a selection already exists.
-  void options;
   const existingModels = readWizardModelCatalog(provider);
   const result = reconcileFetchedCodexCatalogRows(
     existingModels,
@@ -418,12 +417,12 @@ export function mergeFetchedModelsIntoWizardProvider(
           enabled === false ? { ...model, enabled: false } : model
         ) as CodexCatalogModel;
       },
-      existingMetadataMode: "refresh",
-      // A successful remote refresh is authoritative for routing. Keep stale
-      // rows visible for editing, but never leave them enabled.
-      removeMissingRemote: isCompleteCodexCatalogFetch(
-        provider.settingsConfig?.codexApiKeyGroups,
-      ),
+      existingMetadataMode:
+        options.completeRemoteCatalog === false ? "preserve" : "refresh",
+      // Only a complete response from this provider can disable missing rows.
+      removeMissingRemote:
+        options.completeRemoteCatalog !== false &&
+        isCompleteCodexCatalogFetch(provider.settingsConfig?.codexApiKeyGroups),
       includeUnboundRemoteRows: true,
       markMissingRemoteDisabled: true,
       newRowEnabled: existingModels.length === 0,
@@ -432,22 +431,17 @@ export function mergeFetchedModelsIntoWizardProvider(
     },
   );
   const models = result.rows;
-  const allowedModels = new Set(
-    models
-      .filter((model) => model.enabled !== false)
-      .map((model) => model.model),
-  );
-  const catalog = readWizardModelCatalogConfig(provider);
+  const catalog = { ...readWizardModelCatalogConfig(provider) };
   const rawSpawnAgentModels =
-    catalog?.spawnAgentModels ?? catalog?.spawn_agent_models;
-  const spawnAgentModels = Array.isArray(rawSpawnAgentModels)
-    ? rawSpawnAgentModels
-        .filter(
-          (model): model is string =>
-            typeof model === "string" && allowedModels.has(model),
-        )
-        .slice(0, 5)
-    : undefined;
+    catalog.spawnAgentModels ?? catalog.spawn_agent_models;
+  if (Array.isArray(rawSpawnAgentModels)) {
+    catalog.spawnAgentModels = canonicalizeCodexModelReferences(
+      rawSpawnAgentModels,
+      buildCodexModelReferenceIndex(models),
+      5,
+    );
+  }
+  delete catalog.spawn_agent_models;
   const settingsConfig = { ...provider.settingsConfig };
   delete settingsConfig.model_catalog;
   return {
@@ -455,9 +449,8 @@ export function mergeFetchedModelsIntoWizardProvider(
     settingsConfig: {
       ...settingsConfig,
       modelCatalog: {
-        ...(readWizardModelCatalogConfig(provider) ?? {}),
+        ...catalog,
         models,
-        ...(spawnAgentModels ? { spawnAgentModels } : {}),
       },
     },
   };

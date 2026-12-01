@@ -28,10 +28,11 @@ const source = path.join(
   path.dirname(fileURLToPath(import.meta.url)),
   "git-remote-safety.mjs",
 );
-// Tests never read the user's global config or contact GitHub, even in failures.
+// Tests never read the user's or runner's Git config, even in failures. A real
+// empty file is portable across Git for Windows versions. NUL is a device
+// path, not an isolated configuration file, and newer Git versions can still
+// report inherited system or environment configuration when it is used.
 process.env.GIT_CONFIG_NOSYSTEM = "1";
-process.env.GIT_CONFIG_GLOBAL =
-  process.platform === "win32" ? "NUL" : "/dev/null";
 process.env.GIT_ALLOW_PROTOCOL = "file";
 process.env.GIT_TERMINAL_PROMPT = "0";
 for (const key of [
@@ -53,9 +54,20 @@ function fixture(t) {
   });
   const cwd = path.join(root, "work with spaces 'quotes' & characters");
   mkdirSync(cwd);
+  const globalConfig = path.join(root, "empty-global.gitconfig");
+  const systemConfig = path.join(root, "empty-system.gitconfig");
+  writeFileSync(globalConfig, "");
+  writeFileSync(systemConfig, "");
+  const fixtureEnv = {
+    ...process.env,
+    GIT_CONFIG_NOSYSTEM: "0",
+    GIT_CONFIG_GLOBAL: globalConfig,
+    GIT_CONFIG_SYSTEM: systemConfig,
+  };
   const run = (args, options = {}) =>
     spawnSync("git", args, {
       cwd,
+      env: fixtureEnv,
       encoding: "utf8",
       windowsHide: true,
       timeout: 15000,
@@ -84,6 +96,7 @@ function fixture(t) {
   const cli = (...args) =>
     spawnSync(process.execPath, [script, ...args], {
       cwd,
+      env: fixtureEnv,
       encoding: "utf8",
       input: "",
       windowsHide: true,
@@ -94,6 +107,7 @@ function fixture(t) {
   const cliWithInput = (input, ...args) =>
     spawnSync(process.execPath, [script, ...args], {
       cwd,
+      env: fixtureEnv,
       encoding: "utf8",
       input,
       windowsHide: true,
@@ -118,6 +132,7 @@ function fixture(t) {
     script,
     configPath,
     bare,
+    env: fixtureEnv,
   };
 }
 
@@ -495,6 +510,7 @@ test("installed hook launches Node from a quoted path", (t) => {
   if (process.platform !== "win32") chmodSync(nodeCopy, 0o755);
   const install = spawnSync(nodeCopy, [f.script, "--install"], {
     cwd: f.cwd,
+    env: f.env,
     encoding: "utf8",
     input: "",
     windowsHide: true,

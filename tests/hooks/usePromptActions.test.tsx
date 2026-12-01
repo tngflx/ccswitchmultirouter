@@ -3,10 +3,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { usePromptActions } from "@/hooks/usePromptActions";
 import type { AppId, Prompt } from "@/lib/api";
+import type { PiGlobalPromptSnapshot } from "@/lib/api/prompts";
 
 const mocks = vi.hoisted(() => ({
   getPrompts: vi.fn(),
   getCurrentFileContent: vi.fn(),
+  getPiGlobalPromptSnapshot: vi.fn(),
   enablePrompt: vi.fn(),
   upsertPrompt: vi.fn(),
   deletePrompt: vi.fn(),
@@ -18,6 +20,7 @@ vi.mock("@/lib/api", () => ({
   promptsApi: {
     getPrompts: mocks.getPrompts,
     getCurrentFileContent: mocks.getCurrentFileContent,
+    getPiGlobalPromptSnapshot: mocks.getPiGlobalPromptSnapshot,
     enablePrompt: mocks.enablePrompt,
     upsertPrompt: mocks.upsertPrompt,
     deletePrompt: mocks.deletePrompt,
@@ -74,7 +77,7 @@ describe("usePromptActions reload concurrency", () => {
   beforeEach(() => {
     mocks.getPrompts.mockReset();
     mocks.getCurrentFileContent.mockReset();
-    mocks.getCurrentFileContent.mockResolvedValue(null);
+    mocks.getPiGlobalPromptSnapshot.mockReset();
     mocks.enablePrompt.mockReset();
     mocks.enablePrompt.mockResolvedValue(undefined);
     mocks.upsertPrompt.mockReset();
@@ -85,20 +88,56 @@ describe("usePromptActions reload concurrency", () => {
     mocks.toastSuccess.mockReset();
   });
 
-  it("does not let an older app request overwrite the current app", async () => {
-    const claudeRequest = createDeferred<Record<string, Prompt>>();
-    const codexRequest = createDeferred<Record<string, Prompt>>();
-    mocks.getPrompts.mockImplementation((appId: AppId) =>
-      appId === "claude" ? claudeRequest.promise : codexRequest.promise,
-    );
-    mocks.getCurrentFileContent.mockImplementation(
-      async (appId: AppId) => `${appId} live content`,
-    );
+  it("reloads standard prompts with one list request", async () => {
+    const prompts = makePrompts("codex-prompt", "Codex Prompt");
+    mocks.getPrompts.mockResolvedValue(prompts);
 
-    const { result, rerender } = renderPromptActions("claude");
-    let claudeReload!: Promise<boolean>;
+    const { result } = renderPromptActions("codex");
+    await act(async () => {
+      expect(await result.current.reload()).toBe(true);
+    });
+
+    expect(result.current.prompts).toEqual(prompts);
+    expect(mocks.getPrompts.mock.calls).toEqual([["codex"]]);
+    expect(mocks.getCurrentFileContent).not.toHaveBeenCalled();
+    expect(mocks.getPiGlobalPromptSnapshot).not.toHaveBeenCalled();
+  });
+
+  it("loads Pi prompts and external file status in one request", async () => {
+    const prompts = makePrompts("pi-prompt", "Pi Prompt");
+    mocks.getPiGlobalPromptSnapshot
+      .mockResolvedValueOnce({ prompts, hasExternalPrompt: true })
+      .mockRejectedValueOnce(new Error("Could not read AGENTS.md"));
+
+    const { result } = renderPromptActions("pi");
+    await act(async () => {
+      expect(await result.current.reload()).toBe(true);
+    });
+
+    expect(result.current.prompts).toEqual(prompts);
+    expect(result.current.hasExternalPrompt).toBe(true);
+    expect(mocks.getPiGlobalPromptSnapshot).toHaveBeenCalledTimes(1);
+    expect(mocks.getPrompts).not.toHaveBeenCalled();
+    expect(mocks.getCurrentFileContent).not.toHaveBeenCalled();
+
+    await act(async () => {
+      expect(await result.current.reload()).toBe(false);
+    });
+    expect(result.current.prompts).toEqual(prompts);
+    expect(result.current.hasExternalPrompt).toBe(true);
+    expect(mocks.toastError).toHaveBeenCalledWith("prompts.loadFailed");
+  });
+
+  it("does not let an older app request overwrite the current app", async () => {
+    const piRequest = createDeferred<PiGlobalPromptSnapshot>();
+    const codexRequest = createDeferred<Record<string, Prompt>>();
+    mocks.getPiGlobalPromptSnapshot.mockReturnValue(piRequest.promise);
+    mocks.getPrompts.mockReturnValue(codexRequest.promise);
+
+    const { result, rerender } = renderPromptActions("pi");
+    let piReload!: Promise<boolean>;
     act(() => {
-      claudeReload = result.current.reload();
+      piReload = result.current.reload();
     });
 
     rerender({ appId: "codex" });
@@ -115,19 +154,20 @@ describe("usePromptActions reload concurrency", () => {
     expect(result.current.prompts).toEqual(
       makePrompts("codex-prompt", "Codex Prompt"),
     );
-    expect(result.current.currentFileContent).toBe("codex live content");
+    expect(result.current.hasExternalPrompt).toBe(false);
 
-    claudeRequest.resolve(makePrompts("claude-prompt", "Claude Prompt"));
+    piRequest.resolve({
+      prompts: makePrompts("pi-prompt", "Pi Prompt"),
+      hasExternalPrompt: true,
+    });
     await act(async () => {
-      await claudeReload;
+      await piReload;
     });
 
     expect(result.current.prompts).toEqual(
       makePrompts("codex-prompt", "Codex Prompt"),
     );
-    expect(result.current.currentFileContent).toBe("codex live content");
-    expect(mocks.getCurrentFileContent).toHaveBeenCalledTimes(1);
-    expect(mocks.getCurrentFileContent).toHaveBeenCalledWith("codex");
+    expect(result.current.hasExternalPrompt).toBe(false);
   });
 
   it("keeps the newer result when same-app reloads finish out of order", async () => {
@@ -136,7 +176,6 @@ describe("usePromptActions reload concurrency", () => {
     mocks.getPrompts
       .mockReturnValueOnce(olderRequest.promise)
       .mockReturnValueOnce(newerRequest.promise);
-    mocks.getCurrentFileContent.mockResolvedValue("latest live content");
 
     const { result } = renderPromptActions("claude");
     let olderReload!: Promise<boolean>;
@@ -159,8 +198,6 @@ describe("usePromptActions reload concurrency", () => {
     expect(result.current.prompts).toEqual(
       makePrompts("newer-prompt", "Newer Prompt"),
     );
-    expect(result.current.currentFileContent).toBe("latest live content");
-    expect(mocks.getCurrentFileContent).toHaveBeenCalledTimes(1);
   });
 
   it("ignores an older request error while the current app is loading", async () => {
@@ -227,18 +264,15 @@ describe("usePromptActions reload concurrency", () => {
     mocks.getPrompts
       .mockResolvedValueOnce(claudePrompts)
       .mockRejectedValueOnce(new Error("Codex load failed"));
-    mocks.getCurrentFileContent.mockResolvedValueOnce("claude live content");
 
     const { result, rerender } = renderPromptActions("claude");
     await act(async () => {
       expect(await result.current.reload()).toBe(true);
     });
     expect(result.current.prompts).toEqual(claudePrompts);
-    expect(result.current.currentFileContent).toBe("claude live content");
 
     rerender({ appId: "codex" });
     expect(result.current.prompts).toEqual({});
-    expect(result.current.currentFileContent).toBeNull();
 
     await act(async () => {
       expect(await result.current.reload()).toBe(false);
@@ -246,7 +280,6 @@ describe("usePromptActions reload concurrency", () => {
 
     expect(result.current.loading).toBe(false);
     expect(result.current.prompts).toEqual({});
-    expect(result.current.currentFileContent).toBeNull();
     expect(mocks.toastError).toHaveBeenCalledWith("prompts.loadFailed");
   });
 
@@ -287,7 +320,6 @@ describe("usePromptActions reload concurrency", () => {
     });
 
     expect(result.current.prompts).toEqual(codexPrompts);
-    expect(result.current.currentFileContent).toBeNull();
   });
 
   it("keeps a saved prompt locally when the follow-up reload fails", async () => {

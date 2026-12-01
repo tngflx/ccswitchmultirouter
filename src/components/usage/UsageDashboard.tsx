@@ -177,7 +177,6 @@ export function UsageDashboard({
     setRebuildingCodex(true);
     try {
       const result = await usageApi.rebuildCodexUsage();
-      await queryClient.invalidateQueries({ queryKey: usageKeys.all });
       const message = t("usage.rebuildCodex.completed", {
         imported: result.imported,
         errors: result.errors.length,

@@ -2,6 +2,7 @@
 // Discover capabilities from declared descriptors so a stub cannot impersonate
 // the app-server client or cause arbitrary RPC calls during object discovery.
 const CODEX_RENDERER_FIBER_SCAN_LIMIT = 30000;
+const CODEX_RENDERER_COMMITTED_FIBER_LIMIT = 120000;
 const CODEX_RENDERER_SCOPE_OWNER_LIMIT = 2048;
 const CODEX_RENDERER_SCOPE_OBJECT_SCAN_LIMIT = 100000;
 const CODEX_RENDERER_SCOPE_FIELD_SCAN_LIMIT = 500000;
@@ -128,17 +129,24 @@ const patchCodexModelReasoningQueryCacheOnce = (cache, patchedCaches) => {
   if (patched) patchedCaches?.add(cache);
   return patched;
 };
-const patchCodexModelReasoningQueryClient = (value, patchedCaches) => {
-  const cache = codexModelReasoningQueryCacheForClient(value);
-  if (!cache) return false;
+const patchCodexModelReasoningClientCache = (client, cache, patchedCaches) => {
   try {
     state.modelPickerQueryClients = state.modelPickerQueryClients || new Map();
-    state.modelPickerQueryClients.set(cache, value);
+    state.modelPickerQueryClients.set(cache, client);
     return patchCodexModelReasoningQueryCacheOnce(cache, patchedCaches);
   } catch (error) {
     recordFailure(error);
     return false;
   }
+};
+const patchCodexModelReasoningQueryClient = (
+  client,
+  patchedCaches,
+  expectedCache,
+) => {
+  const cache = codexModelReasoningQueryCacheForClient(client);
+  if (!cache || (expectedCache && cache !== expectedCache)) return false;
+  return patchCodexModelReasoningClientCache(client, cache, patchedCaches);
 };
 // Ownership checks are separate from hook installation: a historical hook can
 // remain attached for restoration without authorizing another continuation.
@@ -755,6 +763,43 @@ const codexRendererScopeRootIdentities = () => {
   }
   return roots.filter(Boolean);
 };
+const codexCommittedRendererField = (value, key) => {
+  if (!codexRendererScopeObjectValue(value)) return undefined;
+  const field = Object.getOwnPropertyDescriptor(value, key);
+  if (field && !("value" in field)) throw new TypeError("Fiber field");
+  return field?.value;
+};
+const codexCommittedRendererRootIsCurrent = (fiber) =>
+  codexCommittedRendererField(fiber, "tag") === 3 &&
+  codexCommittedRendererField(
+    codexCommittedRendererField(fiber, "stateNode"),
+    "current",
+  ) === fiber;
+// Suspense, offscreen trees, and portals retain children in the committed
+// tree. Follow only its child/sibling edges. Hook and props graphs can grow
+// independently and do not establish a mounted provider.
+const codexVisitCommittedRendererFibers = (roots, visit) => {
+  const seen = new Set();
+  const pending = Array.from(new Set(roots), (value) => ({ value }));
+  while (pending.length) {
+    const binding = pending.pop();
+    const { value } = binding;
+    if (
+      !codexRendererScopeObjectValue(value) ||
+      seen.has(value) ||
+      seen.size === CODEX_RENDERER_COMMITTED_FIBER_LIMIT
+    )
+      return false;
+    seen.add(value);
+    const sibling = codexCommittedRendererField(value, "sibling");
+    const child = codexCommittedRendererField(value, "child");
+    if (sibling)
+      pending.push({ value: sibling, parent: binding, key: "sibling" });
+    if (child) pending.push({ value: child, parent: binding, key: "child" });
+    if (!visit(binding, seen.size)) return false;
+  }
+  return true;
+};
 // FiberRoot identity is not a commit identity: its two alternate Fibers may
 // contain different dependency providers without producing a DOM childList.
 // Only the exact saved committed Fiber can authorize a retained inventory.
@@ -766,6 +811,28 @@ const codexRendererScopeFiberValueKeys = [
   "memoizedProps",
   "pendingProps",
 ];
+// React provider ownership is usually carried through a small set of stable
+// ref/context fields. Explore those edges first when a hook or props object
+// also contains a large amount of unrelated application state. Other edges
+// still participate in the complete inventory.
+const codexRendererScopePriorityKeys = new Map([
+  ["current", 0],
+  ["ownerRef", 1],
+  ["firstContext", 2],
+  ["memoizedValue", 3],
+  ["holder", 4],
+  ["ref", 5],
+  ["scope", 6],
+  ["node", 7],
+  ["queryClient", 8],
+  ["value", 9],
+  ["memoizedState", 10],
+  ["dependencies", 11],
+  ["memoizedProps", 12],
+  ["pendingProps", 13],
+]);
+const codexRendererScopeEdgePriority = (key) =>
+  codexRendererScopePriorityKeys.get(key) ?? 100;
 const codexRendererFiberSnapshotFields = [
   "child",
   "sibling",
@@ -967,22 +1034,69 @@ const codexRendererScopeValueQueue = (
   };
 };
 const codexCompleteAppServerScopeHints = (scopesByBrand, scopeBindings) => {
-  const scopes = [];
+  const scopes = new Set();
   const values = [];
-  const seenValues = new Set();
+  const bestBindings = new Map();
+  let sequence = 0;
   let capReason = null;
   let readFailed = false;
+  const compare = (left, right) =>
+    left.priority - right.priority ||
+    left.depth - right.depth ||
+    left.sequence - right.sequence;
+  const dequeue = () => {
+    const first = values[0];
+    const last = values.pop();
+    if (values.length && last) {
+      let index = 0;
+      while (true) {
+        const left = index * 2 + 1;
+        if (left >= values.length) break;
+        const right = left + 1;
+        const child =
+          right < values.length && compare(values[right], values[left]) < 0
+            ? right
+            : left;
+        if (compare(values[child], last) >= 0) break;
+        values[index] = values[child];
+        index = child;
+      }
+      values[index] = last;
+    }
+    return first;
+  };
   const markReadFailed = () => {
     readFailed = true;
   };
   const enqueue = (value, depth, parent, key) => {
-    if (seenValues.has(value) || !codexRendererScopeObjectValue(value)) return;
-    if (seenValues.size === CODEX_RENDERER_SCOPE_OBJECT_SCAN_LIMIT) {
-      capReason = "object_limit";
+    if (!codexRendererScopeObjectValue(value)) return;
+    const previous = bestBindings.get(value);
+    if (previous && previous.depth <= depth) return;
+    // Browser objects are outside the committed scope graph. Discard them
+    // before spending the object budget on their Fiber and property references.
+    if (
+      value === window ||
+      (typeof Node !== "undefined" && value instanceof Node)
+    )
       return;
+    const entry = {
+      value,
+      depth,
+      parent,
+      key,
+      priority: codexRendererScopeEdgePriority(key),
+      sequence: sequence++,
+    };
+    bestBindings.set(value, entry);
+    values.push(entry);
+    let index = values.length - 1;
+    while (index > 0) {
+      const parentIndex = Math.floor((index - 1) / 2);
+      if (compare(values[parentIndex], entry) <= 0) break;
+      values[index] = values[parentIndex];
+      index = parentIndex;
     }
-    seenValues.add(value);
-    values.push({ value, depth, parent, key });
+    values[index] = entry;
   };
   const seenFibers = new Set(codexRendererScopeRootIdentities());
   const fibers = Array.from(seenFibers, (value) => ({ value, parent: null }));
@@ -1009,19 +1123,23 @@ const codexCompleteAppServerScopeHints = (scopesByBrand, scopeBindings) => {
     } catch {
       markReadFailed();
     }
-    if (capReason) break;
   }
   const fiberLimited = cursor >= CODEX_RENDERER_FIBER_SCAN_LIMIT;
   let fieldCount = 0;
-  for (const binding of values) {
-    if (capReason) break;
+  let objectCount = 0;
+  while (values.length && !capReason) {
+    const binding = dequeue();
     const { value, depth } = binding;
+    if (bestBindings.get(value) !== binding) continue;
+    // Each queued edge comes from a bounded Fiber seed or field scan. Charge
+    // the object budget at inspection so wide objects cannot crowd out a
+    // known ownership path that is already waiting to be examined.
+    if (objectCount === CODEX_RENDERER_SCOPE_OBJECT_SCAN_LIMIT) {
+      capReason = "object_limit";
+      break;
+    }
+    objectCount += 1;
     try {
-      if (
-        value === window ||
-        (typeof Node !== "undefined" && value instanceof Node)
-      )
-        continue;
       if (codexDeclaredDependencyScope(value, markReadFailed)) {
         const brand = Object.getOwnPropertyDescriptor(value, "scope")?.value;
         if (!scopesByBrand.has(brand)) continue;
@@ -1030,9 +1148,9 @@ const codexCompleteAppServerScopeHints = (scopesByBrand, scopeBindings) => {
           markReadFailed();
           continue;
         }
-        scopes.push(value);
+        scopes.add(value);
         scopeBindings?.set(value, { ...binding, node: node.value });
-        if (scopes.length > CODEX_RENDERER_SCOPE_OWNER_LIMIT)
+        if (scopes.size > CODEX_RENDERER_SCOPE_OWNER_LIMIT)
           capReason = "scope_limit";
         continue;
       }
@@ -1051,7 +1169,6 @@ const codexCompleteAppServerScopeHints = (scopesByBrand, scopeBindings) => {
         }
         if ("value" in field && !codexRendererScopeNonBindingLink(value, key))
           enqueue(field.value, depth + 1, binding, key);
-        if (capReason) break;
       }
     } catch {
       markReadFailed();
@@ -1064,7 +1181,7 @@ const codexCompleteAppServerScopeHints = (scopesByBrand, scopeBindings) => {
   state.scopedAppServerScopeHintScan = reason
     ? { status: "capped", reason }
     : { status: "complete" };
-  return scopes;
+  return Array.from(scopes);
 };
 const codexCurrentAppServerScopeHints = (
   completeInventory = false,
@@ -1236,14 +1353,14 @@ const codexRendererScopeSnapshotIsCurrent = (
     return false;
   }
 };
-const codexRendererScopePathIsCurrent = (scope, entry) => {
+const codexRendererScopePathIsCurrent = (
+  scope,
+  entry,
+  limit = CODEX_RENDERER_FIBER_SCAN_LIMIT + 16,
+) => {
   try {
     if (!entry || entry.value !== scope) return false;
-    for (
-      let depth = 0;
-      entry && depth < CODEX_RENDERER_FIBER_SCAN_LIMIT + 16;
-      depth += 1
-    ) {
+    for (let depth = 0; entry && depth < limit; depth += 1) {
       if (!entry.parent)
         return codexRendererScopeRootIdentities().includes(entry.value);
       const field = Object.getOwnPropertyDescriptor(
@@ -1293,9 +1410,11 @@ const codexDiscoverRendererScopeCandidates = async () => {
   // A retained scope set is only authoritative after a complete React scan.
   // We invalidate the snapshot immediately before a real traversal, while
   // preserving the fast path for a recently completed scan.
-  const retained = Array.from(
-    state.scopedAppServerScopeCandidates || state.scopedAppServerScopes || [],
-  ).filter(codexDeclaredDependencyScope);
+  const retainedCandidates =
+    state.scopedAppServerScopeCandidates || state.scopedAppServerScopes || [];
+  let retained = Array.from(retainedCandidates).filter(
+    codexDeclaredDependencyScope,
+  );
   const retainedRegistries = Array.from(
     state.scopedAppServerRegistryInstances || [],
   ).filter(codexScopedRegistryInstance);
@@ -1529,6 +1648,12 @@ const codexDiscoverRendererScopeCandidates = async () => {
     ) &&
     requireCurrent(!(state.pendingReactNodes?.size > 0), "pending_nodes");
   const complete = !scanWasCapped && scanStayedCurrent;
+  // A warm refresh can publish additional candidates while this walk yields.
+  const latestCandidates = state.scopedAppServerScopeCandidates;
+  if (!complete && latestCandidates && latestCandidates !== retainedCandidates)
+    retained = Array.from(latestCandidates).filter(
+      codexDeclaredDependencyScope,
+    );
   const current = complete
     ? Array.from(scopes)
     : Array.from(new Set([...retained, ...scopes]));
@@ -1653,16 +1778,9 @@ const refreshCodexScopedAppServerClients = (
       const cache = clientCaches.get(client);
       if (cache && !seenCaches.has(cache)) {
         seenCaches.add(cache);
-        try {
-          state.modelPickerQueryClients =
-            state.modelPickerQueryClients || new Map();
-          state.modelPickerQueryClients.set(cache, client);
-          if (patchCodexModelReasoningQueryCacheOnce(cache, patchedCaches)) {
-            queryClientCount += 1;
-            retainedScopes.add(scope);
-          }
-        } catch (error) {
-          recordFailure(error);
+        if (patchCodexModelReasoningClientCache(client, cache, patchedCaches)) {
+          queryClientCount += 1;
+          retainedScopes.add(scope);
         }
       }
     }

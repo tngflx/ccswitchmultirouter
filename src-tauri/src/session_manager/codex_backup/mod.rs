@@ -23,7 +23,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tempfile::{NamedTempFile, TempDir};
 
-use self::archive::{rollout_name_parts, Manifest, MemberDigest, SessionEntry, PROJECTION_FILE};
+use self::archive::{
+    rollout_name_parts, Manifest, MemberDigest, ReadPackageMode, SessionEntry, PROJECTION_FILE,
+};
 use self::profile::{checked_file, Profile};
 use self::projection::ProjectionScope;
 use self::rollout::{is_session_id, HistoryBase, RolloutSnapshot};
@@ -445,13 +447,12 @@ struct StagedBackup {
 }
 
 impl StagedBackup {
-    fn open(source: &Path, expected_hash: Option<&str>) -> Result<Self, String> {
+    fn open(source: &Path, mode: ReadPackageMode<'_>) -> Result<Self, String> {
         let file = File::open(source)
             .map_err(|error| io_error("Could not open the Codex backup", error))?;
         let directory = TempDir::new()
             .map_err(|error| io_error("Could not stage the selected backup", error))?;
-        let (manifest, hash, snapshots) =
-            archive::read_package(file, directory.path(), expected_hash)?;
+        let (manifest, hash, snapshots) = archive::read_package(file, directory.path(), mode)?;
         let lineage = Lineage::verify(&manifest.sessions, &snapshots, directory.path())?;
         let scopes = lineage.projection_scopes(&manifest.sessions, &snapshots)?;
         match (manifest.projection.is_some(), scopes.is_empty()) {
@@ -509,7 +510,7 @@ fn open_projection(directory: &Path) -> Result<BufReader<File>, String> {
 }
 
 fn inspect_for(profile: &Profile, source: &Path) -> Result<BackupPreview, String> {
-    let staged = StagedBackup::open(source, None)?;
+    let staged = StagedBackup::open(source, ReadPackageMode::Preview)?;
     let catalog = open_catalog(profile, false)?;
     let conflicts = staged.conflicts(
         profile,
@@ -574,7 +575,12 @@ fn import_into(
     source: &Path,
     expected_hash: &str,
 ) -> Result<ImportOutcome, String> {
-    let staged = StagedBackup::open(source, Some(expected_hash))?;
+    let staged = StagedBackup::open(
+        source,
+        ReadPackageMode::Restore {
+            manifest_hash: expected_hash,
+        },
+    )?;
     let mut catalog = open_catalog(profile, true)?;
     let mut files = InstalledRollouts::default();
     let restored = match catalog.as_mut() {

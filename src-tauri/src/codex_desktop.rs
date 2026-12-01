@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Output};
@@ -14,9 +14,15 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+use uuid::Uuid;
 
+use crate::codex_config::{
+    codex_model_catalog_matches_live_snapshot, codex_model_catalog_revision_from_config,
+};
+use crate::codex_multirouter::catalog::{CatalogModelIndex, CatalogModelLookup};
 use crate::proxy::codex_turn_recovery::{
     valid_continuation_identifier, ObservedUsageLimitTurn, ProxyUsageLimitTurn,
+    UnreadyUsageLimitTurn,
 };
 
 #[path = "codex_windows_launch.rs"]
@@ -242,6 +248,15 @@ pub enum CodexModelPickerReadiness {
     NotRequired,
 }
 
+/// Unlocked options read from a mounted composer for a model in the managed catalog.
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexComposerEffortOptions {
+    pub(crate) model: String,
+    pub(crate) efforts: Vec<String>,
+    pub(crate) catalog_declares_max: bool,
+}
+
 /// Fresh renderer observation. Installation currentness remains independent of
 /// picker readiness so a pending query never cancels asynchronous discovery.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -253,6 +268,8 @@ pub(crate) struct CodexRendererCompatibilityObservation {
     #[serde(default)]
     pub(crate) picker_diagnostics: Option<CodexModelPickerDiagnosticsCounts>,
     #[serde(default)]
+    pub(crate) composer_effort_options: Option<CodexComposerEffortOptions>,
+    #[serde(default)]
     pub(crate) picker_verification_issues: Vec<String>,
 }
 
@@ -263,6 +280,7 @@ impl Default for CodexRendererCompatibilityObservation {
             picker_status: CodexModelPickerReadiness::Unverified,
             app_server_ready: false,
             picker_diagnostics: None,
+            composer_effort_options: None,
             picker_verification_issues: Vec::new(),
         }
     }
@@ -350,6 +368,8 @@ impl CodexModelPickerDiagnostics {
 pub(crate) struct CodexModelCatalogProjection {
     default_model: Option<String>,
     model_provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    catalog_revision: Option<String>,
     catalog_available: bool,
     model_names: Vec<String>,
     models: Vec<Value>,
@@ -366,6 +386,7 @@ impl CodexModelCatalogProjection {
         Self {
             default_model: None,
             model_provider: None,
+            catalog_revision: None,
             catalog_available: false,
             model_names: Vec::new(),
             models: Vec::new(),
@@ -422,7 +443,8 @@ pub async fn unlock_codex_model_picker() -> Result<CodexModelPickerUnlockResult,
     let attempted_ports = candidate_debug_ports(DEFAULT_CODEX_DEBUG_PORT);
 
     if let Some(result) =
-        try_inject_on_candidate_ports_with_state(&catalog, &attempted_ports, catalog_released).await
+        try_inject_on_candidate_ports_with_state(&catalog, &attempted_ports, catalog_released, None)
+            .await
     {
         return Ok(result);
     }
@@ -472,6 +494,7 @@ pub async fn unlock_codex_model_picker() -> Result<CodexModelPickerUnlockResult,
             &catalog,
             &[DEFAULT_CODEX_DEBUG_PORT],
             catalog_released,
+            None,
         )
         .await
         {
@@ -643,7 +666,10 @@ pub(crate) fn load_cc_switch_model_catalog_projection_outcome(
         }
         return Ok(CodexModelCatalogLoadOutcome::Unmanaged { model_provider });
     };
-    let catalog = crate::config::read_json_file::<Value>(&catalog_path).ok();
+    let catalog_revision = codex_model_catalog_revision_from_config(&config_text);
+    let catalog = crate::codex_config::read_codex_model_catalog_text(&catalog_path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
     let cache_path = config_dir.join("models_cache.json");
     let cache = crate::config::read_json_file::<Value>(&cache_path).ok();
     let inline_catalog = read_active_codex_provider_inline_model_catalog(&config);
@@ -661,6 +687,7 @@ pub(crate) fn load_cc_switch_model_catalog_projection_outcome(
         inline_catalog.as_ref(),
         default_model,
         model_provider,
+        catalog_revision.as_deref(),
     )
     .map(CodexModelCatalogLoadOutcome::Managed)
     .ok_or_else(|| {
@@ -677,17 +704,24 @@ fn select_cc_switch_model_catalog_projection(
     inline_catalog: Option<&Value>,
     default_model: Option<String>,
     model_provider: Option<String>,
+    catalog_revision: Option<&str>,
 ) -> Option<CodexModelCatalogProjection> {
     // The canonical modelCatalog is authoritative even when it is empty. Do
     // not reinterpret a top-level array as the canonical schema: accepting it
     // here can turn a malformed/legacy value into an empty managed catalog.
-    if let Some(catalog) = catalog
-        .filter(|catalog| catalog_matches_model_provider(catalog, model_provider.as_deref(), true))
-    {
+    if let Some(catalog) = catalog.filter(|catalog| {
+        codex_model_catalog_matches_live_snapshot(
+            catalog,
+            model_provider.as_deref(),
+            catalog_revision,
+            true,
+        )
+    }) {
         if let Some(projection) = codex_model_catalog_projection_from_value_with_shape(
             catalog,
             default_model.clone(),
             model_provider.clone(),
+            catalog_revision,
             false,
         ) {
             return Some(projection);
@@ -699,22 +733,28 @@ fn select_cc_switch_model_catalog_projection(
     // from supplying usable models. If every fallback is empty, report a load
     // failure and retain the existing renderer state until a usable snapshot
     // is published. Only a canonical empty catalog can clear the picker.
-    let mut fallback_candidates = Vec::new();
-    if let Some(cache) = cache {
-        if cache.get("etag").and_then(Value::as_str) == Some("cc-switch-model-catalog")
-            && catalog_matches_model_provider(cache, model_provider.as_deref(), false)
-        {
-            fallback_candidates.push(cache);
-        }
-    }
-    if let Some(inline_catalog) = inline_catalog {
-        fallback_candidates.push(inline_catalog);
-    }
-    for candidate in &fallback_candidates {
+    let cache = cache.filter(|cache| {
+        cache.get("etag").and_then(Value::as_str) == Some("cc-switch-model-catalog")
+            && codex_model_catalog_matches_live_snapshot(
+                cache,
+                model_provider.as_deref(),
+                catalog_revision,
+                false,
+            )
+    });
+    // For legacy snapshots the inline rows have stronger ownership evidence:
+    // they came from the same TOML snapshot as the active provider.
+    let fallback_candidates = if catalog_revision.is_some() {
+        [cache, inline_catalog]
+    } else {
+        [inline_catalog, cache]
+    };
+    for candidate in fallback_candidates.into_iter().flatten() {
         let Some(projection) = codex_model_catalog_projection_from_value_with_shape(
             candidate,
             default_model.clone(),
             model_provider.clone(),
+            catalog_revision,
             true,
         ) else {
             continue;
@@ -724,20 +764,6 @@ fn select_cc_switch_model_catalog_projection(
         }
     }
     None
-}
-
-fn catalog_matches_model_provider(
-    catalog: &Value,
-    model_provider: Option<&str>,
-    allow_legacy_unbound: bool,
-) -> bool {
-    let Some(model_provider) = model_provider.filter(|provider| !provider.is_empty()) else {
-        return false;
-    };
-    match catalog.get("ccSwitchModelProvider") {
-        Some(provider) => provider.as_str().map(str::trim) == Some(model_provider),
-        None => allow_legacy_unbound,
-    }
 }
 
 /// 从单个目录值构造 renderer 投影。
@@ -754,6 +780,7 @@ fn codex_model_catalog_projection_from_value(
         catalog,
         default_model,
         model_provider,
+        None,
         false,
     )
 }
@@ -762,6 +789,7 @@ fn codex_model_catalog_projection_from_value_with_shape(
     catalog: &Value,
     default_model: Option<String>,
     model_provider: Option<String>,
+    catalog_revision: Option<&str>,
     allow_top_level_array: bool,
 ) -> Option<CodexModelCatalogProjection> {
     let has_structural_models_array = catalog.get("models").is_some_and(Value::is_array)
@@ -773,6 +801,7 @@ fn codex_model_catalog_projection_from_value_with_shape(
     Some(CodexModelCatalogProjection {
         default_model: default_model.or_else(|| model_names.first().cloned()),
         model_provider,
+        catalog_revision: catalog_revision.map(str::to_string),
         catalog_available: true,
         model_names,
         models,
@@ -818,7 +847,9 @@ fn codex_model_entries_from_catalog_value(catalog: &Value) -> (Vec<String>, Vec<
         return (Vec::new(), Vec::new());
     };
 
-    let mut seen = BTreeSet::new();
+    // Resolve against the full inventory. An excluded row can still make an
+    // identity ambiguous or outrank another row's legacy slug/name.
+    let catalog = CatalogModelIndex::from_rows(entries);
     let mut names = Vec::new();
     let mut projected = Vec::new();
 
@@ -829,7 +860,10 @@ fn codex_model_entries_from_catalog_value(catalog: &Value) -> (Vec<String>, Vec<
         let Some(model_name) = codex_model_name(entry) else {
             continue;
         };
-        if !seen.insert(model_name.clone()) {
+        if !matches!(
+            catalog.lookup(&model_name),
+            CatalogModelLookup::Found(owner) if std::ptr::eq(owner, entry)
+        ) {
             continue;
         }
         names.push(model_name.clone());
@@ -841,7 +875,7 @@ fn codex_model_entries_from_catalog_value(catalog: &Value) -> (Vec<String>, Vec<
 
 /// 从单个 catalog 条目中提取稳定模型名，兼容官方/旧版字段别名。
 fn codex_model_name(entry: &Value) -> Option<String> {
-    ["model", "slug", "id", "name"].into_iter().find_map(|key| {
+    ["model", "id", "slug", "name"].into_iter().find_map(|key| {
         entry
             .get(key)
             .and_then(Value::as_str)
@@ -881,19 +915,29 @@ fn project_codex_model_descriptor(entry: &Value, model_name: &str) -> Value {
     Value::Object(object)
 }
 
-/// 在候选 CDP 端口中寻找 Codex renderer 并安装模型白名单补丁。
-pub(crate) async fn try_inject_on_candidate_ports(
+/// Revalidate the listener and install only on destinations selected by the guardian.
+pub(crate) async fn try_inject_on_guardian_targets(
     catalog: &CodexModelCatalogProjection,
-    ports: &[u16],
+    port: u16,
+    websocket_urls: &[&str],
 ) -> Option<CodexModelPickerUnlockResult> {
-    try_inject_on_candidate_ports_with_state(catalog, ports, false).await
+    if !websocket_urls
+        .iter()
+        .any(|url| cdp_websocket_endpoint(url, port).is_some())
+    {
+        return None;
+    }
+    try_inject_on_candidate_ports_with_state(catalog, &[port], false, Some(websocket_urls)).await
 }
 
 async fn try_inject_on_candidate_ports_with_state(
     catalog: &CodexModelCatalogProjection,
     ports: &[u16],
     catalog_released: bool,
+    websocket_urls: Option<&[&str]>,
 ) -> Option<CodexModelPickerUnlockResult> {
+    let mut selected_urls: Option<HashSet<&str>> =
+        websocket_urls.map(|urls| urls.iter().copied().collect());
     let launch_timezone =
         crate::codex_egress_timezone::resolve_launch_timezone(&crate::settings::get_settings());
     for port in ports {
@@ -909,7 +953,11 @@ async fn try_inject_on_candidate_ports_with_state(
         let mut injected_target = None;
         let mut compatibility_evidence = CodexAppCompatibilityEvidence::default();
         for target in targets {
-            let Some(websocket_url) = target.web_socket_debugger_url.as_deref() else {
+            let Some(websocket_url) = target.web_socket_debugger_url.as_deref().filter(|url| {
+                selected_urls
+                    .as_mut()
+                    .is_none_or(|selected| selected.remove::<str>(url))
+            }) else {
                 continue;
             };
             if let Ok(evidence) =
@@ -1645,7 +1693,9 @@ pub(crate) async fn install_script(
     codex_app_compatibility_evidence_from_evaluation(&evaluation)
 }
 
-fn codex_renderer_compatibility_probe_script(catalog: &CodexModelCatalogProjection) -> String {
+pub(crate) fn codex_renderer_compatibility_probe_script(
+    catalog: &CodexModelCatalogProjection,
+) -> String {
     let payload = serde_json::to_string(catalog).unwrap_or_else(|_| "{}".to_string());
     let runtime_fingerprint = codex_renderer_runtime_fingerprint();
     let catalog_payload_selection_core = catalog_payload_selection_core_script();
@@ -1656,6 +1706,7 @@ fn codex_renderer_compatibility_probe_script(catalog: &CodexModelCatalogProjecti
             pickerStatus: "unverified",
             appServerReady: false,
             pickerDiagnostics: null,
+            composerEffortOptions: null,
             pickerVerificationIssues: ["runtime_not_current"],
           }};
           const state = window[{MODEL_PICKER_PATCH_KEY:?}];
@@ -1671,6 +1722,7 @@ fn codex_renderer_compatibility_probe_script(catalog: &CodexModelCatalogProjecti
               pickerStatus: "unverified",
               appServerReady,
               pickerDiagnostics: null,
+              composerEffortOptions: null,
               pickerVerificationIssues: ["catalog_unavailable"],
             }};
           let pickerStatus = appServerReady ? "unverified" : "pending";
@@ -1774,6 +1826,20 @@ fn codex_renderer_compatibility_probe_script(catalog: &CodexModelCatalogProjecti
             pickerStatus = "unverified";
             pushIssue("observer_not_found");
           }}
+          let composerEffortOptions = null;
+          try {{
+            const options = state.readCodexComposerEffortOptions?.();
+            if (typeof options?.model === "string" && options.model.trim() &&
+                Array.isArray(options.efforts) &&
+                options.efforts.every((effort) => typeof effort === "string" && effort.trim()) &&
+                typeof options.catalogDeclaresMax === "boolean") {{
+              composerEffortOptions = {{
+                model: options.model,
+                efforts: options.efforts,
+                catalogDeclaresMax: options.catalogDeclaresMax,
+              }};
+            }}
+          }} catch {{}}
           // The model picker can bind directly to its initialized query cache.
           // Fresh observer diagnostics prove its projection independently of
           // the separately authorized continuation/request-client hook.
@@ -1782,6 +1848,7 @@ fn codex_renderer_compatibility_probe_script(catalog: &CodexModelCatalogProjecti
             pickerStatus,
             appServerReady,
             pickerDiagnostics,
+            composerEffortOptions,
             pickerVerificationIssues,
           }};
         }})()"#
@@ -1790,13 +1857,9 @@ fn codex_renderer_compatibility_probe_script(catalog: &CodexModelCatalogProjecti
 
 pub(crate) async fn inspect_codex_renderer_compatibility(
     websocket_url: &str,
-    catalog: &CodexModelCatalogProjection,
+    probe_script: &str,
 ) -> Result<CodexRendererCompatibilityObservation, String> {
-    let evaluation = evaluate_cdp_expression(
-        websocket_url,
-        &codex_renderer_compatibility_probe_script(catalog),
-    )
-    .await?;
+    let evaluation = evaluate_cdp_expression(websocket_url, probe_script).await?;
     if evaluation.pointer("/result/exceptionDetails").is_some() {
         return Ok(CodexRendererCompatibilityObservation::default());
     }
@@ -2476,9 +2539,25 @@ const NATIVE_USAGE_LIMIT_COLLECT_METHOD: &str = "collectCodexNativeUsageLimitCan
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct NativeUsageLimitSnapshot {
     pub(crate) candidates: Vec<ObservedUsageLimitTurn>,
+    pub(crate) main_chat_proxy_turns: Vec<ObservedUsageLimitTurn>,
+    pub(crate) unready_turns: Vec<UnreadyUsageLimitTurn>,
     pub(crate) conflicting_thread_ids: Vec<String>,
     pub(crate) stale_proxy_turns: Vec<ProxyUsageLimitTurn>,
+    pub(crate) completed_proxy_turns: Vec<ProxyUsageLimitTurn>,
+    pub(crate) unlisted_proxy_turns: Vec<ProxyUsageLimitTurn>,
     pub(crate) complete: bool,
+    pub(crate) scan_in_progress: bool,
+}
+
+fn codex_native_usage_limit_collect_script(
+    proxy_turns_json: &str,
+    scan_id: Option<Uuid>,
+) -> String {
+    let scan_id = scan_id.map_or_else(|| "null".to_owned(), |id| format!("\"{id}\""));
+    codex_continuation_bridge_script(
+        NATIVE_USAGE_LIMIT_COLLECT_METHOD,
+        &format!("{proxy_turns_json}, {scan_id}"),
+    )
 }
 
 fn codex_native_recovery_install_script() -> &'static str {
@@ -2511,15 +2590,15 @@ fn guarded_codex_native_recovery_install_script(fingerprint: &str, runtime: &str
 }
 
 /// Collect active-to-failed observations from a guardian-verified renderer.
-/// A missing or stale bridge is installed in place, then sampled on the next
-/// guardian pass after the renderer discovers its local app-server client.
+/// A missing or stale bridge is installed in place, then sampled once more
+/// within this guardian query after the renderer discovers its local client.
 pub(crate) async fn collect_native_usage_limit_candidates(
     websocket_url: &str,
     proxy_turns_json: &str,
+    scan_id: Option<Uuid>,
     authorize: &(impl Fn(bool) -> bool + Sync),
 ) -> Option<NativeUsageLimitSnapshot> {
-    let script =
-        codex_continuation_bridge_script(NATIVE_USAGE_LIMIT_COLLECT_METHOD, proxy_turns_json);
+    let script = codex_native_usage_limit_collect_script(proxy_turns_json, scan_id);
     let evaluation = evaluate_cdp_expression_with_options(websocket_url, &script, true, authorize)
         .await
         .ok()
@@ -2535,6 +2614,12 @@ pub(crate) async fn collect_native_usage_limit_candidates(
             authorize,
         )
         .await;
+        let evaluation =
+            evaluate_cdp_expression_with_options(websocket_url, &script, true, authorize)
+                .await
+                .ok()
+                .flatten()?;
+        return native_usage_limit_candidates_from_evaluation(&evaluation);
     }
     native_usage_limit_candidates_from_evaluation(&evaluation)
 }
@@ -2553,7 +2638,35 @@ fn native_usage_limit_candidates_from_evaluation(
         .filter_map(|value| ObservedUsageLimitTurn::deserialize(value).ok())
         .filter(ObservedUsageLimitTurn::is_valid)
         .collect();
+    let mut main_chat_proxy_turns = Vec::new();
+    let proxy_confirmations_valid = match snapshot.get("mainChatProxyTurns") {
+        None => true,
+        Some(Value::Array(turns)) => {
+            main_chat_proxy_turns.extend(
+                turns
+                    .iter()
+                    .filter_map(|value| ObservedUsageLimitTurn::deserialize(value).ok())
+                    .filter(ObservedUsageLimitTurn::is_valid_main_chat_proxy_turn),
+            );
+            main_chat_proxy_turns.len() == turns.len()
+        }
+        Some(_) => false,
+    };
     let mut conflicting_thread_ids = Vec::new();
+    let mut unready_turns = Vec::new();
+    let unready_turns_valid = match snapshot.get("unreadyTurns") {
+        None => true,
+        Some(Value::Array(turns)) => {
+            unready_turns.extend(
+                turns
+                    .iter()
+                    .filter_map(|value| UnreadyUsageLimitTurn::deserialize(value).ok())
+                    .filter(UnreadyUsageLimitTurn::is_valid),
+            );
+            unready_turns.len() == turns.len()
+        }
+        Some(_) => false,
+    };
     let conflicts_valid = match snapshot.get("conflictingThreadIds") {
         None => true,
         Some(Value::Array(ids)) => {
@@ -2567,28 +2680,43 @@ fn native_usage_limit_candidates_from_evaluation(
         }
         Some(_) => false,
     };
-    let mut stale_proxy_turns = Vec::new();
-    let stale_proxy_turns_valid = match snapshot.get("staleProxyTurns") {
-        None => true,
-        Some(Value::Array(turns)) => {
-            stale_proxy_turns.extend(
-                turns
-                    .iter()
-                    .filter_map(|value| ProxyUsageLimitTurn::deserialize(value).ok())
-                    .filter(ProxyUsageLimitTurn::is_valid),
-            );
-            stale_proxy_turns.len() == turns.len()
+    let read_proxy_turns = |field: &str| match snapshot.get(field) {
+        None => Some((Vec::new(), true)),
+        Some(Value::Array(rows)) => {
+            let turns: Vec<_> = rows
+                .iter()
+                .filter_map(|value| ProxyUsageLimitTurn::deserialize(value).ok())
+                .filter(ProxyUsageLimitTurn::is_valid)
+                .collect();
+            let valid = turns.len() == rows.len();
+            Some((turns, valid))
         }
-        Some(_) => false,
+        Some(_) => None,
     };
+    let (stale_proxy_turns, stale_proxy_turns_valid) = read_proxy_turns("staleProxyTurns")?;
+    let (completed_proxy_turns, completed_proxy_turns_valid) =
+        read_proxy_turns("completedProxyTurns")?;
+    let (unlisted_proxy_turns, unlisted_proxy_turns_valid) =
+        read_proxy_turns("unlistedProxyTurns")?;
+    let projection_valid = candidates.len() == values.len()
+        && conflicts_valid
+        && stale_proxy_turns_valid
+        && completed_proxy_turns_valid
+        && unlisted_proxy_turns_valid
+        && proxy_confirmations_valid
+        && unready_turns_valid;
     Some(NativeUsageLimitSnapshot {
-        complete: complete
-            && candidates.len() == values.len()
-            && conflicts_valid
-            && stale_proxy_turns_valid,
+        complete: complete && projection_valid,
+        scan_in_progress: !complete
+            && projection_valid
+            && snapshot.get("scanInProgress").and_then(Value::as_bool) == Some(true),
         candidates,
+        main_chat_proxy_turns,
+        unready_turns,
         conflicting_thread_ids,
         stale_proxy_turns,
+        completed_proxy_turns,
+        unlisted_proxy_turns,
     })
 }
 
@@ -2918,7 +3046,7 @@ async fn submit_codex_continuation_to_targets(
             let mut deadline = preparation_deadline;
             let mut confirmation_requested = false;
             let mut commit_requested = false;
-            loop {
+            while tokio::time::Instant::now() < deadline {
                 let evaluation = match tokio::time::timeout_at(
                     deadline,
                     evaluate_cdp_expression(websocket_url, &poll_script),
@@ -2929,6 +3057,12 @@ async fn submit_codex_continuation_to_targets(
                     Ok(Err(error)) => Err(format!("target {}: {error}", target.id)),
                     Err(_) => Err(pending_diagnostic()),
                 };
+                if tokio::time::Instant::now() >= deadline {
+                    if commit_requested {
+                        return Err(pending_diagnostic());
+                    }
+                    break 'preparation pending_diagnostic();
+                }
                 let evaluation = match evaluation {
                     Ok(value) => value,
                     Err(diagnostic) if commit_requested => {
@@ -2947,12 +3081,6 @@ async fn submit_codex_continuation_to_targets(
                     }
                     Err(diagnostic) => break 'preparation diagnostic,
                 };
-                if tokio::time::Instant::now() >= deadline {
-                    if commit_requested {
-                        return Err(pending_diagnostic());
-                    }
-                    break 'preparation pending_diagnostic();
-                }
                 if let Some(exception) = evaluation.pointer("/result/exceptionDetails") {
                     let diagnostic =
                         format!("target {}: CDP evaluation failed: {exception}", target.id);
@@ -3249,18 +3377,15 @@ async fn submit_codex_continuation_to_targets(
                         break 'preparation diagnostic;
                     }
                 }
-                if tokio::time::Instant::now() >= deadline {
-                    let diagnostic = format!("target {}: continuation is still pending; no second submission was attempted", target.id);
-                    if commit_requested {
-                        return Err(diagnostic);
-                    }
-                    break 'preparation diagnostic;
-                }
                 tokio::time::sleep_until(
                     (tokio::time::Instant::now() + Duration::from_millis(250)).min(deadline),
                 )
                 .await;
             }
+            if commit_requested {
+                return Err(pending_diagnostic());
+            }
+            pending_diagnostic()
         };
         if let Some(result) = abandon_codex_continuation_preparation(
             &target,
@@ -4765,6 +4890,55 @@ mod tests {
     }
 
     #[test]
+    fn catalog_projection_withholds_ambiguous_identities_before_exclusions() {
+        for field in ["model", "id"] {
+            for enabled in [true, false] {
+                for reverse in [true, false] {
+                    let first = json!({ "model": "GPT-6.2-Sol" });
+                    let mut second = json!({ "enabled": enabled });
+                    second[field] = json!(" gpt-6.2-SOL ");
+                    let mut entries = vec![first, second];
+                    if reverse {
+                        entries.reverse();
+                    }
+                    entries.push(json!({ "slug": " legacy-slug " }));
+                    entries.push(json!({ "name": " legacy-name " }));
+
+                    let (names, models) =
+                        codex_model_entries_from_catalog_value(&json!({ "models": entries }));
+
+                    assert_eq!(names, vec!["legacy-slug", "legacy-name"]);
+                    assert_eq!(models.len(), 2);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_projection_prefers_public_ids_and_keeps_distinct_upstream_routes() {
+        for enabled in [true, false] {
+            let value = json!({
+                "models": [
+                    { "slug": " SHARED " },
+                    { "name": "shared" },
+                    { "id": "shared", "slug": "upstream", "enabled": enabled },
+                    { "model": "one", "upstreamModel": "upstream" },
+                    { "model": "two", "upstreamModel": "upstream" }
+                ]
+            });
+            let (names, models) = codex_model_entries_from_catalog_value(&value);
+            let expected = if enabled {
+                vec!["shared", "one", "two"]
+            } else {
+                vec!["one", "two"]
+            };
+
+            assert_eq!(names, expected);
+            assert_eq!(models.len(), expected.len());
+        }
+    }
+
+    #[test]
     fn catalog_projection_excludes_disabled_models() {
         let value = json!({
             "models": [
@@ -4816,6 +4990,7 @@ mod tests {
             &legacy_array,
             None,
             Some("codex_model_router_v2".to_string()),
+            None,
             true,
         )
         .expect("inline fallback may use the native array shape");
@@ -4876,6 +5051,7 @@ mod tests {
             Some(&inline),
             Some("current-model".into()),
             Some("current-provider".into()),
+            None,
         )
         .expect("current provider inline fallback");
         assert_eq!(projection.model_names, vec!["current-model"]);
@@ -4885,6 +5061,7 @@ mod tests {
             None,
             None,
             Some("current-provider".into()),
+            None,
         )
         .is_none());
     }
@@ -4901,6 +5078,7 @@ mod tests {
             None,
             None,
             Some("current-provider".into()),
+            None,
         )
         .is_none());
 
@@ -4915,6 +5093,7 @@ mod tests {
             None,
             None,
             Some("current-provider".into()),
+            None,
         )
         .expect("same-provider fallback cache");
         assert_eq!(projection.model_names, vec!["current-model"]);
@@ -4937,11 +5116,165 @@ mod tests {
                 None,
                 None,
                 Some("current-provider".into()),
+                None,
             )
             .expect("current authoritative empty catalog");
             assert!(projection.catalog_available);
             assert!(projection.model_names.is_empty());
         }
+    }
+
+    const CATALOG_REVISION_A: &str =
+        "sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const CATALOG_REVISION_B: &str =
+        "sha256-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    #[test]
+    fn catalog_source_selection_rejects_other_revisions_in_the_same_provider_bucket() {
+        let provider = "codex_model_router_v2";
+        let next_empty = json!({
+            "ccSwitchModelProvider": provider,
+            "ccSwitchModelCatalogRevision": CATALOG_REVISION_B,
+            "models": []
+        });
+        let next_malformed = json!({
+            "ccSwitchModelProvider": provider,
+            "ccSwitchModelCatalogRevision": CATALOG_REVISION_B,
+            "models": "malformed"
+        });
+        let next_cache = json!({
+            "etag": "cc-switch-model-catalog",
+            "ccSwitchModelProvider": provider,
+            "ccSwitchModelCatalogRevision": CATALOG_REVISION_B,
+            "models": [{"model": "next-model"}]
+        });
+        let current_inline = json!({"models": [{"model": "current-model"}]});
+
+        for catalog in [Some(&next_empty), Some(&next_malformed), None] {
+            let projection = select_cc_switch_model_catalog_projection(
+                catalog,
+                Some(&next_cache),
+                Some(&current_inline),
+                None,
+                Some(provider.into()),
+                Some(CATALOG_REVISION_A),
+            )
+            .expect("current TOML inline fallback");
+            assert_eq!(projection.model_names, vec!["current-model"]);
+            assert_eq!(
+                projection.catalog_revision.as_deref(),
+                Some(CATALOG_REVISION_A)
+            );
+
+            assert!(select_cc_switch_model_catalog_projection(
+                catalog,
+                Some(&next_cache),
+                None,
+                None,
+                Some(provider.into()),
+                Some(CATALOG_REVISION_A),
+            )
+            .is_none());
+        }
+
+        let projection = select_cc_switch_model_catalog_projection(
+            Some(&next_empty),
+            Some(&next_cache),
+            Some(&current_inline),
+            None,
+            Some(provider.into()),
+            Some(CATALOG_REVISION_B),
+        )
+        .expect("committed canonical empty catalog");
+        assert!(projection.catalog_available);
+        assert!(projection.model_names.is_empty());
+        assert_eq!(
+            serde_json::to_value(projection).unwrap()["catalogRevision"],
+            CATALOG_REVISION_B
+        );
+    }
+
+    #[test]
+    fn catalog_source_selection_uses_only_the_committed_side_of_legacy_migration() {
+        let provider = "custom";
+        let legacy_catalog = json!({"models": [{"model": "legacy-model"}]});
+        let legacy_cache = json!({
+            "etag": "cc-switch-model-catalog",
+            "ccSwitchModelProvider": provider,
+            "models": [{"model": "legacy-cache-model"}]
+        });
+        let committed_cache = json!({
+            "etag": "cc-switch-model-catalog",
+            "ccSwitchModelProvider": provider,
+            "ccSwitchModelCatalogRevision": CATALOG_REVISION_A,
+            "models": [{"model": "committed-model"}]
+        });
+        let inline = json!({"models": [{"model": "inline-model"}]});
+
+        let legacy = select_cc_switch_model_catalog_projection(
+            Some(&legacy_catalog),
+            Some(&committed_cache),
+            Some(&inline),
+            None,
+            Some(provider.into()),
+            None,
+        )
+        .expect("legacy canonical catalog before migration commits");
+        assert_eq!(legacy.model_names, vec!["legacy-model"]);
+        assert!(serde_json::to_value(legacy)
+            .unwrap()
+            .get("catalogRevision")
+            .is_none());
+        assert!(select_cc_switch_model_catalog_projection(
+            Some(&committed_cache),
+            Some(&committed_cache),
+            None,
+            None,
+            Some(provider.into()),
+            None,
+        )
+        .is_none());
+
+        let committed = select_cc_switch_model_catalog_projection(
+            Some(&legacy_catalog),
+            Some(&committed_cache),
+            Some(&inline),
+            None,
+            Some(provider.into()),
+            Some(CATALOG_REVISION_A),
+        )
+        .expect("bound cache after migration commits");
+        assert_eq!(committed.model_names, vec!["committed-model"]);
+        assert!(select_cc_switch_model_catalog_projection(
+            Some(&legacy_catalog),
+            Some(&legacy_cache),
+            None,
+            None,
+            Some(provider.into()),
+            Some(CATALOG_REVISION_A),
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn catalog_source_selection_prefers_current_inline_models_to_a_legacy_cache() {
+        let provider = "custom";
+        let cache = json!({
+            "etag": "cc-switch-model-catalog",
+            "ccSwitchModelProvider": provider,
+            "models": [{"model": "legacy-cache-model"}]
+        });
+        let inline = json!({"models": [{"model": "current-inline-model"}]});
+        let projection = select_cc_switch_model_catalog_projection(
+            None,
+            Some(&cache),
+            Some(&inline),
+            None,
+            Some(provider.into()),
+            None,
+        )
+        .expect("current TOML inline fallback");
+        assert_eq!(projection.model_names, vec!["current-inline-model"]);
     }
 
     #[test]
@@ -4991,6 +5324,7 @@ mod tests {
             Some(&inline),
             None,
             Some("current-provider".into()),
+            None,
         )
         .is_none());
 
@@ -5001,6 +5335,7 @@ mod tests {
             Some(&inline),
             None,
             Some("current-provider".into()),
+            None,
         )
         .expect("empty cache must not shadow usable inline models");
         assert!(projection.catalog_available);
@@ -5116,7 +5451,7 @@ releaseCodexModelPicker("codex_model_router_v2");
 releaseCodexModelPicker("unmanaged-next-provider");
 JSON.stringify({{
   before: Boolean(before), after: Boolean(captureModelListScope("model/list", {{}}, client)),
-  priorResponseAccepted: isCurrentModelListScope(before, client, {{}}),
+  priorResponseAccepted: Boolean(modelListProjectionForScope(before, client, {{}})),
   history: normalizeAppServerRequestParams("thread/list", {{limit: 20}}),
   resume: normalizeAppServerRequestParams("thread/resume", {{threadId: "thread-1"}}),
   released: state.catalogReleased,
@@ -5149,7 +5484,7 @@ JSON.stringify({{
     }
 
     #[test]
-    fn model_list_patch_scope_requires_local_host_current_provider_and_epoch() {
+    fn model_list_patch_scope_requires_local_current_provider_and_marks_stale_catalogs() {
         let result = run_model_list_scope_probe(
             json!({
                 "modelProvider": "codex_model_router_v2",
@@ -5171,11 +5506,11 @@ const remoteViewScope = captureModelListScope(
 const wrongProviderScope = captureModelListScope(
   "model/list", {modelProvider: "openai"}, local
 );
-const current = isCurrentModelListScope(scope, local, localParams);
+const current = modelListProjectionForScope(scope, local, localParams);
 state.catalogProviderEpoch = 1;
-const stale = isCurrentModelListScope(scope, local, localParams);
+const stale = modelListProjectionForScope(scope, local, localParams);
 state.payload = {...state.payload, modelProvider: "openrouter"};
-const switched = isCurrentModelListScope(scope, local, localParams);
+const switched = modelListProjectionForScope(scope, local, localParams);
 JSON.stringify({
   local: Boolean(scope),
   localWithoutProvider: Boolean(scopeWithoutProvider),
@@ -5184,9 +5519,9 @@ JSON.stringify({
   localView: Boolean(localViewScope),
   remoteView: remoteViewScope,
   wrongProvider: wrongProviderScope,
-  current,
-  stale,
-  switched,
+  currentUsesUpstreamMetadata: current?.canonicalOnly === false,
+  staleUsesCanonicalMetadata: stale?.canonicalOnly === true,
+  switched: Boolean(switched),
 });
 "#,
         );
@@ -5200,8 +5535,8 @@ JSON.stringify({
                 "localView": true,
                 "remoteView": null,
                 "wrongProvider": null,
-                "current": true,
-                "stale": false,
+                "currentUsesUpstreamMetadata": true,
+                "staleUsesCanonicalMetadata": true,
                 "switched": false
             })
         );
@@ -5902,10 +6237,7 @@ void runCodexContinuation("exact-thread", "recovery-1", "request-model", Date.no
             "turnId": "failed-turn",
             "observedAtMs": 1000,
         }]);
-        let collect = codex_continuation_bridge_script(
-            NATIVE_USAGE_LIMIT_COLLECT_METHOD,
-            &proxy_turns.to_string(),
-        );
+        let collect = codex_native_usage_limit_collect_script(&proxy_turns.to_string(), None);
         let runtime_fingerprint = codex_renderer_runtime_fingerprint();
         let script = format!(
             r#"
@@ -5967,7 +6299,7 @@ JSON.stringify({{missing, stale, staleCalls, current, replaced, replacedCalls, i
                     {"method": "confirmCodexContinuation", "args": ["isolated-recovery"], "bound": true},
                     {"method": "commitCodexContinuation", "args": ["isolated-recovery"], "bound": true},
                     {"method": "cancelCodexContinuation", "args": ["isolated-recovery"], "bound": true},
-                    {"method": "collectCodexNativeUsageLimitCandidates", "args": [proxy_turns], "bound": true}
+                    {"method": "collectCodexNativeUsageLimitCandidates", "args": [proxy_turns, null], "bound": true}
                 ])
             );
         });
@@ -6006,8 +6338,7 @@ JSON.stringify({{missing, stale, staleCalls, current, replaced, replacedCalls, i
         let recorded = expressions.clone();
         let server = tokio::spawn(async move {
             let mut responses = std::collections::VecDeque::from(responses);
-            while let Some(response) = responses.front().cloned() {
-                let mut consume_response = true;
+            while let Some(response) = responses.pop_front() {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
                 for method in ["Runtime.enable", "Runtime.evaluate"] {
@@ -6062,24 +6393,7 @@ JSON.stringify({{missing, stale, staleCalls, current, replaced, replacedCalls, i
                             tokio::time::advance(Duration::from_millis(millis)).await;
                             tokio::time::resume();
                         }
-                        if response.get("repeatPending").and_then(Value::as_bool) == Some(true) {
-                            if command["params"]["expression"]
-                                .as_str()
-                                .unwrap()
-                                .contains("readCodexContinuationJob")
-                            {
-                                consume_response = false;
-                                json!({"result": {"value": {"status": "pending"}}})
-                            } else {
-                                assert!(command["params"]["expression"]
-                                    .as_str()
-                                    .unwrap()
-                                    .contains("cancelCodexContinuation"));
-                                json!({"result": {"value": {"cancelled": true, "mutationAttempted": false}}})
-                            }
-                        } else {
-                            response.clone()
-                        }
+                        response.clone()
                     } else {
                         json!({})
                     };
@@ -6091,9 +6405,15 @@ JSON.stringify({{missing, stale, staleCalls, current, replaced, replacedCalls, i
                         ))
                         .await
                         .unwrap();
-                }
-                if consume_response {
-                    responses.pop_front();
+                    if let Some(millis) = result
+                        .get("advanceAfterReplyMillis")
+                        .and_then(Value::as_u64)
+                    {
+                        // Send the last status before expiring its job deadline.
+                        tokio::time::pause();
+                        tokio::time::advance(Duration::from_millis(millis)).await;
+                        tokio::time::resume();
+                    }
                 }
             }
         });
@@ -6178,6 +6498,55 @@ JSON.stringify({{missing, stale, staleCalls, current, replaced, replacedCalls, i
         assert!(result.turn_id.is_none());
     }
 
+    #[tokio::test]
+    async fn native_usage_limit_collection_retries_after_bridge_install() {
+        let scan_id = Uuid::parse_str("82c73e1b-d347-422c-9f50-85b071b0152c").unwrap();
+        let candidate = json!({
+            "threadId": "exact-thread",
+            "turnId": "failed-turn",
+            "model": "request-model",
+            "observedAtMs": 1000,
+        });
+        let (targets, _, expressions, server) =
+            codex_continuation_test_targets_with_evaluations(vec![
+                Some(json!({
+                    "result": {"value": {"status": "unavailable"}}
+                })),
+                Some(json!({"result": {"value": null}})),
+                Some(json!({
+                    "result": {"value": {
+                        "complete": true,
+                        "candidates": [&candidate]
+                    }}
+                })),
+            ])
+            .await;
+        let websocket_url = targets[0]
+            .web_socket_debugger_url
+            .as_deref()
+            .expect("test target must expose a websocket URL");
+
+        let snapshot =
+            collect_native_usage_limit_candidates(websocket_url, "[]", Some(scan_id), &|_| true)
+                .await
+                .expect("bridge retry must return the recovered snapshot");
+        server.abort();
+
+        assert!(snapshot.complete);
+        assert_eq!(snapshot.candidates.len(), 1);
+        assert_eq!(
+            snapshot.candidates[0],
+            ObservedUsageLimitTurn::deserialize(&candidate).unwrap()
+        );
+        let expressions = expressions.lock().unwrap();
+        assert_eq!(expressions.len(), 3);
+        assert!(expressions[0].contains(NATIVE_USAGE_LIMIT_COLLECT_METHOD));
+        assert!(expressions[0].contains(&format!(r#"operation.call(state, [], "{scan_id}")"#)));
+        assert!(expressions[1].contains("rendererRuntimeFingerprint"));
+        assert!(expressions[1].contains("runPromise"));
+        assert_eq!(expressions[2], expressions[0]);
+    }
+
     #[test]
     fn native_usage_limit_collection_accepts_only_valid_observations() {
         let candidate = json!({
@@ -6228,6 +6597,61 @@ JSON.stringify({{missing, stale, staleCalls, current, replaced, replacedCalls, i
                 native_usage_limit_candidates_from_evaluation(&evaluation(unavailable)),
                 None
             );
+        }
+    }
+
+    #[test]
+    fn native_usage_limit_collection_validates_exact_unready_turns() {
+        let unready = json!({
+            "threadId": "main-thread",
+            "turnId": "failed-turn",
+            "readAtMs": 1500,
+        });
+        let expected = UnreadyUsageLimitTurn::deserialize(&unready).unwrap();
+        let evaluate = |complete: bool, unready_turns: Value| {
+            native_usage_limit_candidates_from_evaluation(&json!({"result": {"result": {"value": {
+                "complete": complete,
+                "scanInProgress": !complete,
+                "candidates": [],
+                "unreadyTurns": unready_turns,
+            }}}}))
+            .unwrap()
+        };
+        for complete in [false, true] {
+            let snapshot = evaluate(complete, json!([&unready]));
+            assert_eq!(snapshot.unready_turns, vec![expected.clone()]);
+            assert_eq!(snapshot.complete, complete);
+            assert_eq!(snapshot.scan_in_progress, !complete);
+
+            let malformed = json!({ "threadId": "main-thread", "turnId": " ", "readAtMs": 0 });
+            let snapshot = evaluate(complete, json!([&unready, malformed]));
+            assert_eq!(snapshot.unready_turns, vec![expected.clone()]);
+            assert!(!snapshot.complete);
+            assert!(!snapshot.scan_in_progress);
+        }
+    }
+
+    #[test]
+    fn native_usage_limit_collection_accepts_progress_only_from_valid_partial_snapshots() {
+        for (complete, progress, candidates, expected) in [
+            (false, json!(true), json!([]), true),
+            (true, json!(true), json!([]), false),
+            (false, json!(false), json!([]), false),
+            (false, json!("true"), json!([]), false),
+            (
+                false,
+                json!(true),
+                json!([{"threadId": "incomplete"}]),
+                false,
+            ),
+        ] {
+            let evaluation = json!({"result": {"result": {"value": {
+                "complete": complete,
+                "scanInProgress": progress,
+                "candidates": candidates,
+            }}}});
+            let snapshot = native_usage_limit_candidates_from_evaluation(&evaluation).unwrap();
+            assert_eq!(snapshot.scan_in_progress, expected);
         }
     }
 
@@ -6290,9 +6714,10 @@ JSON.stringify({{missing, stale, staleCalls, current, replaced, replacedCalls, i
             "observedAtMs": 1000,
         });
         let expected = ProxyUsageLimitTurn::deserialize(&stale_turn).unwrap();
-        let evaluation = |complete, stale_proxy_turns: Value| {
+        let evaluation = |complete: bool, stale_proxy_turns: Value| {
             json!({"result": {"result": {"value": {
                 "complete": complete,
+                "scanInProgress": !complete,
                 "candidates": [],
                 "staleProxyTurns": stale_proxy_turns,
             }}}})
@@ -6304,25 +6729,135 @@ JSON.stringify({{missing, stale, staleCalls, current, replaced, replacedCalls, i
             ))
             .unwrap();
             assert_eq!(snapshot.complete, complete);
+            assert_eq!(snapshot.scan_in_progress, !complete);
             assert_eq!(snapshot.stale_proxy_turns, vec![expected.clone()]);
         }
 
-        let snapshot = native_usage_limit_candidates_from_evaluation(&evaluation(
-            true,
-            json!([
-                &stale_turn,
-                {"threadId": "", "turnId": "failed-turn", "observedAtMs": 1000},
-                {"threadId": "exact-thread", "turnId": " padded-id", "observedAtMs": 1000},
-                {"threadId": "exact-thread", "turnId": "failed-turn", "observedAtMs": 0},
-                {"threadId": "exact-thread", "turnId": "failed-turn"}
-            ]),
-        ))
-        .unwrap();
-        assert!(!snapshot.complete);
-        assert_eq!(snapshot.stale_proxy_turns, vec![expected]);
+        let mixed_turns = json!([
+            &stale_turn,
+            {"threadId": "", "turnId": "failed-turn", "observedAtMs": 1000},
+            {"threadId": "exact-thread", "turnId": " padded-id", "observedAtMs": 1000},
+            {"threadId": "exact-thread", "turnId": "failed-turn", "observedAtMs": 0},
+            {"threadId": "exact-thread", "turnId": "failed-turn"}
+        ]);
+        for complete in [false, true] {
+            let snapshot = native_usage_limit_candidates_from_evaluation(&evaluation(
+                complete,
+                mixed_turns.clone(),
+            ))
+            .unwrap();
+            assert!(!snapshot.complete);
+            assert!(!snapshot.scan_in_progress);
+            assert_eq!(snapshot.stale_proxy_turns, vec![expected.clone()]);
 
-        let snapshot = native_usage_limit_candidates_from_evaluation(&evaluation(true, stale_turn));
-        assert_eq!(snapshot, None);
+            let malformed = evaluation(complete, stale_turn.clone());
+            assert_eq!(
+                native_usage_limit_candidates_from_evaluation(&malformed),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn native_usage_limit_collection_validates_completion_and_absence_receipts() {
+        let completed = ProxyUsageLimitTurn {
+            thread_id: "completed-thread".into(),
+            turn_id: "completed-turn".into(),
+            observed_at_ms: 1000,
+        };
+        let unlisted = ProxyUsageLimitTurn {
+            thread_id: "unlisted-thread".into(),
+            turn_id: "unlisted-turn".into(),
+            observed_at_ms: 2000,
+        };
+        let mut snapshot = json!({
+            "complete": true,
+            "candidates": [],
+            "completedProxyTurns": [&completed],
+            "unlistedProxyTurns": [&unlisted],
+        });
+        let parse = |snapshot: &Value| {
+            native_usage_limit_candidates_from_evaluation(
+                &json!({"result": {"result": {"value": snapshot}}}),
+            )
+        };
+        let parsed = parse(&snapshot).unwrap();
+        assert!(parsed.complete);
+        assert_eq!(parsed.completed_proxy_turns, vec![completed]);
+        assert_eq!(parsed.unlisted_proxy_turns, vec![unlisted]);
+        assert!(parsed.stale_proxy_turns.is_empty());
+
+        snapshot["completedProxyTurns"][0]["observedAtMs"] = json!(0);
+        let parsed = parse(&snapshot).unwrap();
+        assert!(!parsed.complete);
+        assert!(parsed.completed_proxy_turns.is_empty());
+
+        snapshot["unlistedProxyTurns"] = json!({"threadId": "unlisted-thread"});
+        assert_eq!(parse(&snapshot), None);
+    }
+
+    #[test]
+    fn native_usage_limit_collection_validates_main_chat_proxy_turns() {
+        let confirmed_turn = json!({
+            "threadId": "main-thread",
+            "turnId": "failed-turn",
+            "model": "request-model",
+            "observedAtMs": 1000,
+        });
+        let expected = ObservedUsageLimitTurn::deserialize(&confirmed_turn).unwrap();
+        let evaluation = |complete: bool, confirmations: Value| {
+            json!({"result": {"result": {"value": {
+                "complete": complete,
+                "scanInProgress": !complete,
+                "candidates": [],
+                "mainChatProxyTurns": confirmations,
+            }}}})
+        };
+        for complete in [false, true] {
+            let snapshot = native_usage_limit_candidates_from_evaluation(&evaluation(
+                complete,
+                json!([&confirmed_turn]),
+            ))
+            .unwrap();
+            assert_eq!(snapshot.complete, complete);
+            assert_eq!(snapshot.scan_in_progress, !complete);
+            assert!(snapshot.candidates.is_empty());
+            assert_eq!(snapshot.main_chat_proxy_turns, vec![expected.clone()]);
+        }
+
+        let mut unknown_model = confirmed_turn.clone();
+        unknown_model["model"] = json!("unknown");
+        let mut null_model = confirmed_turn.clone();
+        null_model["model"] = Value::Null;
+        let mut missing_model = confirmed_turn.clone();
+        missing_model.as_object_mut().unwrap().remove("model");
+        let mut invalid_id = confirmed_turn.clone();
+        invalid_id["turnId"] = json!(" padded-id");
+        let mut invalid_time = confirmed_turn.clone();
+        invalid_time["observedAtMs"] = json!(0);
+        for complete in [false, true] {
+            let snapshot = native_usage_limit_candidates_from_evaluation(&evaluation(
+                complete,
+                json!([
+                    &confirmed_turn,
+                    &unknown_model,
+                    &null_model,
+                    &missing_model,
+                    &invalid_id,
+                    &invalid_time
+                ]),
+            ))
+            .unwrap();
+            assert!(!snapshot.complete);
+            assert!(!snapshot.scan_in_progress);
+            assert_eq!(snapshot.main_chat_proxy_turns, vec![expected.clone()]);
+        }
+
+        let snapshot =
+            native_usage_limit_candidates_from_evaluation(&evaluation(true, confirmed_turn))
+                .unwrap();
+        assert!(!snapshot.complete);
+        assert!(snapshot.main_chat_proxy_turns.is_empty());
     }
 
     #[test]
@@ -6820,7 +7355,7 @@ JSON.stringify({{missing, stale, staleCalls, current, replaced, replacedCalls, i
         );
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn codex_continuation_never_advances_after_postcommit_transport_or_evaluation_failure() {
         for failure in [
             None,
@@ -6835,6 +7370,11 @@ JSON.stringify({{missing, stale, staleCalls, current, replaced, replacedCalls, i
                     Some(json!({"result": {"value": {"status": "confirmed"}}})),
                     Some(json!({"result": {"value": {"started": true}}})),
                     failure,
+                    Some(json!({
+                        "result": {"value": {"status": "pending"}},
+                        "advanceAfterReplyMillis": (CODEX_CONTINUATION_ACK_TIMEOUT
+                            + Duration::from_secs(1)).as_millis(),
+                    })),
                 ])
                 .await;
             let authorization_stages = Mutex::new(Vec::new());
@@ -6851,7 +7391,6 @@ JSON.stringify({{missing, stale, staleCalls, current, replaced, replacedCalls, i
                 &mut diagnostics,
             )
             .await;
-            server.abort();
             let error = result.expect_err("a lost commit acknowledgement must stay uncertain");
             assert!(error.starts_with("target unready-renderer:"), "{error}");
             assert!(
@@ -6864,7 +7403,14 @@ JSON.stringify({{missing, stale, staleCalls, current, replaced, replacedCalls, i
             );
             assert!(diagnostics.is_empty());
             assert_eq!(*authorization_stages.lock().unwrap(), vec![false, true]);
-            assert_eq!(expressions.lock().unwrap().len(), 6);
+            let expressions = expressions.lock().unwrap().clone();
+            assert_eq!(expressions.len(), 7);
+            assert!(expressions[4].contains("commitCodexContinuation"));
+            for expression in &expressions[5..] {
+                assert!(expression.contains("readCodexContinuationJob"));
+                assert!(expression.contains("isolated-recovery"));
+            }
+            server.await.expect("reconciliation fixture must complete");
         }
     }
 
@@ -6921,11 +7467,23 @@ JSON.stringify({{missing, stale, staleCalls, current, replaced, replacedCalls, i
             1,
             "a recovered receipt must never invoke commit twice"
         );
-        assert_eq!(
-            recorded
+        let commit_index = recorded
+            .iter()
+            .position(|expression| expression.contains("commitCodexContinuation"))
+            .unwrap();
+        let status_reads = |expressions: &[String]| {
+            expressions
                 .iter()
                 .filter(|expression| expression.contains("readCodexContinuationJob"))
-                .count(),
+                .count()
+        };
+        assert_eq!(
+            status_reads(&recorded[..commit_index]),
+            2,
+            "the renderer must report preparation and confirmation before commit"
+        );
+        assert_eq!(
+            status_reads(&recorded[commit_index + 1..]),
             2,
             "the disconnected status read must be followed by one same-job reconciliation read"
         );
@@ -7080,9 +7638,18 @@ JSON.stringify({{missing, stale, staleCalls, current, replaced, replacedCalls, i
                 Some(json!({"result": {"value": {"started": true}}})),
             ]);
         }
-        evaluations.push(Some(json!({"repeatPending": true})));
+        let timeout = if after_commit {
+            CODEX_CONTINUATION_ACK_TIMEOUT
+        } else {
+            CODEX_CONTINUATION_PREPARATION_TIMEOUT
+        };
+        evaluations.push(Some(json!({
+            "result": {"value": {"status": "pending"}},
+            "advanceAfterReplyMillis": (timeout + Duration::from_secs(1)).as_millis(),
+        })));
         if !after_commit {
             evaluations.extend([
+                Some(json!({"result": {"value": {"cancelled": true, "mutationAttempted": false}}})),
                 Some(json!({"result": {"value": {"started": true}}})),
                 Some(json!({"result": {"value": {"status": "prepared"}}})),
                 Some(json!({"result": {"value": {"started": true}}})),
@@ -7110,7 +7677,6 @@ JSON.stringify({{missing, stale, staleCalls, current, replaced, replacedCalls, i
             ),
         )
         .await;
-        server.abort();
         let result = result.expect("preparation deadline must remain bounded");
         if after_commit {
             assert!(result
@@ -7126,7 +7692,15 @@ JSON.stringify({{missing, stale, staleCalls, current, replaced, replacedCalls, i
             assert_eq!(diagnostics.len(), 1);
         }
         assert_eq!(*authorizations.lock().unwrap(), vec![false, true]);
-        let expressions = expressions.lock().unwrap();
+        let expressions = expressions.lock().unwrap().clone();
+        assert_eq!(expressions.len(), if after_commit { 6 } else { 9 });
+        if after_commit {
+            assert!(expressions[5].contains("readCodexContinuationJob"));
+        } else {
+            assert!(expressions[1].contains("readCodexContinuationJob"));
+            assert!(expressions[2].contains("cancelCodexContinuation"));
+            assert_eq!(expressions[3], "start-exact-continuation");
+        }
         assert_eq!(
             expressions
                 .iter()
@@ -7148,6 +7722,9 @@ JSON.stringify({{missing, stale, staleCalls, current, replaced, replacedCalls, i
                 .count(),
             if after_commit { 1 } else { 2 }
         );
+        server
+            .await
+            .expect("pending deadline fixture must complete");
     }
 
     #[tokio::test]
@@ -7230,12 +7807,16 @@ JSON.stringify({{missing, stale, staleCalls, current, replaced, replacedCalls, i
 
     #[tokio::test]
     async fn codex_continuation_requires_positive_refusal_or_complete_commit_acknowledgement() {
-        for (acknowledgement, completion) in [
-            (Value::Null, false),
-            (json!({}), false),
-            (json!({"started": "true"}), false),
-            (json!({"status": "completed"}), true),
-            (json!({"status": "completed", "submitted": false}), true),
+        for (acknowledgement, completion, mutation_evidence) in [
+            (Value::Null, false, false),
+            (json!({}), false, false),
+            (json!({"started": "true"}), false, false),
+            (json!({"status": "completed"}), true, false),
+            (
+                json!({"status": "completed", "submitted": false}),
+                true,
+                false,
+            ),
             (
                 json!({
                     "status": "completed",
@@ -7244,6 +7825,7 @@ JSON.stringify({{missing, stale, staleCalls, current, replaced, replacedCalls, i
                     "turnId": "continued-turn",
                 }),
                 true,
+                false,
             ),
             (
                 json!({
@@ -7251,6 +7833,7 @@ JSON.stringify({{missing, stale, staleCalls, current, replaced, replacedCalls, i
                     "submitted": true,
                     "mutationAttempted": true,
                 }),
+                true,
                 true,
             ),
         ] {
@@ -7280,13 +7863,29 @@ JSON.stringify({{missing, stale, staleCalls, current, replaced, replacedCalls, i
             )
             .await;
             server.abort();
-            let error =
-                result.expect_err("an incomplete acknowledgement cannot prove non-mutation");
-            assert!(error.contains("result is uncertain"), "{error}");
+            if mutation_evidence {
+                let result = result
+                    .unwrap()
+                    .expect("explicit mutation evidence must be preserved");
+                assert!(!result.submitted);
+                assert!(result.mutation_attempted);
+                assert!(result.turn_id.is_none());
+                assert_eq!(result.target_id.as_deref(), Some("unready-renderer"));
+                assert!(result.message.contains("result is uncertain"));
+            } else {
+                let error =
+                    result.expect_err("an incomplete acknowledgement cannot prove non-mutation");
+                assert!(error.contains("result is uncertain"), "{error}");
+            }
             assert_eq!(*authorizations.lock().unwrap(), vec![false, true]);
+            let expressions = expressions.lock().unwrap();
+            assert_eq!(expressions.len(), if completion { 6 } else { 5 });
             assert_eq!(
-                expressions.lock().unwrap().len(),
-                if completion { 6 } else { 5 }
+                expressions
+                    .iter()
+                    .filter(|script| script.contains("commitCodexContinuation"))
+                    .count(),
+                1
             );
         }
         let (targets, port, expressions, server) = codex_continuation_test_targets(vec![
@@ -8721,6 +9320,7 @@ JSON.stringify({
         let catalog = CodexModelCatalogProjection {
             default_model: Some("qwen3.6".to_string()),
             model_provider: Some("codex_model_router_v2".to_string()),
+            catalog_revision: None,
             catalog_available: true,
             model_names: vec!["qwen3.6".to_string(), "deepseek-v4-flash".to_string()],
             models: vec![json!({ "model": "qwen3.6", "hidden": false })],
@@ -8734,7 +9334,9 @@ JSON.stringify({
         assert!(script.contains("107580212"));
         assert!(script.contains("list-models-for-host"));
         assert!(script.contains("model/list"));
-        assert!(script.contains("patchModelArray(result.data, true, true)"));
+        assert!(script.contains("seenArrays: new Set()"));
+        assert!(script.contains("patchModelContainer(result, true, projection)"));
+        assert!(script.contains("patchModelContainer(nested, true, projection)"));
         assert!(script.contains("isModelListMethod(method)"));
         assert!(script.contains("await installAppServerPatch()"));
         assert!(script.contains("state.requestIds.get(requestId)"));
@@ -9795,6 +10397,7 @@ installation.then(value => {{ globalThis.__fallbackInstallation = value; }}, err
         let catalog = CodexModelCatalogProjection {
             default_model: Some("literal-model".to_string()),
             model_provider: Some("codex_model_router_v2".to_string()),
+            catalog_revision: None,
             catalog_available: true,
             model_names: vec!["literal-model".to_string()],
             models: vec![json!({"model": "literal-model", "description": literal_metadata})],
@@ -9842,6 +10445,7 @@ installation.then(value => {{ globalThis.__fallbackInstallation = value; }}, err
         let catalog = CodexModelCatalogProjection {
             default_model: Some("relay".to_string()),
             model_provider: Some("codex_model_router_v2".to_string()),
+            catalog_revision: None,
             catalog_available: true,
             model_names: vec!["relay".to_string()],
             models: vec![json!({
@@ -9899,6 +10503,7 @@ JSON.stringify({{diagnostic, ready, mismatch, requestHookInvented}});
                         selected_ultra_model_count: 1,
                         ..Default::default()
                     },
+                    "composerEffortOptions": null,
                     "pickerVerificationIssues": []
                 })
             );
@@ -9959,14 +10564,15 @@ JSON.stringify({{diagnostic, ready, mismatch, requestHookInvented}});
         });
         let url = format!("ws://{address}");
         let catalog = CodexModelCatalogProjection::empty();
-        let ready = inspect_codex_renderer_compatibility(&url, &catalog)
+        let probe = codex_renderer_compatibility_probe_script(&catalog);
+        let ready = inspect_codex_renderer_compatibility(&url, &probe)
             .await
             .expect("read cache-only picker proof");
-        let stale = inspect_codex_renderer_compatibility(&url, &catalog)
+        let stale = inspect_codex_renderer_compatibility(&url, &probe)
             .await
             .expect("read stale picker proof");
-        let unknown = inspect_codex_renderer_compatibility(&url, &catalog).await;
-        let incomplete = inspect_codex_renderer_compatibility(&url, &catalog).await;
+        let unknown = inspect_codex_renderer_compatibility(&url, &probe).await;
+        let incomplete = inspect_codex_renderer_compatibility(&url, &probe).await;
         tokio::time::timeout(Duration::from_secs(10), server)
             .await
             .expect("compatibility fixture must complete")
@@ -9987,6 +10593,7 @@ JSON.stringify({{diagnostic, ready, mismatch, requestHookInvented}});
         let catalog = CodexModelCatalogProjection {
             default_model: Some("relay".to_string()),
             model_provider: Some("codex_model_router_v2".to_string()),
+            catalog_revision: None,
             catalog_available: true,
             model_names: vec!["relay".to_string()],
             models: vec![json!({"model": "relay"})],
@@ -10050,6 +10657,7 @@ JSON.stringify({{diagnosticsUnavailable, pending, cacheOnlyReady, ready, nativeU
                         pending_observer_count: 1,
                         ..Default::default()
                     },
+                    "composerEffortOptions": null,
                     "pickerVerificationIssues": ["observer_pending"]
                 })
             );
@@ -10062,6 +10670,7 @@ JSON.stringify({{diagnosticsUnavailable, pending, cacheOnlyReady, ready, nativeU
                         success_observer_count: 1,
                         ..Default::default()
                     },
+                    "composerEffortOptions": null,
                     "pickerVerificationIssues": []
                 })
             );
@@ -10074,6 +10683,7 @@ JSON.stringify({{diagnosticsUnavailable, pending, cacheOnlyReady, ready, nativeU
                         success_observer_count: 1,
                         ..Default::default()
                     },
+                    "composerEffortOptions": null,
                     "pickerVerificationIssues": []
                 })
             );
@@ -10161,9 +10771,73 @@ JSON.stringify({{diagnosticsUnavailable, pending, cacheOnlyReady, ready, nativeU
                 json!({
                     "current": false, "pickerStatus": "unverified", "appServerReady": false,
                     "pickerDiagnostics": null,
+                    "composerEffortOptions": null,
                     "pickerVerificationIssues": ["runtime_not_current"]
                 })
             );
+        });
+    }
+
+    #[test]
+    fn renderer_compatibility_probe_reports_composer_options_independently_of_query_readiness() {
+        let catalog = CodexModelCatalogProjection {
+            default_model: Some("relay".to_string()),
+            model_provider: Some("codex_model_router_v2".to_string()),
+            catalog_revision: None,
+            catalog_available: true,
+            model_names: vec!["relay".to_string()],
+            models: vec![json!({"model": "relay", "supported_reasoning_levels": ["high", "max"]})],
+        };
+        let runtime = rquickjs::Runtime::new().expect("create JavaScript runtime");
+        let context = rquickjs::Context::full(&runtime).expect("create JavaScript context");
+        let payload = serde_json::to_string(&catalog).expect("serialize catalog");
+        let runtime_fingerprint = codex_renderer_runtime_fingerprint();
+        let probe = codex_renderer_compatibility_probe_script(&catalog);
+        let script = format!(
+            r#"
+const state = {{payload: {payload}, rendererRuntimeFingerprint: {runtime_fingerprint:?}, interval: 1, messagePatchInstalled: true}};
+const window = {{[{MODEL_PICKER_PATCH_KEY:?}]: state}};
+const probe = () => {probe};
+state.readCodexModelPickerDiagnostics = () => ({{status: "ready", pickerObserverCount: 1, successObserverCount: 1, selectedMaxModelCount: 1, nativeVisibilityUnverifiedObserverCount: 0}});
+const withoutReader = probe();
+state.readCodexComposerEffortOptions = () => ({{model: "relay", efforts: ["high"], catalogDeclaresMax: true, privateDetail: "unsent"}});
+const composerMissingMax = probe();
+state.readCodexComposerEffortOptions = () => ({{model: "relay", efforts: [null], catalogDeclaresMax: true}});
+const malformed = probe();
+state.readCodexComposerEffortOptions = () => {{ throw new Error("unreadable composer"); }};
+const unreadable = probe();
+state.readCodexComposerEffortOptions = () => ({{model: "relay", efforts: ["high", "max"], catalogDeclaresMax: true}});
+state.rendererRuntimeFingerprint = "stale";
+const stale = probe();
+JSON.stringify({{withoutReader, composerMissingMax, malformed, unreadable, stale}});
+"#
+        );
+        context.with(|ctx| {
+            let result: String = ctx.eval(script).expect("execute composer options probe");
+            let result: Value =
+                serde_json::from_str(&result).expect("parse composer options probe");
+            let observation: CodexRendererCompatibilityObservation =
+                serde_json::from_value(result["composerMissingMax"].clone())
+                    .expect("decode live composer evidence");
+            assert_eq!(observation.picker_status, CodexModelPickerReadiness::Ready);
+            assert_eq!(
+                result["composerMissingMax"]["composerEffortOptions"],
+                json!({"model": "relay", "efforts": ["high"], "catalogDeclaresMax": true})
+            );
+            assert_eq!(
+                observation.composer_effort_options,
+                Some(CodexComposerEffortOptions {
+                    model: "relay".into(),
+                    efforts: vec!["high".into()],
+                    catalog_declares_max: true,
+                })
+            );
+            for label in ["withoutReader", "malformed", "unreadable"] {
+                assert_eq!(result[label]["pickerStatus"], "ready");
+                assert_eq!(result[label]["composerEffortOptions"], Value::Null);
+            }
+            assert_eq!(result["stale"]["current"], false);
+            assert_eq!(result["stale"]["composerEffortOptions"], Value::Null);
         });
     }
 
@@ -10172,6 +10846,7 @@ JSON.stringify({{diagnosticsUnavailable, pending, cacheOnlyReady, ready, nativeU
         let catalog = CodexModelCatalogProjection {
             default_model: Some("relay".to_string()),
             model_provider: Some("codex_model_router_v2".to_string()),
+            catalog_revision: None,
             catalog_available: true,
             model_names: vec!["relay".to_string()],
             models: vec![json!({"model": "relay"})],
@@ -10296,6 +10971,7 @@ JSON.stringify({{empty, unavailable, staleAfterEmpty}});
                 json!({
                     "current": true, "pickerStatus": "not_required", "appServerReady": false,
                     "pickerDiagnostics": CodexModelPickerDiagnosticsCounts::default(),
+                    "composerEffortOptions": null,
                     "pickerVerificationIssues": []
                 })
             );
@@ -10304,6 +10980,7 @@ JSON.stringify({{empty, unavailable, staleAfterEmpty}});
                 json!({
                     "current": true, "pickerStatus": "unverified", "appServerReady": false,
                     "pickerDiagnostics": null,
+                    "composerEffortOptions": null,
                     "pickerVerificationIssues": ["catalog_unavailable"]
                 })
             );
@@ -10316,6 +10993,7 @@ JSON.stringify({{empty, unavailable, staleAfterEmpty}});
         let catalog = CodexModelCatalogProjection {
             default_model: Some("relay".to_string()),
             model_provider: Some("codex_model_router_v2".to_string()),
+            catalog_revision: None,
             catalog_available: true,
             model_names: vec!["relay".to_string()],
             models: vec![json!({"model": "relay", "inputModalities": ["text", "image"]})],

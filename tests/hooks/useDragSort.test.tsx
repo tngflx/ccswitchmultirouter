@@ -10,6 +10,25 @@ const toastSuccessMock = vi.fn();
 const toastErrorMock = vi.fn();
 const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 
+function expectGroupedCodexProviderRefresh(
+  calls: ReadonlyArray<ReadonlyArray<unknown>>,
+) {
+  const filters = calls[0]?.[0] as
+    | {
+        queryKey?: readonly unknown[];
+        predicate?: (query: { queryKey: readonly unknown[] }) => boolean;
+      }
+    | undefined;
+
+  expect(filters?.queryKey).toBeUndefined();
+  expect(filters?.predicate?.({ queryKey: ["providers", "codex"] })).toBe(
+    true,
+  );
+  expect(
+    filters?.predicate?.({ queryKey: ["codex-provider-adaptation-summaries"] }),
+  ).toBe(true);
+}
+
 vi.mock("sonner", () => ({
   toast: {
     success: (...args: unknown[]) => toastSuccessMock(...args),
@@ -116,6 +135,31 @@ describe("useDragSort", () => {
     });
     expect(toastSuccessMock).toHaveBeenCalledTimes(1);
     expect(toastErrorMock).not.toHaveBeenCalled();
+  });
+
+  it("should refresh Codex projection caches after successful drag", async () => {
+    updateSortOrderMock.mockResolvedValue(true);
+    const { wrapper, queryClient } = createWrapper();
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+
+    const { result } = renderHook(() => useDragSort(mockProviders, "codex"), {
+      wrapper,
+    });
+
+    await act(async () => {
+      await result.current.handleDragEnd({
+        active: { id: "b" },
+        over: { id: "a" },
+      } as any);
+    });
+
+    expectGroupedCodexProviderRefresh(invalidateSpy.mock.calls);
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ["orchestration", "projection"],
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ["failoverQueue", "codex"],
+    });
   });
 
   it("should show error toast when drag operation fails", async () => {

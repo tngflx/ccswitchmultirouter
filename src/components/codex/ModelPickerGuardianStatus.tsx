@@ -62,6 +62,11 @@ export function ModelPickerGuardianStatus({
     installed > 0 &&
     status.pickerStatus === "ready" &&
     readyCount === installed;
+  const runtimeNotCurrent =
+    status.codexRunning &&
+    status.cdpAvailable &&
+    Array.isArray(status.pickerVerificationIssues) &&
+    status.pickerVerificationIssues.includes("runtime_not_current");
   const observedLabel = ["pending", "error", "mismatch", "unverified"].includes(
     status.pickerStatus ?? "",
   )
@@ -72,16 +77,24 @@ export function ModelPickerGuardianStatus({
       ? "polling"
       : status.pickerStatus === "not_required"
         ? "notRequired"
-        : !status.injected
-          ? "pendingInjection"
-          : ready
-            ? "ready"
-            : observedLabel;
+        : runtimeNotCurrent
+          ? "unverified"
+          : !status.injected
+            ? "pendingInjection"
+            : ready
+              ? "ready"
+              : observedLabel;
 
   // Never retain diagnostic evidence after the runtime loses currentness.
   const diagnostics = current ? status.pickerDiagnostics : null;
+  const showComposer = current && status.pickerStatus !== "not_required";
+  const composer = showComposer ? status.composerEffortOptions : null;
+  const composerMissingMax =
+    composer?.catalogDeclaresMax === true && !composer.efforts.includes("max");
+  const showReadyColor = ready && !composerMissingMax;
   const verificationIssues =
-    current && !ready && Array.isArray(status.pickerVerificationIssues)
+    ((current && !ready) || runtimeNotCurrent) &&
+    Array.isArray(status.pickerVerificationIssues)
       ? [
           ...new Set(
             status.pickerVerificationIssues.filter(isVerificationIssue),
@@ -102,7 +115,7 @@ export function ModelPickerGuardianStatus({
       data-picker-ready={String(ready)}
       className={cn(
         "mt-3 rounded-lg border p-3 text-xs leading-5",
-        ready
+        showReadyColor
           ? "border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-700/50 dark:bg-emerald-950/25 dark:text-emerald-100"
           : status.cdpAvailable
             ? "border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-700/50 dark:bg-amber-950/25 dark:text-amber-100"
@@ -113,7 +126,7 @@ export function ModelPickerGuardianStatus({
         <span
           className={cn(
             "inline-block h-2 w-2 rounded-full",
-            ready
+            showReadyColor
               ? "bg-emerald-500"
               : status.cdpAvailable
                 ? "bg-amber-400"
@@ -123,6 +136,23 @@ export function ModelPickerGuardianStatus({
         {t("modelPickerGuardian.title")} · {t(`modelPickerGuardian.${label}`)}
       </div>
       <div className="mt-1">{status.message}</div>
+      {showComposer && (
+        <div className="mt-1">
+          {composer
+            ? t("modelPickerGuardian.composerOptions", {
+                model: composer.model,
+                efforts:
+                  composer.efforts.join(", ") ||
+                  t("modelPickerGuardian.composerOptionsEmpty"),
+              })
+            : t("modelPickerGuardian.composerUnverified")}
+          {composerMissingMax && (
+            <div className="font-semibold">
+              {t("modelPickerGuardian.composerMissingMax")}
+            </div>
+          )}
+        </div>
+      )}
       {verificationIssues.length > 0 && (
         <ul className="mt-1 list-disc space-y-0.5 pl-4">
           {verificationIssues.map((issue) => (

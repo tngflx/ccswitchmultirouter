@@ -15,7 +15,8 @@ use crate::database::Database;
 use crate::error::AppError;
 
 /// Resolve the Router that owns the single shared Codex live projection.
-/// An active workspace wins, followed by the device-local selection and the DB fallback.
+/// Follow the committed device-local or SQLite provider, like request routing.
+/// A workspace snapshot supplies the selection when neither has a live provider.
 pub(crate) fn active_codex_router_id(db: &Database) -> Result<Option<String>, AppError> {
     let local = crate::settings::get_current_provider(&AppType::Codex);
     active_codex_router_id_with_local(db, local.as_deref())
@@ -25,12 +26,18 @@ pub(crate) fn active_codex_router_id_with_local(
     db: &Database,
     local_provider_id: Option<&str>,
 ) -> Result<Option<String>, AppError> {
+    if let Some(id) = local_provider_id.filter(|id| !id.is_empty()) {
+        if let Some(id) = canonical_codex_router_id(db, id)? {
+            return Ok(Some(id));
+        }
+    }
+    if let Some(id) = db.get_current_provider("codex")? {
+        if let Some(id) = canonical_codex_router_id(db, &id)? {
+            return Ok(Some(id));
+        }
+    }
     if let Some(profile_id) = db.get_current_profile_id("codex")? {
-        let profiles = db.get_all_profiles()?;
-        if let Some(profile) = profiles
-            .into_iter()
-            .find(|profile| profile.id == profile_id)
-        {
+        if let Some(profile) = db.get_profile(&profile_id)? {
             let payload: serde_json::Value =
                 serde_json::from_str(&profile.payload).map_err(|error| {
                     AppError::Database(format!("Failed to parse profile payload: {error}"))
@@ -47,17 +54,7 @@ pub(crate) fn active_codex_router_id_with_local(
             }
         }
     }
-    if let Some(id) = local_provider_id.filter(|id| !id.is_empty()) {
-        if let Some(id) = canonical_codex_router_id(db, id)? {
-            return Ok(Some(id));
-        }
-    }
-    let current = db.get_current_provider("codex")?;
-    current
-        .as_deref()
-        .map(|id| canonical_codex_router_id(db, id))
-        .transpose()
-        .map(|id| id.flatten())
+    Ok(None)
 }
 
 /// Provider Set leaves are persistence/runtime implementation details. Resolve
@@ -87,6 +84,60 @@ mod tests {
     use super::*;
     use crate::database::Profile;
     use crate::provider::Provider;
+
+    #[test]
+    fn active_router_reads_only_the_selected_profile() {
+        let db = Database::memory().expect("memory db");
+        let router = Provider::with_id(
+            "active-router".to_string(),
+            "Active Router".to_string(),
+            serde_json::json!({}),
+            None,
+        );
+        db.save_provider("codex", &router).expect("save router");
+        let committed_router = Provider::with_id(
+            "committed-router".to_string(),
+            "Committed Router".to_string(),
+            serde_json::json!({}),
+            None,
+        );
+        db.save_provider("codex", &committed_router)
+            .expect("save committed router");
+        db.save_profile(&Profile {
+            id: "workspace".to_string(),
+            name: "Workspace".to_string(),
+            payload: serde_json::json!({ "providers": { "codex": router.id } }).to_string(),
+            sort_order: None,
+            created_at: None,
+            updated_at: None,
+        })
+        .expect("save profile");
+        db.set_current_profile_id("codex", Some("workspace"))
+            .expect("activate profile");
+
+        // A BLOB in the unrelated TEXT payload fails if its row is decoded.
+        db.conn
+            .lock()
+            .expect("lock database")
+            .execute(
+                "INSERT INTO profiles (id, name, payload) VALUES ('other', 'Other', X'00')",
+                [],
+            )
+            .expect("insert unreadable profile");
+
+        assert_eq!(
+            active_codex_router_id_with_local(&db, Some("missing-local-router"))
+                .expect("resolve workspace fallback"),
+            Some(router.id)
+        );
+
+        db.set_current_provider("codex", &committed_router.id)
+            .expect("commit provider selection");
+        assert_eq!(
+            active_codex_router_id_with_local(&db, None).expect("resolve committed router"),
+            Some(committed_router.id)
+        );
+    }
 
     #[test]
     fn stale_profile_provider_falls_back_to_device_local_provider() {

@@ -48,8 +48,10 @@ pub use runner::{AdaptationChange, AdaptationOutcome, AdaptationTrigger};
 mod provider;
 #[cfg(test)]
 pub(crate) use provider::compile_provider_probe_candidate;
-pub(crate) use provider::compile_provider_probe_candidate_for_model;
 pub use provider::{compile_codex_router_probe_candidates, compile_provider_probe_candidates};
+pub(crate) use provider::{
+    compile_provider_probe_candidate_for_model, router_probe_candidates_from_compiled,
+};
 
 pub(crate) mod profile;
 pub use profile::ProtocolCompatibilityRecord;

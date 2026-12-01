@@ -358,13 +358,13 @@ pub(crate) async fn test_connection(creds: &S3Credentials) -> Result<(), AppErro
     Err(s3_status_error("HEAD bucket", resp.status(), &url_str))
 }
 
-/// Upload bytes to an S3 object.
+/// Upload bytes to an S3 object and return its ETag if supplied.
 pub(crate) async fn put_object(
     creds: &S3Credentials,
     key: &str,
     bytes: Vec<u8>,
     content_type: &str,
-) -> Result<(), AppError> {
+) -> Result<Option<String>, AppError> {
     let url_str = build_object_url(creds, key);
     let url = Url::parse(&url_str).map_err(|e| {
         AppError::localized(
@@ -396,10 +396,10 @@ pub(crate) async fn put_object(
         .await
         .map_err(|e| s3_transport_error("s3.put_failed", "PUT 请求", "PUT request", &e))?;
 
-    if resp.status().is_success() {
-        return Ok(());
+    if !resp.status().is_success() {
+        return Err(s3_status_error("PUT", resp.status(), &url_str));
     }
-    Err(s3_status_error("PUT", resp.status(), &url_str))
+    Ok(response_etag(&resp).filter(|etag| !etag.trim().is_empty()))
 }
 
 /// Download an S3 object. Returns `None` if the object does not exist (404).
@@ -447,11 +447,7 @@ pub(crate) async fn get_object(
     }
     ensure_content_length_within_limit(resp.headers(), max_bytes, &url_str)?;
 
-    let etag = resp
-        .headers()
-        .get("etag")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
+    let etag = response_etag(&resp);
 
     let mut bytes = Vec::new();
     let mut stream = resp.bytes_stream();
@@ -511,11 +507,14 @@ pub(crate) async fn head_object(
     if !resp.status().is_success() {
         return Err(s3_status_error("HEAD", resp.status(), &url_str));
     }
-    Ok(resp
-        .headers()
-        .get("etag")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string()))
+    Ok(response_etag(&resp))
+}
+
+fn response_etag(resp: &reqwest::Response) -> Option<String> {
+    resp.headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
 }
 
 /// 通过 ListObjectsV2 列举 prefix 下有限数量的对象 key。

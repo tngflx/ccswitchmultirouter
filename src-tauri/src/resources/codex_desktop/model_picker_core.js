@@ -12,8 +12,9 @@ const CODEX_NATIVE_REASONING_EFFORTS = new Set([
 const currentPayload = () => state.payload || {};
 const normalizedIdentity = (value) =>
   typeof value === "string" && value.trim() ? value.trim().toLowerCase() : null;
-const reasoningDescriptorFields = [
+const reasoningEffortDescriptorFields = [
   "defaultReasoningEffort",
+  "defaultReasoningLevel",
   "default_reasoning_level",
   "default_reasoning_effort",
   "supportedReasoningEfforts",
@@ -22,6 +23,13 @@ const reasoningDescriptorFields = [
   "supported_reasoning_efforts",
   "reasoning",
   "ccSwitchReasoningControl",
+];
+const reasoningDescriptorFields = [
+  ...reasoningEffortDescriptorFields,
+  "reasoningSummaryFormat",
+  "reasoning_summary_format",
+  "defaultReasoningSummary",
+  "default_reasoning_summary",
 ];
 const nestedReasoningDescriptorFields = [
   "defaultEffort",
@@ -122,9 +130,10 @@ const booleanReasoningControlForDescriptor = (descriptor) => {
 const normalizeReasoningDescriptor = (descriptor) => {
   if (!descriptor || typeof descriptor !== "object") return descriptor;
   const defaultCandidates = [
-    descriptor.defaultReasoningEffort,
     descriptor.default_reasoning_level,
     descriptor.default_reasoning_effort,
+    descriptor.defaultReasoningEffort,
+    descriptor.defaultReasoningLevel,
   ];
   const nested = descriptor.reasoning;
   if (nested && typeof nested === "object") {
@@ -134,14 +143,15 @@ const normalizeReasoningDescriptor = (descriptor) => {
       nested.defaultReasoningEffort,
     );
   }
-  const defaultEffort = defaultCandidates.find(
-    (value) => typeof value === "string" && value.trim(),
-  );
+  const isNonemptyString = (value) => typeof value === "string" && value.trim();
+  const defaultEffort = defaultCandidates.find(isNonemptyString);
+  // The catalog's ModelInfo fields also supply the native picker aliases.
+  // A canonical empty array supersedes any older compatibility fields.
   const sources = [
-    descriptor.supportedReasoningEfforts,
-    descriptor.supportedReasoningLevels,
     descriptor.supported_reasoning_levels,
     descriptor.supported_reasoning_efforts,
+    descriptor.supportedReasoningEfforts,
+    descriptor.supportedReasoningLevels,
     nested?.supportedEfforts,
     nested?.supported_efforts,
   ];
@@ -152,8 +162,12 @@ const normalizeReasoningDescriptor = (descriptor) => {
       const effort =
         typeof level === "string"
           ? level
-          : level?.reasoningEffort || level?.reasoning_effort || level?.effort;
-      if (typeof effort !== "string" || !effort.trim()) return null;
+          : [
+              level?.effort,
+              level?.reasoningEffort,
+              level?.reasoning_effort,
+            ].find(isNonemptyString);
+      if (!isNonemptyString(effort)) return null;
       const value = effort.trim();
       // Provider/native vocabulary is closed; Ultra is the explicit product
       // overlay. Unknown strings must not survive projection only to disappear
@@ -176,7 +190,7 @@ const normalizeReasoningDescriptor = (descriptor) => {
   // Never retain a Boolean bridge marker on graded or unconfirmed metadata.
   delete descriptor.ccSwitchReasoningControl;
   if (!normalized.length) {
-    for (const key of reasoningDescriptorFields) {
+    for (const key of reasoningEffortDescriptorFields) {
       if (key !== "reasoning") delete descriptor[key];
     }
     if (descriptor.reasoning && typeof descriptor.reasoning === "object") {
@@ -221,6 +235,7 @@ const normalizeReasoningDescriptor = (descriptor) => {
   )
     ? requestedDefault
     : normalized[0].effort;
+  delete descriptor.defaultReasoningLevel;
   delete descriptor.default_reasoning_level;
   delete descriptor.default_reasoning_effort;
   descriptor.supportedReasoningEfforts = normalized.map(
@@ -435,22 +450,28 @@ const modelArray = (value, allowEmpty = false) =>
   Array.isArray(value) &&
   (allowEmpty || value.length > 0) &&
   value.every((item) => modelIdentityValues(item).length > 0);
-const patchModelNameArray = (models, managedOnly = false) => {
-  if (!stringArray(models)) return false;
-  const names = modelNames();
-  const routed = names.filter((name) => models.includes(name));
-  const missing = names.filter((name) => !models.includes(name));
-  const routedSet = new Set(names);
+const projectModelNames = (existing, namesByIdentity, managedOnly) => {
+  if (managedOnly) return [...namesByIdentity.values()];
+  const existingIdentities = new Set(existing.map(normalizedIdentity));
   const retired = retiredManagedNames();
-  const untouched = managedOnly
-    ? []
-    : models.filter(
-        (name) =>
-          !routedSet.has(name) &&
-          !retired.has(normalizedIdentity(name)) &&
-          catalogRowForName(name)?.enabled !== false,
-      );
-  const ordered = [...routed, ...untouched, ...missing];
+  const routed = [];
+  const missing = [];
+  for (const [identity, name] of namesByIdentity) {
+    (existingIdentities.has(identity) ? routed : missing).push(name);
+  }
+  const untouched = existing.filter((name) => {
+    const identity = normalizedIdentity(name);
+    return (
+      !namesByIdentity.has(identity) &&
+      !retired.has(identity) &&
+      catalogRowForName(name)?.enabled !== false
+    );
+  });
+  return [...routed, ...untouched, ...missing];
+};
+const patchModelNameArray = (models, namesByIdentity, managedOnly) => {
+  if (!stringArray(models)) return false;
+  const ordered = projectModelNames(models, namesByIdentity, managedOnly);
   const changed =
     models.length !== ordered.length ||
     models.some((name, index) => name !== ordered[index]);
@@ -464,18 +485,33 @@ const patchModelNameArray = (models, managedOnly = false) => {
   }
   return changed;
 };
-const patchModelArray = (models, allowEmpty = false, managedOnly = false) => {
+const replaceModelRows = (models, ordered) => {
+  if (
+    models.length === ordered.length &&
+    models.every((model, index) => model === ordered[index])
+  )
+    return false;
+  try {
+    models.splice(0, models.length, ...ordered);
+  } catch {
+    return false;
+  }
+  return true;
+};
+const patchModelArray = (models, allowEmpty, managedOnly, canonicalOnly) => {
   if (!modelArray(models, allowEmpty)) return false;
   if (Object.isFrozen(models) || Object.isSealed(models)) return false;
   const names = modelNames();
-  const retired = retiredManagedNames();
-  const existing = models.filter(
-    (model) =>
-      !isRetiredManagedModel(model, retired) &&
-      catalogRowForModel(model)?.enabled !== false &&
-      (!managedOnly || catalogRowForModel(model) !== null),
-  );
   const descriptors = names.map(descriptorFor);
+  // Replies from an earlier catalog can carry native metadata for a model ID
+  // reused by the current routing configuration. Replace those rows outright.
+  if (canonicalOnly) return replaceModelRows(models, descriptors);
+  const retired = retiredManagedNames();
+  const existing = models.filter((model) => {
+    if (isRetiredManagedModel(model, retired)) return false;
+    const row = catalogRowForModel(model);
+    return row?.enabled !== false && (!managedOnly || row !== null);
+  });
   const routedByName = new Map();
   const used = new Set();
   let changed = false;
@@ -521,51 +557,35 @@ const patchModelArray = (models, allowEmpty = false, managedOnly = false) => {
   const untouched = managedOnly
     ? []
     : existing.filter((model) => !orderedRouted.includes(model));
-  const ordered = [...orderedRouted, ...untouched];
-  if (
-    models.length !== ordered.length ||
-    models.some((model, index) => model !== ordered[index])
-  ) {
-    try {
-      models.splice(0, models.length, ...ordered);
-    } catch {
-      return false;
-    }
-    changed = true;
-  }
-  return changed;
+  return replaceModelRows(models, [...orderedRouted, ...untouched]) || changed;
 };
-const removeHiddenNames = (container, key) => {
+const removeHiddenNames = (container, key, namesByIdentity) => {
   if (!Array.isArray(container?.[key])) return false;
-  const names = new Set(modelNames());
   const before = container[key].length;
-  const filtered = container[key].filter((name) => !names.has(name));
+  const filtered = container[key].filter(
+    (name) => !namesByIdentity.has(normalizedIdentity(name)),
+  );
   if (before === filtered.length) return false;
   return setPropertyIfWritable(container, key, filtered);
 };
-const patchNameSet = (setLike, managedOnly = false) => {
+const patchNameSet = (setLike, namesByIdentity, managedOnly) => {
   if (!(setLike instanceof Set)) return false;
-  let changed = false;
-  const retired = retiredManagedNames();
-  for (const name of setLike) {
-    if (
-      retired.has(normalizedIdentity(name)) ||
-      catalogRowForName(name)?.enabled === false ||
-      (managedOnly && catalogRowForName(name) === null)
-    ) {
-      setLike.delete(name);
-      changed = true;
-    }
-  }
-  for (const name of modelNames()) {
-    if (!setLike.has(name)) {
-      setLike.add(name);
-      changed = true;
-    }
-  }
-  return changed;
+  const existing = [...setLike];
+  const ordered = projectModelNames(existing, namesByIdentity, managedOnly);
+  if (
+    existing.length === ordered.length &&
+    existing.every((name, index) => name === ordered[index])
+  )
+    return false;
+  setLike.clear();
+  for (const name of ordered) setLike.add(name);
+  return true;
 };
-const patchModelContainer = (value, managedOnly = false) => {
+const patchModelContainer = (
+  value,
+  managedOnly = false,
+  { modelList = false, canonicalOnly = false, seenArrays = new Set() } = {},
+) => {
   if (!value || typeof value !== "object") return false;
   const looksLikeModelGate =
     "availableModels" in value ||
@@ -574,36 +594,54 @@ const patchModelContainer = (value, managedOnly = false) => {
     "use_hidden_models" in value ||
     "defaultModel" in value ||
     "default_model" in value;
-  if (!looksLikeModelGate) return false;
+  if (!modelList && !looksLikeModelGate) return false;
 
+  const containerModels = value.models;
+  const result = value.result;
+  const messageResult = value.message?.result;
+  const allowEmptyGateModels =
+    "defaultModel" in value ||
+    "availableModels" in value ||
+    "available_models" in value;
   let changed = false;
-  if (
-    patchModelArray(
-      value.models,
-      "defaultModel" in value ||
-        "availableModels" in value ||
-        "available_models" in value,
-      managedOnly,
+  for (const models of [
+    modelList ? value : null,
+    value.data,
+    containerModels,
+    result,
+    result?.data,
+    result?.models,
+    value.pages?.[0]?.data,
+    messageResult?.data,
+    messageResult?.models,
+  ]) {
+    if (!Array.isArray(models) || seenArrays.has(models)) continue;
+    const allowEmpty =
+      modelList || (models === containerModels && allowEmptyGateModels);
+    if (!allowEmpty && models.length === 0) continue;
+    seenArrays.add(models);
+    if (patchModelArray(models, allowEmpty, managedOnly, canonicalOnly))
+      changed = true;
+  }
+  if (!looksLikeModelGate) return changed;
+
+  const names = modelNames();
+  const namesByIdentity = new Map(
+    names.map((name) => [normalizedIdentity(name), name]),
+  );
+  if (patchModelNameArray(containerModels, namesByIdentity, managedOnly))
+    changed = true;
+  for (const key of ["availableModels", "available_models"]) {
+    const models = value[key];
+    if (
+      patchNameSet(models, namesByIdentity, managedOnly) ||
+      patchModelNameArray(models, namesByIdentity, managedOnly)
     )
-  )
+      changed = true;
+  }
+  if (removeHiddenNames(value, "hiddenModels", namesByIdentity)) changed = true;
+  if (removeHiddenNames(value, "hidden_models", namesByIdentity))
     changed = true;
-  if (patchModelNameArray(value.models, managedOnly)) changed = true;
-  if (patchModelArray(value.data, false, managedOnly)) changed = true;
-  if (patchModelArray(value.result, false, managedOnly)) changed = true;
-  if (patchModelArray(value.pages?.[0]?.data, false, managedOnly))
-    changed = true;
-  if (patchModelArray(value.result?.data, false, managedOnly)) changed = true;
-  if (patchModelArray(value.result?.models, false, managedOnly)) changed = true;
-  if (patchModelArray(value.message?.result?.data, false, managedOnly))
-    changed = true;
-  if (patchModelArray(value.message?.result?.models, false, managedOnly))
-    changed = true;
-  if (patchNameSet(value.availableModels, managedOnly)) changed = true;
-  if (patchNameSet(value.available_models, managedOnly)) changed = true;
-  if (patchModelNameArray(value.availableModels, managedOnly)) changed = true;
-  if (patchModelNameArray(value.available_models, managedOnly)) changed = true;
-  if (removeHiddenNames(value, "hiddenModels")) changed = true;
-  if (removeHiddenNames(value, "hidden_models")) changed = true;
   if ("useHiddenModels" in value && value.useHiddenModels !== false) {
     if (setPropertyIfWritable(value, "useHiddenModels", false)) changed = true;
   }
@@ -611,27 +649,37 @@ const patchModelContainer = (value, managedOnly = false) => {
     if (setPropertyIfWritable(value, "use_hidden_models", false))
       changed = true;
   }
-  if (
-    "default_model" in value &&
-    typeof value.default_model === "string" &&
-    modelNames().length &&
-    !modelNames().includes(value.default_model)
-  ) {
-    if (setPropertyIfWritable(value, "default_model", modelNames()[0]))
-      changed = true;
-  }
-  if (
-    "defaultModel" in value &&
-    value.defaultModel == null &&
-    modelNames().length > 0
-  ) {
+  if (canonicalOnly) {
+    const name =
+      namesByIdentity.get(normalizedIdentity(currentPayload().defaultModel)) ??
+      names[0];
     if (
+      "default_model" in value &&
+      setPropertyIfWritable(value, "default_model", name ?? null)
+    )
+      changed = true;
+    if (
+      "defaultModel" in value &&
       setPropertyIfWritable(
         value,
         "defaultModel",
-        descriptorFor(modelNames()[0]),
+        name ? descriptorFor(name) : null,
       )
     )
+      changed = true;
+    return changed;
+  }
+  if (typeof value.default_model === "string" && names.length) {
+    const defaultModel =
+      namesByIdentity.get(normalizedIdentity(value.default_model)) ?? names[0];
+    if (
+      defaultModel !== value.default_model &&
+      setPropertyIfWritable(value, "default_model", defaultModel)
+    )
+      changed = true;
+  }
+  if ("defaultModel" in value && value.defaultModel == null && names.length) {
+    if (setPropertyIfWritable(value, "defaultModel", descriptorFor(names[0])))
       changed = true;
   }
   return changed;
@@ -642,18 +690,46 @@ const isManagedCodexModelQuery = (key) => {
     typeof payload.modelProvider === "string"
       ? payload.modelProvider.trim()
       : "";
-  const queryTail = Array.isArray(key) ? key.slice(5) : [];
-  return (
-    Array.isArray(key) &&
-    key[0] === "models" &&
-    key[1] === "list" &&
-    key[2] === "local" &&
-    ["chatgpt", "apikey", "no-auth"].includes(key[3]) &&
-    payload.catalogAvailable === true &&
-    provider !== "openai" &&
-    provider.trim().length > 0 &&
-    (queryTail.length === 0 || queryTail.includes(provider))
-  );
+  if (
+    !Array.isArray(key) ||
+    key[0] !== "models" ||
+    key[1] !== "list" ||
+    key[2] !== "local" ||
+    !["chatgpt", "apikey", "no-auth"].includes(key[3]) ||
+    payload.catalogAvailable !== true ||
+    !provider ||
+    provider === "openai"
+  )
+    return false;
+
+  const tail = key.slice(5);
+  if (
+    tail.every(
+      (part) =>
+        part === null ||
+        (typeof part !== "object" && typeof part !== "function"),
+    )
+  )
+    return tail.length === 0 || tail.includes(provider);
+
+  // Desktop also places the provider in an options object between two strings.
+  // Only the own data property identifies the provider in that key shape.
+  const [account, options, catalog] = tail;
+  if (
+    tail.length !== 3 ||
+    typeof account !== "string" ||
+    typeof catalog !== "string" ||
+    !options ||
+    typeof options !== "object"
+  )
+    return false;
+  try {
+    if (Array.isArray(options)) return false;
+    const field = Object.getOwnPropertyDescriptor(options, "modelProvider");
+    return !!field && Object.hasOwn(field, "value") && field.value === provider;
+  } catch {
+    return false;
+  }
 };
 // Desktop filters model/list a second time using app-wide effort preferences
 // and an official Ultra flag. Restore only managed rows after that selection;
@@ -995,7 +1071,6 @@ const patchCodexModelReasoningQueryCache = (cache) => {
       pendingNativeRefreshVersion: 0,
       disposed: false,
     };
-    state.reasoningQueryCaches.set(cache, entry);
     entry.refreshQuery = (
       query,
       forceNative = false,
@@ -1176,6 +1251,7 @@ const patchCodexModelReasoningQueryCache = (cache) => {
         }
       }
     };
+    state.reasoningQueryCaches.set(cache, entry);
   }
   // Retained v8 entries cannot replace their instance closures, but their
   // original methods still dispatch through the current prototype hook.

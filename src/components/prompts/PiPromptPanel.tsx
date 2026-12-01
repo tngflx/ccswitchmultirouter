@@ -4,7 +4,6 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { usePromptActions } from "@/hooks/usePromptActions";
-import { useTauriEvent } from "@/hooks/useTauriEvent";
 import type { Prompt } from "@/lib/api";
 import PromptFormPanel from "./PromptFormPanel";
 import { PromptLibrary } from "./PromptLibrary";
@@ -55,7 +54,7 @@ const PiPromptPanel = React.forwardRef<PiPromptPanelHandle, PiPromptPanelProps>(
     const {
       prompts,
       loading,
-      currentFileContent,
+      hasExternalPrompt,
       togglingId,
       reload,
       savePrompt,
@@ -105,10 +104,6 @@ const PiPromptPanel = React.forwardRef<PiPromptPanelHandle, PiPromptPanelProps>(
         window.removeEventListener("prompt-imported", handlePromptImported);
     }, [reload]);
 
-    useTauriEvent("profile-applied", () => {
-      void reload();
-    });
-
     const openGlobalPromptForm = (id?: string) => {
       setEditingId(id ?? null);
       setIsFormOpen(true);
@@ -130,8 +125,6 @@ const PiPromptPanel = React.forwardRef<PiPromptPanelHandle, PiPromptPanelProps>(
 
     const promptEntries = Object.entries(prompts);
     const activePrompt = promptEntries.find(([, prompt]) => prompt.enabled);
-    const hasExternalPrompt =
-      currentFileContent !== null && activePrompt === undefined;
     const handleDelete = async () => {
       if (!deletingPrompt) return;
       try {

@@ -16,6 +16,14 @@ const pickerCore = readFileSync(
   path.join(resources, "model_picker_core.js"),
   "utf8",
 );
+const pickerDiagnostics = readFileSync(
+  path.join(resources, "model_picker_diagnostics.js"),
+  "utf8",
+);
+const nativeBoolean = readFileSync(
+  path.join(resources, "native_boolean_reasoning.js"),
+  "utf8",
+);
 const nativePath = path.join(resources, "native_reasoning_visibility.js");
 const native = existsSync(nativePath) ? readFileSync(nativePath, "utf8") : "";
 const allEfforts = ["low", "medium", "high", "xhigh", "max", "ultra"];
@@ -26,6 +34,7 @@ type Result = {
 type State = {
   nativeReasoningVisibilityRequired?: boolean;
   nativeReasoningVisibilityAtoms?: unknown;
+  nativeReasoningVisibilityProviders?: Map<object, () => null>;
   appServerStatusAtoms?: object[];
   scopedAppServerScopeCandidates?: unknown;
   scopedAppServerScopeScanComplete?: boolean;
@@ -1064,13 +1073,8 @@ const createReconciler = (state: State, document = fixtureDocument) =>
     "window",
     "document",
     `const nativeBooleanCurrentFiberPath = state.nativeReasoningVisibilityFiberPath;
-    const codexPickerOwnData = (value, key) => {
-      if (!value || (typeof value !== "object" && typeof value !== "function")) return undefined;
-      const field = Object.getOwnPropertyDescriptor(value, key);
-      return field && "value" in field ? field.value : undefined;
-    };
-    const codexPickerDataArray = (value) => Array.isArray(value) ? Array.from({ length: value.length }, (_, index) => value[index]) : [];
     ${pickerCore}
+    ${pickerDiagnostics}
     ${discovery}\n${native}\nreturn reconcileCodexNativeReasoningVisibility;`,
   )(state, fixtureWindow, document) as (efforts: unknown) => {
     status: string;
@@ -1088,22 +1092,20 @@ const createReconciler = (state: State, document = fixtureDocument) =>
       pendingNodeCount: number;
       hintScanStatus: string;
       hintScanReason: string | null;
+      committedFiberCount: number;
+      committedProviderCount: number;
     };
   };
-const createManagedCache = () => ({
-  getAll: () => [
-    {
-      queryKey: [
-        "models",
-        "list",
-        "local",
-        "apikey",
-        "provider",
-        "codex_model_router_v2",
-      ],
-    },
+const createManagedCache = (
+  queryKey: readonly unknown[] = [
+    "models",
+    "list",
+    "local",
+    "apikey",
+    "provider",
+    "codex_model_router_v2",
   ],
-});
+) => ({ getAll: () => [{ queryKey }] });
 
 const createCurrentCacheReader = (state: State) =>
   new Function(
@@ -1126,12 +1128,9 @@ const createScannedReconciler = (
     "monotonicNow",
     "yieldReactDiscovery",
     `const nativeBooleanCurrentFiberPath = state.nativeReasoningVisibilityFiberPath;
-    const codexPickerOwnData = (value, key) => {
-      const field = value && Object.getOwnPropertyDescriptor(value, key);
-      return field && "value" in field ? field.value : undefined;
-    };
-    const codexPickerDataArray = (value) => Array.isArray(value) ? [...value] : [];
+    const recordFailure = () => {};
     ${pickerCore}
+${pickerDiagnostics}
 ${discovery}
 ${native}
 return {
@@ -1152,6 +1151,269 @@ return {
     caches: () => Set<object> | null;
     reconcile: ReturnType<typeof createReconciler>;
   };
+
+describe("Codex Desktop committed native reasoning providers", () => {
+  const createContext = (displayName: string) => {
+    const context = { $$typeof: Symbol.for("react.context"), displayName };
+    return Object.assign(context, {
+      Provider: context,
+      Consumer: { $$typeof: Symbol.for("react.consumer"), _context: context },
+    });
+  };
+
+  type Fiber = {
+    tag: number;
+    child?: Fiber;
+    sibling?: Fiber;
+    type?: object;
+    memoizedProps?: object;
+    memoizedState?: object;
+    dependencies?: object;
+    stateNode?: { current: Fiber | null };
+  };
+
+  const fixture = () => {
+    const brand = { id: Symbol(), __scopeBrand: "native-reasoning" };
+    const atom = { ...createAtom(), scope: brand, cache: "cached" };
+    const provider = () => null;
+    const state = createState(atom);
+    state.appServerStatusAtoms = [atom];
+    state.scopedAppServerScopeScanComplete = false;
+    state.nativeReasoningVisibilityProviders = new Map([[atom, provider]]);
+    const chainContext = createContext("chain");
+    const clientContext = createContext("query-client");
+    const brandContext = createContext(brand.__scopeBrand);
+    const rootState: { current: Fiber | null } = { current: null };
+    const commit = (child: Fiber) => {
+      rootState.current = { tag: 3, stateNode: rootState, child };
+      return rootState.current;
+    };
+    const rootContainer = {
+      __reactContainerFixture: { stateNode: rootState },
+    };
+    const api = createScannedReconciler(state, null, {
+      getElementById: () => rootContainer,
+    });
+    const owner = (
+      cache = { ...createManagedCache(), subscribe: vi.fn(() => () => {}) },
+    ) => {
+      const baseline = new Set(["high"]);
+      const { node, store, resolvedAtom } = createSubscribedScope(
+        cache,
+        baseline,
+      );
+      Object.assign(node, { token: brand, parent: undefined });
+      node.cachedBindings.set(atom, resolvedAtom);
+      const chain = new Map([[brand.id, node]]);
+      const fiber: Fiber = {
+        tag: 0,
+        type: provider,
+        memoizedProps: { scope: brand },
+        dependencies: {
+          firstContext: {
+            context: chainContext,
+            next: { context: clientContext, memoizedValue: node.queryClient },
+          },
+        },
+        child: {
+          tag: 10,
+          type: chainContext,
+          memoizedProps: { value: chain },
+          child: {
+            tag: 10,
+            type: brandContext,
+            memoizedProps: { value: chain },
+          },
+        },
+      };
+      return { baseline, cache, fiber, node, resolvedAtom, store };
+    };
+    return { api, atom, commit, owner, provider, state };
+  };
+
+  it("registers the exact committed cache and refuses a transient replacement at the handoff", () => {
+    const { api, commit, owner, state } = fixture();
+    const { baseline, cache, fiber, node, resolvedAtom, store } = owner();
+    const replacement = owner().cache;
+    commit(fiber);
+
+    node.queryClient.getQueryCache
+      .mockReturnValueOnce(cache)
+      .mockReturnValueOnce(cache)
+      .mockReturnValueOnce(replacement);
+    expect(api.reconcile(["max"])).toMatchObject({
+      status: "unverified",
+      patchedScopes: 0,
+      refusalReason: "owner_cache_inventory_unverified",
+    });
+    expect(state.modelPickerQueryClients).toBeUndefined();
+    expect(cache.subscribe).not.toHaveBeenCalled();
+    expect(replacement.subscribe).not.toHaveBeenCalled();
+    expect(store.get(resolvedAtom)).toBe(baseline);
+
+    expect(api.reconcile(["max"])).toMatchObject({
+      status: "known",
+      patchedScopes: 1,
+    });
+    expect(state.modelPickerQueryClients).toEqual(
+      new Map([[cache, node.queryClient]]),
+    );
+    expect(cache.subscribe).toHaveBeenCalledTimes(1);
+    expect(store.get(resolvedAtom)).toEqual(new Set(["high", "max"]));
+  });
+
+  it("reconciles the structured local model-list key in the committed AppScope cache", () => {
+    const { api, commit, owner, state } = fixture();
+    const queryKey = [
+      "models",
+      "list",
+      "local",
+      "chatgpt",
+      100,
+      "fixture-account",
+      { modelProvider: "codex_model_router_v2" },
+      "fixture-catalog",
+    ];
+    const { cache, fiber, node, resolvedAtom, store } = owner({
+      ...createManagedCache(queryKey),
+      subscribe: vi.fn(() => () => {}),
+    });
+    commit(fiber);
+
+    expect(api.reconcile(["max"])).toMatchObject({
+      status: "known",
+      managed: true,
+      patchedScopes: 1,
+    });
+    expect(state.modelPickerQueryClients).toEqual(
+      new Map([[cache, node.queryClient]]),
+    );
+    expect(state.reasoningQueryCaches?.has(cache)).toBe(true);
+    expect(store.get(resolvedAtom)).toEqual(new Set(["high", "max"]));
+  });
+
+  it("retries a failed observer subscription without keeping a partial cache entry", () => {
+    const { api, commit, owner, state } = fixture();
+    const { baseline, cache, fiber, resolvedAtom, store } = owner();
+    commit(fiber);
+    cache.subscribe.mockImplementationOnce(() => {
+      throw new Error("Fixture subscription failed");
+    });
+
+    const failed = api.reconcile(["max"]);
+    expect(state.reasoningQueryCaches?.has(cache) ?? false).toBe(false);
+    expect(failed).toMatchObject({ status: "unverified", patchedScopes: 0 });
+    expect(store.get(resolvedAtom)).toBe(baseline);
+
+    expect(api.reconcile(["max"])).toMatchObject({
+      status: "known",
+      patchedScopes: 1,
+    });
+    expect(cache.subscribe).toHaveBeenCalledTimes(2);
+    expect(state.reasoningQueryCaches?.has(cache)).toBe(true);
+    expect(store.get(resolvedAtom)).toEqual(new Set(["high", "max"]));
+  });
+
+  it("proves one managed cache when a large unrelated graph exhausts the hint scan", () => {
+    const { api, atom, commit, owner, provider, state } = fixture();
+    const { baseline, fiber, resolvedAtom, store } = owner();
+    const unrelated = Array.from({ length: 320 }, () =>
+      Array.from({ length: 320 }, () => ({})),
+    );
+    const root = commit(fiber);
+    root.memoizedState = { unrelated, aliases: Array(1000).fill(unrelated) };
+
+    state.nativeReasoningVisibilityProviders = undefined;
+    expect(api.reconcile(["max"])).toMatchObject({
+      status: "unverified",
+      patchedScopes: 0,
+      canonicalOwnerRefusalReason: "hints_incomplete",
+      canonicalOwnerCounts: { hintCount: 0, hintScanReason: "object_limit" },
+    });
+    expect(store.get(resolvedAtom)).toBe(baseline);
+
+    state.nativeReasoningVisibilityProviders = new Map([[atom, provider]]);
+    expect(api.reconcile(["max"])).toMatchObject({
+      status: "known",
+      patchedScopes: 1,
+      canonicalOwnerCounts: {
+        hintCount: 0,
+        committedFiberCount: 4,
+        committedProviderCount: 1,
+      },
+    });
+    expect(store.get(resolvedAtom)).toEqual(new Set(["high", "max"]));
+    expect(store.get({})).toBe(baseline);
+    expect(atom.resolve).not.toHaveBeenCalled();
+  });
+
+  it("refuses a competing cache beyond the generic 30,000-Fiber limit", () => {
+    const { api, commit, owner } = fixture();
+    const first = owner();
+    const last = owner();
+    let next = last.fiber;
+    for (let index = 0; index < 30_000; index += 1)
+      next = { tag: 5, sibling: next };
+    first.fiber.sibling = next;
+    commit(first.fiber);
+
+    expect(api.reconcile(["max"])).toMatchObject({
+      status: "unverified",
+      patchedScopes: 0,
+      canonicalOwnerRefusalReason: "provider_cache_ambiguous",
+      canonicalOwnerCounts: {
+        committedFiberCount: 30_005,
+        committedProviderCount: 2,
+      },
+    });
+    expect(first.store.get(first.resolvedAtom)).toBe(first.baseline);
+    expect(last.store.get(last.resolvedAtom)).toBe(last.baseline);
+  });
+
+  it("stops projecting Max after a commit introduces a competing cache", () => {
+    const { api, commit, owner } = fixture();
+    const first = owner();
+    const competing = owner();
+    const originalGet = first.store.get;
+    commit(first.fiber);
+    expect(api.reconcile(["max"])).toMatchObject({
+      status: "known",
+      patchedScopes: 1,
+    });
+    const projected = first.store.get(first.resolvedAtom);
+    expect(projected).toEqual(new Set(["high", "max"]));
+    expect(first.store.get(first.resolvedAtom)).toBe(projected);
+
+    commit({ ...first.fiber, sibling: competing.fiber });
+    expect(first.store.get(first.resolvedAtom)).toBe(first.baseline);
+    expect(api.reconcile(["max"])).toMatchObject({
+      status: "unverified",
+      restoredScopes: 1,
+      canonicalOwnerRefusalReason: "provider_cache_ambiguous",
+    });
+    expect(first.store.get).toBe(originalGet);
+    expect(competing.store.get(competing.resolvedAtom)).toBe(
+      competing.baseline,
+    );
+  });
+
+  it("refuses a provider with accessor-backed chain evidence without invoking it", () => {
+    const { api, commit, owner } = fixture();
+    const { baseline, fiber, resolvedAtom, store } = owner();
+    const get = vi.fn(() => {
+      throw new Error("A provider accessor must not be invoked");
+    });
+    Object.defineProperty(fiber.child!.memoizedProps, "value", { get });
+    commit(fiber);
+
+    expect(api.reconcile(["max"])).toMatchObject({
+      status: "unverified",
+      patchedScopes: 0,
+    });
+    expect(get).not.toHaveBeenCalled();
+    expect(store.get(resolvedAtom)).toBe(baseline);
+  });
+});
 
 describe("Codex Desktop retained native ownership provenance", () => {
   it.each(["replaced", "detached"])(
@@ -1230,11 +1492,14 @@ describe("Codex Desktop retained native ownership provenance", () => {
 
   it("validates complete scope snapshots once per reconciliation phase", async () => {
     const atom = createAtom();
-    const { scope } = createScope(createManagedCache(), new Set(["high"]));
-    const state = createState(atom, scope);
+    const cache = createManagedCache();
+    const getAll = vi.spyOn(cache, "getAll");
+    const { scope } = createScope(cache, new Set(["high"]));
+    const { scope: secondScope } = createScope(cache, new Set(["high"]));
+    const state = createState(atom, scope, secondScope);
     const ownKeys = vi.fn(Reflect.ownKeys);
     const api = createScannedReconciler(state, {
-      memoizedState: new Proxy({ owner: scope }, { ownKeys }),
+      memoizedState: new Proxy({ owner: scope, secondScope }, { ownKeys }),
     });
 
     await api.scan();
@@ -1243,9 +1508,10 @@ describe("Codex Desktop retained native ownership provenance", () => {
 
     expect(api.reconcile(["max"])).toMatchObject({
       status: "known",
-      patchedScopes: 1,
+      patchedScopes: 2,
     });
     expect(ownKeys).toHaveBeenCalledTimes(2);
+    expect(getAll).toHaveBeenCalledTimes(2);
   });
 
   it("uses an exact current atom owner when broad discovery is capped", () => {
@@ -1830,6 +2096,152 @@ describe("Codex Desktop retained native ownership provenance", () => {
     });
     expect(canonical.scope.get(atom).has("max")).toBe(true);
   });
+
+  it("verifies a mounted cache before its first managed picker query appears", () => {
+    const managedQueries = createManagedCache().getAll();
+    let queries: typeof managedQueries = [];
+    const cache = { getAll: () => queries };
+    const atom = createAtom();
+    const baseline = new Set(["high"]);
+    const { scope } = createScope(cache, baseline);
+    Object.assign(scope, { scope: atom.scope });
+    const state = createState(atom, scope);
+    state.appServerStatusAtoms = [atom];
+    state.scopedAppServerScopeScanComplete = false;
+    state.payload!.models![0].supported_reasoning_levels = ["high", "max"];
+    const api = createScannedReconciler(state, { memoizedState: { scope } });
+
+    expect(api.caches()).toEqual(new Set([cache]));
+    expect(api.reconcile(["max"])).toMatchObject({
+      status: "unverified",
+      patchedScopes: 0,
+      refusalReason: "no_managed_picker_query",
+      canonicalOwnerRefusalReason: null,
+    });
+    expect(scope.get).not.toHaveBeenCalled();
+
+    queries = managedQueries;
+    expect(api.reconcile(["max"])).toMatchObject({
+      status: "known",
+      patchedScopes: 1,
+    });
+    expect(scope.get(atom)).toEqual(new Set(["high", "max"]));
+
+    queries = [];
+    expect(scope.get(atom)).toBe(baseline);
+    expect(api.reconcile(["max"])).toMatchObject({
+      status: "unverified",
+      patchedScopes: 0,
+      restoredScopes: 1,
+    });
+  });
+
+  it.each([
+    { proof: "canonical hints", complete: false },
+    { proof: "complete inventory", complete: true },
+  ])(
+    "keeps an idle verified scope separate and rejects one with an unreadable query in $proof",
+    async ({ complete }) => {
+      const atom = createAtom();
+      const idleAtom = createAtom();
+      const active = createScope(createManagedCache(), new Set(["high"]));
+      const queryKeyGetter = vi.fn(() => ["models", "list"]);
+      const unreadableQuery = Object.defineProperty({}, "queryKey", {
+        get: queryKeyGetter,
+      });
+      let idleQueries: object[] = [
+        { queryKey: ["models", "list", "remote", "apikey"] },
+      ];
+      const idle = createScope(
+        { getAll: () => idleQueries },
+        new Set(["high"]),
+      );
+      Object.assign(active.scope, { scope: atom.scope });
+      Object.assign(idle.scope, { scope: idleAtom.scope });
+      const state = createState(atom, active.scope, idle.scope);
+      state.appServerStatusAtoms = [atom, idleAtom];
+      state.scopedAppServerScopeScanComplete = false;
+      state.payload!.models![0].supported_reasoning_levels = ["high", "max"];
+      const api = createScannedReconciler(state, {
+        memoizedState: { active: active.scope, idle: idle.scope },
+      });
+
+      if (complete) await api.scan();
+      expect(api.snapshotCurrent()).toBe(complete);
+      expect(api.reconcile(["max"])).toMatchObject({
+        status: "known",
+        patchedScopes: 1,
+        canonicalOwnerRefusalReason: null,
+      });
+      expect(active.scope.get(atom)).toEqual(new Set(["high", "max"]));
+      expect(idle.scope.get).not.toHaveBeenCalled();
+
+      idleQueries = [unreadableQuery];
+      expect(api.reconcile(["max"])).toMatchObject({
+        status: "unverified",
+        patchedScopes: 0,
+        restoredScopes: 1,
+        refusalReason: complete
+          ? "owner_cache_inventory_unverified"
+          : "renderer_scope_snapshot_unverified",
+        canonicalOwnerRefusalReason: complete ? null : "scope_cache_unverified",
+      });
+      expect(queryKeyGetter).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { proof: "canonical hints", complete: false, change: "disappears" },
+    { proof: "complete inventory", complete: true, change: "disappears" },
+    { proof: "complete inventory", complete: true, change: "moves" },
+  ])(
+    "discards a $proof projection if its managed query $change during reconciliation",
+    async ({ complete, change }) => {
+      const managedQueries = createManagedCache().getAll();
+      let activeQueries = managedQueries;
+      let idleQueries: typeof managedQueries = [];
+      const atom = createAtom();
+      const idleAtom = createAtom();
+      const baseline = new Set(["high"]);
+      const active = createScope({ getAll: () => activeQueries }, baseline);
+      const idle = createScope({ getAll: () => idleQueries }, baseline);
+      const original = active.scope.get;
+      original.mockImplementationOnce(() => {
+        activeQueries = [];
+        if (change === "moves") idleQueries = managedQueries;
+        return baseline;
+      });
+      Object.assign(active.scope, { scope: atom.scope });
+      Object.assign(idle.scope, { scope: idleAtom.scope });
+      const state = createState(atom, active.scope, idle.scope);
+      state.appServerStatusAtoms = [atom, idleAtom];
+      state.scopedAppServerScopeScanComplete = false;
+      state.payload!.models![0].supported_reasoning_levels = ["high", "max"];
+      const api = createScannedReconciler(state, {
+        memoizedState: { active: active.scope, idle: idle.scope },
+      });
+
+      if (complete) await api.scan();
+      expect(api.snapshotCurrent()).toBe(complete);
+      expect(api.reconcile(["max"])).toMatchObject({
+        status: "unverified",
+        patchedScopes: 0,
+        restoredScopes: 1,
+        refusalReason: "owner_cache_inventory_unverified",
+      });
+      expect(active.scope.get).toBe(original);
+      expect(active.scope.get(atom)).toBe(baseline);
+      expect(idle.scope.get).not.toHaveBeenCalled();
+      if (change === "moves") {
+        expect(api.reconcile(["max"])).toMatchObject({
+          status: "known",
+          patchedScopes: 1,
+        });
+        expect(idle.scope.get(atom)).toEqual(new Set(["high", "max"]));
+        expect(active.scope.get(atom)).toBe(baseline);
+      }
+    },
+  );
 
   it.each(["missing", "accessor", "array_accessor", "unreadable"])(
     "rejects a %s status atom brand without invoking accessors",
@@ -2631,7 +3043,7 @@ describe("Codex Desktop native visibility refusal evidence", () => {
   });
 
   it("distinguishes a stale snapshot and an absent managed picker query", () => {
-    const { scope } = createScope({}, new Set(["high"]));
+    const { scope } = createScope({ getAll: () => [] }, new Set(["high"]));
     const stale = createState(createAtom(), scope);
     stale.scopedAppServerScopeScanComplete = false;
     expect(createReconciler(stale)(["max"])).toMatchObject({
@@ -2649,6 +3061,177 @@ describe("Codex Desktop native visibility refusal evidence", () => {
       patchedScopes: 0,
     });
     expect(scope.get).not.toHaveBeenCalled();
+  });
+});
+
+describe("Codex Desktop composer effort options", () => {
+  const mounted = (efforts: string[]) => {
+    const state = createState(createAtom());
+    state.nativeReasoningVisibilityEnabled = false;
+    state.nativeReasoningVisibilityRequired = false;
+    const rows = efforts.map((reasoningEffort) => ({
+      model: "fixture",
+      reasoningEffort,
+      modelProvider: "codex_model_router_v2",
+      isLocked: false,
+    }));
+    const props = {
+      selectedLabelCandidate: {
+        model: "fixture",
+        modelProvider: "codex_model_router_v2",
+      },
+      onSelectPower: vi.fn(),
+      powerSelections: rows,
+      triggerConfig: {},
+    };
+    const mountedDocument: FixtureDocument = {
+      getElementById: () => null,
+      querySelectorAll: () => [marker],
+    };
+    const button = { isConnected: true, ownerDocument: mountedDocument };
+    const marker = { closest: () => button };
+    const rootState = {
+      current: null as object | null,
+      containerInfo: {
+        isConnected: true,
+        contains: (element: object) => element === button,
+      },
+    };
+    const root = {
+      tag: 3,
+      stateNode: rootState,
+      child: null as object | null,
+    };
+    const owner = {
+      return: root,
+      memoizedProps: props,
+      child: null as object | null,
+    };
+    const host: { stateNode: typeof button; return: object } = {
+      stateNode: button,
+      return: owner,
+    };
+    owner.child = host;
+    root.child = owner;
+    rootState.current = root;
+    Object.defineProperty(button, "__reactFiber$fixture", { value: host });
+    const read = new Function(
+      "state",
+      "document",
+      `${pickerCore}
+       ${nativeBoolean}
+       ${native}
+       ${pickerDiagnostics}
+       return readCodexComposerEffortOptions;`,
+    )(state, mountedDocument) as () => unknown;
+    return {
+      read,
+      props,
+      state,
+      rootState,
+      host,
+      owner,
+      marker,
+      mountedDocument,
+    };
+  };
+
+  it.each([{ efforts: ["low", "high"] }, { efforts: ["low", "high", "max"] }])(
+    "reads the committed options $efforts with the native mutation patch disabled",
+    ({ efforts }) => {
+      const { read, props } = mounted(efforts);
+      const originalSelections = Object.freeze(props.powerSelections);
+      Object.freeze(props);
+      expect(read()).toEqual({
+        model: "fixture",
+        efforts,
+        catalogDeclaresMax: true,
+      });
+      expect(props.powerSelections).toBe(originalSelections);
+      expect(props.onSelectPower).not.toHaveBeenCalled();
+    },
+  );
+
+  it("derives the declaration from the current catalog and rejects excluded models", () => {
+    const { read, state } = mounted(["low", "high"]);
+    state.payload!.models![0]!.supported_reasoning_levels = ["low", "high"];
+    expect(read()).toEqual({
+      model: "fixture",
+      efforts: ["low", "high"],
+      catalogDeclaresMax: false,
+    });
+    state.payload!.models![0]!.enabled = false;
+    expect(read()).toBeNull();
+  });
+
+  it("reports only unlocked efforts and distinguishes an entirely locked list", () => {
+    const { read, props } = mounted(["high", "max"]);
+    props.powerSelections[1]!.isLocked = true;
+    expect(read()).toEqual({
+      model: "fixture",
+      efforts: ["high"],
+      catalogDeclaresMax: true,
+    });
+    props.powerSelections[0]!.isLocked = true;
+    expect(read()).toEqual({
+      model: "fixture",
+      efforts: [],
+      catalogDeclaresMax: true,
+    });
+  });
+
+  it("withholds the list when the selected model has unreadable lock data", () => {
+    const { read, props } = mounted(["high", "max"]);
+    Reflect.deleteProperty(props.powerSelections[1]!, "isLocked");
+    expect(read()).toBeNull();
+  });
+
+  it("does not include another model's Max or attribute foreign provider rows to the composer", () => {
+    const { read, props } = mounted(["low", "high"]);
+    props.powerSelections.push({
+      model: "other",
+      reasoningEffort: "max",
+      modelProvider: "codex_model_router_v2",
+      isLocked: false,
+    });
+    expect(read()).toEqual({
+      model: "fixture",
+      efforts: ["low", "high"],
+      catalogDeclaresMax: true,
+    });
+    props.powerSelections.push({
+      model: "fixture",
+      reasoningEffort: "max",
+      modelProvider: "other_provider",
+      isLocked: false,
+    });
+    expect(read()).toBeNull();
+    props.powerSelections.pop();
+    props.selectedLabelCandidate.modelProvider = "other_provider";
+    expect(read()).toBeNull();
+  });
+
+  it("drops the observation as soon as the host Fiber leaves the committed root", () => {
+    const { read, rootState } = mounted(["low", "high", "max"]);
+    expect(read()).not.toBeNull();
+    rootState.current = {};
+    expect(read()).toBeNull();
+  });
+
+  it("rejects ambiguous composer owners and a capped marker inventory", () => {
+    const { read, props, host, owner, marker, mountedDocument } = mounted([
+      "low",
+      "high",
+    ]);
+    const nested = { memoizedProps: { ...props }, return: owner, child: host };
+    host.return = nested;
+    owner.child = nested;
+    expect(read()).toBeNull();
+    host.return = owner;
+    owner.child = host;
+    mountedDocument.querySelectorAll = () =>
+      Array.from({ length: 33 }, () => marker);
+    expect(read()).toBeNull();
   });
 });
 

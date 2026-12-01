@@ -26,6 +26,7 @@ import {
   useInstallSkillsFromZip,
   useCheckSkillUpdates,
   useUpdateSkill,
+  useUpdateSkills,
   type InstalledSkill,
   type SkillUpdateInfo,
 } from "@/hooks/useSkills";
@@ -128,7 +129,13 @@ const UnifiedSkillsPanel = React.forwardRef<
     isFetching: isCheckingUpdates,
   } = useCheckSkillUpdates();
   const updateSkillMutation = useUpdateSkill();
-  const [isUpdatingAll, setIsUpdatingAll] = useState(false);
+  const updateSkillsMutation = useUpdateSkills();
+  const { isPending: isUpdatingAll, variables: updateAllIds } =
+    updateSkillsMutation;
+  const updatingSkillIds = useMemo(
+    () => (isUpdatingAll ? new Set(updateAllIds) : undefined),
+    [isUpdatingAll, updateAllIds],
+  );
   const visibleSkillAppIds =
     currentApp === "pi" ? SKILLS_APP_IDS : IMPORT_SKILLS_APP_IDS;
 
@@ -470,27 +477,24 @@ const UnifiedSkillsPanel = React.forwardRef<
     if (applicableSkillUpdates.length === 0 || !beginWrite()) {
       return;
     }
-    setIsUpdatingAll(true);
-    let successCount = 0;
     try {
-      for (const update of applicableSkillUpdates) {
-        try {
-          await updateSkillMutation.mutateAsync(update.id);
-          successCount++;
-        } catch (error) {
-          toast.error(t("skills.updateFailed"), {
-            description: `${update.name}: ${String(error)}`,
-          });
-        }
+      const { updated, failed } = await updateSkillsMutation.mutateAsync(
+        applicableSkillUpdates.map((update) => update.id),
+      );
+      for (const { id, error } of failed) {
+        toast.error(t("skills.updateFailed"), {
+          description: `${updatesMap[id]?.name ?? id}: ${error}`,
+        });
       }
+      if (updated.length > 0) {
+        toast.success(t("skills.updateAllSuccess", { count: updated.length }), {
+          closeButton: true,
+        });
+      }
+    } catch (error) {
+      toast.error(t("skills.updateFailed"), { description: String(error) });
     } finally {
-      setIsUpdatingAll(false);
       endWrite();
-    }
-    if (successCount > 0) {
-      toast.success(t("skills.updateAllSuccess", { count: successCount }), {
-        closeButton: true,
-      });
     }
   };
 
@@ -700,8 +704,9 @@ const UnifiedSkillsPanel = React.forwardRef<
                     skill={skill}
                     hasUpdate={!!updatesMap[skill.id]}
                     isUpdating={
-                      updateSkillMutation.isPending &&
-                      updateSkillMutation.variables === skill.id
+                      (updateSkillMutation.isPending &&
+                        updateSkillMutation.variables === skill.id) ||
+                      updatingSkillIds?.has(skill.id)
                     }
                     actionsDisabled={interactionBlocked}
                     appIds={visibleSkillAppIds}

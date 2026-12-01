@@ -9,14 +9,20 @@ import {
   useToggleSkillApp,
   useUninstallSkill,
   useUpdateSkill,
+  useUpdateSkills,
 } from "@/hooks/useSkills";
-import type { SkillBackupEntry, SkillUpdateInfo } from "@/lib/api/skills";
+import type {
+  InstalledSkill,
+  SkillBackupEntry,
+  SkillUpdateInfo,
+} from "@/lib/api/skills";
 
 const toggleAppMock = vi.hoisted(() => vi.fn());
 const restoreBackupMock = vi.hoisted(() => vi.fn());
 const uninstallMock = vi.hoisted(() => vi.fn());
 const deleteBackupMock = vi.hoisted(() => vi.fn());
 const updateSkillMock = vi.hoisted(() => vi.fn());
+const updateSkillsMock = vi.hoisted(() => vi.fn());
 
 vi.mock("@/lib/api/skills", () => ({
   skillsApi: {
@@ -25,6 +31,7 @@ vi.mock("@/lib/api/skills", () => ({
     uninstallUnified: uninstallMock,
     deleteBackup: deleteBackupMock,
     updateSkill: updateSkillMock,
+    updateSkills: updateSkillsMock,
   },
 }));
 
@@ -43,6 +50,7 @@ describe("Skills management mutation hooks", () => {
     uninstallMock.mockReset();
     deleteBackupMock.mockReset();
     updateSkillMock.mockReset();
+    updateSkillsMock.mockReset();
   });
 
   it("stays pending until the refreshed skill list is available", async () => {
@@ -297,6 +305,71 @@ describe("Skills management mutation hooks", () => {
       await expect(mutation).rejects.toThrow("replace failed");
     });
     await waitFor(() => expect(result.current.isPending).toBe(false));
+  });
+
+  it("applies successful Skill updates in one patch per cache", async () => {
+    const makeSkill = (id: string): InstalledSkill => ({
+      id,
+      name: id,
+      directory: id,
+      apps: {
+        claude: true,
+        codex: false,
+        gemini: false,
+        opencode: false,
+        openclaw: false,
+        hermes: false,
+        pi: false,
+      },
+      installedAt: 1,
+      updatedAt: 1,
+    });
+    const installed = ["alpha", "beta", "gamma"].map(makeSkill);
+    const updates = installed.map(({ id, name }) => ({
+      id,
+      name,
+      remoteHash: `${id}-new`,
+    }));
+    const updated = installed.slice(0, 2).map((skill) => ({
+      ...skill,
+      contentHash: `${skill.id}-new`,
+      updatedAt: 2,
+    }));
+    const queryClient = new QueryClient();
+    queryClient.setQueryData(["skills", "installed"], installed);
+    queryClient.setQueryData(["skills", "updates"], updates);
+    const patchSpy = vi.spyOn(queryClient, "setQueryData");
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+    updateSkillsMock.mockResolvedValueOnce({
+      updated,
+      failed: [{ id: "gamma", error: "replace failed" }],
+    });
+    const { result } = renderHook(() => useUpdateSkills(), {
+      wrapper: createWrapper(queryClient),
+    });
+
+    const ids = installed.map((skill) => skill.id);
+    await act(async () => {
+      await result.current.mutateAsync(ids);
+    });
+
+    expect(updateSkillsMock).toHaveBeenCalledTimes(1);
+    expect(updateSkillsMock).toHaveBeenCalledWith(ids);
+    expect(patchSpy.mock.calls.map(([key]) => key)).toEqual([
+      ["skills", "installed"],
+      ["skills", "updates"],
+    ]);
+    expect(queryClient.getQueryData(["skills", "installed"])).toEqual([
+      ...updated,
+      installed[2],
+    ]);
+    expect(queryClient.getQueryData(["skills", "updates"])).toEqual([
+      updates[2],
+    ]);
+    expect(invalidateSpy).toHaveBeenCalledTimes(1);
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ["skills", "backups"],
+    });
   });
 
   it("keeps a rejected backup deletion pending until backups refresh", async () => {

@@ -11,18 +11,10 @@ import {
 } from "@/hooks/useMcp";
 import type { McpServer } from "@/types";
 
-const toggleAppMock = vi.hoisted(() => vi.fn());
-const upsertServerMock = vi.hoisted(() => vi.fn());
-const deleteServerMock = vi.hoisted(() => vi.fn());
-const importFromAppsMock = vi.hoisted(() => vi.fn());
+const invokeMock = vi.hoisted(() => vi.fn());
 
-vi.mock("@/lib/api/mcp", () => ({
-  mcpApi: {
-    toggleApp: toggleAppMock,
-    upsertUnifiedServer: upsertServerMock,
-    deleteUnifiedServer: deleteServerMock,
-    importFromApps: importFromAppsMock,
-  },
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: invokeMock,
 }));
 
 function createWrapper(queryClient: QueryClient) {
@@ -35,24 +27,19 @@ function createWrapper(queryClient: QueryClient) {
 
 describe("MCP management mutation hooks", () => {
   beforeEach(() => {
-    toggleAppMock.mockReset();
-    upsertServerMock.mockReset();
-    deleteServerMock.mockReset();
-    importFromAppsMock.mockReset();
+    invokeMock.mockReset();
   });
 
-  it("runs bulk writes serially and invalidates the list once", async () => {
-    let releaseFirst: (() => void) | undefined;
+  it("uses one bulk IPC call and awaits one list refresh after a partial failure", async () => {
     let releaseInvalidation: (() => void) | undefined;
-    const firstPending = new Promise<void>((resolve) => {
-      releaseFirst = resolve;
-    });
     const invalidationPending = new Promise<void>((resolve) => {
       releaseInvalidation = resolve;
     });
-    toggleAppMock.mockImplementation(async (serverId: string) => {
-      if (serverId === "alpha") await firstPending;
-    });
+    const bulkResult = {
+      succeeded: ["alpha"],
+      failed: [{ item: "beta", error: "write failed" }],
+    };
+    invokeMock.mockResolvedValueOnce(bulkResult);
     const queryClient = new QueryClient({
       defaultOptions: { mutations: { retry: false } },
     });
@@ -72,19 +59,18 @@ describe("MCP management mutation hooks", () => {
       });
     });
 
-    await waitFor(() => expect(toggleAppMock).toHaveBeenCalledTimes(1));
-    releaseFirst?.();
-    await waitFor(() => expect(toggleAppMock).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(invalidateSpy).toHaveBeenCalledTimes(1));
     expect(result.current.isPending).toBe(true);
     releaseInvalidation?.();
     await act(async () => {
-      await mutation;
+      await expect(mutation).resolves.toEqual(bulkResult);
     });
 
-    expect(toggleAppMock.mock.calls).toEqual([
-      ["alpha", "claude", true],
-      ["beta", "claude", true],
+    expect(invokeMock.mock.calls).toEqual([
+      [
+        "bulk_toggle_mcp_app",
+        { serverIds: ["alpha", "beta"], app: "claude", enabled: true },
+      ],
     ]);
     expect(invalidateSpy).toHaveBeenCalledTimes(1);
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["mcp", "all"] });
@@ -92,7 +78,7 @@ describe("MCP management mutation hooks", () => {
   });
 
   it("refreshes the list when a single live-config write fails", async () => {
-    toggleAppMock.mockRejectedValueOnce(new Error("write failed"));
+    invokeMock.mockRejectedValueOnce(new Error("write failed"));
     const queryClient = new QueryClient({
       defaultOptions: { mutations: { retry: false } },
     });
@@ -119,7 +105,7 @@ describe("MCP management mutation hooks", () => {
     const invalidationPending = new Promise<void>((resolve) => {
       releaseInvalidation = resolve;
     });
-    toggleAppMock.mockResolvedValueOnce(undefined);
+    invokeMock.mockResolvedValueOnce(undefined);
     const queryClient = new QueryClient({
       defaultOptions: { mutations: { retry: false } },
     });
@@ -154,7 +140,7 @@ describe("MCP management mutation hooks", () => {
     const invalidationPending = new Promise<void>((resolve) => {
       releaseInvalidation = resolve;
     });
-    upsertServerMock.mockRejectedValueOnce(new Error("live sync failed"));
+    invokeMock.mockRejectedValueOnce(new Error("live sync failed"));
     const queryClient = new QueryClient({
       defaultOptions: { mutations: { retry: false } },
     });
@@ -185,7 +171,7 @@ describe("MCP management mutation hooks", () => {
     const invalidationPending = new Promise<void>((resolve) => {
       releaseInvalidation = resolve;
     });
-    deleteServerMock.mockRejectedValueOnce(new Error("live cleanup failed"));
+    invokeMock.mockRejectedValueOnce(new Error("live cleanup failed"));
     const queryClient = new QueryClient({
       defaultOptions: { mutations: { retry: false } },
     });
@@ -216,7 +202,7 @@ describe("MCP management mutation hooks", () => {
     const invalidationPending = new Promise<void>((resolve) => {
       releaseInvalidation = resolve;
     });
-    importFromAppsMock.mockResolvedValueOnce(2);
+    invokeMock.mockResolvedValueOnce(2);
     const queryClient = new QueryClient({
       defaultOptions: { mutations: { retry: false } },
     });

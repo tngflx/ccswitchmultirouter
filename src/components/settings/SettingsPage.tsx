@@ -81,7 +81,6 @@ import type { EnvInjectionSettings as EnvInjectionSettingsValue } from "@/types"
 interface SettingsDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  onImportSuccess?: () => void | Promise<void>;
   defaultTab?: string;
   navigationRevision?: number;
 }
@@ -89,7 +88,6 @@ interface SettingsDialogProps {
 export function SettingsPage({
   open,
   onOpenChange,
-  onImportSuccess,
   defaultTab = "general",
   navigationRevision = 0,
 }: SettingsDialogProps) {
@@ -127,7 +125,7 @@ export function SettingsPage({
     exportConfig,
     clearSelection,
     resetStatus,
-  } = useImportExport({ onImportSuccess });
+  } = useImportExport();
 
   const { data: installedSkills } = useInstalledSkills();
 

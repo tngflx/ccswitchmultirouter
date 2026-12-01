@@ -2,6 +2,10 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { CodexHistoryRepairPanel } from "@/components/sessions/CodexHistoryRepairPanel";
 import { proxyApi } from "@/lib/api/proxy";
+import type {
+  CodexHistorySessionListOutcome,
+  CodexHistorySessionSummary,
+} from "@/types/proxy";
 import { toast } from "sonner";
 import { confirm } from "@tauri-apps/plugin-dialog";
 
@@ -27,7 +31,9 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({
 }));
 
 // 构造最小历史列表返回值，用于验证前端参数而不依赖真实 SQLite。
-function historyListFixture(overrides = {}) {
+function historyListFixture(
+  overrides: Partial<CodexHistorySessionListOutcome> = {},
+): CodexHistorySessionListOutcome {
   return {
     codexHome: "C:\\Users\\sunda\\.codex",
     stateDbPath: "C:\\Users\\sunda\\.codex\\state_5.sqlite",
@@ -43,6 +49,23 @@ function historyListFixture(overrides = {}) {
     items: [],
     skippedReason: null,
     ...overrides,
+  };
+}
+
+function historySessionFixture(id: string): CodexHistorySessionSummary {
+  return {
+    id,
+    title: id,
+    cwd: "C:\\work",
+    model: "qwen3.8",
+    modelProvider: "openai",
+    source: "vscode",
+    threadSource: "user",
+    archived: false,
+    hasUserEvent: true,
+    updatedAtMs: Date.UTC(2026, 7, 30, 12, 34),
+    updatedAt: null,
+    rolloutPath: `C:\\sessions\\${id}.jsonl`,
   };
 }
 
@@ -128,8 +151,8 @@ beforeEach(() => {
     skippedReason: null,
   });
   vi.mocked(proxyApi.repairCodexHistoryVisibility)
-    .mockResolvedValueOnce(repairOutcomeFixture(true))
-    .mockResolvedValueOnce(repairOutcomeFixture(false));
+    .mockReset()
+    .mockImplementation(async ({ dryRun }) => repairOutcomeFixture(dryRun));
 });
 
 describe("CodexHistoryRepairPanel", () => {
@@ -183,22 +206,7 @@ describe("CodexHistoryRepairPanel", () => {
     vi.mocked(proxyApi.listCodexHistorySessions).mockResolvedValue(
       historyListFixture({
         totalMatched: 1,
-        items: [
-          {
-            id: "timezone-session",
-            title: "Timezone session",
-            cwd: "C:\\work",
-            model: "qwen3.8",
-            modelProvider: "openai",
-            source: "vscode",
-            threadSource: "user",
-            archived: false,
-            hasUserEvent: true,
-            updatedAtMs: Date.UTC(2026, 7, 30, 12, 34),
-            updatedAt: null,
-            rolloutPath: "C:\\sessions\\timezone.jsonl",
-          },
-        ],
+        items: [historySessionFixture("Timezone session")],
       }),
     );
 
@@ -269,6 +277,102 @@ describe("CodexHistoryRepairPanel", () => {
         }),
       );
     });
+  });
+
+  it("searches cached history and forces a scan only through Refresh records", async () => {
+    render(<CodexHistoryRepairPanel />);
+    const search = screen.getByRole("button", {
+      name: "Search cached history",
+    });
+    const refresh = screen.getByRole("button", { name: "Refresh records" });
+    await waitFor(() => expect(search).toBeEnabled());
+
+    fireEvent.change(
+      screen.getByRole("textbox", { name: "Search Codex history" }),
+      {
+        target: { value: "selected project" },
+      },
+    );
+    fireEvent.click(search);
+
+    expect(proxyApi.listCodexHistorySessions).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        query: "selected project",
+        forceRolloutMetadataScan: false,
+      }),
+    );
+    await waitFor(() => expect(refresh).toBeEnabled());
+    fireEvent.click(refresh);
+    expect(proxyApi.listCodexHistorySessions).toHaveBeenNthCalledWith(
+      3,
+      expect.objectContaining({
+        query: "selected project",
+        forceRolloutMetadataScan: true,
+      }),
+    );
+    await waitFor(() => expect(refresh).toBeEnabled());
+  });
+
+  it.each(["retained", "replaced"])(
+    "refreshes the %s detail and reports completion once after an applied repair",
+    async (selection) => {
+      const originalSession = historySessionFixture("Original session");
+      const updatedSession =
+        selection === "retained"
+          ? originalSession
+          : historySessionFixture("Replacement session");
+      const initialList = historyListFixture({ items: [originalSession] });
+      const repairedList = historyListFixture({ items: [updatedSession] });
+      vi.mocked(proxyApi.listCodexHistorySessions)
+        .mockResolvedValueOnce(initialList)
+        .mockResolvedValueOnce(repairedList);
+      const onRepairApplied = vi.fn();
+      render(<CodexHistoryRepairPanel onRepairApplied={onRepairApplied} />);
+
+      await waitFor(() =>
+        expect(proxyApi.readCodexHistorySession).toHaveBeenCalledWith(
+          expect.objectContaining({ sessionId: originalSession.id }),
+        ),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Confirm repair" }));
+      await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(1));
+
+      expect(onRepairApplied).toHaveBeenCalledTimes(1);
+      expect(proxyApi.listCodexHistorySessions).toHaveBeenCalledTimes(2);
+      expect(proxyApi.listCodexHistorySessions).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          codexHome: repairedList.codexHome,
+          stateDbPath: repairedList.stateDbPath,
+          forceRolloutMetadataScan: false,
+        }),
+      );
+      expect(proxyApi.readCodexHistorySession).toHaveBeenCalledTimes(2);
+      expect(proxyApi.readCodexHistorySession).toHaveBeenLastCalledWith(
+        expect.objectContaining({ sessionId: updatedSession.id }),
+      );
+      expect(toast.success).toHaveBeenCalledWith(
+        "History repair written. Restart the Codex / ChatGPT app.",
+        expect.any(Object),
+      );
+    },
+  );
+
+  it("keeps preview-only repairs from refreshing history or reporting completion", async () => {
+    vi.mocked(confirm).mockResolvedValueOnce(false);
+    const onRepairApplied = vi.fn();
+    render(<CodexHistoryRepairPanel onRepairApplied={onRepairApplied} />);
+    const repair = screen.getByRole("button", { name: "Confirm repair" });
+    fireEvent.click(repair);
+    await waitFor(() => expect(repair).toBeEnabled());
+
+    expect(proxyApi.repairCodexHistoryVisibility).toHaveBeenCalledTimes(1);
+    expect(proxyApi.repairCodexHistoryVisibility).toHaveBeenCalledWith(
+      expect.objectContaining({ dryRun: true }),
+    );
+    expect(proxyApi.listCodexHistorySessions).toHaveBeenCalledTimes(1);
+    expect(onRepairApplied).not.toHaveBeenCalled();
+    expect(toast.success).not.toHaveBeenCalled();
   });
 
   it("confirms with the close-Codex warning before applying the repair", async () => {

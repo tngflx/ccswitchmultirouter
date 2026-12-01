@@ -1,15 +1,12 @@
 import { useCallback, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { settingsApi } from "@/lib/api";
-import { syncCurrentProvidersLiveSafe } from "@/utils/postChangeSync";
+import { refreshQueriesAfterDatabaseReplacement } from "@/lib/query/orchestration";
 
 export type ImportStatus =
   "idle" | "importing" | "success" | "partial-success" | "error";
-
-export interface UseImportExportOptions {
-  onImportSuccess?: () => void | Promise<void>;
-}
 
 export interface UseImportExportResult {
   selectedFile: string;
@@ -24,11 +21,9 @@ export interface UseImportExportResult {
   resetStatus: () => void;
 }
 
-export function useImportExport(
-  options: UseImportExportOptions = {},
-): UseImportExportResult {
+export function useImportExport(): UseImportExportResult {
   const { t } = useTranslation();
-  const { onImportSuccess } = options;
+  const queryClient = useQueryClient();
 
   const [selectedFile, setSelectedFile] = useState("");
   const [status, setStatus] = useState<ImportStatus>("idle");
@@ -92,33 +87,23 @@ export function useImportExport(
       }
 
       setBackupId(result.backupId ?? null);
-      // 导入成功后立即触发外部刷新（与 live 同步结果解耦）
-      // - 避免 sync 失败时 UI 不刷新
-      // - 避免依赖 setTimeout（组件卸载会取消）
-      void onImportSuccess?.();
+      // The import command has already attempted live sync. Refresh views even
+      // when the import succeeded with a sync warning.
+      await refreshQueriesAfterDatabaseReplacement(queryClient);
 
-      const syncResult = await syncCurrentProvidersLiveSafe();
-      if (syncResult.ok) {
-        setStatus("success");
-        toast.success(
-          t("settings.importSuccess", {
-            defaultValue: "配置导入成功",
-          }),
-          { closeButton: true },
-        );
-      } else {
-        console.error(
-          "[useImportExport] Failed to sync live config",
-          syncResult.error,
-        );
+      if (result.warning) {
         setStatus("partial-success");
-        toast.warning(
-          t("settings.importPartialSuccess", {
-            defaultValue:
-              "配置已导入，但同步到当前供应商失败。请手动重新选择一次供应商。",
-          }),
-        );
+        setErrorMessage(result.warning);
+        toast.warning(result.warning, { closeButton: true });
+        return;
       }
+      setStatus("success");
+      toast.success(
+        t("settings.importSuccess", {
+          defaultValue: "配置导入成功",
+        }),
+        { closeButton: true },
+      );
     } catch (error) {
       console.error("[useImportExport] Failed to import config", error);
       setStatus("error");
@@ -134,7 +119,7 @@ export function useImportExport(
     } finally {
       setIsImporting(false);
     }
-  }, [isImporting, onImportSuccess, selectedFile, t]);
+  }, [isImporting, queryClient, selectedFile, t]);
 
   const exportConfig = useCallback(async () => {
     try {

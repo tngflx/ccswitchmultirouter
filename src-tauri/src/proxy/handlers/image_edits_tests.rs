@@ -419,7 +419,9 @@ async fn json_image_edits_route_body_parses_and_stays_tolerant() {
 /// text models must still serve `gpt-image-2` from managed OAuth, must not inherit
 /// the text `upstreamModel`, and must not fall back to the router's local proxy URL.
 #[test]
+#[serial_test::serial]
 fn image_edits_v2_text_only_official_route_falls_back_without_text_model_override() {
+    let _test_home = crate::config::TestHomeGuard::new();
     let db = Arc::new(Database::memory().expect("memory db"));
     let router = v2_router(
         json!([v2_route(
@@ -716,7 +718,12 @@ fn image_edits_v2_explicit_third_party_image_route_is_not_hijacked() {
 }
 
 #[test]
+#[serial_test::serial]
 fn codex_images_text_and_external_models_share_the_sqlite_route_plan() {
+    let _test_home = crate::config::TestHomeGuard::new();
+    // Load the capability library before measuring reuse across dispatch paths.
+    assert!(crate::reasoning_capabilities::catalog::global_library().is_some());
+
     for catalog_size in [1, 128] {
         let db = Arc::new(Database::memory().expect("memory db"));
         let router = v2_router(

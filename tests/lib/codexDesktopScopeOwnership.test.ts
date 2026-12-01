@@ -196,7 +196,11 @@ const createHarness = (
     () => true,
     async (name: string) =>
       name === "app-shared-" ? (options.module ?? {}) : {},
-    async () => [],
+    async () => {
+      state.nativeReasoningVisibilityAtoms = [];
+      state.nativeReasoningVisibilityProviders = new Map();
+      return [];
+    },
     () => {},
     async () => 0,
     () => [],

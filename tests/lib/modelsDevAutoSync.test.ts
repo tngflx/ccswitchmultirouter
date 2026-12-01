@@ -21,6 +21,7 @@ vi.mock("@/lib/api/usage", () => ({
 import {
   MODELS_DEV_STARTUP_SYNC_INTERVAL_MS,
   syncModelsDevPricing,
+  syncModelsDevPricingOnStartup,
 } from "@/lib/modelsDevAutoSync";
 
 const state = {
@@ -195,5 +196,92 @@ describe("syncModelsDevPricing", () => {
 
     await expect(syncModelsDevPricing()).rejects.toThrow("offline");
     expect(recordModelsDevSyncResult).toHaveBeenCalledWith(null, "offline");
+  });
+
+  it("shares one active fetch between startup and a manual force sync", async () => {
+    getModelsDevSyncConfig.mockResolvedValue(state);
+
+    const response = {
+      ok: true,
+      json: async () => ({
+        relay: {
+          models: {
+            "custom-model": {
+              name: "Custom Model",
+              release_date: "2025-07-01",
+              cost: { input: 0.5, output: 1 },
+            },
+          },
+        },
+      }),
+    } as Response;
+    let releaseFetch!: () => void;
+    vi.mocked(fetch).mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          releaseFetch = () => resolve(response);
+        }),
+    );
+
+    const startupPromise = syncModelsDevPricingOnStartup();
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+
+    const manualPromise = syncModelsDevPricing(state, true);
+    const secondManualPromise = syncModelsDevPricing(state, true);
+    expect(secondManualPromise).toBe(manualPromise);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    releaseFetch();
+
+    await expect(
+      Promise.all([startupPromise, manualPromise, secondManualPromise]),
+    ).resolves.toHaveLength(3);
+    expect(updateModelPricingBatch).toHaveBeenCalledTimes(1);
+    expect(recordModelsDevSyncResult).toHaveBeenCalledTimes(1);
+  });
+  it("coalesces forced follow-ups after an automatic attempt skips", async () => {
+    const disabledState = {
+      ...state,
+      config: { ...state.config, autoSyncEnabled: false },
+    };
+
+    const automaticPromise = syncModelsDevPricing(disabledState);
+    const firstForcePromise = syncModelsDevPricing(disabledState, true);
+    const secondForcePromise = syncModelsDevPricing(disabledState, true);
+
+    expect(secondForcePromise).toBe(firstForcePromise);
+    await expect(automaticPromise).resolves.toMatchObject({ skipped: true });
+    await expect(firstForcePromise).resolves.toMatchObject({ skipped: false });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(updateModelPricingBatch).toHaveBeenCalledTimes(1);
+  });
+
+  it("starts one forced follow-up after an automatic attempt fails", async () => {
+    const response = {
+      ok: true,
+      json: async () => ({
+        relay: {
+          models: {
+            "custom-model": {
+              name: "Custom Model",
+              release_date: "2025-07-01",
+              cost: { input: 0.5, output: 1 },
+            },
+          },
+        },
+      }),
+    } as Response;
+    vi.mocked(fetch)
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce(response);
+
+    const automaticPromise = syncModelsDevPricing(state);
+    const firstForcePromise = syncModelsDevPricing(state, true);
+    const secondForcePromise = syncModelsDevPricing(state, true);
+
+    expect(secondForcePromise).toBe(firstForcePromise);
+    await expect(automaticPromise).rejects.toThrow("offline");
+    await expect(firstForcePromise).resolves.toMatchObject({ skipped: false });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(updateModelPricingBatch).toHaveBeenCalledTimes(1);
   });
 });

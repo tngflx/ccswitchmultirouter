@@ -1,17 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen } from "@testing-library/react";
+import type { ComponentProps } from "react";
 import { expect, it, vi } from "vitest";
 import { ProviderCard } from "@/components/providers/ProviderCard";
 import { usageApi } from "@/lib/api/usage";
 import { KEEP_LAST_GOOD_MS } from "@/lib/query/queries";
 import { usageKeys } from "@/lib/query/usage";
 import { createUsageScript, type Provider } from "@/types";
-
-const getProviderHealth = vi.hoisted(() => vi.fn());
-
-vi.mock("@/lib/api/failover", () => ({
-  failoverApi: { getProviderHealth },
-}));
 
 const noop = () => undefined;
 const actions = {
@@ -45,21 +40,19 @@ function renderQuotaCard(client: QueryClient, isCurrent: boolean) {
   );
 }
 
-it("only observes provider health while the failover badge can be shown", async () => {
+it("displays health only for queued providers while the proxy runs", () => {
   const client = new QueryClient();
-  const queryKey = ["providerHealth", "provider-1", "codex"];
   const provider = {
     id: "provider-1",
     name: "Test provider",
     category: "custom" as const,
     settingsConfig: {},
   };
-  getProviderHealth.mockResolvedValue({
-    consecutive_failures: 0,
-    is_healthy: true,
-  });
-
-  const card = (isProxyRunning: boolean, isInFailoverQueue: boolean) => (
+  const card = (
+    isProxyRunning: boolean,
+    isInFailoverQueue: boolean,
+    health: ComponentProps<typeof ProviderCard>["failoverHealth"],
+  ) => (
     <QueryClientProvider client={client}>
       <ProviderCard
         appId="codex"
@@ -67,29 +60,32 @@ it("only observes provider health while the failover badge can be shown", async 
         isCurrent={false}
         isProxyRunning={isProxyRunning}
         isInFailoverQueue={isInFailoverQueue}
+        failoverHealth={health}
         {...actions}
       />
     </QueryClientProvider>
   );
 
-  const { rerender } = render(card(false, true));
-  expect(client.getQueryCache().find({ queryKey })).toBeUndefined();
-  expect(getProviderHealth).not.toHaveBeenCalled();
-
-  rerender(card(true, false));
-  expect(client.getQueryCache().find({ queryKey })).toBeUndefined();
-  expect(getProviderHealth).not.toHaveBeenCalled();
-
-  rerender(card(true, true));
-  expect(await screen.findByText("Operational")).toBeInTheDocument();
-  expect(getProviderHealth).toHaveBeenCalledTimes(1);
-  expect(getProviderHealth).toHaveBeenCalledWith("provider-1", "codex");
-
-  rerender(card(false, true));
+  const { rerender } = render(card(false, true, null));
   expect(screen.queryByText("Operational")).not.toBeInTheDocument();
-  expect(client.getQueryCache().find({ queryKey })?.getObserversCount()).toBe(
-    0,
+
+  rerender(card(true, false, null));
+  expect(screen.queryByText("Operational")).not.toBeInTheDocument();
+
+  rerender(card(true, true, undefined));
+  expect(screen.queryByText("Operational")).not.toBeInTheDocument();
+
+  rerender(card(true, true, null));
+  expect(screen.getByText("Operational")).toBeInTheDocument();
+
+  rerender(
+    card(true, true, {
+      provider_id: provider.id,
+      consecutive_failures: 5,
+      is_healthy: false,
+    }),
   );
+  expect(screen.getByText("Circuit open")).toBeInTheDocument();
 });
 
 it("shares one usage observer between the card and its quota footer", async () => {

@@ -2,6 +2,7 @@ import { useEffect, useReducer, useRef } from "react";
 import {
   queryOptions,
   useQuery,
+  type QueryClient,
   type UseQueryResult,
 } from "@tanstack/react-query";
 import {
@@ -54,6 +55,14 @@ export interface UseProvidersQueryOptions {
 
 /** Keep a stalled native provider read from holding the provider view forever. */
 export const PROVIDER_QUERY_TIMEOUT_MS = 15_000;
+
+export const codexMultiRouterProjectionQueryPrefix = [
+  "codexMultiRouterProjection",
+] as const;
+
+export function codexMultiRouterProjectionQueryKey(routerId?: string) {
+  return [...codexMultiRouterProjectionQueryPrefix, routerId] as const;
+}
 
 function withTimeout<T>(
   operation: () => Promise<T>,
@@ -109,6 +118,37 @@ export function fetchCurrentProviderId(appId: AppId): Promise<string> {
   );
 }
 
+function providersQueryOptions(appId: AppId) {
+  return queryOptions({
+    queryKey: ["providers", appId],
+    retry: false,
+    queryFn: () => fetchProvidersQueryData(appId),
+  });
+}
+
+/** Read back a committed provider mutation into the provider list cache. */
+export async function refreshProviderInventory(
+  queryClient: QueryClient,
+  appId: AppId,
+): Promise<ProvidersQueryData> {
+  const options = providersQueryOptions(appId);
+  const { queryKey } = options;
+  // A poll started before the write may still be returning the old inventory.
+  await queryClient.cancelQueries({ queryKey });
+  const [inventory] = await Promise.all([
+    queryClient.fetchQuery({ ...options, staleTime: 0 }),
+    queryClient.invalidateQueries({
+      queryKey,
+      predicate: (query) => query.queryKey.length > queryKey.length,
+    }),
+    queryClient.invalidateQueries({
+      queryKey: ["availableProvidersForFailover", appId],
+      exact: true,
+    }),
+  ]);
+  return inventory;
+}
+
 export const useProvidersQuery = (
   appId: AppId,
   options?: UseProvidersQueryOptions,
@@ -116,12 +156,10 @@ export const useProvidersQuery = (
   const { isProxyRunning = false } = options || {};
 
   return useQuery({
-    queryKey: ["providers", appId],
+    ...providersQueryOptions(appId),
     // 当代理服务运行时，每 10 秒刷新一次供应商列表
     // 这样可以自动反映后端熔断器自动禁用代理目标的变更
     refetchInterval: isProxyRunning ? 10000 : false,
-    retry: false,
-    queryFn: () => fetchProvidersQueryData(appId),
   });
 };
 

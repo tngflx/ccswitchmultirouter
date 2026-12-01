@@ -27,7 +27,24 @@ const rawModels = {
     },
   ],
 };
-const payload = () => ({
+type RuntimeCatalog = {
+  modelProvider: string;
+  catalogAvailable: boolean;
+  catalogRevision?: string;
+  defaultModel?: string;
+  modelNames: string[];
+  models: {
+    model: string;
+    displayName?: string;
+    supported_reasoning_levels: (
+      string | { effort: string; description: string }
+    )[];
+    supportedReasoningEfforts?: (typeof rawModels.data)[number]["supportedReasoningEfforts"];
+    default_reasoning_level?: string;
+    defaultReasoningEffort?: string;
+  }[];
+};
+const payload = (): RuntimeCatalog => ({
   modelProvider: provider,
   catalogAvailable: true,
   modelNames: ["sol"],
@@ -65,7 +82,7 @@ type RuntimeState = {
   [key: string]: unknown;
 };
 const assembleRuntime = (
-  catalog: ReturnType<typeof payload>,
+  catalog: RuntimeCatalog,
   fingerprint = runtimeFingerprint,
   recoveryOnly = false,
 ) => {
@@ -137,7 +154,7 @@ const createHarness = (
     scripts?: { src: string; type: string }[];
     performanceEntries?: string[];
     fetchSources?: Record<string, string>;
-    catalog?: ReturnType<typeof payload>;
+    catalog?: RuntimeCatalog;
     moduleNamespaces?: Record<string, object>;
     importError?: boolean;
     importPending?: boolean;
@@ -286,10 +303,18 @@ const createHarness = (
 const createPicker = (
   client: QueryClient,
   host = "local",
-  modelProvider = provider,
+  providerTail: string | unknown[] = provider,
+  pickerRawModels: typeof rawModels = rawModels,
 ) => {
-  const queryKey = ["models", "list", host, "chatgpt", 100, modelProvider];
-  client.setQueryData(queryKey, rawModels);
+  const queryKey = [
+    "models",
+    "list",
+    host,
+    "chatgpt",
+    100,
+    ...(typeof providerTail === "string" ? [providerTail] : providerTail),
+  ];
+  client.setQueryData(queryKey, pickerRawModels);
   const observer = new QueryObserver(client, {
     queryKey,
     enabled: false,
@@ -322,14 +347,16 @@ const createWebpackNamespace = (exports: object) => {
     string,
     { id: string; loaded: boolean; exports: object }
   >;
+  const factories: Record<string, Function> = { uninitialized: factory };
   Object.assign(requireModule, {
     c: cache,
-    m: { uninitialized: factory },
+    m: factories,
   });
   return {
     namespace: { __webpack_require__: requireModule },
     requireModule,
     factory,
+    factories,
     cache,
   };
 };
@@ -366,6 +393,34 @@ const createNativeVisibilityFixture = (
   };
   return { enabled, resolve, atom, get, set, watch, scope, webpack };
 };
+
+const installNativeVisibilityProvider = (
+  webpack: ReturnType<typeof createWebpackNamespace>,
+  token: object,
+) => {
+  const factory = new Function(
+    `return (function(e,t,n){n.d(t,{FU:()=>K,Ui:()=>en,un:()=>j.u});function en({children:e,pendingRetainedScopes:t,scope:n,value:i}){let r=(0,G.useContext)(B),o=(0,G.useContext)(H),a=null==n.parent?void 0:r.get(n.parent.id);let A=$(n),T=(0,X.jsx)(A,{value:c.current.chain,children:e});return(0,X.jsx)(B.Provider,{value:c.current.chain,children:T})}})`,
+  )();
+  webpack.factories.Q3tq = new Function(
+    `return (function(e,t,n){var r=n("Q840"),c=n("OWtl");let _=(0,r.un)(c.u,()=>{});n.d(t,{},{pN:_})})`,
+  )();
+  webpack.factories.Q840 = factory;
+  const exports: { Ui?: Function } = {};
+  factory(undefined, exports, {
+    d: (target: object, getters: Record<string, () => unknown>) => {
+      for (const [key, get] of Object.entries(getters)) {
+        Object.defineProperty(target, key, { get, enumerable: true });
+      }
+    },
+  });
+  webpack.cache.Q840 = { id: "Q840", loaded: true, exports };
+  webpack.cache.OWtl = {
+    id: "OWtl",
+    loaded: true,
+    exports: Object.defineProperty({}, "u", { value: token, enumerable: true }),
+  };
+  return exports.Ui;
+};
 const nativeVisible = (
   picker: ReturnType<typeof createPicker>,
   enabled: Set<string>,
@@ -377,6 +432,282 @@ const nativeVisible = (
     )
     .map((level) => level.reasoningEffort);
 describe("Codex Desktop current numeric-bundle runtime integration", () => {
+  it("publishes only initialized same-runtime visibility providers and refreshes ambiguous bindings", async () => {
+    const client = new QueryClient();
+    const native = createNativeVisibilityFixture(client);
+    const token = Object.assign(native.atom.scope, {
+      __scopeBrand: "AppScope",
+      id: Symbol(),
+      parent: undefined as object | undefined,
+    });
+    const provider = installNativeVisibilityProvider(native.webpack, token);
+    const other = createWebpackNamespace({});
+    const secondEntryUrl = "https://codex.test/assets/348411.fixture.js";
+    const harness = createHarness(native.webpack.namespace, {
+      scripts: [
+        { src: entryUrl, type: "module" },
+        { src: secondEntryUrl, type: "module" },
+      ],
+      moduleNamespaces: { [secondEntryUrl]: other.namespace },
+    });
+    const readBinding = () =>
+      (
+        harness.state.nativeReasoningVisibilityProviders as Map<object, unknown>
+      )?.get(native.atom);
+    const rescan = async () => {
+      harness.state.webpackPickerDiscoveryRetryAt = 0;
+      harness.pulse();
+      await harness.tick();
+    };
+    try {
+      await harness.execute();
+      expect(provider).toBeTypeOf("function");
+      expect(readBinding()).toBe(provider);
+
+      token.parent = {};
+      await rescan();
+      expect(readBinding()).toBeNull();
+      token.parent = undefined;
+      await rescan();
+      expect(readBinding()).toBe(provider);
+
+      other.cache.Q3tq = native.webpack.cache.Q3tq;
+      const foreignProvider = installNativeVisibilityProvider(other, token);
+      expect(foreignProvider).not.toBe(provider);
+      await rescan();
+      expect(readBinding()).toBeNull();
+
+      delete other.cache.Q3tq;
+      const foreignGetter = vi.fn(() => foreignProvider);
+      native.webpack.cache.Q840.exports = Object.defineProperty({}, "Ui", {
+        get: foreignGetter,
+        enumerable: true,
+      });
+      await rescan();
+      expect(readBinding()).toBeNull();
+      expect(foreignGetter).not.toHaveBeenCalled();
+
+      delete native.webpack.cache.Q840;
+      await rescan();
+      expect(readBinding()).toBeNull();
+      expect(native.webpack.requireModule).not.toHaveBeenCalled();
+      expect(other.requireModule).not.toHaveBeenCalled();
+    } finally {
+      harness.dispose();
+      client.clear();
+    }
+  });
+
+  it.each([
+    ["a new committed revision", "commit-a", "commit-b", "Sol"],
+    ["changed fallback metadata", "commit-a", "commit-a", "Fallback Sol"],
+    ["changed legacy metadata", undefined, undefined, "Legacy Sol"],
+  ])(
+    "projects pending App Server responses from the current catalog after %s",
+    async (_case, initialRevision, revisedRevision, displayName) => {
+      const catalog: RuntimeCatalog = {
+        ...payload(),
+        catalogRevision: initialRevision,
+        defaultModel: "sol",
+        modelNames: ["first", "sol"],
+        models: [
+          { model: "first", supported_reasoning_levels: [] },
+          { ...payload().models[0], displayName: "Sol" },
+        ],
+      };
+      const newCatalog: RuntimeCatalog = {
+        ...catalog,
+        catalogRevision: revisedRevision,
+        models: [catalog.models[0], { ...catalog.models[1], displayName }],
+      };
+      const queryClient = new QueryClient();
+      const modelResult = () => ({
+        data: [{ model: "sol", upstreamMetadata: "original upstream" }],
+        defaultModel: { model: "sol", upstreamMetadata: "original default" },
+        default_model: "retired",
+      });
+      let completeOldRequest!: (result: ReturnType<typeof modelResult>) => void;
+      const pendingOldRequest = new Promise<ReturnType<typeof modelResult>>(
+        (resolve) => (completeOldRequest = resolve),
+      );
+      function sendRequest(
+        method: "model/list",
+      ): Promise<ReturnType<typeof modelResult>>;
+      function sendRequest(method: string): Promise<object>;
+      function sendRequest(method: string): Promise<object> {
+        if (method === "model/list") return pendingOldRequest;
+        return Promise.resolve({});
+      }
+      const rpc = Object.assign(function rpc() {}, {
+        sendRequest,
+        getCompatibleThreadSortKey() {},
+        supportsPaginatedThreadHistory() {},
+      });
+      Object.setPrototypeOf(rpc, {
+        dup() {},
+        onRpcBroken() {},
+        map() {},
+        toString: () => "[object RpcStub]",
+      });
+      const rpcClient = { hostId: "local", rpc };
+      const atomScope = {};
+      const atom = { scope: atomScope };
+      const managerToken = {};
+      const manager = { forHost: (_host: string) => rpc };
+      const scope = {
+        scope: atomScope,
+        chain: {},
+        queryClient,
+        get(token: unknown) {
+          return token === managerToken
+            ? manager
+            : { status: "ready", client: rpcClient };
+        },
+        set() {},
+        watch() {},
+        node: { queryClient, familyBindings: new Map() },
+      };
+      const harness = createHarness(
+        {},
+        {
+          catalog,
+          importPending: true,
+          reactScope: scope,
+          state: {
+            appServerStatusAtoms: [atom],
+            appServerStatusBindings: [{ atom, managerToken }],
+          },
+        },
+      );
+      const revised = createHarness(
+        {},
+        {
+          catalog: newCatalog,
+          importPending: true,
+          reactScope: scope,
+          state: harness.state,
+        },
+      );
+      const sendWindowRequest = (id: string) => {
+        const request = { id, method: "model/list", params: {} };
+        harness.window.dispatchEvent({
+          type: "codex-message-from-view",
+          detail: { type: "mcp-request", request },
+        });
+        expect(request.params).toEqual({ includeHidden: true });
+      };
+      const dispatchWindowResponse = (
+        id: string,
+        params?: { hostId?: string; modelProvider?: string },
+      ) => {
+        const result = modelResult();
+        harness.window.dispatchEvent({
+          type: "message",
+          data: { type: "mcp-response", message: { id, result, params } },
+        });
+        return result;
+      };
+      try {
+        await harness.execute();
+        expect(harness.state.appServerClients).toHaveLength(1);
+        const directResponse = manager
+          .forHost("local")
+          .sendRequest("model/list");
+        sendWindowRequest("old");
+        sendWindowRequest("late-remote");
+        sendWindowRequest("late-other-provider");
+        await revised.execute();
+        completeOldRequest(modelResult());
+
+        const directResult = await directResponse;
+        const windowResult = dispatchWindowResponse("old");
+        for (const result of [directResult, windowResult]) {
+          expect(result.data).toMatchObject([
+            { model: "first" },
+            { model: "sol", displayName },
+          ]);
+          expect(result.data[1]).not.toHaveProperty("upstreamMetadata");
+          expect(result.defaultModel).toMatchObject({
+            model: "sol",
+            displayName,
+          });
+          expect(result.defaultModel).not.toHaveProperty("upstreamMetadata");
+          expect(result.default_model).toBe("sol");
+        }
+        expect(
+          dispatchWindowResponse("late-remote", { hostId: "remote" }),
+        ).toEqual(modelResult());
+        expect(
+          dispatchWindowResponse("late-other-provider", {
+            modelProvider: "other",
+          }),
+        ).toEqual(modelResult());
+        sendWindowRequest("current");
+        expect(dispatchWindowResponse("current").data).toMatchObject([
+          { model: "first" },
+          { model: "sol", displayName, upstreamMetadata: "original upstream" },
+        ]);
+      } finally {
+        revised.dispose();
+        harness.dispose();
+        queryClient.clear();
+      }
+    },
+  );
+
+  it.each([1, 128])(
+    "projects each App Server model array once per response (%i received models)",
+    async (modelCount) => {
+      const harness = createHarness({});
+      try {
+        await harness.execute();
+        const respond = (id: string, result: object) => {
+          const request = { id, method: "model/list", params: {} };
+          harness.window.dispatchEvent({
+            type: "codex-message-from-view",
+            detail: { type: "mcp-request", request },
+          });
+          expect(request.params).toEqual({ includeHidden: true });
+          harness.window.dispatchEvent({
+            type: "message",
+            data: { type: "mcp-response", message: { id, result } },
+          });
+        };
+        const sharedModels = Array.from({ length: modelCount }, (_, index) => ({
+          model: index === 0 ? "sol" : `native-${index}`,
+        }));
+        const scan = vi.spyOn(sharedModels, "filter");
+        const result = {
+          data: sharedModels,
+          models: sharedModels,
+          availableModels: new Set(["native"]),
+          default_model: "native",
+        };
+
+        respond("shared", result);
+
+        expect(result.data).toBe(sharedModels);
+        expect(result.models).toBe(sharedModels);
+        expect(sharedModels.map(({ model }) => model)).toEqual(["sol"]);
+        expect(result.availableModels).toEqual(new Set(["sol"]));
+        expect(result.default_model).toBe("sol");
+        expect(scan).toHaveBeenCalledTimes(1);
+
+        scan.mockClear();
+        const nestedModels: { model: string }[] = [];
+        respond("nested", {
+          models: sharedModels,
+          data: { models: sharedModels, data: nestedModels },
+        });
+
+        expect(nestedModels.map(({ model }) => model)).toEqual(["sol"]);
+        expect(scan).toHaveBeenCalledTimes(1);
+      } finally {
+        harness.dispose();
+      }
+    },
+  );
+
   it.each([
     { helper: null, acknowledgedStatus: null, reinject: false, expected: true },
     {
@@ -456,6 +787,7 @@ describe("Codex Desktop current numeric-bundle runtime integration", () => {
             return {
               thread: {
                 id: "fixture-thread",
+                source: "appServer",
                 status:
                   turnStatus === "inProgress"
                     ? { type: "active", activeFlags: [] }
@@ -719,6 +1051,222 @@ describe("Codex Desktop current numeric-bundle runtime integration", () => {
     }
   });
 
+  it("keeps both mounted RPC families of a retained brand through warm refresh", async () => {
+    const queryClient = new QueryClient();
+    const atomScope = {};
+    const statusAtom = {
+      scope: atomScope,
+      kind: "signal-family",
+      read() {},
+      resolve() {},
+    };
+    const managerToken = { scope: atomScope, cache: "signal", resolve() {} };
+    const managerFactory = new Function(
+      'return function manager(e,t,n){var o=n("fixture"); return function(scope,host){const status=scope.get(o.M4,host); if(status.client)return status.client.rpc; throw Error("AppServerManager RPC is unavailable for hostId:");}}',
+    )();
+    const webpack = createWebpackNamespace({ M4: statusAtom });
+    webpack.cache.manager = {
+      id: "manager",
+      loaded: true,
+      exports: {
+        V: managerFactory(undefined, undefined, () => ({ M4: statusAtom })),
+        p: managerToken,
+      },
+    };
+    webpack.factories.manager = managerFactory;
+    const createRpcScope = () => {
+      const rpc = Object.assign(function rpc() {}, {
+        sendRequest: vi.fn(async () => ({ data: [], nextCursor: null })),
+        getCompatibleThreadSortKey() {},
+        supportsPaginatedThreadHistory() {},
+      });
+      Object.setPrototypeOf(rpc, {
+        dup() {},
+        onRpcBroken() {},
+        map() {},
+        toString: () => "[object RpcStub]",
+      });
+      const client = { hostId: "local", rpc };
+      const provider = { forHost: () => rpc };
+      return {
+        scope: atomScope,
+        chain: {},
+        queryClient,
+        get(token: unknown) {
+          return token === managerToken
+            ? provider
+            : { status: "ready", client };
+        },
+        set() {},
+        watch() {},
+        node: { queryClient, familyBindings: new Map() },
+      };
+    };
+    const first = createRpcScope();
+    const second = createRpcScope();
+    let resolveNumericImport!: (namespace: object) => void;
+    const numericImport = new Promise<object>((resolve) => {
+      resolveNumericImport = resolve;
+    });
+    const currentScopeCandidates = new Set([first, second]);
+    const harness = createHarness(webpack.namespace, {
+      reactScope: first,
+      additionalReactScopes: [second],
+      numericImport,
+      state: {
+        rendererRuntimeFingerprint: runtimeFingerprint,
+        appServerStatusAtoms: [statusAtom],
+        appServerStatusBindings: [{ atom: statusAtom, managerToken }],
+        scopedAppServerScopeCandidates: currentScopeCandidates,
+        scopedAppServerScopeScanComplete: false,
+        appServerModuleRetryAt: Infinity,
+        nativeReasoningScopeRetryAt: Infinity,
+      },
+    });
+    const rpcOwners = () =>
+      harness.state.scopedAppServerRpcClientOwners as Map<
+        object,
+        (() => boolean)[]
+      >;
+    try {
+      await harness.execute();
+      expect(harness.state.scopedAppServerScopeCandidates).toEqual(
+        currentScopeCandidates,
+      );
+      expect(rpcOwners().size).toBe(2);
+      expect(harness.state.webpackPickerDiscoveryPromise).toBeInstanceOf(
+        Promise,
+      );
+
+      resolveNumericImport(webpack.namespace);
+      await harness.tick();
+      expect(harness.state.webpackPickerDiscoveryPromise).toBeNull();
+      expect(harness.state.appServerScopeHints).toEqual([first]);
+      expect(harness.state.scopedAppServerScopeScanComplete).toBe(false);
+      expect(harness.state.scopedAppServerScopeCandidates).toEqual(
+        currentScopeCandidates,
+      );
+      const currentOwnerChecks = Array.from(rpcOwners().values()).flat();
+      expect(currentOwnerChecks.map((check) => check())).toEqual([true, true]);
+
+      harness.replaceReactRoot(first);
+      expect(currentOwnerChecks.map((check) => check())).toEqual([true, false]);
+    } finally {
+      harness.dispose();
+      queryClient.clear();
+    }
+  });
+
+  it("discovers a late mounted continuation client while an earlier entry remains pending", async () => {
+    const queryClient = new QueryClient();
+    const atomScope = {};
+    const statusAtom = {
+      scope: atomScope,
+      kind: "signal-family",
+      read() {},
+      resolve() {},
+    };
+    const managerToken = { scope: atomScope, cache: "signal", resolve() {} };
+    const managerFactory = new Function(
+      'return function manager(e,t,n){var o=n("fixture"); return function(scope,host){const status=scope.get(o.M4,host); if(status.client)return status.client.rpc; throw Error("AppServerManager RPC is unavailable for hostId:");}}',
+    )();
+    const webpack = createWebpackNamespace({ M4: statusAtom });
+    webpack.cache.manager = {
+      id: "manager",
+      loaded: true,
+      exports: {
+        V: managerFactory(undefined, undefined, () => ({ M4: statusAtom })),
+        p: managerToken,
+      },
+    };
+    webpack.factories.manager = managerFactory;
+    const rpc = Object.assign(function rpc() {}, {
+      sendRequest: vi.fn(async () => ({ data: [], nextCursor: null })),
+      getCompatibleThreadSortKey() {},
+      supportsPaginatedThreadHistory() {},
+    });
+    Object.setPrototypeOf(rpc, {
+      dup() {},
+      onRpcBroken() {},
+      map() {},
+      toString: () => "[object RpcStub]",
+    });
+    const client = { hostId: "local", rpc };
+    const provider = { forHost: () => rpc };
+    const scope = {
+      scope: atomScope,
+      chain: {},
+      queryClient,
+      get(token: unknown) {
+        if (token === managerToken) return provider;
+        if (token === statusAtom) return { status: "ready", client };
+      },
+      set() {},
+      watch() {},
+      node: { queryClient, familyBindings: new Map() },
+    };
+    let resolveFirstImport!: (namespace: object) => void;
+    const numericImport = new Promise<object>((resolve) => {
+      resolveFirstImport = resolve;
+    });
+    const lateUrl = "https://codex.test/assets/348411.fixture.js";
+    const scripts = [{ src: entryUrl, type: "module" }];
+    const harness = createHarness(
+      {},
+      {
+        reactScope: scope,
+        scripts,
+        numericImport,
+        moduleNamespaces: { [lateUrl]: webpack.namespace },
+      },
+    );
+    const startedAt = Date.now();
+    const now = vi.spyOn(Date, "now").mockReturnValue(startedAt);
+    try {
+      await harness.execute();
+      expect(harness.state.appServerClients).toEqual([]);
+      const firstDiscovery = harness.state.webpackPickerDiscoveryPromise;
+
+      scripts.push({ src: lateUrl, type: "module" });
+      now.mockReturnValue(startedAt + 6000);
+      await harness.tick();
+      expect(harness.importModule.mock.calls).toEqual([[entryUrl], [lateUrl]]);
+      expect(harness.state.appServerClients).toHaveLength(1);
+      const lateDiscovery = harness.state.webpackPickerDiscoveryPromise;
+      expect(lateDiscovery).toBeInstanceOf(Promise);
+      expect(lateDiscovery).not.toBe(firstDiscovery);
+
+      scripts.reverse();
+      now.mockReturnValue(startedAt + 12000);
+      await harness.tick();
+      expect(harness.state.webpackPickerDiscoveryPromise).toBe(lateDiscovery);
+      expect(harness.importModule.mock.calls).toEqual([[entryUrl], [lateUrl]]);
+
+      scripts.pop();
+      now.mockReturnValue(startedAt + 18000);
+      await harness.tick();
+      expect(harness.state.webpackPickerDiscoveryPromise).toBeNull();
+      expect(harness.state.webpackPickerDiscovery).toMatchObject({
+        entryCount: 1,
+      });
+      resolveFirstImport(createWebpackNamespace({}).namespace);
+      await harness.tick();
+      expect(harness.state.webpackPickerDiscovery).toMatchObject({
+        entryCount: 1,
+      });
+      expect(harness.state.webpackPickerNamespaces).toEqual(
+        new Map([[lateUrl, webpack.namespace]]),
+      );
+      expect(harness.state.appServerClients).toHaveLength(1);
+    } finally {
+      resolveFirstImport({});
+      await harness.state.webpackPickerDiscoveryPromise;
+      now.mockRestore();
+      harness.dispose();
+      queryClient.clear();
+    }
+  });
+
   it("discovers an initialized Rspack cache and restores native-filtered Max/Ultra only for the managed local picker", async () => {
     const client = new QueryClient();
     const local = createPicker(client);
@@ -769,6 +1317,67 @@ describe("Codex Desktop current numeric-bundle runtime integration", () => {
     }
   });
 
+  it("carries the backend-shaped GPT-6.2 Sol catalog through the mounted picker", async () => {
+    const client = new QueryClient();
+    const model = "gpt-6.2-sol";
+    const backendEfforts = allEfforts.map((effort) => ({
+      effort,
+      description: `${effort} effort`,
+    }));
+    const staleEfforts = [{ reasoningEffort: "ultra", description: "Ultra" }];
+    const pickerRawModels = {
+      data: [{ model, supportedReasoningEfforts: staleEfforts }],
+    };
+    const picker = createPicker(
+      client,
+      "local",
+      ["fixture-account", { modelProvider: provider }, "fixture-catalog"],
+      pickerRawModels,
+    );
+    const native = createNativeVisibilityFixture(
+      client,
+      new Set([...nativeVisibleEfforts, "ultra"]),
+    );
+    const harness = createHarness(native.webpack.namespace, {
+      reactScope: native.scope,
+      catalog: {
+        ...payload(),
+        modelNames: [model],
+        models: [
+          {
+            model,
+            supported_reasoning_levels: backendEfforts,
+            supportedReasoningEfforts: staleEfforts,
+            default_reasoning_level: "max",
+            defaultReasoningEffort: "ultra",
+          },
+        ],
+      },
+    });
+    try {
+      await harness.execute();
+      expect(picker.efforts()).toEqual(allEfforts);
+      expect(picker.data().defaultModel).toMatchObject({
+        model,
+        defaultReasoningEffort: "max",
+        supportedReasoningLevels: backendEfforts,
+      });
+      expect([...native.enabled]).toEqual([...nativeVisibleEfforts, "ultra"]);
+      expect(nativeVisible(picker, native.scope.get(native.atom))).toEqual(
+        allEfforts,
+      );
+      expect(harness.state.readCodexModelPickerDiagnostics?.()).toMatchObject({
+        status: "ready",
+        missingMaxModelCount: 0,
+        missingUltraModelCount: 0,
+      });
+    } finally {
+      harness.dispose();
+      picker.dispose();
+      client.clear();
+    }
+  });
+
   it("repairs native Max visibility while leaving the separate Ultra gate untouched", async () => {
     const client = new QueryClient();
     const picker = createPicker(client);
@@ -814,6 +1423,44 @@ describe("Codex Desktop current numeric-bundle runtime integration", () => {
     } finally {
       harness.dispose();
       picker.dispose();
+      client.clear();
+    }
+  });
+
+  it("reconciles native Max on the next heartbeat when the picker query loads after installation", async () => {
+    const client = new QueryClient();
+    const native = createNativeVisibilityFixture(client);
+    const harness = createHarness(native.webpack.namespace, {
+      reactScope: native.scope,
+    });
+    let picker: ReturnType<typeof createPicker> | undefined;
+    try {
+      await harness.execute();
+      expect(client.getQueryCache().getAll()).toEqual([]);
+      expect(native.scope.get(native.atom).has("max")).toBe(false);
+
+      picker = createPicker(client, "local", [
+        "fixture-account",
+        { modelProvider: provider },
+        "fixture-catalog",
+      ]);
+      expect(native.scope.get(native.atom).has("max")).toBe(false);
+
+      await harness.tick();
+      expect(nativeVisible(picker, native.scope.get(native.atom))).toEqual([
+        ...nativeVisibleEfforts,
+        "max",
+      ]);
+      expect(
+        harness.state.nativeReasoningVisibilityReconciliation,
+      ).toMatchObject({
+        status: "known",
+        managed: true,
+        patchedScopes: 1,
+      });
+    } finally {
+      harness.dispose();
+      picker?.dispose();
       client.clear();
     }
   });
@@ -996,7 +1643,10 @@ describe("Codex Desktop current numeric-bundle runtime integration", () => {
   it("reconciles native reasoning visibility when numeric discovery resolves after the heartbeat", async () => {
     const client = new QueryClient();
     const picker = createPicker(client);
-    const native = createNativeVisibilityFixture(client, new Set(nativeVisibleEfforts));
+    const native = createNativeVisibilityFixture(
+      client,
+      new Set(nativeVisibleEfforts),
+    );
     let resolveImport!: (namespace: object) => void;
     const numericImport = new Promise<object>((resolve) => {
       resolveImport = resolve;
@@ -1400,89 +2050,145 @@ describe("Codex Desktop current numeric-bundle runtime integration", () => {
     },
   );
 
-  it("keeps incomplete native picker owners when newly discovered status brands warm a mounted RPC scope", async () => {
-    const client = new QueryClient();
-    const picker = createPicker(client);
-    const native = createNativeVisibilityFixture(client, new Set(allEfforts));
-    const atomScope = {};
-    const statusAtom = {
-      scope: atomScope,
-      kind: "signal-family",
-      read() {},
-      resolve() {},
-    };
-    const managerToken = { scope: atomScope, cache: "signal", resolve() {} };
-    const manager = new Function(
-      'return function(scope,host){const status=scope.get(o.M4,host); if(status.client)return status.client.rpc; throw Error("AppServerManager RPC is unavailable for hostId:");}',
-    )();
-    const managerFactory = new Function(
-      'return function manager(e,t,n){var o=n("status-module"); return function(scope,host){const status=scope.get(o.M4,host); if(status.client)return status.client.rpc; throw Error("AppServerManager RPC is unavailable for hostId:");}}',
-    )();
-    native.webpack.cache.manager = {
-      id: "manager",
-      loaded: true,
-      exports: { V: manager, p: managerToken },
-    };
-    native.webpack.cache["status-module"] = {
-      id: "status-module",
-      loaded: true,
-      exports: { M4: statusAtom },
-    };
-    Object.assign(native.webpack.requireModule, {
-      m: { manager: managerFactory },
-    });
-    Object.assign(native.scope, {
-      scope: atomScope,
-      get: vi.fn((token: object) => {
-        if (token === statusAtom) return { status: "pending" };
-        if (token === native.atom) return native.enabled;
-        throw new Error("Unknown fixture atom");
-      }),
-    });
-    const incomplete = {
-      chain: {},
-      node: { queryClient: null },
-      queryClient: client,
-      get() {},
-      set: vi.fn(),
-      watch: vi.fn(),
-    };
-    const harness = createHarness(native.webpack.namespace, {
-      reactScope: native.scope,
-      additionalReactScopes: [incomplete],
-    });
-    try {
-      await harness.execute();
-      expect(harness.state.appServerStatusAtoms).toEqual([statusAtom]);
-      expect(harness.state.scopedAppServerScopeScanComplete).toBe(true);
-      expect(harness.state.scopedAppServerScopeCandidates).toEqual(
-        new Set([native.scope, incomplete]),
-      );
-      expect(harness.state.readCodexModelPickerDiagnostics?.()).toMatchObject({
-        status: "unverified",
-        nativeVisibilityUnverifiedObserverCount: 1,
+  it.each([false, true])(
+    "keeps incomplete native picker owners when status brands warm a mounted RPC scope (blocked first entry: %s)",
+    async (blockedFirstEntry) => {
+      const client = new QueryClient();
+      const picker = createPicker(client);
+      const native = createNativeVisibilityFixture(client, new Set(allEfforts));
+      const atomScope = {};
+      const statusAtom = {
+        scope: atomScope,
+        kind: "signal-family",
+        read() {},
+        resolve() {},
+      };
+      const managerToken = { scope: atomScope, cache: "signal", resolve() {} };
+      const manager = new Function(
+        'return function(scope,host){const status=scope.get(o.M4,host); if(status.client)return status.client.rpc; throw Error("AppServerManager RPC is unavailable for hostId:");}',
+      )();
+      const managerFactory = new Function(
+        'return function manager(e,t,n){var o=n("status-module"); return function(scope,host){const status=scope.get(o.M4,host); if(status.client)return status.client.rpc; throw Error("AppServerManager RPC is unavailable for hostId:");}}',
+      )();
+      native.webpack.cache.manager = {
+        id: "manager",
+        loaded: true,
+        exports: { V: manager, p: managerToken },
+      };
+      native.webpack.cache["status-module"] = {
+        id: "status-module",
+        loaded: true,
+        exports: { M4: statusAtom },
+      };
+      native.webpack.factories.manager = managerFactory;
+      Object.assign(native.scope, {
+        scope: atomScope,
+        get: vi.fn((token: object) => {
+          if (token === statusAtom) return { status: "pending" };
+          if (token === native.atom) return native.enabled;
+          throw new Error("Unknown fixture atom");
+        }),
       });
-      expect(harness.state.appServerClients ?? []).toEqual([]);
-      // Same-window, same-fingerprint reinjection may warm only the canonical
-      // RPC brand. That subset must not replace a complete native owner set.
-      await harness.execute();
-      expect(harness.state.scopedAppServerScopeCandidates).toEqual(
-        new Set([native.scope, incomplete]),
-      );
-      expect(harness.state.readCodexModelPickerDiagnostics?.().status).toBe(
-        "unverified",
-      );
-      expect(native.webpack.requireModule).not.toHaveBeenCalled();
-      expect(native.webpack.factory).not.toHaveBeenCalled();
-      expect(native.resolve).not.toHaveBeenCalled();
-      expect(incomplete.set).not.toHaveBeenCalled();
-      expect(incomplete.watch).not.toHaveBeenCalled();
-    } finally {
-      harness.dispose();
-      picker.dispose();
-      client.clear();
-    }
-  });
+      const incomplete = {
+        chain: {},
+        node: { queryClient: null },
+        queryClient: client,
+        get() {},
+        set: vi.fn(),
+        watch: vi.fn(),
+      };
+      const secondEntryUrl = "https://codex.test/assets/348411.fixture.js";
+      let settleFirstEntry!: (namespace: object) => void;
+      let rejectFirstEntry!: (error: Error) => void;
+      const firstEntryImport = new Promise<object>((resolve, reject) => {
+        settleFirstEntry = resolve;
+        rejectFirstEntry = reject;
+      });
+      const harness = createHarness(native.webpack.namespace, {
+        reactScope: native.scope,
+        additionalReactScopes: [incomplete],
+        ...(blockedFirstEntry
+          ? {
+              scripts: [
+                { src: entryUrl, type: "module" },
+                { src: secondEntryUrl, type: "module" },
+              ],
+              numericImport: firstEntryImport,
+              moduleNamespaces: { [secondEntryUrl]: native.webpack.namespace },
+            }
+          : {}),
+      });
+      try {
+        await harness.execute();
+        expect(harness.state.appServerStatusAtoms).toEqual([statusAtom]);
+        if (blockedFirstEntry) {
+          expect(harness.importModule).toHaveBeenCalledWith(secondEntryUrl);
+          expect(harness.state.webpackPickerDiscoveryPromise).toBeInstanceOf(
+            Promise,
+          );
+          expect(harness.state.nativeReasoningVisibilityAtoms).toEqual([]);
+        }
+        expect(harness.state.scopedAppServerScopeScanComplete).toBe(true);
+        expect(harness.state.scopedAppServerScopeCandidates).toEqual(
+          new Set([native.scope, incomplete]),
+        );
+        expect(harness.state.readCodexModelPickerDiagnostics?.()).toMatchObject(
+          {
+            status: "unverified",
+            nativeVisibilityUnverifiedObserverCount: 1,
+          },
+        );
+        expect(harness.state.appServerClients ?? []).toEqual([]);
+        // Same-window, same-fingerprint reinjection may warm only the canonical
+        // RPC brand. That subset must not replace a complete native owner set.
+        await harness.execute();
+        expect(harness.state.scopedAppServerScopeCandidates).toEqual(
+          new Set([native.scope, incomplete]),
+        );
+        expect(harness.state.readCodexModelPickerDiagnostics?.().status).toBe(
+          "unverified",
+        );
+        expect(native.webpack.requireModule).not.toHaveBeenCalled();
+        expect(native.webpack.factory).not.toHaveBeenCalled();
+        expect(native.resolve).not.toHaveBeenCalled();
+        expect(incomplete.set).not.toHaveBeenCalled();
+        expect(incomplete.watch).not.toHaveBeenCalled();
+        if (blockedFirstEntry) {
+          const token = Object.assign(native.atom.scope, {
+            __scopeBrand: "AppScope",
+            id: Symbol(),
+            parent: undefined,
+          });
+          const provider = installNativeVisibilityProvider(
+            native.webpack,
+            token,
+          );
+          const discovery = harness.state.webpackPickerDiscoveryPromise;
+          rejectFirstEntry(new Error("Fixture first entry import failed"));
+          await discovery;
+          expect(harness.state.nativeReasoningVisibilityRequired).toBe(true);
+          expect(harness.state.nativeReasoningVisibilityAtoms).toEqual([
+            native.atom,
+          ]);
+          expect(provider).toBeTypeOf("function");
+          expect(
+            (
+              harness.state.nativeReasoningVisibilityProviders as Map<
+                object,
+                unknown
+              >
+            ).get(native.atom),
+          ).toBe(provider);
+        }
+      } finally {
+        settleFirstEntry({});
+        await harness.state.webpackPickerDiscoveryPromise;
+        harness.dispose();
+        picker.dispose();
+        client.clear();
+      }
+    },
+  );
 
   it("fails closed when a second recognized scope owner is incomplete even though the first cache has known native visibility", async () => {
     const client = new QueryClient();

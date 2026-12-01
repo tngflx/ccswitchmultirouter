@@ -2,7 +2,10 @@ import { useQuery } from "@tanstack/react-query";
 import { Bot, Settings2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
-import { orchestrationApi, providersApi } from "@/lib/api";
+import {
+  orchestrationProjectionQuery,
+  orchestrationSettingsQuery,
+} from "@/lib/query/orchestration";
 import type { OrchestrationProfile } from "@/types";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -30,13 +33,9 @@ export function OrchestrationSummaryCard({
   onOpen,
 }: OrchestrationSummaryCardProps) {
   const { t } = useTranslation();
-  const settings = useQuery({
-    queryKey: ["orchestration", "settings"],
-    queryFn: orchestrationApi.getSettings,
-  });
+  const settings = useQuery(orchestrationSettingsQuery);
   const projection = useQuery({
-    queryKey: ["orchestration", "projection"],
-    queryFn: providersApi.inspectActiveCodexMultiRouterProjection,
+    ...orchestrationProjectionQuery,
     enabled: settings.data?.enabled === true,
   });
 

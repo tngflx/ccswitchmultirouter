@@ -607,7 +607,7 @@ describe("CodexMultiRouterWizard", () => {
       "Environment check",
       "Model source readiness",
       "Choose model sources",
-      "Sync model catalogs",
+      "Review source catalogs",
       "Protocol deep probe",
       "Choose models",
       "Model order",
@@ -1172,7 +1172,7 @@ describe("CodexMultiRouterWizard", () => {
     expect(screen.queryByText("Needs setup")).not.toBeInTheDocument();
   });
 
-  it("refreshes providers that already have modelCatalog and marks unchanged lists", async () => {
+  it("reviews existing source catalogs before fetching draft updates once", async () => {
     vi.mocked(fetchModelsForConfig).mockResolvedValueOnce([
       { id: "deepseek-chat", ownedBy: null },
     ]);
@@ -1189,10 +1189,12 @@ describe("CodexMultiRouterWizard", () => {
     );
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Sync model catalogs" }),
+      screen.getByRole("button", { name: "Review source catalogs" }),
     );
+    expect(fetchModelsForConfig).not.toHaveBeenCalled();
+    expect(screen.getByText("1 models")).toBeInTheDocument();
     fireEvent.click(
-      screen.getByRole("button", { name: "Fetch model lists automatically" }),
+      screen.getByRole("button", { name: "Refresh draft model lists" }),
     );
 
     expect(
@@ -1202,7 +1204,7 @@ describe("CodexMultiRouterWizard", () => {
     expect(providersApi.update).not.toHaveBeenCalled();
   });
 
-  it("refreshes an official OAuth catalog with its bound account and excludes new models", async () => {
+  it("refreshes the bound OAuth account catalog and excludes new and missing models", async () => {
     vi.mocked(fetchCodexOauthModels).mockResolvedValueOnce([
       { id: "gpt-5.5", ownedBy: "openai", contextWindow: 272000 },
       { id: "gpt-5.6-sol", ownedBy: "openai", contextWindow: 372000 },
@@ -1219,7 +1221,9 @@ describe("CodexMultiRouterWizard", () => {
         },
       },
       settingsConfig: {
-        modelCatalog: { models: [{ model: "gpt-5.5" }] },
+        modelCatalog: {
+          models: [{ model: "gpt-5.5" }, { model: "removed-account-model" }],
+        },
       },
     });
 
@@ -1235,22 +1239,25 @@ describe("CodexMultiRouterWizard", () => {
     );
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Sync model catalogs" }),
+      screen.getByRole("button", { name: "Review source catalogs" }),
     );
     fireEvent.click(
-      screen.getByRole("button", { name: "Fetch model lists automatically" }),
+      screen.getByRole("button", { name: "Refresh draft model lists" }),
     );
 
     await waitFor(() =>
       expect(fetchCodexOauthModels).toHaveBeenCalledWith("account-56"),
     );
     expect(
-      await screen.findByText(/loaded 2 models into the draft/),
+      await screen.findByText(/loaded 3 models into the draft/),
     ).toBeInTheDocument();
     expect(providersApi.update).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Choose models" }));
-    expect(screen.getByLabelText("Keep gpt-5.5")).toBeInTheDocument();
+    expect(screen.getByLabelText("Keep gpt-5.5")).toBeChecked();
     expect(screen.getByLabelText("Keep gpt-5.6-sol")).not.toBeChecked();
+    expect(
+      screen.getByLabelText("Keep removed-account-model"),
+    ).not.toBeChecked();
     expect(fetchModelsForConfig).not.toHaveBeenCalled();
   });
 
@@ -1280,10 +1287,10 @@ describe("CodexMultiRouterWizard", () => {
     );
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Sync model catalogs" }),
+      screen.getByRole("button", { name: "Review source catalogs" }),
     );
     fireEvent.click(
-      screen.getByRole("button", { name: "Fetch model lists automatically" }),
+      screen.getByRole("button", { name: "Refresh draft model lists" }),
     );
 
     expect(
@@ -1294,6 +1301,66 @@ describe("CodexMultiRouterWizard", () => {
     expect(providersApi.update).not.toHaveBeenCalled();
     expect(fetchModelsForConfig).not.toHaveBeenCalled();
   });
+
+  it.each(["failed", "empty"] as const)(
+    "preserves account model selections when the OAuth fetch is %s and uses the public fallback",
+    async (oauthResult) => {
+      if (oauthResult === "failed") {
+        vi.mocked(fetchCodexOauthModels).mockRejectedValueOnce(
+          new Error("temporary OAuth endpoint failure"),
+        );
+      } else {
+        vi.mocked(fetchCodexOauthModels).mockResolvedValueOnce([]);
+      }
+      vi.mocked(fetchCodexOfficialFallbackModels).mockResolvedValueOnce([
+        { id: "shared-model", ownedBy: "openai", contextWindow: 128000 },
+        { id: "public-model", ownedBy: "openai" },
+      ]);
+      const officialProvider = provider({
+        id: "codex-official",
+        name: "OpenAI Official",
+        category: "official",
+        meta: { providerType: "codex_oauth" },
+        settingsConfig: {
+          modelCatalog: {
+            models: [
+              { model: "account-only" },
+              { model: "shared-model", contextWindow: 272000 },
+            ],
+          },
+        },
+      });
+
+      renderWithQueryClient(
+        <CodexMultiRouterWizard
+          open
+          providers={[officialProvider]}
+          onOpenChange={vi.fn()}
+          onCreateProvider={vi.fn()}
+          onOpenWorkspace={vi.fn()}
+          onEnablePlan={vi.fn()}
+        />,
+      );
+
+      fireEvent.click(
+        screen.getByRole("button", { name: "Review source catalogs" }),
+      );
+      fireEvent.click(
+        screen.getByRole("button", { name: "Refresh draft model lists" }),
+      );
+
+      expect(
+        await screen.findByText(/3 models after merging the public catalog/),
+      ).toBeInTheDocument();
+      expect(screen.getByText("Added 1: public-model")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Choose models" }));
+      expect(screen.getByLabelText("Keep account-only")).toBeChecked();
+      expect(screen.getByLabelText("Keep shared-model")).toBeChecked();
+      expect(screen.getByLabelText("Keep public-model")).not.toBeChecked();
+      expect(fetchCodexOfficialFallbackModels).toHaveBeenCalledOnce();
+      expect(providersApi.update).not.toHaveBeenCalled();
+    },
+  );
 
   it("uses the official fallback catalog when OAuth is unavailable for an empty official source", async () => {
     vi.mocked(fetchCodexOauthModels).mockRejectedValueOnce(
@@ -1323,16 +1390,14 @@ describe("CodexMultiRouterWizard", () => {
     );
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Sync model catalogs" }),
+      screen.getByRole("button", { name: "Review source catalogs" }),
     );
     fireEvent.click(
-      screen.getByRole("button", { name: "Fetch model lists automatically" }),
+      screen.getByRole("button", { name: "Refresh draft model lists" }),
     );
 
     expect(
-      await screen.findByText(
-        /loaded 2 models from the fallback official catalog/,
-      ),
+      await screen.findByText(/2 models after merging the public catalog/),
     ).toBeInTheDocument();
     expect(
       screen.getByText(
@@ -1418,10 +1483,10 @@ describe("CodexMultiRouterWizard", () => {
     );
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Sync model catalogs" }),
+      screen.getByRole("button", { name: "Review source catalogs" }),
     );
     fireEvent.click(
-      screen.getByRole("button", { name: "Fetch model lists automatically" }),
+      screen.getByRole("button", { name: "Refresh draft model lists" }),
     );
 
     expect(
@@ -1465,10 +1530,10 @@ describe("CodexMultiRouterWizard", () => {
     );
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Sync model catalogs" }),
+      screen.getByRole("button", { name: "Review source catalogs" }),
     );
     fireEvent.click(
-      screen.getByRole("button", { name: "Fetch model lists automatically" }),
+      screen.getByRole("button", { name: "Refresh draft model lists" }),
     );
 
     await waitFor(() => {
@@ -1516,10 +1581,10 @@ describe("CodexMultiRouterWizard", () => {
     );
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Sync model catalogs" }),
+      screen.getByRole("button", { name: "Review source catalogs" }),
     );
     fireEvent.click(
-      screen.getByRole("button", { name: "Fetch model lists automatically" }),
+      screen.getByRole("button", { name: "Refresh draft model lists" }),
     );
 
     await waitFor(() => {
@@ -1567,10 +1632,10 @@ describe("CodexMultiRouterWizard", () => {
     );
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Sync model catalogs" }),
+      screen.getByRole("button", { name: "Review source catalogs" }),
     );
     fireEvent.click(
-      screen.getByRole("button", { name: "Fetch model lists automatically" }),
+      screen.getByRole("button", { name: "Refresh draft model lists" }),
     );
 
     await waitFor(() => {
@@ -1632,10 +1697,10 @@ describe("CodexMultiRouterWizard", () => {
     expect(screen.getByLabelText("Keep model-b")).not.toBeChecked();
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Sync model catalogs" }),
+      screen.getByRole("button", { name: "Review source catalogs" }),
     );
     fireEvent.click(
-      screen.getByRole("button", { name: "Fetch model lists automatically" }),
+      screen.getByRole("button", { name: "Refresh draft model lists" }),
     );
 
     expect(await screen.findByText("Model list updated")).toBeInTheDocument();
@@ -1664,7 +1729,7 @@ describe("CodexMultiRouterWizard", () => {
     );
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Sync model catalogs" }),
+      screen.getByRole("button", { name: "Review source catalogs" }),
     );
     fireEvent.click(
       screen.getByRole("button", { name: "Open DeepSeek settings" }),
@@ -1992,10 +2057,10 @@ describe("CodexMultiRouterWizard", () => {
     );
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Sync model catalogs" }),
+      screen.getByRole("button", { name: "Review source catalogs" }),
     );
     fireEvent.click(
-      screen.getByRole("button", { name: "Fetch model lists automatically" }),
+      screen.getByRole("button", { name: "Refresh draft model lists" }),
     );
 
     expect(

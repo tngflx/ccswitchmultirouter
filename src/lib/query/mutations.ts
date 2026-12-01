@@ -23,6 +23,10 @@ import { invalidateHermesProviderCaches } from "@/hooks/useHermes";
 import { proxyKeys } from "@/lib/query/proxy";
 import { usageKeys } from "@/lib/query/usage";
 import { invalidatePiProviderCaches } from "@/lib/query/pi";
+import {
+  refreshCodexProviderSelectionAfterSwitch,
+  refreshCodexProviderWriteViews,
+} from "./orchestration";
 
 export interface UpdateProviderMutationResult {
   provider: Provider;
@@ -79,15 +83,24 @@ export function createProviderSwitchFailureToastOptions({
 }
 
 const codexForceRepairInFlight = new Set<string>();
-
 /** Refresh switch-dependent UI caches without extending the switch mutation. */
 export function refreshProviderSwitchQueries(
   queryClient: QueryClient,
   appId: AppId,
+  providerId: string,
 ): void {
-  const refreshes: Promise<unknown>[] = [
-    queryClient.invalidateQueries({ queryKey: ["providers", appId] }),
-  ];
+  const refreshes: Promise<unknown>[] = [];
+  if (appId === "pi") {
+    refreshes.push(invalidatePiProviderCaches(queryClient));
+  } else if (appId === "codex") {
+    refreshes.push(
+      refreshCodexProviderSelectionAfterSwitch(queryClient, providerId),
+    );
+  } else {
+    refreshes.push(
+      queryClient.invalidateQueries({ queryKey: ["providers", appId] }),
+    );
+  }
 
   if (appId === "codex") {
     refreshes.push(
@@ -254,7 +267,11 @@ export const useAddProviderMutation = () => {
       return { ...newProvider, tePublishStatus: undefined };
     },
     onSuccess: async (provider, { appId }) => {
-      await queryClient.invalidateQueries({ queryKey: ["providers", appId] });
+      if (appId === "codex") {
+        await refreshCodexProviderWriteViews(queryClient);
+      } else if (appId !== "pi") {
+        await queryClient.invalidateQueries({ queryKey: ["providers", appId] });
+      }
 
       if (appId === "opencode") {
         await queryClient.invalidateQueries({
@@ -365,7 +382,11 @@ export const useUpdateProviderMutation = () => {
     },
     onSuccess: async (result, { appId, originalId }) => {
       const provider = result.provider;
-      await queryClient.invalidateQueries({ queryKey: ["providers", appId] });
+      if (appId === "codex") {
+        await refreshCodexProviderWriteViews(queryClient);
+      } else if (appId !== "pi") {
+        await queryClient.invalidateQueries({ queryKey: ["providers", appId] });
+      }
       await queryClient.invalidateQueries({
         queryKey: usageKeys.script(provider.id, appId),
       });
@@ -432,7 +453,11 @@ export const useDeleteProviderMutation = () => {
       await providersApi.delete(providerId, appId);
     },
     onSuccess: async (_data, { appId }) => {
-      await queryClient.invalidateQueries({ queryKey: ["providers", appId] });
+      if (appId === "codex") {
+        await refreshCodexProviderWriteViews(queryClient);
+      } else if (appId !== "pi") {
+        await queryClient.invalidateQueries({ queryKey: ["providers", appId] });
+      }
 
       if (appId === "opencode") {
         await queryClient.invalidateQueries({
@@ -511,10 +536,18 @@ export const useSwitchProviderMutation = () => {
     }: ProviderMutationTarget): Promise<SwitchResult> => {
       return await providersApi.switch(providerId, appId);
     },
-    onSuccess: (_data, { appId }) => {
-      refreshProviderSwitchQueries(queryClient, appId);
+    onSuccess: (_data, { appId, providerId }) => {
+      refreshProviderSwitchQueries(queryClient, appId, providerId);
     },
     onError: (error: Error, { appId, providerId }) => {
+      if (appId === "pi") {
+        void invalidatePiProviderCaches(queryClient).catch((refreshError) => {
+          console.error(
+            "Failed to refresh Pi provider caches after switching provider",
+            refreshError,
+          );
+        });
+      }
       const detail = extractErrorMessage(error) || t("common.unknown");
 
       const recoveryActions = createProviderSwitchFailureToastOptions({
@@ -544,9 +577,10 @@ export const useSwitchProviderMutation = () => {
               await providersApi.forceRepairAndSwitchCodexProvider(
                 failedProviderId,
               );
-            await queryClient.invalidateQueries({
-              queryKey: ["providers", appId],
-            });
+            await refreshCodexProviderSelectionAfterSwitch(
+              queryClient,
+              failedProviderId,
+            );
             await queryClient.invalidateQueries({ queryKey: ["proxyStatus"] });
             await queryClient.invalidateQueries({ queryKey: ["proxyRunning"] });
             await queryClient.invalidateQueries({
@@ -597,16 +631,6 @@ export const useSwitchProviderMutation = () => {
           ...recoveryActions,
         },
       );
-    },
-    onSettled: (_data, _error, { appId }) => {
-      if (appId === "pi") {
-        void invalidatePiProviderCaches(queryClient).catch((error) => {
-          console.error(
-            "Failed to refresh Pi provider caches after switching provider",
-            error,
-          );
-        });
-      }
     },
   });
 };
@@ -664,9 +688,6 @@ export const useSaveSettingsMutation = () => {
     },
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: ["settings"] });
-      await queryClient.invalidateQueries({
-        queryKey: ["opencode", "runtime-models"],
-      });
     },
   });
 };
