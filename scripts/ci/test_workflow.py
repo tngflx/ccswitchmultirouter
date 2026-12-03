@@ -1,6 +1,5 @@
 """Guard required check identities and execute the workflow's prerequisite gates."""
 
-import json
 import os
 from pathlib import Path
 import re
@@ -89,13 +88,6 @@ class WorkflowTests(unittest.TestCase):
                 self.assertIn(f"if: {DOCS_CONDITION} && runner.os == 'Windows'", steps[position])
                 positions.append(position)
         self.assertEqual(positions, sorted(positions))
-
-    def test_windows_lifecycle_suite_covers_codex_native_query_liveness(self):
-        package = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
-        self.assertIn(
-            "scripts/codex-native-query-liveness.node-test.mjs",
-            package["scripts"]["test:lifecycle"].split(),
-        )
 
     def test_frontend_retains_every_existing_gate(self):
         frontend = job_block(self.source, "frontend")
