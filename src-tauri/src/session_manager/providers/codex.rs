@@ -672,6 +672,7 @@ fn collect_jsonl_files(root: &Path, files: &mut Vec<PathBuf>) {
 mod tests {
     use super::*;
     use crate::codex_state_db::CODEX_STATE_DB_FILENAME;
+    use crate::file_revision::rewrite_with_restored_mtime;
     use std::io::Read;
     use tempfile::tempdir;
 
@@ -997,9 +998,9 @@ mod tests {
             assert_eq!(listing.sessions.loads, file_count);
             assert_eq!(listing.title_index.loads, 1);
 
-            let stamp = filetime::FileTime::from_last_modification_time(&index.metadata().unwrap());
-            std::fs::write(&index, r#"{"id":"0","thread_name":"New title"}"#).unwrap();
-            filetime::set_file_mtime(&index, stamp).unwrap();
+            rewrite_with_restored_mtime(&index, || {
+                std::fs::write(&index, r#"{"id":"0","thread_name":"New title"}"#).unwrap();
+            });
             let sessions = listing.scan(&roots, &index, &[]);
             let renamed = sessions.iter().find(|meta| meta.session_id == "0").unwrap();
             assert_eq!(renamed.title.as_deref(), Some("New title"));

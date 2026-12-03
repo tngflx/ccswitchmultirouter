@@ -193,6 +193,9 @@ fn codex_official_auth_update_reprojects_active_router_both_ways_and_preserves_a
         .get_provider_by_id("codex-official", AppType::Codex.as_str())
         .expect("read official provider")
         .expect("official provider exists");
+    official.settings_config["modelCatalog"] = json!({
+        "models": [{ "model": "gpt-5.5" }]
+    });
     official.meta = Some(
         serde_json::from_value::<ProviderMeta>(json!({
             "codexOfficialAuth": { "mode": "managed_oauth", "accountId": "account-a" }
@@ -315,6 +318,9 @@ fn codex_official_auth_conflict_resolution_saves_choice_and_cleans_legacy_router
         .get_provider_by_id("codex-official", AppType::Codex.as_str())
         .expect("read official provider")
         .expect("official provider exists");
+    official.settings_config["modelCatalog"] = json!({
+        "models": [{ "model": "gpt-5.5" }]
+    });
     official.meta = Some(
         serde_json::from_value::<ProviderMeta>(json!({
             "codexOfficialAuth": { "mode": "account_pool" }

@@ -180,6 +180,45 @@ fn file_change_time(_file: &File, _metadata: &Metadata) -> Option<(i64, i64)> {
     None
 }
 
+/// Rewrite a same-size test fixture in place with the original mtime. Retry
+/// the write if the filesystem assigned both versions the same change time.
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn rewrite_with_restored_mtime(path: &Path, mut rewrite: impl FnMut()) {
+    use std::time::{Duration, Instant};
+
+    let before = std::fs::metadata(path).unwrap();
+    let modified = before.modified().unwrap();
+    let revision = FileRevision::read(path);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        rewrite();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        if let Some(before) = revision {
+            let after = FileRevision::read(path).expect("read rewritten file revision");
+            assert_eq!(before.identity, after.identity, "rewrite must be in place");
+            if before != after {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "file revision did not advance after rewriting the fixture"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        } else {
+            break;
+        }
+    }
+    let after = std::fs::metadata(path).unwrap();
+    assert_eq!(after.len(), before.len());
+    assert_eq!(after.modified().unwrap(), modified);
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;

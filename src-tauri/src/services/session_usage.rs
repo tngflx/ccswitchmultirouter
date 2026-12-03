@@ -985,6 +985,7 @@ pub fn get_data_source_breakdown(db: &Database) -> Result<Vec<DataSourceSummary>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file_revision::rewrite_with_restored_mtime;
 
     fn upstream_session_cursor_assistant_line(message_id: &str, output_tokens: u32) -> String {
         format!(
@@ -1191,6 +1192,12 @@ mod tests {
         fs::write(project.join("main.jsonl"), "{}\n").unwrap();
         fs::write(subagents_dir.join("agent.jsonl"), "{}\n").unwrap();
         fs::write(workflow_dir.join("agent.jsonl"), "{}\n").unwrap();
+        // Make the directory's initial mtime distinct from a later child creation.
+        filetime::set_file_mtime(
+            &project,
+            filetime::FileTime::from_unix_time(1_700_000_000, 0),
+        )
+        .unwrap();
 
         CLAUDE_DIRECTORY_READS.with(|count| count.set(0));
         let first = collect_jsonl_files(tmp.path());
@@ -1212,6 +1219,10 @@ mod tests {
             "new files must invalidate the directory cache"
         );
         assert!(third.iter().any(|path| path.ends_with("new-session.jsonl")));
+        assert_eq!(
+            CLAUDE_DIRECTORY_READS.with(std::cell::Cell::get),
+            first_reads + 1
+        );
     }
 
     #[test]
@@ -1410,22 +1421,21 @@ mod tests {
         let appended = upstream_session_cursor_assistant_line("msg_app", 6);
         fs::write(&path, format!("{original}\n")).unwrap();
         let stamp = fs::metadata(&path).unwrap().modified().unwrap();
-        let restore_stamp = || {
-            fs::OpenOptions::new()
-                .write(true)
-                .open(&path)
-                .unwrap()
-                .set_times(fs::FileTimes::new().set_modified(stamp))
-                .unwrap();
-        };
         assert_eq!(sync_claude_test_file(&db, &path)?.imported, 1);
         fs::write(&path, format!("{original}\n{appended}\n")).unwrap();
-        restore_stamp();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), stamp);
         let next = sync_claude_test_file(&db, &path)?;
         assert_eq!((next.imported, next.skipped), (1, 0));
         let rewritten = upstream_session_cursor_assistant_line("msg_new", 7);
-        fs::write(&path, format!("{original}\n{rewritten}\n")).unwrap();
-        restore_stamp();
+        rewrite_with_restored_mtime(&path, || {
+            fs::write(&path, format!("{original}\n{rewritten}\n")).unwrap();
+        });
         let next = sync_claude_test_file(&db, &path)?;
         assert_eq!(next.imported, 0);
         assert_eq!(next.pinned_rewrite, Some("重写"));

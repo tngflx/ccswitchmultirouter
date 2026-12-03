@@ -468,6 +468,7 @@ fn find_gemini_pricing(conn: &rusqlite::Connection, model_id: &str) -> Option<Mo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file_revision::rewrite_with_restored_mtime;
     use crate::services::session_usage::update_sync_state;
 
     fn sync_gemini_test_file(db: &Database, path: &Path) -> Result<(u32, u32), AppError> {
@@ -517,9 +518,7 @@ mod tests {
             assert_eq!(take_usage_projected_bytes(), updated.len());
 
             let rewritten = updated.replace("\"id\":\"b\"", "\"id\":\"c\"");
-            assert_eq!(rewritten.len(), updated.len());
-            fs::write(&path, &rewritten).unwrap();
-            restore_mtime(&path, modified);
+            rewrite_with_restored_mtime(&path, || fs::write(&path, &rewritten).unwrap());
             assert_eq!(sync()?, (1, 1));
             assert_eq!(take_usage_projected_bytes(), rewritten.len());
 
@@ -555,7 +554,6 @@ mod tests {
             r#"{"sessionId":"s","messages":[{"type":"gemini","id":"a","tokens":{"input":4}}]}"#;
         fs::write(&path, original).unwrap();
         let metadata = fs::metadata(&path).unwrap();
-        let modified = metadata.modified().unwrap();
         let key = path.to_string_lossy().into_owned();
         update_sync_state(&db, &key, metadata_modified_nanos(&metadata), 1)?;
 
@@ -567,8 +565,7 @@ mod tests {
         assert!(cursor.last_source_revision.is_some() || cursor.last_tail_fingerprint.is_some());
 
         let changed = original.replace("\"input\":4", "\"input\":8");
-        fs::write(&path, &changed).unwrap();
-        restore_mtime(&path, modified);
+        rewrite_with_restored_mtime(&path, || fs::write(&path, &changed).unwrap());
         assert_eq!(sync_gemini_test_file(&db, &path)?, (1, 0));
         assert_eq!(take_usage_projected_bytes(), changed.len());
         Ok(())

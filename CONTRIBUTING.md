@@ -188,6 +188,30 @@ Windows helpers were retired, not replaced by an incomplete executable adapter.
 Ordinary development, packaging, and NSIS installation do not call them.
 See `docs/audits/2026-11-17-no-powershell-script-migration.md` for exact boundaries.
 
+### Batch GitHub Releases
+
+1. Group several commits into a release batch. Set one unused version in
+   `package.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, and the
+   `cc-switch` package entry in `src-tauri/Cargo.lock`, then push the batch to
+   `main`.
+2. Wait for full CI to pass on that commit. If the push ran only the docs checks
+   or CI was canceled, start a full run with
+   `gh workflow run ci.yml --repo tngflx/ccswitchmultirouter --ref main`.
+3. While `main` still points to the passing commit, dispatch the release with
+   `gh workflow run release.yml --repo tngflx/ccswitchmultirouter --ref main`.
+   You can keep committing locally while it runs. Keeping remote `main` on the
+   selected commit until publication avoids tag-creation permission errors if
+   the workflow files change.
+
+The workflow checks full CI and the updater signing key before packaging. It
+creates the tag on the selected commit after the packages pass validation, then
+uploads them to a draft. If the upload or publication fails, rerun the failed
+jobs in the original workflow to reuse the same commit and draft. If GitHub
+reports unexpected draft assets, review the draft and remove those assets before
+retrying. The fork's updater reads from GitHub Releases. If Cloudflare R2 is
+configured, you can manually run the separate mirror workflow for a published
+release.
+
 ### Useful Commands
 
 | Command             | Description                   |
@@ -435,6 +459,24 @@ pnpm build
 无人调用的旧脚本事务重装/回滚命令和一次性 Windows 辅助脚本已退役，未用不完整的
 执行适配器冒充替代实现；日常开发、打包及 NSIS 安装并不调用这些旧工具。
 详情见 `docs/audits/2026-11-17-no-powershell-script-migration.md`。
+
+### 批量发布 GitHub 版本
+
+1. 将多个提交作为一批发布。将 `package.json`、`src-tauri/tauri.conf.json`、
+   `src-tauri/Cargo.toml` 以及 `src-tauri/Cargo.lock` 中 `cc-switch` 包条目的版本
+   更新为同一个未使用的版本号，然后将这批提交推送到 `main`。
+2. 等待该提交通过完整 CI。如果推送只运行了文档检查，或 CI 已取消，请运行
+   `gh workflow run ci.yml --repo tngflx/ccswitchmultirouter --ref main` 启动完整 CI。
+3. 确认 `main` 仍指向已通过检查的提交，然后运行
+   `gh workflow run release.yml --repo tngflx/ccswitchmultirouter --ref main` 手动启动发布。
+   发布期间可以继续在本地提交。让远程 `main` 保持在所选提交直到发布完成，可避免
+   工作流文件变更导致的标签创建权限错误。
+
+工作流会在打包前检查所选提交的完整 CI 结果和 updater 签名密钥。发布包验证通过后，
+工作流会为该提交创建标签，然后上传到发布草稿。如果上传或发布失败，请在原工作流中
+重新运行失败的任务，以继续使用同一提交和已有草稿。若 GitHub 提示草稿有额外的文件，
+请检查草稿并移除这些文件，再重试。
+此分支从 GitHub Releases 获取自动更新。若已配置 Cloudflare R2，可单独手动运行工作流来同步已发布的版本。
 
 ### 常用命令
 

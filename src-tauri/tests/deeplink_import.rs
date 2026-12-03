@@ -50,23 +50,27 @@ fn deeplink_import_codex_provider_requires_protocol_probe_without_writing() {
 
     let url = "ccswitch://v1/import?resource=provider&app=codex&name=DeepLink%20Codex&homepage=https%3A%2F%2Fopenai.example&endpoint=https%3A%2F%2Fapi.openai.example%2Fv1&apiKey=sk-test-codex-key&model=gpt-4o&icon=openai";
     let request = parse_deeplink_url(url).expect("parse deeplink url");
+    let mut without_model = request.clone();
+    without_model.model = None;
 
     let db = Arc::new(Database::memory().expect("create memory db"));
     let state = AppState::new(db.clone());
 
-    let error = import_provider_from_deeplink(&state, request)
-        .expect_err("unverified Codex deeplink must not bypass Provider Set probing");
-
-    assert!(
-        error
-            .to_string()
-            .contains("codex_provider_set_probe_required"),
-        "the caller must receive an actionable probe-required error: {error}"
-    );
-    assert!(
-        db.get_all_providers("codex")
-            .expect("get providers after rejected import")
-            .is_empty(),
-        "a rejected Codex deeplink must not leave a partially imported provider"
-    );
+    for (request, expected_code) in [
+        (request, "codex_provider_set_probe_required"),
+        (without_model, "codex_provider_set_model_catalog_required"),
+    ] {
+        let error = import_provider_from_deeplink(&state, request)
+            .expect_err("unverified Codex deeplink must not bypass Provider Set probing");
+        assert!(
+            error.to_string().contains(expected_code),
+            "expected {expected_code}, got {error}"
+        );
+        assert!(
+            db.get_all_providers("codex")
+                .expect("get providers after rejected import")
+                .is_empty(),
+            "a rejected Codex deeplink must not leave a partially imported provider"
+        );
+    }
 }

@@ -663,6 +663,7 @@ fn insert_grok_session_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file_revision::rewrite_with_restored_mtime;
     use std::io::Write;
     use tempfile::tempdir;
 
@@ -1029,7 +1030,6 @@ mod tests {
             "sess-rewrite",
             &[ignored.clone(), original, pending.clone()],
         );
-        let before = fs::metadata(&path).expect("file metadata");
         assert_eq!(sync_single_grok_file_at(&db, &path, now)?.imported, 1);
 
         let corrected = usage_event_line(
@@ -1037,20 +1037,10 @@ mod tests {
             "",
             &model_counters("grok-4.5-build", 150, 10, 0, 1),
         );
-        let rewritten =
-            write_session_file(temp.path(), "sess-rewrite", &[ignored, corrected, pending]);
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&rewritten)
-            .expect("open rewritten log")
-            .set_times(fs::FileTimes::new().set_modified(before.modified().expect("mtime")))
-            .expect("restore mtime");
-        let after = fs::metadata(&rewritten).expect("rewritten metadata");
-        assert_eq!(after.len(), before.len());
-        assert_eq!(
-            after.modified().expect("mtime"),
-            before.modified().expect("mtime")
-        );
+        let rewritten = [ignored, corrected, pending];
+        rewrite_with_restored_mtime(&path, || {
+            write_session_file(temp.path(), "sess-rewrite", &rewritten);
+        });
 
         let rerun = sync_single_grok_file_at(&db, &path, now)?;
         assert_eq!(rerun.imported, 1);
@@ -1126,18 +1116,11 @@ mod tests {
         };
         let path = write_session_file(temp.path(), "settled-rewrite", &lines(100));
         assert_eq!(sync_single_grok_file(&db, &path)?.imported, 1);
-        let before = fs::metadata(&path).unwrap();
 
-        write_session_file(temp.path(), "settled-rewrite", &lines(150));
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_times(fs::FileTimes::new().set_modified(before.modified().unwrap()))
-            .unwrap();
-        let after = fs::metadata(&path).unwrap();
-        assert_eq!(before.len(), after.len());
-        assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+        let rewritten = lines(150);
+        rewrite_with_restored_mtime(&path, || {
+            write_session_file(temp.path(), "settled-rewrite", &rewritten);
+        });
         assert_eq!(sync_single_grok_file(&db, &path)?.imported, 1);
         assert_eq!(query_rows(&db)?[0].1, 150);
         Ok(())

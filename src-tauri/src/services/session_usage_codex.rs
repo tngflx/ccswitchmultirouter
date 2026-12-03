@@ -4306,6 +4306,7 @@ mod tests {
             }
         }
         // Snapshot construction is intentionally one table traversal. Measure
+    use crate::file_revision::rewrite_with_restored_mtime;
         // the production point lookup separately from that pass-start work.
         let pass = CodexSyncPass::load(&db)?;
         {
@@ -4939,7 +4940,6 @@ mod tests {
             assert!(sync_test_file(&db, &child, &[&parent, &child])?.deferred);
             assert_retryable_snapshot_waits_for_parent(&child);
             let size = fs::metadata(&parent).unwrap().len();
-            let modified = fs::metadata(&parent).unwrap().modified().unwrap();
             let stamp = ParentFileStamp::from_file(&fs::File::open(&parent).unwrap());
             let fallback_verify_bytes = if FileRevision::read(&parent).is_some() {
                 0
@@ -4958,14 +4958,7 @@ mod tests {
             CODEX_PARENT_TIMELINE_VERIFY_BYTES
                 .with(|bytes| assert_eq!(bytes.get(), 3 * fallback_verify_bytes));
             parent_records[2] = turn_context_at("2026-07-10T03:00:09Z");
-            write_jsonl(&parent, &parent_records);
-            fs::OpenOptions::new()
-                .write(true)
-                .open(&parent)
-                .unwrap()
-                .set_times(fs::FileTimes::new().set_modified(modified))
-                .unwrap();
-            assert_eq!(fs::metadata(&parent).unwrap().len(), size);
+            rewrite_with_restored_mtime(&parent, || write_jsonl(&parent, &parent_records));
             assert_eq!(
                 ParentFileStamp::from_file(&fs::File::open(&parent).unwrap()),
                 stamp
@@ -5110,13 +5103,7 @@ mod tests {
                 }
                 _ => {
                     records[3] = token_count_at(180, 70, 20, "2026-07-10T03:00:07Z");
-                    write_jsonl(&child, &records);
-                    fs::OpenOptions::new()
-                        .write(true)
-                        .open(&child)
-                        .unwrap()
-                        .set_times(fs::FileTimes::new().set_modified(metadata.modified().unwrap()))
-                        .unwrap();
+                    rewrite_with_restored_mtime(&child, || write_jsonl(&child, &records));
                     assert_eq!(
                         ParentFileStamp::from_file(&fs::File::open(&child).unwrap()),
                         stamp
@@ -5350,37 +5337,6 @@ mod tests {
             .join("\n")
             + "\n";
         fs::write(path, contents).unwrap();
-    }
-
-    fn rewrite_with_restored_mtime(path: &Path, mut rewrite: impl FnMut()) {
-        use std::time::{Duration, Instant};
-
-        let before = fs::metadata(path).unwrap();
-        let modified = before.modified().unwrap();
-        let revision = FileRevision::read(path);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            rewrite();
-            fs::OpenOptions::new()
-                .write(true)
-                .open(path)
-                .unwrap()
-                .set_times(fs::FileTimes::new().set_modified(modified))
-                .unwrap();
-            if revision.is_none()
-                || FileRevision::read(path).is_some_and(|after| Some(after) != revision)
-            {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "file revision did not advance after rewriting the fixture"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let after = fs::metadata(path).unwrap();
-        assert_eq!(after.len(), before.len());
-        assert_eq!(after.modified().unwrap(), modified);
     }
 
     const CHILD_A_PAGE_1_ID: &str = "00000000-0000-4000-8000-000000000004";
@@ -7014,17 +6970,21 @@ mod tests {
                 rewritten.extend(appended.as_bytes());
             }
             let replacement = dir.path().join("replacement.jsonl");
-            let path = if replace { &replacement } else { &file };
-            fs::write(path, rewritten).unwrap();
-            fs::OpenOptions::new()
-                .write(true)
-                .open(path)
-                .unwrap()
-                .set_times(fs::FileTimes::new().set_modified(metadata.modified().unwrap()))
-                .unwrap();
-            if replace {
-                fs::remove_file(&file).unwrap();
-                fs::rename(path, &file).unwrap();
+            if replace || append {
+                let path = if replace { &replacement } else { &file };
+                fs::write(path, &rewritten).unwrap();
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(path)
+                    .unwrap()
+                    .set_modified(metadata.modified().unwrap())
+                    .unwrap();
+                if replace {
+                    fs::remove_file(&file).unwrap();
+                    fs::rename(path, &file).unwrap();
+                }
+            } else {
+                rewrite_with_restored_mtime(&file, || fs::write(&file, &rewritten).unwrap());
             }
             clear_codex_replay_caches();
             CODEX_CHECKPOINT_PREFIX_BYTES_READ.with(|bytes| bytes.set(0));
@@ -7082,14 +7042,11 @@ mod tests {
         let db = Database::memory()?;
         assert_eq!(sync_test_file(&db, &file, &[&file])?.imported, 1);
         let before = fs::metadata(&file).unwrap();
-        let mut writer = fs::OpenOptions::new().write(true).open(&file).unwrap();
-        writer.seek(SeekFrom::End(-1)).unwrap();
-        writer.write_all(b"\n").unwrap();
-        writer
-            .set_times(fs::FileTimes::new().set_modified(before.modified().unwrap()))
-            .unwrap();
-        drop(writer);
-        assert_eq!(fs::metadata(&file).unwrap().len(), before.len());
+        rewrite_with_restored_mtime(&file, || {
+            let mut writer = fs::OpenOptions::new().write(true).open(&file).unwrap();
+            writer.seek(SeekFrom::End(-1)).unwrap();
+            writer.write_all(b"\n").unwrap();
+        });
         assert_eq!(sync_test_file(&db, &file, &[&file])?.imported, 1);
         assert_eq!(sync_test_file(&db, &file, &[&file])?.imported, 0);
         assert_eq!(

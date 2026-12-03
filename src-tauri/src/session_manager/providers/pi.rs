@@ -1092,6 +1092,9 @@ mod tests {
             )
         };
         fs::write(&path, session_json("session-1", "Initial prompt")).expect("session");
+        // The same-length rewrite must have a different revision even within one clock tick.
+        filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(1_700_000_000, 0))
+            .expect("set initial session mtime");
 
         let mut cache = FileCache::default();
         for _ in 0..5 {

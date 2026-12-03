@@ -23644,8 +23644,11 @@ trust_level = "trusted"
         let first = current_codex_runtime_declaration(&path).unwrap().unwrap();
         assert_eq!(first.executable, Path::new("first"));
 
-        fs::remove_file(&path).expect("remove first declaration");
-        fs::write(&path, config("other")).expect("replace declaration");
+        // Allocate the replacement before removing the original so the
+        // filesystem cannot reuse its identity within the same clock tick.
+        let replacement = dir.path().join("replacement.toml");
+        fs::write(&replacement, config("other")).expect("replacement declaration");
+        fs::rename(&replacement, &path).expect("replace declaration");
         let second = current_codex_runtime_declaration(&path).unwrap().unwrap();
         assert_eq!(second.executable, Path::new("other"));
 

@@ -5,6 +5,8 @@ on:
     branches: [main]
   push:
     branches: [main]
+  # Dispatch on main for full validation after a docs-only or canceled run.
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -69,6 +71,13 @@ jobs:
       - name: Verify vendored Tao dependency
         if: needs.scope.outputs.scope != 'docs'
         run: node --test scripts/check-vendored-tao.node-test.mjs
+
+      - name: Verify the release tooling
+        if: needs.scope.outputs.scope != 'docs'
+        run: >-
+          node --test scripts/ci/release-preflight.node-test.mjs
+          scripts/ci/release-signing.node-test.mjs
+          scripts/ci/release-updater-manifest.node-test.mjs
 
       - name: Verify owner remote assets
         if: needs.scope.outputs.scope != 'docs'
@@ -274,4 +283,39 @@ jobs:
 
       - name: Run tests
         if: needs.scope.outputs.scope != 'docs'
-        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+        shell: bash
+        run: |
+          runner_temp="$RUNNER_TEMP"
+          if command -v cygpath >/dev/null 2>&1; then
+            runner_temp=$(cygpath -u "$runner_temp")
+          fi
+          test_output=$(mktemp "$runner_temp/ci-rust-tests.XXXXXXXX")
+          trap 'rm -f -- "$test_output"' EXIT
+          # Keep test output visible without interpreting it as workflow commands.
+          command_token=$(od -An -N16 -tx1 /dev/urandom | tr -d '[:space:]')
+          printf '::stop-commands::%s\n' "$command_token"
+          set +e
+          cargo test --locked --manifest-path src-tauri/Cargo.toml 2>&1 | tee "$test_output"
+          test_status=("${PIPESTATUS[@]}")
+          set -e
+          printf '\n::%s::\n' "$command_token"
+          if (( test_status[0] == 0 && test_status[1] == 0 )); then
+            exit 0
+          fi
+          if ! LC_ALL=C awk '
+            { sub(/\r$/, "") }
+            /^test [A-Za-z0-9_]+(::[A-Za-z0-9_]+)* \.\.\. FAILED$/ && !seen[$2]++ {
+              print "::error title=Rust test failed::" $2
+              found = 1
+            }
+            END {
+              if (!found)
+                print "::error title=Rust tests failed::See the Run tests step log for details."
+            }
+          ' "$test_output"; then
+            printf '%s\n' '::error title=Rust tests failed::See the Run tests step log for details.'
+          fi
+          if (( test_status[0] != 0 )); then
+            exit "${test_status[0]}"
+          fi
+          exit "${test_status[1]}"

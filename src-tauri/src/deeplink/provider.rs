@@ -406,12 +406,11 @@ fn build_codex_settings(request: &DeepLinkImportRequest) -> serde_json::Value {
         provider_display_name
     };
 
-    // Model name: use deeplink model or default
-    let model_name = request
+    let requested_model = request
         .model
         .as_deref()
-        .unwrap_or("gpt-5-codex")
-        .to_string();
+        .map(str::trim)
+        .filter(|model| !model.is_empty());
 
     // Endpoint: normalize trailing slashes (use primary endpoint only)
     let endpoint = get_primary_endpoint(request)
@@ -420,7 +419,7 @@ fn build_codex_settings(request: &DeepLinkImportRequest) -> serde_json::Value {
         .to_string();
 
     let provider_display_name = toml_edit::Value::from(provider_display_name.as_str()).to_string();
-    let model_name = toml_edit::Value::from(model_name.as_str()).to_string();
+    let model_name = toml_edit::Value::from(requested_model.unwrap_or("gpt-5-codex")).to_string();
     let endpoint = toml_edit::Value::from(endpoint.as_str()).to_string();
 
     // Build config.toml content
@@ -437,12 +436,17 @@ wire_api = "responses"
 "#
     );
 
-    json!({
+    let mut settings = json!({
         "auth": {
             "OPENAI_API_KEY": request.api_key,
         },
         "config": config_toml
-    })
+    });
+    // The supplied model is a probe candidate, not a declaration of protocol support.
+    if let Some(model) = requested_model {
+        settings["modelCatalog"] = json!({ "models": [{ "model": model }] });
+    }
+    settings
 }
 
 /// Build Gemini settings configuration
@@ -1171,6 +1175,38 @@ mod tests {
             None,
             "deeplink third-party Codex providers should use bearer auth instead of ChatGPT OAuth"
         );
+    }
+
+    #[test]
+    fn codex_deeplink_catalog_uses_only_the_explicit_model() {
+        use crate::codex_multirouter::{
+            catalog::catalog_models, provider_set::requires_automatic_codex_protocol_probe,
+        };
+
+        let mut request = DeepLinkImportRequest {
+            name: Some("Relay".into()),
+            endpoint: Some("https://relay.example.test/v1".into()),
+            model: Some(" relay-model ".into()),
+            ..Default::default()
+        };
+        let provider = build_provider_from_request(&AppType::Codex, &request).unwrap();
+        assert_eq!(
+            catalog_models(&provider.settings_config).unwrap(),
+            &[json!({ "model": "relay-model" })]
+        );
+        assert!(requires_automatic_codex_protocol_probe(&provider).unwrap());
+
+        for missing_model in [None, Some(" ".into())] {
+            request.model = missing_model;
+            let provider = build_provider_from_request(&AppType::Codex, &request).unwrap();
+            assert!(catalog_models(&provider.settings_config).is_none());
+            assert_eq!(
+                requires_automatic_codex_protocol_probe(&provider)
+                    .unwrap_err()
+                    .code,
+                "codex_provider_set_model_catalog_required"
+            );
+        }
     }
 
     #[test]

@@ -519,6 +519,7 @@ fn insert_opencode_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file_revision::rewrite_with_restored_mtime;
     use crate::json_projection::take_usage_projected_bytes;
     use crate::services::session_usage::update_sync_state;
     use std::fs;
@@ -793,7 +794,6 @@ mod tests {
                 rusqlite::params![stable, pending],
             )?;
             drop(source);
-            let before = fs::metadata(&path).unwrap();
             take_usage_projected_bytes();
             take_fingerprint_work();
             assert_eq!(sync_opencode_database(&db, &path)?.imported, 1);
@@ -805,18 +805,12 @@ mod tests {
             assert_eq!(take_usage_projected_bytes(), 0);
             assert_eq!(take_fingerprint_work(), (0, 0));
 
-            let source = rusqlite::Connection::open(&path)?;
-            source.execute("UPDATE message SET data = ?1 WHERE id = 'b'", [completed])?;
-            drop(source);
-            fs::OpenOptions::new()
-                .write(true)
-                .open(&path)
-                .unwrap()
-                .set_times(fs::FileTimes::new().set_modified(before.modified().unwrap()))
-                .unwrap();
-            let after = fs::metadata(&path).unwrap();
-            assert_eq!(before.len(), after.len());
-            assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+            rewrite_with_restored_mtime(&path, || {
+                let source = rusqlite::Connection::open(&path).unwrap();
+                source
+                    .execute("UPDATE message SET data = ?1 WHERE id = 'b'", [completed])
+                    .unwrap();
+            });
             assert_eq!(sync_opencode_database(&db, &path)?.imported, 1);
             assert_eq!(take_usage_projected_bytes(), completed.len());
             assert_eq!(take_fingerprint_work(), (2, stable.len() + completed.len()));
