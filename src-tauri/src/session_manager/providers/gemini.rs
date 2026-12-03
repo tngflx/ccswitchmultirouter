@@ -219,6 +219,7 @@ fn listing_title(metadata: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file_revision::rewrite_with_restored_mtime;
     use crate::json_projection::take_first_match_candidates;
     use tempfile::tempdir;
 
@@ -358,7 +359,6 @@ mod tests {
             assert_eq!(invalid.pop(), Some('}'));
             invalid.push(']');
             std::fs::write(&chat, invalid).unwrap();
-            let mtime = filetime::FileTime::from_last_modification_time(&chat.metadata().unwrap());
             let refresh = |cache: &mut FileCache<Option<SessionMeta>>| {
                 cache.refresh(|cache| scan_sessions_in_dir(temp.path(), cache))
             };
@@ -368,8 +368,7 @@ mod tests {
             }
             assert_eq!(cache.loads, 1);
 
-            std::fs::write(&chat, valid).unwrap();
-            filetime::set_file_mtime(&chat, mtime).unwrap();
+            rewrite_with_restored_mtime(&chat, || std::fs::write(&chat, &valid).unwrap());
             let sessions = refresh(&mut cache);
             assert_eq!(sessions.len(), 1);
             assert_eq!(sessions[0].title.as_deref(), Some("Restored prompt"));
@@ -415,8 +414,9 @@ mod tests {
 
             let metadata = chat.metadata().unwrap();
             let mtime = filetime::FileTime::from_last_modification_time(&metadata);
-            std::fs::write(&chat, session_json("original", "Updated prompt")).unwrap();
-            filetime::set_file_mtime(&chat, mtime).unwrap();
+            rewrite_with_restored_mtime(&chat, || {
+                std::fs::write(&chat, session_json("original", "Updated prompt")).unwrap();
+            });
             assert_eq!(metadata.len(), chat.metadata().unwrap().len());
             let sessions = refresh(&mut cache);
             assert_eq!(sessions[0].title.as_deref(), Some("Updated prompt"));
