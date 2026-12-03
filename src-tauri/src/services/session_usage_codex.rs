@@ -4270,6 +4270,7 @@ fn find_codex_pricing(conn: &rusqlite::Connection, model_id: &str) -> Option<Mod
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file_revision::rewrite_with_restored_mtime;
     use crate::services::session_usage::get_sync_state;
     use serde_json::json;
     use std::io::Write;
@@ -4306,7 +4307,6 @@ mod tests {
             }
         }
         // Snapshot construction is intentionally one table traversal. Measure
-    use crate::file_revision::rewrite_with_restored_mtime;
         // the production point lookup separately from that pass-start work.
         let pass = CodexSyncPass::load(&db)?;
         {
