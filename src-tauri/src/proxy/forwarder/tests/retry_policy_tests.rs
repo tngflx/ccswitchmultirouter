@@ -36,16 +36,16 @@ fn capacity_failure_response() -> ProxyResponse {
         StatusCode::OK,
         HeaderMap::new(),
         stream::iter(vec![Ok::<Bytes, std::io::Error>(Bytes::from_static(
-            b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_retry\"}}\n\nevent: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"type\":\"server_error\",\"message\":\"We're currently experiencing high demand\"}}}\n\n",
+            b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_retry\"}}\n\nevent: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"type\":\"server_is_overloaded\",\"message\":\"Selected model is at capacity\"}}}\n\n",
         ))]),
     )
 }
 
-fn empty_success_response() -> ProxyResponse {
+fn created_then_disconnected_response() -> ProxyResponse {
     ProxyResponse::streamed(
         StatusCode::OK,
         HeaderMap::new(),
-        stream::empty::<Result<Bytes, std::io::Error>>(),
+        one_chunk_then_error(created_response_event()),
     )
 }
 
@@ -56,7 +56,9 @@ async fn stream_retry_budget_clamps_callers_to_five_attempts() {
     let reconnector = StreamReconnector::new(
         Box::new(move || {
             reconnect_calls_for_factory.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async { Ok::<ProxyResponse, ProxyError>(empty_success_response()) })
+            Box::pin(async {
+                Ok::<ProxyResponse, ProxyError>(created_then_disconnected_response())
+            })
         }),
         Duration::ZERO,
     )

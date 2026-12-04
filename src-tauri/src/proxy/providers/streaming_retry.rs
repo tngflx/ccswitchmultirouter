@@ -910,16 +910,29 @@ fn classify_codex_replay_json(
 }
 
 fn is_settled_chat_replay_error(payload: &Value) -> bool {
-    // A response that also carries Chat choices or a non-failure lifecycle
-    // status cannot prove that it is safe to retry a dispatched POST.
+    // A response that also carries output or a non-failure lifecycle state
+    // cannot prove that it is safe to retry a dispatched POST.
     if payload.get("choices").is_some()
-        || payload.get("status").is_some_and(|status| {
-            !status.is_null()
-                && !matches!(status.as_str(), Some("error" | "failed"))
-                && !status
-                    .as_u64()
-                    .is_some_and(|code| (400..=599).contains(&code))
+        || payload
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| {
+                kind.starts_with("response.")
+                    && !matches!(kind, "response.failed" | "response.error")
+            })
+        || payload.pointer("/response/output").is_some_and(|output| {
+            !output.is_null() && !output.as_array().is_some_and(Vec::is_empty)
         })
+        || [payload.get("status"), payload.pointer("/response/status")]
+            .into_iter()
+            .flatten()
+            .any(|status| {
+                !status.is_null()
+                    && !matches!(status.as_str(), Some("error" | "failed"))
+                    && !status
+                        .as_u64()
+                        .is_some_and(|code| (400..=599).contains(&code))
+            })
     {
         return false;
     }
@@ -4975,6 +4988,18 @@ mod tests {
                 "response_pending",
             ),
             (
+                r#"{"type":"response.in_progress","error":{"code":"overloaded_error"}}"#,
+                "response_pending",
+            ),
+            (
+                r#"{"response":{"status":"queued"},"error":{"code":"overloaded_error"}}"#,
+                "response_pending",
+            ),
+            (
+                r#"{"response":{"status":"failed","output":[{"type":"function_call"}]},"error":{"code":"overloaded_error"}}"#,
+                "response_pending",
+            ),
+            (
                 r#"{"choices":[],"error":{"code":"overloaded_error"}}"#,
                 "response_pending",
             ),
@@ -5038,7 +5063,7 @@ mod tests {
                 r#"{"error":{"code":"usage_limit_reached","message":"Daily usage limit reached."}}"#,
                 "usage_limit_reached",
                 false,
-                Some("daily"),
+                Some("Daily"),
             ),
         ] {
             let replay = streamed_response(&[&body[..1], &body[1..], "\r\n\r\n"]);
