@@ -27,13 +27,13 @@ test("native process queries allow at least the monitor's eight-second budget", 
 test("native main-process and listener authorities use the existing bounded runner", () => {
   const main = section(
     desktop,
-    "pub(crate) fn detect_running_codex_main_process()",
-    "/// List only verified Codex Desktop shells.",
+    "fn probe_running_codex_main_process()",
+    "fn parse_windows_codex_main_process_output(",
   );
   const listener = section(
     desktop,
-    "fn codex_debug_endpoint_has_verified_desktop_listener(debug_port: u16, endpoint: IpAddr) -> bool {",
-    '#[cfg(any(target_os = "macos", target_os = "linux"))]',
+    "fn run_windows_cdp_listener_query(",
+    "fn codex_debug_endpoint_has_verified_desktop_listener(",
   );
   for (const source of [main, listener]) {
     assert.doesNotMatch(source, /\.output\(\)/);
@@ -63,11 +63,46 @@ test("async guardian and picker discovery await off-worker native checks", () =>
   );
   assert.match(
     guardianCycle,
-    /detect_running_codex_main_process_async\(\)\.await/,
+    /detect_running_codex_main_process_for_guardian\(\)\.await/,
   );
   assert.match(
     guardianCycle,
-    /pick_codex_page_targets_async\(&targets, \*port\)\.await/,
+    /discover_codex_page_targets_for_guardian\(&ports\)\.await/,
+  );
+  const processDiscovery = section(
+    desktop,
+    "pub(crate) async fn detect_running_codex_main_process_for_guardian(",
+    "pub(crate) fn detect_running_codex_main_process(",
+  );
+  assert.match(
+    processDiscovery,
+    /run_codex_native_query\(probe_running_codex_main_process\)\s*\.await/,
+  );
+  const guardianDiscovery = section(
+    desktop,
+    "pub(crate) async fn discover_codex_page_targets_for_guardian(",
+    "async fn discover_guardian_cdp_targets_with_snapshots<",
+  );
+  assert.match(
+    guardianDiscovery,
+    /discover_guardian_cdp_targets_with_snapshots\(\s*ports,\s*read_windows_cdp_listener_snapshot,/,
+  );
+  assert.match(
+    guardianDiscovery,
+    /pick_codex_page_targets_async\(&targets, port\)\.await/,
+  );
+  const windowsSnapshot = section(
+    desktop,
+    "async fn read_windows_cdp_listener_snapshot(",
+    "fn run_windows_cdp_listener_query(",
+  );
+  assert.match(
+    windowsSnapshot,
+    /run_codex_native_query\(crate::commands::query_codex_processes\)/,
+  );
+  assert.match(
+    windowsSnapshot,
+    /run_codex_native_query\(move \|\| run_windows_cdp_listener_query/,
   );
   const scheduling = section(
     desktop,
@@ -81,8 +116,13 @@ test("async guardian and picker discovery await off-worker native checks", () =>
   const discovery = section(
     desktop,
     "pub(crate) async fn list_cdp_targets(",
-    "#[cfg(test)]\nfn cdp_websocket_url_is_local",
+    "async fn read_cdp_targets(",
   );
   assert.match(discovery, /run_codex_native_query\(move \|\|/);
-  assert.match(discovery, /if !verify_listener\(endpoint\)\.await/);
+  const endpointChecks = section(
+    desktop,
+    "async fn list_cdp_targets_with_endpoint_checks<",
+    "fn cdp_websocket_endpoint(",
+  );
+  assert.match(endpointChecks, /if !verify_listener\(endpoint\)\.await/);
 });
