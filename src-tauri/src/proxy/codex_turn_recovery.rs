@@ -380,7 +380,14 @@ fn usage_limit_candidate_is_current(
     state: &RecoveryState,
     candidate: &UsageLimitCandidate,
 ) -> bool {
-    let now = Instant::now();
+    usage_limit_candidate_is_current_at(state, candidate, Instant::now())
+}
+
+fn usage_limit_candidate_is_current_at(
+    state: &RecoveryState,
+    candidate: &UsageLimitCandidate,
+    now: Instant,
+) -> bool {
     state.usage_limit.as_ref().is_some_and(|current| {
         current.turn == candidate.turn
             && current.proxy_observed_at == candidate.proxy_observed_at
@@ -887,6 +894,17 @@ pub(crate) fn reconcile_owner_accepted_turn(
     persist_states(&mut states)
 }
 
+fn prune_stale_recovery_states(states: &mut HashMap<String, RecoveryState>, now: Instant) {
+    states.retain(|_, state| {
+        !state.continuations.is_empty()
+            || state
+                .usage_limit
+                .as_ref()
+                .is_some_and(|candidate| candidate.has_current_observation(now))
+            || now.duration_since(state.updated_at) <= RECOVERY_STATE_TTL
+    });
+}
+
 fn reserve_recovery(context: &TurnRecoveryContext) -> Option<u32> {
     ensure_owner_ledger_loaded();
     if !context.desktop_eligible
@@ -898,14 +916,7 @@ fn reserve_recovery(context: &TurnRecoveryContext) -> Option<u32> {
 
     let now = Instant::now();
     let mut states = recovery_states().lock().ok()?;
-    states.retain(|_, state| {
-        !state.continuations.is_empty()
-            || state
-                .usage_limit
-                .as_ref()
-                .is_some_and(|candidate| candidate.has_current_observation(now))
-            || now.duration_since(state.updated_at) <= RECOVERY_STATE_TTL
-    });
+    prune_stale_recovery_states(&mut states, now);
     let state = states.entry(context.desktop_thread_id.clone()).or_default();
     if has_owner_transaction_for_current_epoch(state)
         || state.continuations.values().any(|operation| {
@@ -1557,6 +1568,10 @@ struct PersistedTurn {
 }
 
 fn ledger_from_states(states: &HashMap<String, RecoveryState>) -> RecoveryLedger {
+    ledger_from_states_at(states, Instant::now())
+}
+
+fn ledger_from_states_at(states: &HashMap<String, RecoveryState>, now: Instant) -> RecoveryLedger {
     RecoveryLedger {
         version: RECOVERY_LEDGER_VERSION,
         config_scope: crate::process_identity::config_scope_fingerprint(),
@@ -1565,7 +1580,7 @@ fn ledger_from_states(states: &HashMap<String, RecoveryState>) -> RecoveryLedger
             .values()
             .filter_map(|state| {
                 let context = state.tracked.as_ref()?;
-                (state.updated_at.elapsed() <= RECOVERY_STATE_TTL
+                (now.saturating_duration_since(state.updated_at) <= RECOVERY_STATE_TTL
                     || (state.submitted > 0 && !state.continuations.is_empty()))
                 .then(|| PersistedTurn {
                     context: context.clone(),
@@ -2105,7 +2120,10 @@ pub(crate) fn clear_native_usage_limit_candidates() {
 
 impl RecoveryStates {
     fn proxy_usage_limit_turns(&self) -> Vec<ProxyUsageLimitTurn> {
-        let now = Instant::now();
+        self.proxy_usage_limit_turns_at(Instant::now())
+    }
+
+    fn proxy_usage_limit_turns_at(&self, now: Instant) -> Vec<ProxyUsageLimitTurn> {
         self.threads
             .values()
             .filter_map(|state| state.usage_limit.as_ref())
@@ -2125,15 +2143,42 @@ impl RecoveryStates {
         conflicting_thread_ids: Vec<String>,
         complete: bool,
     ) {
-        self.apply_native_usage_limit_snapshot(Some(NativeUsageLimitSnapshot {
-            candidates: turns,
+        self.replace_native_usage_limit_snapshot_at(
+            turns,
             conflicting_thread_ids,
             complete,
-            ..Default::default()
-        }));
+            Instant::now(),
+        );
+    }
+
+    #[cfg(test)]
+    fn replace_native_usage_limit_snapshot_at(
+        &mut self,
+        turns: Vec<ObservedUsageLimitTurn>,
+        conflicting_thread_ids: Vec<String>,
+        complete: bool,
+        now: Instant,
+    ) {
+        self.apply_native_usage_limit_snapshot_at(
+            Some(NativeUsageLimitSnapshot {
+                candidates: turns,
+                conflicting_thread_ids,
+                complete,
+                ..Default::default()
+            }),
+            now,
+        );
     }
 
     fn apply_native_usage_limit_snapshot(&mut self, snapshot: Option<NativeUsageLimitSnapshot>) {
+        self.apply_native_usage_limit_snapshot_at(snapshot, Instant::now())
+    }
+
+    fn apply_native_usage_limit_snapshot_at(
+        &mut self,
+        snapshot: Option<NativeUsageLimitSnapshot>,
+        now: Instant,
+    ) {
         let Some(snapshot) = snapshot else {
             // An unavailable scan provides no new thread evidence. Retain
             // existing exact bindings only through their normal expiry.
@@ -2142,9 +2187,9 @@ impl RecoveryStates {
         };
         let complete = snapshot.complete;
         let scan_in_progress = snapshot.scan_in_progress;
-        merge_native_usage_limit_candidates(&mut self.threads, snapshot);
+        merge_native_usage_limit_candidates_at(&mut self.threads, snapshot, now);
         self.native_usage_limit_scan = Some(NativeUsageLimitScanReceipt {
-            verified_at: Instant::now(),
+            verified_at: now,
             verified_at_ms: chrono::Utc::now().timestamp_millis(),
             complete,
             scan_in_progress,
@@ -2163,16 +2208,19 @@ impl RecoveryStates {
     }
 
     fn usage_limit_resume_count(&self) -> UsageLimitResumeCount {
-        let scan = self
-            .native_usage_limit_scan
-            .as_ref()
-            .filter(|scan| scan.verified_at.elapsed() <= NATIVE_USAGE_LIMIT_CONFIRMATION_TTL);
+        self.usage_limit_resume_count_at(Instant::now())
+    }
+
+    fn usage_limit_resume_count_at(&self, now: Instant) -> UsageLimitResumeCount {
+        let scan = self.native_usage_limit_scan.as_ref().filter(|scan| {
+            now.saturating_duration_since(scan.verified_at) <= NATIVE_USAGE_LIMIT_CONFIRMATION_TTL
+        });
         let complete = scan.is_some_and(|scan| scan.complete);
         UsageLimitResumeCount {
             count: self
                 .threads
                 .values()
-                .filter_map(eligible_usage_limit_candidate)
+                .filter_map(|state| eligible_usage_limit_candidate_at(state, now))
                 .count(),
             complete,
             scan_state: match scan {
@@ -2195,6 +2243,14 @@ enum UsageLimitScanObservation {
 fn merge_native_usage_limit_candidates(
     states: &mut HashMap<String, RecoveryState>,
     snapshot: NativeUsageLimitSnapshot,
+) {
+    merge_native_usage_limit_candidates_at(states, snapshot, Instant::now())
+}
+
+fn merge_native_usage_limit_candidates_at(
+    states: &mut HashMap<String, RecoveryState>,
+    snapshot: NativeUsageLimitSnapshot,
+    now: Instant,
 ) {
     use UsageLimitScanObservation::{Conflicting, Native, ProxyMainChat};
 
@@ -2233,7 +2289,6 @@ fn merge_native_usage_limit_candidates(
         // from another renderer during the same scan.
         observed.insert(thread_id, Conflicting);
     }
-    let now = Instant::now();
     for confirmation in main_chat_proxy_turns
         .into_iter()
         .filter(ObservedUsageLimitTurn::is_valid_main_chat_proxy_turn)
@@ -2456,8 +2511,15 @@ fn native_terminal_turn_matches_active_state(
 }
 
 fn eligible_usage_limit_candidate(state: &RecoveryState) -> Option<&UsageLimitCandidate> {
+    eligible_usage_limit_candidate_at(state, Instant::now())
+}
+
+fn eligible_usage_limit_candidate_at(
+    state: &RecoveryState,
+    now: Instant,
+) -> Option<&UsageLimitCandidate> {
     let candidate = state.usage_limit.as_ref()?;
-    if !candidate.has_current_evidence(Instant::now())
+    if !candidate.has_current_evidence(now)
         || matches!(
             state.phase,
             RecoveryPhase::ActiveRequest
@@ -2827,6 +2889,7 @@ async fn wait_for_continuation_backoff(
     context: &TurnRecoveryContext,
     next_attempt: u32,
     binding_is_current: &impl Fn(&TurnRecoveryContext, u32) -> bool,
+    lease_now: impl Fn() -> Instant,
 ) -> bool {
     let until = tokio::time::Instant::now() + continuation_backoff(next_attempt);
     loop {
@@ -2859,7 +2922,7 @@ async fn wait_for_continuation_backoff(
                 &mut states,
                 context,
                 RecoveryPhase::ReservedRecovery,
-                Instant::now(),
+                lease_now(),
             )
         });
         if !lease_current {
@@ -2892,7 +2955,9 @@ async fn run_turn_recovery<Submit, SubmitFuture, Binding>(
         std::future::Future<Output = Result<crate::codex_desktop::CodexContinuationResult, String>>,
     Binding: Fn(&TurnRecoveryContext, u32) -> bool,
 {
-    if !wait_for_continuation_backoff(&context, next_attempt, &binding_is_current).await {
+    if !wait_for_continuation_backoff(&context, next_attempt, &binding_is_current, Instant::now)
+        .await
+    {
         return;
     }
     run_turn_recovery_with_deadline_reporter(
@@ -3852,33 +3917,37 @@ mod tests {
         );
         assert!(!states.contains_key(&turn.thread_id));
 
+        let observed_at = Instant::now();
+        let now = observed_at + RECOVERY_STATE_TTL + Duration::from_secs(1);
         let proxy = UsageLimitCandidate {
             turn: turn.clone(),
-            proxy_observed_at: Some(Instant::now() - RECOVERY_STATE_TTL - Duration::from_secs(1)),
+            proxy_observed_at: Some(observed_at),
             native_evidence: NativeUsageLimitEvidence::Absent,
         };
         let mut state = RecoveryState {
             usage_limit: Some(proxy),
             ..Default::default()
         };
-        assert!(eligible_usage_limit_candidate(&state).is_none());
-        state.updated_at = Instant::now();
+        assert!(eligible_usage_limit_candidate_at(&state, now).is_none());
+        state.updated_at = now;
         states.insert(turn.thread_id.clone(), state);
-        merge_native_usage_limit_candidates(
+        merge_native_usage_limit_candidates_at(
             &mut states,
             NativeUsageLimitSnapshot {
                 candidates: vec![turn.clone()],
                 complete: true,
                 ..Default::default()
             },
+            now,
         );
-        assert!(eligible_usage_limit_candidate(&states[&turn.thread_id]).is_some());
-        merge_native_usage_limit_candidates(
+        assert!(eligible_usage_limit_candidate_at(&states[&turn.thread_id], now).is_some());
+        merge_native_usage_limit_candidates_at(
             &mut states,
             NativeUsageLimitSnapshot {
                 complete: true,
                 ..Default::default()
             },
+            now,
         );
         assert!(!states.contains_key(&turn.thread_id));
     }
@@ -4272,17 +4341,20 @@ mod tests {
         );
         assert_eq!(states.usage_limit_resume_count().count, 0);
 
+        let observed_at = Instant::now();
+        let now = observed_at + RECOVERY_STATE_TTL + Duration::from_secs(1);
         // The proxy binding keeps its model even when only the native source
         // can still confirm the failed turn.
         let state = states.entry(thread_id.clone()).or_default();
+        state.updated_at = now;
         state.usage_limit = Some(UsageLimitCandidate {
             turn: known.clone(),
-            proxy_observed_at: Some(Instant::now() - RECOVERY_STATE_TTL - Duration::from_secs(1)),
+            proxy_observed_at: Some(observed_at),
             native_evidence: NativeUsageLimitEvidence::Absent,
         });
-        states.replace_native_usage_limit_snapshot(vec![native.clone()], Vec::new(), true);
-        assert_eq!(states.usage_limit_resume_count().count, 1);
-        let candidate = eligible_usage_limit_candidate(&states[&thread_id]).unwrap();
+        states.replace_native_usage_limit_snapshot_at(vec![native.clone()], Vec::new(), true, now);
+        assert_eq!(states.usage_limit_resume_count_at(now).count, 1);
+        let candidate = eligible_usage_limit_candidate_at(&states[&thread_id], now).unwrap();
         assert_eq!(candidate.turn, known);
         assert!(candidate.proxy_observed_at.is_some());
         assert_eq!(
@@ -4295,14 +4367,19 @@ mod tests {
             observed_at_ms: native.observed_at_ms + 1,
             ..native
         };
-        states.replace_native_usage_limit_snapshot(vec![reobserved.clone()], Vec::new(), true);
+        states.replace_native_usage_limit_snapshot_at(
+            vec![reobserved.clone()],
+            Vec::new(),
+            true,
+            now,
+        );
         let state = &states[&thread_id];
-        let candidate = eligible_usage_limit_candidate(state).unwrap();
+        let candidate = eligible_usage_limit_candidate_at(state, now).unwrap();
         assert_eq!(
             candidate.continuation_observation(),
             (reobserved.observed_at_ms, true)
         );
-        assert!(!usage_limit_candidate_is_current(state, &pending));
+        assert!(!usage_limit_candidate_is_current_at(state, &pending, now));
     }
 
     #[test]
@@ -4459,10 +4536,17 @@ mod tests {
                 })
             );
 
-            states.native_usage_limit_scan.as_mut().unwrap().verified_at =
-                Instant::now() - NATIVE_USAGE_LIMIT_CONFIRMATION_TTL - Duration::from_secs(1);
+            let verified_at = states.native_usage_limit_scan.as_ref().unwrap().verified_at;
             assert_eq!(
-                states.usage_limit_resume_count(),
+                states
+                    .usage_limit_resume_count_at(verified_at + NATIVE_USAGE_LIMIT_CONFIRMATION_TTL)
+                    .scan_state,
+                scan_state
+            );
+            let expired_at =
+                verified_at + NATIVE_USAGE_LIMIT_CONFIRMATION_TTL + Duration::from_secs(1);
+            assert_eq!(
+                states.usage_limit_resume_count_at(expired_at),
                 UsageLimitResumeCount::default()
             );
         }
@@ -4509,9 +4593,12 @@ mod tests {
 
         // So does a receipt that outlived its confirmation window.
         states.replace_native_usage_limit_snapshot(Vec::new(), Vec::new(), true);
-        states.native_usage_limit_scan.as_mut().unwrap().verified_at =
-            Instant::now() - NATIVE_USAGE_LIMIT_CONFIRMATION_TTL - Duration::from_secs(1);
-        assert_eq!(states.usage_limit_resume_count().scan_state, "unverified");
+        let verified_at = states.native_usage_limit_scan.as_ref().unwrap().verified_at;
+        let expired_at = verified_at + NATIVE_USAGE_LIMIT_CONFIRMATION_TTL + Duration::from_secs(1);
+        assert_eq!(
+            states.usage_limit_resume_count_at(expired_at).scan_state,
+            "unverified"
+        );
     }
 
     #[test]
@@ -4522,11 +4609,12 @@ mod tests {
             model: Some("gpt-test".into()),
             observed_at_ms: 200,
         };
+        let observed_at = Instant::now();
         let mut states = RecoveryStates::default();
         let state = states.entry(turn.thread_id.clone()).or_default();
         state.usage_limit = Some(UsageLimitCandidate {
             turn: turn.clone(),
-            proxy_observed_at: Some(Instant::now()),
+            proxy_observed_at: Some(observed_at),
             native_evidence: NativeUsageLimitEvidence::Absent,
         });
         assert_eq!(
@@ -4535,12 +4623,15 @@ mod tests {
         );
         assert_eq!(states.proxy_usage_limit_turns().len(), 1);
 
-        let publish = |states: &mut RecoveryStates, confirmation| {
-            states.apply_native_usage_limit_snapshot(Some(NativeUsageLimitSnapshot {
-                main_chat_proxy_turns: vec![confirmation],
-                complete: true,
-                ..Default::default()
-            }));
+        let publish = |states: &mut RecoveryStates, confirmation, now| {
+            states.apply_native_usage_limit_snapshot_at(
+                Some(NativeUsageLimitSnapshot {
+                    main_chat_proxy_turns: vec![confirmation],
+                    complete: true,
+                    ..Default::default()
+                }),
+                now,
+            );
         };
         for mismatched in [
             ObservedUsageLimitTurn {
@@ -4560,10 +4651,10 @@ mod tests {
                 ..turn.clone()
             },
         ] {
-            publish(&mut states, mismatched);
+            publish(&mut states, mismatched, observed_at);
             assert_eq!(states.usage_limit_resume_count().count, 0);
         }
-        publish(&mut states, turn.clone());
+        publish(&mut states, turn.clone(), observed_at);
         let count = states.usage_limit_resume_count();
         assert_eq!(count.count, 1);
         assert!(count.complete);
@@ -4589,23 +4680,30 @@ mod tests {
         );
         assert_eq!(states.proxy_usage_limit_turns().len(), 1);
 
-        publish(&mut states, turn.clone());
+        publish(&mut states, turn.clone(), observed_at);
         let state = states.get_mut(&turn.thread_id).unwrap();
         state.usage_limit.as_mut().unwrap().native_evidence =
             NativeUsageLimitEvidence::ConfirmedProxyMainChat {
-                confirmed_at: Instant::now()
-                    - NATIVE_USAGE_LIMIT_CONFIRMATION_TTL
-                    - Duration::from_secs(1),
+                confirmed_at: observed_at,
             };
-        assert!(eligible_usage_limit_candidate(state).is_none());
-        assert_eq!(states.proxy_usage_limit_turns().len(), 1);
+        let native_expired_at =
+            observed_at + NATIVE_USAGE_LIMIT_CONFIRMATION_TTL + Duration::from_secs(1);
+        assert!(eligible_usage_limit_candidate_at(state, native_expired_at).is_none());
+        assert_eq!(
+            states.proxy_usage_limit_turns_at(native_expired_at).len(),
+            1
+        );
 
-        let state = states.get_mut(&turn.thread_id).unwrap();
-        state.usage_limit.as_mut().unwrap().proxy_observed_at =
-            Some(Instant::now() - RECOVERY_STATE_TTL - Duration::from_secs(1));
-        publish(&mut states, turn.clone());
-        assert_eq!(states.usage_limit_resume_count().count, 0);
-        assert!(states.proxy_usage_limit_turns().is_empty());
+        let proxy_expired_at = observed_at + RECOVERY_STATE_TTL + Duration::from_secs(1);
+        states.get_mut(&turn.thread_id).unwrap().updated_at = proxy_expired_at;
+        publish(&mut states, turn.clone(), proxy_expired_at);
+        assert_eq!(
+            states.usage_limit_resume_count_at(proxy_expired_at).count,
+            0
+        );
+        assert!(states
+            .proxy_usage_limit_turns_at(proxy_expired_at)
+            .is_empty());
 
         states.clear_native_usage_limit_snapshot();
         assert_eq!(
@@ -4780,8 +4878,8 @@ mod tests {
         let mut states = RecoveryStates::default();
         states.replace_native_usage_limit_snapshot(vec![turn.clone()], Vec::new(), true);
 
-        let stale_at =
-            Instant::now() - NATIVE_USAGE_LIMIT_CONFIRMATION_TTL - Duration::from_secs(1);
+        let stale_at = Instant::now();
+        let now = stale_at + NATIVE_USAGE_LIMIT_CONFIRMATION_TTL + Duration::from_secs(1);
         states.native_usage_limit_scan.as_mut().unwrap().verified_at = stale_at;
         let candidate = states
             .get_mut(&turn.thread_id)
@@ -4796,28 +4894,30 @@ mod tests {
         let previous_confirmation = candidate.clone();
 
         assert_eq!(
-            states.usage_limit_resume_count(),
+            states.usage_limit_resume_count_at(now),
             UsageLimitResumeCount::default()
         );
-        assert!(!usage_limit_candidate_is_current(
+        assert!(!usage_limit_candidate_is_current_at(
             &states[&turn.thread_id],
-            &previous_confirmation
+            &previous_confirmation,
+            now
         ));
 
-        states.replace_native_usage_limit_snapshot(Vec::new(), Vec::new(), false);
-        let count = states.usage_limit_resume_count();
+        states.replace_native_usage_limit_snapshot_at(Vec::new(), Vec::new(), false, now);
+        let count = states.usage_limit_resume_count_at(now);
         assert_eq!(count.count, 0);
         assert!(!count.complete);
         assert!(count.scan_verified_at_ms.is_some());
 
-        states.replace_native_usage_limit_snapshot(vec![turn.clone()], Vec::new(), false);
-        let count = states.usage_limit_resume_count();
+        states.replace_native_usage_limit_snapshot_at(vec![turn.clone()], Vec::new(), false, now);
+        let count = states.usage_limit_resume_count_at(now);
         assert_eq!(count.count, 1);
         assert!(!count.complete);
         assert!(count.scan_verified_at_ms.is_some());
-        assert!(usage_limit_candidate_is_current(
+        assert!(usage_limit_candidate_is_current_at(
             &states[&turn.thread_id],
-            &previous_confirmation
+            &previous_confirmation,
+            now
         ));
     }
 
@@ -4936,42 +5036,50 @@ mod tests {
 
     #[test]
     fn invalid_owner_view_epoch_reads_are_bounded_without_retiring_mutation_evidence() {
-        let now = Instant::now();
+        let started = Instant::now();
+        let boundary = started + IDLE_OWNER_EPOCH_TTL;
+        let expired = boundary + Duration::from_secs(1);
         let mut states = HashMap::new();
         for index in 0..MAX_IDLE_OWNER_EPOCHS {
-            states.insert(format!("invalid-thread-{index}"), RecoveryState::default());
+            states.insert(
+                format!("invalid-thread-{index}"),
+                RecoveryState {
+                    updated_at: if index == 0 { started } else { boundary },
+                    ..RecoveryState::default()
+                },
+            );
         }
         assert!(!owner_epoch_capacity_allows(
             &mut states,
             "one-more-invalid",
-            now
+            boundary
         ));
         assert!(owner_epoch_capacity_allows(
             &mut states,
             "invalid-thread-0",
-            now
+            boundary
         ));
-        states.get_mut("invalid-thread-0").unwrap().updated_at =
-            now - IDLE_OWNER_EPOCH_TTL - Duration::from_secs(1);
         assert!(owner_epoch_capacity_allows(
             &mut states,
             "one-more-invalid",
-            now
+            expired
         ));
+        assert!(!states.contains_key("invalid-thread-0"));
+        assert_eq!(states.len(), MAX_IDLE_OWNER_EPOCHS - 1);
         let (epoch, operation) = owner_test_operation("bounded-evidence");
         assert!(authorize_owner_continuation_commit(&operation));
         finish_owner_continuation(&operation, OwnerContinuationOutcome::Uncertain);
-        let mut retained = recovery_states()
+        let retained = recovery_states()
             .lock()
             .unwrap()
             .remove(&epoch.thread_id)
             .unwrap();
-        retained.updated_at = now - RECOVERY_STATE_TTL - Duration::from_secs(1);
+        let after_recovery_ttl = retained.updated_at + RECOVERY_STATE_TTL + Duration::from_secs(1);
         states.insert(epoch.thread_id.clone(), retained);
         assert!(owner_epoch_capacity_allows(
             &mut states,
             "one-more-invalid",
-            now
+            after_recovery_ttl
         ));
         assert_eq!(
             states[&epoch.thread_id].continuations[&operation.operation_id].status,
@@ -5082,16 +5190,14 @@ mod tests {
         }
         let receipt = finish_owner_continuation(&operation, OwnerContinuationOutcome::Refused);
         assert!(!receipt.mutation_attempted);
-        let mut state = recovery_states()
+        let state = recovery_states()
             .lock()
             .unwrap()
             .remove(&automatic.desktop_thread_id)
             .unwrap();
-        state.updated_at = Instant::now() - RECOVERY_STATE_TTL - Duration::from_secs(1);
-        let mut ledger = ledger_from_states(&HashMap::from([(
-            automatic.desktop_thread_id.clone(),
-            state,
-        )]));
+        let expired_at = state.updated_at + RECOVERY_STATE_TTL + Duration::from_secs(1);
+        let states = HashMap::from([(automatic.desktop_thread_id.clone(), state)]);
+        let mut ledger = ledger_from_states_at(&states, expired_at);
         assert_eq!(ledger.turns.len(), 1, "the retained owner evidence must also retain its conservative old-chain cap beyond auto TTL");
         assert_eq!(ledger.turns[0].submitted, 1);
         ledger.saved_at -= RECOVERY_STATE_TTL.as_secs() as i64 + 1;
@@ -5294,11 +5400,31 @@ mod tests {
         assert!(receipt.mutation_attempted);
         begin_turn(&epoch.thread_id, false);
         mark_turn_completed(&epoch.thread_id);
-        {
-            let mut states = recovery_states().lock().unwrap();
-            let state = states.get_mut(&epoch.thread_id).unwrap();
-            state.updated_at = Instant::now() - RECOVERY_STATE_TTL - Duration::from_secs(1);
-        }
+        // Advance time only for an isolated map so the sweep cannot affect other tests.
+        let owner_state = recovery_states().lock().unwrap().remove(&epoch.thread_id);
+        let owner_state = owner_state.unwrap();
+        let updated_at = owner_state.updated_at;
+        let boundary = updated_at + RECOVERY_STATE_TTL;
+        let settled_thread = "settled-without-owner-evidence";
+        let mut states = HashMap::from([
+            (epoch.thread_id.clone(), owner_state),
+            (
+                settled_thread.to_owned(),
+                RecoveryState {
+                    updated_at,
+                    ..RecoveryState::default()
+                },
+            ),
+        ]);
+        prune_stale_recovery_states(&mut states, boundary);
+        assert!(states.contains_key(settled_thread));
+        prune_stale_recovery_states(&mut states, boundary + Duration::from_secs(1));
+        assert!(!states.contains_key(settled_thread));
+        let owner_state = states.remove(&epoch.thread_id).unwrap();
+        recovery_states()
+            .lock()
+            .unwrap()
+            .insert(epoch.thread_id.clone(), owner_state);
         let unrelated = context(&format!("unrelated-{}", uuid::Uuid::new_v4()), 0);
         assert_eq!(reserve_recovery(&unrelated), None);
         let unrelated_enabled = context(&format!("retention-sweep-{}", uuid::Uuid::new_v4()), 1);
@@ -5867,22 +5993,14 @@ mod tests {
         assert_eq!(reserve_recovery(&pending), Some(3));
         RECOVERY_PERSIST_CALLS.with(|calls| calls.set(0));
         assert!(continuation_backoff(3) > RECOVERY_STATE_TTL);
-        {
-            let mut states = recovery_states().lock().unwrap();
-            // Tokio's paused clock does not advance std::time::Instant. Age
-            // only this test's lease, without exposing expired global state
-            // that a parallel test's unrelated reservation could prune.
-            states
-                .get_mut(&pending.desktop_thread_id)
-                .unwrap()
-                .updated_at = Instant::now() - (RECOVERY_STATE_TTL - Duration::from_secs(60));
-        }
-        let beat_started = Instant::now();
+        let previous = recovery_states().lock().unwrap()[&pending.desktop_thread_id].updated_at;
+        let beat_at = previous + Duration::from_nanos(1);
         let binding_is_current = |_: &TurnRecoveryContext, _: u32| true;
         let mut wait = Box::pin(wait_for_continuation_backoff(
             &pending,
             3,
             &binding_is_current,
+            || beat_at,
         ));
         assert!(futures::poll!(wait.as_mut()).is_pending());
         {
@@ -5890,7 +6008,7 @@ mod tests {
             let state = states.get(&pending.desktop_thread_id).unwrap();
             assert_eq!(state.phase, RecoveryPhase::ReservedRecovery);
             assert_eq!(state.submitted, 2);
-            assert!(state.updated_at >= beat_started);
+            assert_eq!(state.updated_at, beat_at);
         }
         assert_eq!(
             RECOVERY_PERSIST_CALLS.with(std::cell::Cell::get),
@@ -5951,7 +6069,9 @@ mod tests {
             states.last_persisted_at,
             Some(started + continuation_backoff(3))
         );
-        assert_eq!(ledger_from_states(&states).turns.len(), 2);
+        let ended = started + continuation_backoff(3);
+        prune_stale_recovery_states(&mut states, ended);
+        assert_eq!(ledger_from_states_at(&states, ended).turns.len(), 2);
     }
 
     #[tokio::test(start_paused = true)]
