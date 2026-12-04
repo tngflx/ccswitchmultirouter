@@ -169,3 +169,17 @@ test("Unix listener and process-owner queries share a bounded budget", () => {
     /run_codex_native_query\(move \|\| probe_unix_cdp_listener\(port\)\)/,
   );
 });
+
+test("non-Windows runtime diagnostics supply typed process rows", () => {
+  const diagnostics = section(
+    commands,
+    "async fn codex_desktop_runtime_diagnostics(",
+    "fn codex_diagnostic_connection(",
+  );
+  const fallback = section(
+    diagnostics,
+    '#[cfg(not(target_os = "windows"))]',
+    "let discovery",
+  );
+  assert.match(fallback, /Vec::<CodexAppServerProcessDiagnostics>::new\(\)/);
+});

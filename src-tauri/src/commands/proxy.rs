@@ -1238,7 +1238,7 @@ async fn codex_desktop_runtime_diagnostics(
             .then(|| "Codex Desktop process query failed".to_string());
         (
             detected.ok().map(|process| process.is_some()),
-            Vec::new(),
+            Vec::<CodexAppServerProcessDiagnostics>::new(),
             detection_error,
         )
     };
