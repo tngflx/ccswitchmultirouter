@@ -19,8 +19,8 @@ use super::{
     apply_codex_upstream_model,
     codex::{codex_route_owns_request_model, validate_codex_catalog_request_model},
     codex_provider_text_only_input, inject_codex_chat_prompt_cache_key,
-    prepare_codex_native_responses_model, provider_needs_responses_namespace_flatten,
-    resolve_codex_cache_config, resolve_codex_chat_reasoning_config,
+    prepare_codex_native_responses_model, prepare_codex_request_reasoning_config,
+    provider_needs_responses_namespace_flatten, resolve_codex_cache_config,
     transform_codex_chat::{
         apply_hosted_tool_switches_to_chat_body, build_codex_tool_context_from_request,
         responses_to_chat_completions_with_reasoning_text_only_cache_and_history,
@@ -364,7 +364,8 @@ impl CodexThirdPartyRequestPolicy {
             .map(ToString::to_string);
         // Resolve model-scoped metadata while the original public identity is
         // still intact. Its wire ID may be another row's exact public ID.
-        let reasoning_config = resolve_codex_chat_reasoning_config(&self.provider, &logical_body);
+        let reasoning_config =
+            prepare_codex_request_reasoning_config(&self.provider, &mut logical_body);
         let text_only_override = codex_provider_text_only_input(&self.provider);
         let cache_config = resolve_codex_cache_config(&self.provider, &logical_body);
         apply_codex_upstream_model(&self.provider, &mut logical_body);

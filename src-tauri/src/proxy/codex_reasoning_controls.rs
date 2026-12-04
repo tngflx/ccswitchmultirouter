@@ -22,6 +22,12 @@ pub(crate) struct CodexReasoningProjection {
 }
 
 impl CodexReasoningProjection {
+    pub(crate) fn has_explicit_controls(body: &Value) -> bool {
+        CONTROL_PATHS
+            .iter()
+            .any(|path| body.pointer(path).is_some_and(|value| !value.is_null()))
+    }
+
     pub(crate) fn capture(body: &Value) -> Self {
         Self {
             controls: std::array::from_fn(|index| body.pointer(CONTROL_PATHS[index]).cloned()),

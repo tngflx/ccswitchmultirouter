@@ -3355,6 +3355,10 @@ mod tests {
                     selectable_efforts
                 );
                 if provider_id == "gateway-a" {
+                    let mut default_request = json!({"model": model_id, "input": "test"});
+                    prepare_codex_native_responses_model(&routed, &mut default_request)
+                        .expect("Sublyx uses the projected default for omitted effort");
+                    assert_eq!(default_request["reasoning"]["effort"], "medium");
                     assert_eq!(
                         request_capability.upstream.effort_map.get("max"),
                         Some(&"max".to_string())

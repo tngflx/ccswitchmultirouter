@@ -5,6 +5,7 @@
 //! ## 客户端检测
 //! 支持检测官方 Codex 客户端 (codex_vscode, codex_cli_rs)
 
+use super::codex_reasoning::{CapabilityConfidence, CodexReasoningEffort};
 use super::{AuthInfo, AuthStrategy, ProviderAdapter};
 use crate::codex_multirouter::catalog::{
     lookup_provider_catalog_model, provider_catalog_models, CatalogModelLookup,
@@ -22,6 +23,7 @@ use crate::provider::{
     AuthBinding, AuthBindingSource, CodexCacheConfig, CodexChatReasoningConfig,
     CodexOfficialAuthMode, Provider, ProviderMeta,
 };
+use crate::proxy::codex_reasoning_controls::CodexReasoningProjection;
 use crate::proxy::error::ProxyError;
 use crate::proxy::providers::codex_oauth_auth::{CodexAccountPoolPolicy, NATIVE_CODEX_ACCOUNT_ID};
 use crate::{
@@ -3577,6 +3579,24 @@ pub fn resolve_codex_chat_reasoning_config(
     provider: &Provider,
     body: &JsonValue,
 ) -> Option<CodexChatReasoningConfig> {
+    resolve_codex_request_reasoning(provider, body).map(|(config, _)| config)
+}
+
+pub(crate) fn prepare_codex_request_reasoning_config(
+    provider: &Provider,
+    body: &mut JsonValue,
+) -> Option<CodexChatReasoningConfig> {
+    let (config, default_effort) = resolve_codex_request_reasoning(provider, body)?;
+    if let Some(effort) = default_effort {
+        body["reasoning"]["effort"] = JsonValue::String(effort.as_str().to_string());
+    }
+    Some(config)
+}
+
+fn resolve_codex_request_reasoning(
+    provider: &Provider,
+    body: &JsonValue,
+) -> Option<(CodexChatReasoningConfig, Option<CodexReasoningEffort>)> {
     let requested_model = body
         .get("model")
         .and_then(JsonValue::as_str)
@@ -3614,14 +3634,33 @@ pub fn resolve_codex_chat_reasoning_config(
     let inferred = infer_codex_chat_reasoning_config(provider, body);
 
     if let Some(capability) = resolved.capability {
+        // The maintained Sublyx contract is also the default shown in the
+        // picker for imports without model evidence. Use it when the client
+        // leaves effort unset so the gateway cannot choose a different tier.
+        let default_effort = if capability.source.as_deref() == Some("sublyx")
+            && capability.confidence == Some(CapabilityConfidence::Maintained)
+            && body.is_object()
+            && body.get("reasoning").is_none_or(JsonValue::is_object)
+            && !CodexReasoningProjection::has_explicit_controls(body)
+            && crate::reasoning_capabilities::provider_metadata::detect_platform(provider)
+                == Some("sublyx")
+        {
+            capability
+                .default_effort
+                .as_deref()
+                .and_then(|effort| effort.parse().ok())
+        } else {
+            None
+        };
         let config = codex_chat_reasoning_config_from_capability(capability);
         // Qwen/vLLM 输出预算安全下限与能力来源正交：能力派生配置同样需要。
         // 注意：这里只补预算下限，不纠正 thinking_param——能力声明是 thinking
         // 开关的权威来源，不得被推断覆盖（见 apply_qwen_vllm_safety_defaults）。
-        return Some(match inferred {
+        let config = match inferred {
             Some(inferred) => apply_qwen_vllm_safety_defaults(config, &inferred),
             None => config,
-        });
+        };
+        return Some((config, default_effort));
     }
 
     // Compatibility only: old provider-wide transport settings remain usable
@@ -3634,14 +3673,15 @@ pub fn resolve_codex_chat_reasoning_config(
         let mut config = normalize_codex_chat_reasoning_config(config);
         // 用户显式声明了厂商参数：声明本身即关闭契约，none 可翻译为上游关闭信号。
         config.disable_contract = true;
-        return Some(match inferred {
+        let config = match inferred {
             Some(inferred) => merge_qwen_vllm_reasoning_defaults(config, inferred),
             None => config,
-        });
+        };
+        return Some((config, None));
     }
 
     // Finally, conservative platform/model transport inference.
-    inferred
+    inferred.map(|config| (config, None))
 }
 
 /// Apply the canonical logical request once, keeping native Responses controls
@@ -3670,17 +3710,20 @@ fn apply_codex_native_reasoning_controls(
     use super::transform_codex_chat::{
         apply_reasoning_options, normalized_codex_reasoning_request,
     };
-    use crate::proxy::codex_reasoning_controls::CodexReasoningProjection;
     use serde_json::json;
 
     let mut logical = normalized_codex_reasoning_request(body)?;
+    let resolved = resolve_codex_request_reasoning(provider, body);
+    if let Some((_, Some(effort))) = &resolved {
+        logical["reasoning"]["effort"] = json!(effort.as_str());
+    }
     let effort = logical
         .pointer("/reasoning/effort")
         .and_then(JsonValue::as_str);
     let enabled = logical
         .pointer("/reasoning/enabled")
         .and_then(JsonValue::as_bool);
-    let Some(mut config) = resolve_codex_chat_reasoning_config(provider, &logical) else {
+    let Some((mut config, _)) = resolved else {
         if effort == Some("ultra") {
             return Err(ProxyError::TransformError(
                 "reasoning effort `ultra` cannot be mapped without a declared Provider contract"
@@ -9803,6 +9846,7 @@ wire_api = "chat"
             "modelCatalog": {"models": [{"model": "gpt-6.1-sol"}, {"model": "gpt-6.2-astra"}]}
         }));
         for (model, effort, expected) in [
+            ("gpt-6.1-sol", "medium", "medium"),
             ("gpt-6.1-sol", "xhigh", "xhigh"),
             ("gpt-6.1-sol", "max", "max"),
             ("gpt-6.1-sol", "ultra", "max"),
@@ -9826,6 +9870,24 @@ wire_api = "chat"
             assert_eq!(native["reasoning"], json!({"effort": expected}));
             assert!(native.get("thinking").is_none());
         }
+    }
+
+    #[test]
+    fn sublyx_native_chat_uses_the_default_only_for_omitted_reasoning_intent() {
+        let provider = create_provider(json!({
+            "baseUrl": "https://sublyx.org/v1",
+            "modelCatalog": {"models": [{"model": "gpt-6.1-sol"}]}
+        }));
+        let mut body = json!({"model": "gpt-6.1-sol", "messages": []});
+        apply_codex_native_chat_reasoning(&provider, &mut body).unwrap();
+        assert_eq!(body["reasoning"]["effort"], "medium");
+
+        body["reasoning"] = JsonValue::Null;
+        apply_codex_native_chat_reasoning(&provider, &mut body).unwrap();
+        assert_eq!(body.get("reasoning"), Some(&JsonValue::Null));
+
+        body["reasoning"] = json!({"enabled": false});
+        assert!(apply_codex_native_chat_reasoning(&provider, &mut body).is_err());
     }
 
     #[test]

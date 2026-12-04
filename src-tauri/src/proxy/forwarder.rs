@@ -3274,8 +3274,10 @@ impl RequestForwarder {
             } else {
                 // Keep the selected public row authoritative for metadata;
                 // only then replace its model with the upstream wire identity.
-                let reasoning_config =
-                    super::providers::resolve_codex_chat_reasoning_config(provider, &mapped_body);
+                let reasoning_config = super::providers::prepare_codex_request_reasoning_config(
+                    provider,
+                    &mut mapped_body,
+                );
                 let text_only_override = super::providers::codex_provider_text_only_input(provider);
                 let cache_config =
                     super::providers::resolve_codex_cache_config(provider, &mapped_body);
