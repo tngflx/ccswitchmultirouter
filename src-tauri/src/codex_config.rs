@@ -736,19 +736,35 @@ pub(crate) fn restore_retired_codex_settings_for_backfill(
     observed: &str,
     saved: &str,
 ) -> Result<Option<String>, AppError> {
+    restore_saved_codex_config_fields(observed, saved, &[&[RETIRED_CODEX_RESPONSE_STORAGE_KEY]])
+}
+
+fn restore_saved_codex_config_fields(
+    observed: &str,
+    saved: &str,
+    groups: &[&[&str]],
+) -> Result<Option<String>, AppError> {
     let saved = saved.parse::<DocumentMut>().map_err(|_| {
         AppError::Config("Invalid saved Codex TOML during config backfill".to_string())
     })?;
-    let Some((key, item)) = saved
-        .as_table()
-        .get_key_value(RETIRED_CODEX_RESPONSE_STORAGE_KEY)
-    else {
+    let mut fields = groups
+        .iter()
+        .filter(|group| group.iter().any(|field| saved.get(field).is_some()))
+        .flat_map(|group| group.iter().copied())
+        .peekable();
+    if fields.peek().is_none() {
         return Ok(None);
-    };
+    }
     let mut document = observed.parse::<DocumentMut>().map_err(|_| {
         AppError::Config("Invalid observed Codex TOML during config backfill".to_string())
     })?;
-    document.as_table_mut().insert_formatted(key, item.clone());
+    for field in fields {
+        if let Some((key, item)) = saved.as_table().get_key_value(field) {
+            document.as_table_mut().insert_formatted(key, item.clone());
+        } else {
+            document.as_table_mut().remove(field);
+        }
+    }
     Ok(Some(document.to_string()))
 }
 
@@ -12256,14 +12272,22 @@ pub fn restore_codex_settings_for_backfill(
         restore_codex_provider_token_for_backfill(settings, template_settings)?;
     }
 
-    // Native projection omits this key, but that omission is not an edit to
-    // a saved/imported provider snapshot. Keep it through switch-away backfill.
+    // Keep the saved legacy profiles and selector together. Native config
+    // preserves its own profiles across switches, so they cannot reconstruct
+    // a provider's saved profile overrides.
     if let Some((text, saved)) = settings
         .get_mut("config")
         .zip(template_settings.get("config").and_then(Value::as_str))
     {
         if let Some(observed) = text.as_str() {
-            if let Some(restored) = restore_retired_codex_settings_for_backfill(observed, saved)? {
+            if let Some(restored) = restore_saved_codex_config_fields(
+                observed,
+                saved,
+                &[
+                    &[RETIRED_CODEX_RESPONSE_STORAGE_KEY],
+                    &["profile", "profiles"],
+                ],
+            )? {
                 *text = Value::String(restored);
             }
         }
@@ -19586,6 +19610,44 @@ wire_api = "responses"
                 .is_some(),
             "backfill should not rewrite user-selected provider tables"
         );
+    }
+
+    #[test]
+    fn backfill_preserves_saved_codex_profiles_over_native_overrides() {
+        let mut live_settings = json!({
+            "config": r#"model_provider = "live_vendor"
+profile = "personal"
+
+[profiles.personal]
+model = "native-model"
+"#,
+        });
+        let template_settings = json!({
+            "config": r#"model_provider = "stored_vendor"
+profile = "work"
+disable_response_storage = true
+
+[profiles.work]
+model_provider = "stored_vendor"
+model = "stored-model"
+"#,
+        });
+        restore_codex_settings_for_backfill(&mut live_settings, &template_settings, false).unwrap();
+
+        let config = live_settings["config"].as_str().unwrap();
+        let parsed: toml::Value = toml::from_str(config).unwrap();
+        assert_eq!(parsed["model_provider"].as_str(), Some("live_vendor"));
+        assert_eq!(parsed["profile"].as_str(), Some("work"));
+        assert_eq!(
+            parsed["profiles"]["work"]["model_provider"].as_str(),
+            Some("stored_vendor")
+        );
+        assert_eq!(
+            parsed["profiles"]["work"]["model"].as_str(),
+            Some("stored-model")
+        );
+        assert!(parsed["profiles"].get("personal").is_none());
+        assert_eq!(parsed["disable_response_storage"].as_bool(), Some(true));
     }
 
     #[test]

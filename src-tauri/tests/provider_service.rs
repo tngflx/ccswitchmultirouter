@@ -1508,7 +1508,10 @@ base_url = "https://rightcode.example/v1"
 wire_api = "responses"
 requires_openai_auth = true
 "#;
-    write_codex_live_atomic(&legacy_auth, Some(provider_a_config))
+    let native_config = format!(
+        "profile = \"personal\"\n{provider_a_config}\n[profiles.personal]\nmodel = \"native-model\"\n"
+    );
+    write_codex_live_atomic(&legacy_auth, Some(&native_config))
         .expect("seed existing codex live config");
 
     let mut initial_config = MultiAppConfig::default();
@@ -1580,6 +1583,16 @@ requires_openai_auth = true
 
     ProviderService::switch(&state, AppType::Codex, "provider-b")
         .expect("switch to provider b should succeed");
+    let live_config = std::fs::read_to_string(cc_switch_lib::get_codex_config_path())
+        .expect("read native config");
+    let live: toml::Value = toml::from_str(&live_config).expect("parse native config");
+    assert_eq!(live["profile"].as_str(), Some("personal"));
+    assert_eq!(
+        live["profiles"]["personal"]["model"].as_str(),
+        Some("native-model")
+    );
+    assert!(live["profiles"].get("work").is_none());
+
     ProviderService::switch(&state, AppType::Codex, "provider-c")
         .expect("switch to provider c should succeed");
 
@@ -1617,6 +1630,12 @@ requires_openai_auth = true
         Some("aihubmix"),
         "profile overrides should be restored to provider b's storage-specific id"
     );
+    assert_eq!(parsed["profile"].as_str(), Some("work"));
+    assert_eq!(
+        parsed["profiles"]["work"]["model"].as_str(),
+        Some("gpt-5.4")
+    );
+    assert!(parsed["profiles"].get("personal").is_none());
 }
 
 #[test]
