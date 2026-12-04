@@ -891,9 +891,9 @@ fn classify_codex_replay_json(
             return Err(ReconnectFailure::unverified_codex_replay(Some(terminal)));
         }
         if !matches!(stage, ReconnectStage::CodexAnthropic)
-            || !payload
+            || payload
                 .get("type")
-                .is_none_or(|kind| kind.as_str() == Some("error"))
+                .is_some_and(|kind| kind.as_str() != Some("error"))
             || !["/error/type", "/error/code"].iter().any(|field| {
                 payload
                     .pointer(field)
