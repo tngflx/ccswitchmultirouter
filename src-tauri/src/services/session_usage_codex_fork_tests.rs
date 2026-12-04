@@ -267,6 +267,222 @@ fn assert_unverified(
     Ok(())
 }
 
+fn paginated_subagent_prefix() -> Vec<Value> {
+    let mut root = meta(CHILD, None, "2026-07-10T03:00:05Z");
+    root["payload"]["history_mode"] = json!("paginated");
+    root["payload"]["source"] = json!({
+        "subagent": { "thread_spawn": { "parent_thread_id": PARENT } }
+    });
+    vec![
+        root,
+        context(CHILD_TURN, MODEL_A, "2026-07-10T03:00:05.001Z"),
+        record(
+            "2026-07-10T03:00:05.002Z",
+            "response_item",
+            json!({
+                "type": "message", "role": "user",
+                "content": [{ "type": "input_text", "text": "fixture child input" }]
+            }),
+        ),
+    ]
+}
+
+fn sync_without_parent(db: &Database, child: &Path) -> Result<CodexFileSyncResult, AppError> {
+    let mut pass = CodexSyncPass::load(db)?;
+    let index = build_rollout_index(&[child.to_path_buf()]);
+    sync_single_codex_file(db, child, &index, &mut pass)
+}
+
+#[test]
+#[serial_test::serial]
+fn paginated_history_free_subagent_imports_and_appends_without_parent() -> Result<(), AppError> {
+    for (directory, padding, last) in [
+        ("archived_sessions", 0, Some(60)),
+        ("sessions/2026/07/10", 256 * 1024, None),
+    ] {
+        clear_codex_replay_caches();
+        let dir = tempdir().unwrap();
+        let db = Database::memory()?;
+        let rollout_dir = dir.path().join(directory);
+        fs::create_dir_all(&rollout_dir).unwrap();
+        let child = rollout(&rollout_dir, CHILD);
+        let mut records = paginated_subagent_prefix();
+        records.push(settings(json!(CHILD)));
+        records.push(token(60, last, LIVE_TIME));
+        records.push(record(
+            LIVE_TIME,
+            "response_item",
+            json!({"type": "message", "role": "assistant", "text": "x".repeat(padding)}),
+        ));
+        number_records(&mut records);
+        write_records(&child, &records);
+        CODEX_SNAPSHOT_PARSE_COUNT.with(|count| count.set(0));
+
+        let initial = sync_without_parent(&db, &child)?;
+        assert_eq!(
+            (initial.imported, initial.skipped, initial.deferred),
+            (1, 0, false)
+        );
+        assert_eq!(rows(&db)?, vec![expected_live(1, 60)]);
+        CODEX_SNAPSHOT_PARSE_COUNT.with(|count| assert_eq!(count.get(), 1));
+
+        let mut appended = token(100, None, "2026-07-10T03:00:09Z");
+        appended["ordinal"] = json!(records.len() as u64);
+        let appended_bytes = appended.to_string().len() as u64 + 1;
+        append_records(&child, &[appended]);
+        clear_codex_replay_caches();
+        CODEX_SNAPSHOT_PARSE_COUNT.with(|count| count.set(0));
+        CODEX_SNAPSHOT_BYTES_READ.with(|bytes| bytes.set(0));
+        CODEX_SNAPSHOT_VERIFY_BYTES_READ.with(|bytes| bytes.set(0));
+
+        let append = sync_without_parent(&db, &child)?;
+        assert_eq!(
+            (append.imported, append.skipped, append.deferred),
+            (1, 0, false)
+        );
+        assert_eq!(take_codex_append_bytes_read(&child), appended_bytes);
+        for _ in 0..2 {
+            let unchanged = sync_without_parent(&db, &child)?;
+            assert_eq!(
+                (unchanged.imported, unchanged.skipped, unchanged.deferred),
+                (0, 0, false)
+            );
+        }
+        assert_eq!(take_codex_append_bytes_read(&child), 0);
+        assert_eq!(rows(&db)?, vec![expected_live(1, 60), expected_live(2, 40)]);
+        CODEX_SNAPSHOT_PARSE_COUNT.with(|count| assert_eq!(count.get(), 0));
+        CODEX_SNAPSHOT_BYTES_READ.with(|bytes| assert_eq!(bytes.get(), 0));
+        CODEX_SNAPSHOT_VERIFY_BYTES_READ.with(|bytes| assert_eq!(bytes.get(), 0));
+        CODEX_PENDING_WARNING_PATHS.with(|paths| assert!(!paths.borrow().contains(&child)));
+
+        let conn = lock_conn!(db.conn);
+        let metadata: (i64, String, String, String) = conn.query_row(
+            "SELECT is_subagent, parent_thread_id, model, file_path
+             FROM codex_usage_sessions WHERE session_id=?1",
+            [CHILD],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+        assert_eq!(
+            metadata,
+            (
+                1,
+                PARENT.to_string(),
+                MODEL_B.to_string(),
+                child.to_string_lossy().into_owned()
+            )
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[serial_test::serial]
+fn unchanged_incomplete_paginated_subagent_skips_proof_and_recovers_after_file_changes(
+) -> Result<(), AppError> {
+    for padding in [0, 256 * 1024] {
+        for change in ["append", "replacement", "same-stamp rewrite"] {
+            clear_codex_replay_caches();
+            let dir = tempdir().unwrap();
+            let db = Database::memory()?;
+            let child = rollout(dir.path(), CHILD);
+            let mut records = paginated_subagent_prefix();
+            records.push(record(
+                "2026-07-10T03:00:05.003Z",
+                "response_item",
+                json!({"type": "message", "role": "assistant", "text": "x".repeat(padding)}),
+            ));
+            let marker_index = records.len();
+            let append = change == "append";
+            if !append {
+                records.push(settings(json!(OTHER)));
+                records.push(token(60, Some(60), LIVE_TIME));
+            }
+            number_records(&mut records);
+            write_records(&child, &records);
+            let original = fs::metadata(&child).unwrap();
+            let verify_bytes = if FileRevision::read(&child).is_some() {
+                0
+            } else {
+                original.len()
+            };
+
+            CODEX_COPIED_CHILD_INSPECTION_CALLS.with(|count| count.set(0));
+            assert_unverified(&db, &child, &sync_without_parent(&db, &child)?)?;
+            CODEX_COPIED_CHILD_INSPECTION_CALLS.with(|count| assert_eq!(count.get(), 1));
+            CODEX_COPIED_CHILD_INSPECTION_CALLS.with(|count| count.set(0));
+            CODEX_SNAPSHOT_PARSE_COUNT.with(|count| count.set(0));
+            CODEX_SNAPSHOT_BYTES_READ.with(|bytes| bytes.set(0));
+            CODEX_SNAPSHOT_VERIFY_BYTES_READ.with(|bytes| bytes.set(0));
+            for _ in 0..3 {
+                assert_unverified(&db, &child, &sync_without_parent(&db, &child)?)?;
+            }
+            CODEX_COPIED_CHILD_INSPECTION_CALLS.with(|count| assert_eq!(count.get(), 0));
+            CODEX_SNAPSHOT_PARSE_COUNT.with(|count| assert_eq!(count.get(), 0));
+            CODEX_SNAPSHOT_BYTES_READ.with(|bytes| assert_eq!(bytes.get(), 0));
+            CODEX_SNAPSHOT_VERIFY_BYTES_READ
+                .with(|bytes| assert_eq!(bytes.get(), 3 * verify_bytes));
+
+            if append {
+                records.push(settings(json!(CHILD)));
+                records.push(token(60, Some(60), LIVE_TIME));
+                number_records(&mut records);
+                append_records(&child, &records[marker_index..]);
+            } else {
+                records[marker_index]["payload"]["thread_id"] = json!(CHILD);
+                if change == "replacement" {
+                    fs::rename(&child, dir.path().join("previous-rollout")).unwrap();
+                }
+                write_records(&child, &records);
+                let modified = original.modified().unwrap();
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&child)
+                    .unwrap()
+                    .set_modified(modified)
+                    .unwrap();
+                let corrected = fs::metadata(&child).unwrap();
+                assert_eq!(corrected.len(), original.len(), "{change}");
+                assert_eq!(corrected.modified().unwrap(), modified, "{change}");
+            }
+            let recovered = sync_without_parent(&db, &child)?;
+            assert_eq!(
+                (recovered.imported, recovered.skipped, recovered.deferred),
+                (1, 0, false),
+                "{change} with {padding} bytes of padding"
+            );
+            CODEX_COPIED_CHILD_INSPECTION_CALLS.with(|count| assert_eq!(count.get(), 1));
+            CODEX_SNAPSHOT_PARSE_COUNT.with(|count| assert_eq!(count.get(), 1));
+            assert_eq!(sync_without_parent(&db, &child)?.imported, 0);
+            assert_eq!(rows(&db)?, vec![expected_live(1, 60)]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[serial_test::serial]
+fn paginated_subagent_with_usage_or_foreign_metadata_before_own_settings_stays_deferred(
+) -> Result<(), AppError> {
+    for ambiguous_record in [
+        token(100, Some(100), "2026-07-10T03:00:05.003Z"),
+        meta(PARENT, None, "2026-07-10T03:00:05.003Z"),
+    ] {
+        clear_codex_replay_caches();
+        let dir = tempdir().unwrap();
+        let db = Database::memory()?;
+        let child = rollout(dir.path(), CHILD);
+        let mut records = paginated_subagent_prefix();
+        records.push(ambiguous_record);
+        records.push(settings(json!(CHILD)));
+        records.push(token(160, Some(60), LIVE_TIME));
+        number_records(&mut records);
+        write_records(&child, &records);
+
+        assert_unverified(&db, &child, &sync_without_parent(&db, &child)?)?;
+    }
+    Ok(())
+}
+
 #[test]
 #[serial_test::serial]
 fn unchanged_child_missing_copied_parent_prefix_skips_tail_and_recovers_same_stamp_rewrite(

@@ -88,25 +88,8 @@ pub fn cancel_orchestration_run(
     if run_id.trim().is_empty() {
         return Err("run_id is required".into());
     }
-    let Some(mut run) = state
-        .db
-        .get_orchestration_run(&run_id)
-        .map_err(|error| error.to_string())?
-    else {
-        return Ok(false);
-    };
-    if run.finished_at.is_some() || run.status != "running" {
-        return Ok(false);
-    }
-    let requested = crate::proxy::orchestration_runtime::request_cancel(&run_id);
-    if requested {
-        run.status = "cancellation_requested".to_string();
-        state
-            .db
-            .save_orchestration_run(&run)
-            .map_err(|error| error.to_string())?;
-    }
-    Ok(requested)
+    crate::proxy::orchestration_runtime::request_cancel(&state.db, &run_id)
+        .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

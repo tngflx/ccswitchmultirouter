@@ -7,8 +7,8 @@ import JsonEditor from "@/components/JsonEditor";
 import { Button } from "@/components/ui/button";
 import { configApi } from "@/lib/api";
 import {
-  isCodexGoalModeEnabled,
-  setCodexGoalMode,
+  readCodexGoalModeOverride,
+  setCodexGoalModeOverride,
 } from "@/utils/providerConfigUtils";
 
 const DEFAULT_CODEX_GLOBAL_CONFIG = `# Shared Codex configuration
@@ -107,6 +107,8 @@ export function CodexGlobalConfigSettings() {
     );
   }
 
+  const goalModeOverride = readCodexGoalModeOverride(value);
+
   return (
     <div className="space-y-4">
       <div className="rounded-lg border border-blue-500/20 bg-blue-500/5 p-4">
@@ -118,26 +120,55 @@ export function CodexGlobalConfigSettings() {
         </p>
       </div>
 
-      <label className="flex items-start justify-between gap-4 rounded-md border border-border-default p-3">
+      <label className="flex flex-wrap items-start justify-between gap-3 rounded-md border border-border-default p-3">
         <span className="space-y-1">
           <span className="block text-sm font-medium text-foreground">
             {t("codexGlobalConfig.goalMode")}
           </span>
-          <span className="block text-xs leading-relaxed text-muted-foreground">
+          <span
+            id="codex-goal-mode-description"
+            className="block text-xs leading-relaxed text-muted-foreground"
+          >
             {t("codexGlobalConfig.goalModeDescription")}
           </span>
         </span>
-        <input
+        <select
           aria-label={t("codexGlobalConfig.goalMode")}
-          type="checkbox"
-          checked={isCodexGoalModeEnabled(value)}
-          onChange={(event) =>
-            setValue((current) =>
-              setCodexGoalMode(current, event.target.checked),
-            )
+          aria-describedby="codex-goal-mode-description"
+          value={
+            goalModeOverride === undefined
+              ? "unavailable"
+              : String(goalModeOverride)
           }
-          className="mt-0.5 h-4 w-4 rounded border-border-default text-blue-500 focus:ring-blue-500"
-        />
+          disabled={goalModeOverride === undefined}
+          onChange={(event) => {
+            const selection = event.target.value;
+            if (
+              selection !== "null" &&
+              selection !== "true" &&
+              selection !== "false"
+            )
+              return;
+            setValue((current) =>
+              setCodexGoalModeOverride(
+                current,
+                selection === "null" ? null : selection === "true",
+              ),
+            );
+          }}
+          className="rounded-md border border-border-default bg-background px-2 py-1 text-sm text-foreground disabled:opacity-50"
+        >
+          {goalModeOverride === undefined && (
+            <option value="unavailable">
+              {t("codexGlobalConfig.goalModeUnavailable")}
+            </option>
+          )}
+          <option value="null">{t("codexGlobalConfig.goalModeInherit")}</option>
+          <option value="true">{t("codexGlobalConfig.goalModeEnable")}</option>
+          <option value="false">
+            {t("codexGlobalConfig.goalModeDisable")}
+          </option>
+        </select>
       </label>
 
       <div className="space-y-2">

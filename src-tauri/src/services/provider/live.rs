@@ -458,7 +458,7 @@ fn remove_toml_table_like(target: &mut dyn TableLike, source: &dyn TableLike) {
 
 // Codex common config 只允许保存跨 provider 的用户偏好；provider 私有字段必须过滤，
 // 否则 official/provider 切换时会继承旧 router 的模型目录或本地 base_url。
-fn strip_codex_common_config_provider_fields(doc: &mut DocumentMut) {
+pub(crate) fn strip_codex_common_config_provider_fields(doc: &mut DocumentMut) {
     for key in [
         "model",
         "model_provider",
@@ -471,6 +471,11 @@ fn strip_codex_common_config_provider_fields(doc: &mut DocumentMut) {
         doc.as_table_mut().remove(key);
     }
     doc.as_table_mut().remove("model_providers");
+    // Legacy Codex profile selectors and provider-specific endpoint toggles
+    // are native routing state, never provider-agnostic common preferences.
+    for key in ["profile", "profiles", "chatgpt_base_url", "oss_provider"] {
+        doc.as_table_mut().remove(key);
+    }
 }
 
 // 解析并净化 Codex common config，调用方再决定是 merge、remove 还是 subset 检测。
@@ -480,6 +485,195 @@ fn parse_codex_common_config_snippet(snippet: &str) -> Result<DocumentMut, AppEr
         .map_err(|e| AppError::Message(format!("Invalid Codex common config snippet: {e}")))?;
     strip_codex_common_config_provider_fields(&mut doc);
     Ok(doc)
+}
+
+/// Parse and canonicalize a Codex common-config snippet before persistence.
+pub(crate) fn sanitize_codex_common_config_snippet(snippet: &str) -> Result<String, AppError> {
+    Ok(parse_codex_common_config_snippet(snippet)?.to_string())
+}
+
+/// A user-initiated Common Config save, not a provider snapshot. Only the
+/// edited paths take precedence over currently live values.
+pub(crate) struct CodexCommonConfigEdit {
+    old: DocumentMut,
+    new: DocumentMut,
+}
+
+impl CodexCommonConfigEdit {
+    pub(crate) fn new(old: Option<&str>, new: Option<&str>) -> Result<Self, AppError> {
+        Ok(Self {
+            // A malformed legacy snippet has no safe paths to remove. Users
+            // should still be able to replace or clear it.
+            old: old
+                .and_then(|snippet| parse_codex_common_config_snippet(snippet).ok())
+                .unwrap_or_default(),
+            new: new
+                .map(parse_codex_common_config_snippet)
+                .transpose()?
+                .unwrap_or_default(),
+        })
+    }
+
+    pub(super) fn applies_to(&self, provider: &Provider) -> bool {
+        [&self.old, &self.new].into_iter().any(|snippet| {
+            !snippet.as_table().is_empty()
+                && provider_uses_common_config(
+                    &AppType::Codex,
+                    provider,
+                    Some(&snippet.to_string()),
+                )
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply(&self, config: &str) -> Result<String, AppError> {
+        Self::apply_documents(config, &self.old, &self.new)
+    }
+
+    pub(crate) fn apply_without_mcp(&self, config: &str) -> Result<String, AppError> {
+        // Direct writes must not claim Common Config MCP entries as native.
+        // Filter the edit itself, never the live MCP snapshot.
+        let mut old = self.old.clone();
+        let mut new = self.new.clone();
+        for doc in [&mut old, &mut new] {
+            doc.remove("mcp_servers");
+            if let Some(mcp) = doc.get_mut("mcp").and_then(Item::as_table_like_mut) {
+                if mcp.remove("servers").is_some() && mcp.is_empty() {
+                    doc.remove("mcp");
+                }
+            }
+        }
+        Self::apply_documents(config, &old, &new)
+    }
+
+    fn apply_documents(
+        config: &str,
+        old: &DocumentMut,
+        new: &DocumentMut,
+    ) -> Result<String, AppError> {
+        let mut document = config
+            .parse::<DocumentMut>()
+            .map_err(|e| AppError::Message(format!("Invalid Codex config.toml: {e}")))?;
+        apply_codex_common_table_edit(document.as_table_mut(), old.as_table(), new.as_table());
+        Ok(document.to_string())
+    }
+}
+
+fn apply_codex_common_table_edit(
+    target: &mut dyn TableLike,
+    old: &dyn TableLike,
+    new: &dyn TableLike,
+) {
+    for (key, item) in old.iter() {
+        if !new.contains_key(key) {
+            remove_codex_common_edit_item(target, key, item);
+        }
+    }
+
+    for (key, item) in new.iter() {
+        let old_item = old.get(key);
+        if let Some(new_table) = item.as_table_like() {
+            let empty = toml_edit::Table::new();
+            let old_table = old_item.and_then(Item::as_table_like);
+            if let Some(table) = target.get_mut(key).and_then(Item::as_table_like_mut) {
+                apply_codex_common_table_edit(table, old_table.unwrap_or(&empty), new_table);
+            } else if let Some(old_table) = old_table {
+                // A deletion alone must not replace a divergent live scalar.
+                let mut delta = toml_edit::Table::new();
+                apply_codex_common_table_edit(&mut delta, old_table, new_table);
+                if !delta.is_empty() {
+                    target.insert(key, Item::Table(delta));
+                }
+            } else {
+                target.insert(key, item.clone());
+            }
+        } else if !old_item.is_some_and(|old| codex_common_items_equal(old, item)) {
+            if let Some((value, source)) = target
+                .get_mut(key)
+                .and_then(Item::as_value_mut)
+                .zip(item.as_value())
+            {
+                // Preserve the live key's whitespace and trailing comment.
+                let decor = value.decor().clone();
+                *value = source.clone();
+                *value.decor_mut() = decor;
+            } else {
+                target.insert(key, item.clone());
+            }
+        }
+    }
+}
+
+fn remove_codex_common_edit_item(target: &mut dyn TableLike, key: &str, old: &Item) -> bool {
+    let Some(item) = target.get_mut(key) else {
+        return false;
+    };
+    let remove = if let Some(old_table) = old.as_table_like() {
+        let Some(table) = item.as_table_like_mut() else {
+            return false;
+        };
+        let mut changed = false;
+        for (key, item) in old_table.iter() {
+            changed |= remove_codex_common_edit_item(table, key, item);
+        }
+        if !table.is_empty() {
+            return changed;
+        }
+        changed || old_table.is_empty()
+    } else {
+        // Arrays are ordered values. Keep a locally edited list intact when
+        // its previous shared value is removed.
+        codex_common_items_equal(item, old)
+    };
+    if remove {
+        target.remove(key);
+    }
+    remove
+}
+
+fn codex_common_tables_equal(left: &dyn TableLike, right: &dyn TableLike) -> bool {
+    left.len() == right.len()
+        && left.iter().all(|(key, item)| {
+            right
+                .get(key)
+                .is_some_and(|other| codex_common_items_equal(item, other))
+        })
+}
+
+fn codex_common_items_equal(left: &Item, right: &Item) -> bool {
+    if let Some((left, right)) = left.as_table_like().zip(right.as_table_like()) {
+        return codex_common_tables_equal(left, right);
+    }
+    match (left, right) {
+        (Item::Value(left), Item::Value(right)) => codex_common_values_equal(left, right),
+        (Item::ArrayOfTables(left), Item::ArrayOfTables(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right.iter())
+                    .all(|(left, right)| codex_common_tables_equal(left, right))
+        }
+        _ => false,
+    }
+}
+
+fn codex_common_values_equal(left: &toml_edit::Value, right: &toml_edit::Value) -> bool {
+    match (left, right) {
+        (toml_edit::Value::Array(left), toml_edit::Value::Array(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right.iter())
+                    .all(|(left, right)| codex_common_values_equal(left, right))
+        }
+        (toml_edit::Value::InlineTable(left), toml_edit::Value::InlineTable(right)) => {
+            codex_common_tables_equal(left, right)
+        }
+        (toml_edit::Value::Float(left), toml_edit::Value::Float(right)) => {
+            left.value().to_bits() == right.value().to_bits()
+        }
+        _ => toml_value_is_subset(left, right),
+    }
 }
 
 /// 前端表单勾选/取消"使用通用配置"时，对编辑器里的 config.toml 文本做
@@ -503,9 +697,7 @@ pub fn update_toml_common_config_snippet(
             .parse::<DocumentMut>()
             .map_err(|e| AppError::Message(format!("Invalid Codex config.toml: {e}")))?
     };
-    let source_doc = trimmed
-        .parse::<DocumentMut>()
-        .map_err(|e| AppError::Message(format!("Invalid Codex common config snippet: {e}")))?;
+    let source_doc = parse_codex_common_config_snippet(trimmed)?;
 
     if enabled {
         merge_toml_table_like(target_doc.as_table_mut(), source_doc.as_table());
@@ -798,13 +990,38 @@ pub(crate) fn write_live_with_common_config(
     app_type: &AppType,
     provider: &Provider,
 ) -> Result<(), AppError> {
+    write_live_with_common_config_and_edit(db, app_type, provider, None)
+}
+
+pub(super) fn write_live_with_common_config_and_edit(
+    db: &Database,
+    app_type: &AppType,
+    provider: &Provider,
+    edit: Option<&CodexCommonConfigEdit>,
+) -> Result<(), AppError> {
     if matches!(app_type, AppType::Codex) {
-        let (effective_provider, artifact) = effective_codex_provider(db, provider)?;
+        let (mut effective_provider, artifact) = effective_codex_provider(db, provider)?;
+        if edit.is_some()
+            && artifact.is_none()
+            && provider
+                .settings_config
+                .get("config")
+                .and_then(Value::as_str)
+                .is_none()
+        {
+            // The Common Config merger can synthesize preferences-only TOML
+            // for an absent provider config. An explicit save must edit the
+            // current native snapshot, not interpret that text as a new route.
+            if let Some(settings) = effective_provider.settings_config.as_object_mut() {
+                settings.remove("config");
+            }
+        }
         let provider_context = codex_config::codex_provider_classification_context(db)?;
         return write_codex_live_snapshot(
             &effective_provider,
             Some(&provider_context),
             artifact.as_ref(),
+            edit,
         );
     }
 
@@ -1407,7 +1624,7 @@ pub(crate) fn write_live_snapshot(app_type: &AppType, provider: &Provider) -> Re
             ));
         }
         AppType::Codex => {
-            write_codex_live_snapshot(provider, None, None)?;
+            write_codex_live_snapshot(provider, None, None, None)?;
         }
         AppType::Gemini => {
             // Delegate to write_gemini_live which handles env file writing correctly
@@ -1542,6 +1759,7 @@ fn write_codex_live_snapshot(
     projection_artifact: Option<
         &crate::codex_multirouter::projection::CodexRoutingProjectionArtifact,
     >,
+    edit: Option<&CodexCommonConfigEdit>,
 ) -> Result<(), AppError> {
     let settings_for_live = codex_settings_for_live_projection(provider)?;
     let obj = settings_for_live
@@ -1558,8 +1776,8 @@ fn write_codex_live_snapshot(
     // the proxy router (apiFormat meta/settings + TOML wire_api).
     let profile = crate::proxy::providers::resolve_codex_catalog_tool_profile(provider);
 
-    if let (Some(provider_context), Some(artifact)) = (provider_context, projection_artifact) {
-        crate::codex_config::write_codex_provider_live_with_catalog_and_provider_context_and_projection_artifact(
+    if provider_context.is_some() || edit.is_some() {
+        crate::codex_config::write_codex_provider_live_with_catalog(
             &settings_for_live,
             provider.category.as_deref(),
             auth,
@@ -1567,17 +1785,8 @@ fn write_codex_live_snapshot(
             profile,
             provider_context,
             Some(provider),
-            artifact,
-        )
-    } else if let Some(provider_context) = provider_context {
-        crate::codex_config::write_codex_provider_live_with_catalog_and_provider_context(
-            &settings_for_live,
-            provider.category.as_deref(),
-            auth,
-            config_str,
-            profile,
-            provider_context,
-            Some(provider),
+            projection_artifact,
+            edit,
         )
     } else {
         // `write_live_snapshot` is the legacy no-DB utility boundary. Normal provider switching
@@ -1715,12 +1924,17 @@ fn update_live_backup(
     app_type: &AppType,
     provider: &Provider,
     switch_locked: bool,
+    edit: Option<&CodexCommonConfigEdit>,
 ) -> Result<(), String> {
     block_on_tauri_runtime(async {
         if switch_locked {
             state
                 .proxy_service
-                .update_live_backup_from_provider_inner(app_type.as_str(), provider)
+                .update_live_backup_from_provider_with_edit_after_switch_lock(
+                    app_type.as_str(),
+                    provider,
+                    edit,
+                )
                 .await
         } else {
             state
@@ -1736,8 +1950,9 @@ fn refresh_stale_live_backup(
     app_type: &AppType,
     provider: &Provider,
     switch_locked: bool,
+    edit: Option<&CodexCommonConfigEdit>,
 ) {
-    if let Err(err) = update_live_backup(state, app_type, provider, switch_locked) {
+    if let Err(err) = update_live_backup(state, app_type, provider, switch_locked, edit) {
         log::warn!(
             "刷新 {} 残留 Live 备份失败（不影响本次 live 写入）: {err}",
             app_type.as_str()
@@ -1750,7 +1965,7 @@ pub(crate) fn sync_live_for_provider_respecting_takeover(
     app_type: &AppType,
     provider: &Provider,
 ) -> Result<LiveSyncOutcome, AppError> {
-    sync_live_for_provider_with_switch_scope(state, app_type, provider, false)
+    sync_live_for_provider_with_switch_scope(state, app_type, provider, false, None)
 }
 
 pub(super) fn sync_live_for_provider_after_switch_lock(
@@ -1758,7 +1973,16 @@ pub(super) fn sync_live_for_provider_after_switch_lock(
     app_type: &AppType,
     provider: &Provider,
 ) -> Result<LiveSyncOutcome, AppError> {
-    sync_live_for_provider_with_switch_scope(state, app_type, provider, true)
+    sync_live_for_provider_with_edit_after_switch_lock(state, app_type, provider, None)
+}
+
+pub(super) fn sync_live_for_provider_with_edit_after_switch_lock(
+    state: &AppState,
+    app_type: &AppType,
+    provider: &Provider,
+    edit: Option<&CodexCommonConfigEdit>,
+) -> Result<LiveSyncOutcome, AppError> {
+    sync_live_for_provider_with_switch_scope(state, app_type, provider, true, edit)
 }
 
 fn sync_live_for_provider_with_switch_scope(
@@ -1766,6 +1990,7 @@ fn sync_live_for_provider_with_switch_scope(
     app_type: &AppType,
     provider: &Provider,
     switch_locked: bool,
+    edit: Option<&CodexCommonConfigEdit>,
 ) -> Result<LiveSyncOutcome, AppError> {
     // Claude Desktop takeover owns its generated 3P profile, not the ordinary
     // settings file or the legacy backup row. Keep that projection direct.
@@ -1783,16 +2008,28 @@ fn sync_live_for_provider_with_switch_scope(
         switch_locked,
     ) {
         if has_live_backup {
-            refresh_stale_live_backup(state, app_type, provider, switch_locked);
+            refresh_stale_live_backup(state, app_type, provider, switch_locked, edit);
         }
-        write_live_with_common_config(state.db.as_ref(), app_type, provider)?;
+        write_live_with_common_config_and_edit(state.db.as_ref(), app_type, provider, edit)?;
         return Ok(LiveSyncOutcome::WroteLive);
     }
 
-    update_live_backup(state, app_type, provider, switch_locked)
+    update_live_backup(state, app_type, provider, switch_locked, edit)
         .map_err(|err| AppError::Message(format!("更新 Live 备份失败: {err}")))?;
 
-    if !block_on_tauri_runtime(state.proxy_service.is_running()) {
+    let proxy_running = block_on_tauri_runtime(state.proxy_service.is_running());
+    if *app_type == AppType::Codex && (!proxy_running || !live_taken_over) {
+        if let Some(edit) = edit {
+            // Recovery preserves native preferences from the live file. When
+            // no live route sync runs, update these explicit preferences there
+            // as well as in the backup, without publishing a new route.
+            state
+                .proxy_service
+                .apply_codex_common_edit_to_live_while_proxy_inactive(edit)
+                .map_err(AppError::Message)?;
+        }
+    }
+    if !proxy_running {
         return Ok(LiveSyncOutcome::BackupOnly);
     }
 
@@ -1806,7 +2043,7 @@ fn sync_live_for_provider_with_switch_scope(
         AppType::Codex if live_taken_over => block_on_tauri_runtime(
             state
                 .proxy_service
-                .sync_codex_live_from_provider_while_proxy_active(provider),
+                .sync_codex_live_from_provider_while_proxy_active_with_edit(provider, edit),
         )
         .map_err(|err| AppError::Message(format!("同步 Codex Live 配置失败: {err}")))?,
         AppType::GrokBuild if live_taken_over => block_on_tauri_runtime(
@@ -1834,11 +2071,30 @@ pub(super) fn publish_codex_router_provider(
     provider: &Provider,
     config: Option<&str>,
 ) -> Result<(), AppError> {
-    let projection = crate::codex_multirouter::projection::ensure_codex_multirouter_projection_with_provider_config(
+    publish_codex_router_provider_with_edit(state, provider, config, None)
+}
+
+pub(super) fn sync_codex_router_provider_with_edit_after_switch_lock(
+    state: &AppState,
+    provider: &Provider,
+    edit: Option<&CodexCommonConfigEdit>,
+) -> Result<(), AppError> {
+    let config = effective_codex_router_config_with_switch_scope(state, provider, true, edit)?;
+    publish_codex_router_provider_with_edit(state, provider, config.as_deref(), edit)
+}
+
+fn publish_codex_router_provider_with_edit(
+    state: &AppState,
+    provider: &Provider,
+    config: Option<&str>,
+    edit: Option<&CodexCommonConfigEdit>,
+) -> Result<(), AppError> {
+    let projection = crate::codex_multirouter::projection::ensure_codex_multirouter_projection_with_provider_config_edit(
         state.db.as_ref(),
         &provider.id,
         true,
         config,
+        edit,
     )?;
 
     if projection.state == crate::codex_multirouter::projection::ProjectionState::Pending {
@@ -1853,20 +2109,21 @@ pub(super) fn effective_codex_router_config_for_live_sync(
     state: &AppState,
     provider: &Provider,
 ) -> Result<Option<String>, AppError> {
-    effective_codex_router_config_with_switch_scope(state, provider, false)
+    effective_codex_router_config_with_switch_scope(state, provider, false, None)
 }
 
 pub(super) fn effective_codex_router_config_for_live_sync_after_switch_lock(
     state: &AppState,
     provider: &Provider,
 ) -> Result<Option<String>, AppError> {
-    effective_codex_router_config_with_switch_scope(state, provider, true)
+    effective_codex_router_config_with_switch_scope(state, provider, true, None)
 }
 
 fn effective_codex_router_config_with_switch_scope(
     state: &AppState,
     provider: &Provider,
     switch_locked: bool,
+    edit: Option<&CodexCommonConfigEdit>,
 ) -> Result<Option<String>, AppError> {
     let app_type = AppType::Codex;
     let (has_live_backup, live_taken_over) = live_takeover_evidence(state, &app_type);
@@ -1877,12 +2134,12 @@ fn effective_codex_router_config_with_switch_scope(
         live_taken_over,
         switch_locked,
     ) {
-        update_live_backup(state, &app_type, provider, switch_locked)
+        update_live_backup(state, &app_type, provider, switch_locked, edit)
             .map_err(|e| AppError::Message(format!("更新 Codex Live 备份失败: {e}")))?;
         return Ok(None);
     }
     if has_live_backup {
-        refresh_stale_live_backup(state, &app_type, provider, switch_locked);
+        refresh_stale_live_backup(state, &app_type, provider, switch_locked, edit);
     }
     let mut settings =
         build_effective_settings_with_common_config(state.db.as_ref(), &AppType::Codex, provider)?;
@@ -1957,7 +2214,7 @@ fn sync_current_provider_for_app_respecting_takeover(
                 return Ok(());
             }
             if has_live_backup {
-                refresh_stale_live_backup(state, app_type, provider, true);
+                refresh_stale_live_backup(state, app_type, provider, true, None);
             }
             block_on_tauri_runtime(
                 state
@@ -1969,7 +2226,8 @@ fn sync_current_provider_for_app_respecting_takeover(
         }
     }
 
-    sync_live_for_provider_with_switch_scope(state, app_type, provider, switch_locked).map(|_| ())
+    sync_live_for_provider_with_switch_scope(state, app_type, provider, switch_locked, None)
+        .map(|_| ())
 }
 
 pub(super) fn sync_current_codex_to_live_after_switch_lock(
@@ -3553,6 +3811,167 @@ base_url = "https://a.example/v1"
     }
 
     #[test]
+    fn update_toml_common_config_snippet_filters_codex_provider_routing_fields() {
+        let config = "model = \"old\"\n[profiles.work]\nmodel = \"profile-model\"\n";
+        let snippet = "profile = \"work\"\nchatgpt_base_url = \"https://example.invalid\"\noss_provider = \"local\"\ndisable_response_storage = true\n[features]\ngoals = false\n";
+
+        let merged = update_toml_common_config_snippet(config, snippet, true).unwrap();
+        let parsed: toml::Value = toml::from_str(&merged).unwrap();
+        assert!(parsed.get("profile").is_none());
+        assert!(parsed.get("chatgpt_base_url").is_none());
+        assert!(parsed.get("oss_provider").is_none());
+        assert_eq!(parsed["disable_response_storage"].as_bool(), Some(true));
+        assert_eq!(parsed["features"]["goals"].as_bool(), Some(false));
+
+        let removed = update_toml_common_config_snippet(&merged, snippet, false).unwrap();
+        let parsed: toml::Value = toml::from_str(&removed).unwrap();
+        assert!(parsed.get("disable_response_storage").is_none());
+        assert!(parsed.get("features").is_none());
+    }
+    #[test]
+    fn codex_common_config_edit_applies_changed_leaves_not_old_snapshot_values() {
+        let edit = CodexCommonConfigEdit::new(
+            Some("approval_policy = 'on-request'\n[features]\ngoal = false\nold = true\nlocal = true\n"),
+            Some("approval_policy = \"on-request\"\nfeatures = { goal = true, new_flag = true }\n"),
+        )
+        .unwrap();
+        let live = "approval_policy = 'never'\nfeatures = { goal = false, old = true, local = false, sibling = true } # keep\n";
+        let updated = edit.apply(live).unwrap();
+        assert!(updated.contains("# keep"));
+        assert!(updated.contains("features = {"));
+        let doc = updated.parse::<DocumentMut>().unwrap();
+        assert_eq!(doc["approval_policy"].as_str(), Some("never"));
+        assert_eq!(doc["features"]["goal"].as_bool(), Some(true));
+        assert_eq!(doc["features"]["new_flag"].as_bool(), Some(true));
+        assert_eq!(doc["features"]["local"].as_bool(), Some(false));
+        assert_eq!(doc["features"]["sibling"].as_bool(), Some(true));
+        assert!(doc["features"].get("old").is_none());
+    }
+
+    #[test]
+    fn codex_common_config_edit_preserves_unrelated_native_tables_and_routing() {
+        let edit = CodexCommonConfigEdit::new(
+            Some("features = { goal = false }\nnotify = ['one', 'two']\n[tools]\nold = true\n"),
+            Some(concat!(
+                "model_provider = 'unintended'\nmodel_catalog_json = 'stale.json'\n",
+                "[features]\ngoal = true\n[model_providers.unintended]\nname = 'unintended'\n"
+            )),
+        )
+        .unwrap();
+        let live = concat!(
+            "model_provider = 'cc_switch_router'\nmodel_catalog_json = 'current.json'\n",
+            "notify = ['two', 'one']\n[features]\ngoal = false # keep flag comment\n",
+            "sibling = true\n[tools]\nold = true\n",
+            "[model_providers.cc_switch_router]\nname = 'Router'\n",
+            "[projects.'/test']\ntrust_level = 'trusted'\n"
+        );
+        let updated = edit.apply(live).unwrap();
+        assert!(updated.contains("[features]"));
+        assert!(updated.contains("goal = true # keep flag comment"));
+        let doc = updated.parse::<DocumentMut>().unwrap();
+        assert_eq!(doc["model_provider"].as_str(), Some("cc_switch_router"));
+        assert_eq!(doc["model_catalog_json"].as_str(), Some("current.json"));
+        assert!(doc["model_providers"].get("unintended").is_none());
+        assert_eq!(
+            doc["projects"]["/test"]["trust_level"].as_str(),
+            Some("trusted")
+        );
+        assert_eq!(doc["features"]["sibling"].as_bool(), Some(true));
+        assert!(doc.get("tools").is_none());
+        let notifications = doc["notify"].as_array().unwrap();
+        assert_eq!(
+            notifications.get(0).and_then(toml_edit::Value::as_str),
+            Some("two")
+        );
+        assert_eq!(
+            notifications.get(1).and_then(toml_edit::Value::as_str),
+            Some("one")
+        );
+    }
+
+    #[test]
+    fn codex_common_config_edit_does_not_add_unchanged_or_delete_divergent_settings() {
+        let edit = CodexCommonConfigEdit::new(
+            Some("features = { goal = false, sibling = true }\nproject_root_markers = ['.git']\n"),
+            Some("[features]\ngoal = true\nsibling = true\n"),
+        )
+        .unwrap();
+        let updated = edit.apply("project_root_markers = [\".git\"]\n").unwrap();
+        let doc = updated.parse::<DocumentMut>().unwrap();
+        assert_eq!(doc["features"]["goal"].as_bool(), Some(true));
+        assert!(doc["features"].get("sibling").is_none());
+        assert!(doc.get("project_root_markers").is_none());
+
+        let remove = CodexCommonConfigEdit::new(Some("[features]\ngoal = false\n"), None).unwrap();
+        let divergent = "features = ['legacy-shape']\n";
+        assert_eq!(remove.apply(divergent).unwrap(), divergent);
+    }
+
+    #[test]
+    #[serial]
+    fn explicit_codex_common_save_preserves_routes_auth_and_managed_mcp() {
+        let _home = TempHome::new();
+        crate::settings::reload_settings().unwrap();
+        let db = Database::memory().unwrap();
+        let old = "features = { goal = false }\n[mcp_servers.existing]\ncommand = 'echo'\n";
+        let new = concat!(
+            "[features]\ngoal = true\n",
+            "[mcp_servers.unmanaged]\ncommand = 'echo'\n",
+            "[mcp.servers.legacy_unmanaged]\ncommand = 'echo'\n"
+        );
+        db.set_config_snippet("codex", Some(new.into())).unwrap();
+        let edit = CodexCommonConfigEdit::new(Some(old), Some(new)).unwrap();
+        let route = concat!(
+            "model = 'test-model'\nmodel_provider = 'native-relay'\n",
+            "[model_providers.native-relay]\nname = 'Native relay'\n",
+            "base_url = 'https://relay.example.test/v1'\nwire_api = 'responses'\n"
+        );
+        let live = format!(
+            "features = {{ goal = false, sibling = true }}\n{route}\n[mcp_servers.existing]\ncommand = 'echo'\n"
+        );
+        let live_auth = json!({"auth_mode":"chatgpt","tokens":{"account_id":"fixture"}});
+        for has_stored_toml in [false, true] {
+            codex_config::write_codex_live_atomic(&live_auth, Some(&live)).unwrap();
+            let mut provider = Provider::with_id(
+                "native-relay".into(),
+                "Native relay".into(),
+                json!({"auth":{}}),
+                None,
+            );
+            provider.meta = Some(crate::provider::ProviderMeta {
+                common_config_enabled: Some(true),
+                ..Default::default()
+            });
+            if has_stored_toml {
+                provider.settings_config["config"] = json!(route);
+            }
+            assert!(edit.applies_to(&provider));
+            write_live_with_common_config_and_edit(&db, &AppType::Codex, &provider, Some(&edit))
+                .unwrap();
+            let config = codex_config::read_codex_config_text().unwrap();
+            let doc = config.parse::<DocumentMut>().unwrap();
+            assert_eq!(doc["model_provider"].as_str(), Some("native-relay"));
+            assert_eq!(doc["model"].as_str(), Some("test-model"));
+            assert_eq!(
+                doc["model_providers"]["native-relay"]["base_url"].as_str(),
+                Some("https://relay.example.test/v1")
+            );
+            assert_eq!(doc["features"]["goal"].as_bool(), Some(true));
+            assert_eq!(doc["features"]["sibling"].as_bool(), Some(true));
+            assert_eq!(
+                doc["mcp_servers"]["existing"]["command"].as_str(),
+                Some("echo")
+            );
+            assert!(doc["mcp_servers"].get("unmanaged").is_none());
+            assert!(doc.get("mcp").is_none());
+            assert_eq!(
+                read_json_file::<Value>(&get_codex_auth_path()).unwrap(),
+                live_auth
+            );
+        }
+    }
+
+    #[test]
     fn claude_common_config_apply_and_remove_roundtrip_for_non_overlapping_fields() {
         let settings = json!({
             "env": {
@@ -3606,11 +4025,17 @@ base_url = "https://a.example/v1"
         });
         let snippet = r#"model_provider = "router"
 model_context_window = 262144
+profile = "work"
+chatgpt_base_url = "https://chatgpt.example"
+oss_provider = "local"
 model_catalog_json = "cc-switch-model-catalog.json"
 openai_base_url = "http://127.0.0.1:15721/v1"
 base_url = "http://127.0.0.1:15721/v1"
 wire_api = "responses"
 experimental_bearer_token = "sk-router"
+
+[profiles.work]
+model = "stale"
 
 [model_providers.router]
 base_url = "http://127.0.0.1:15721/v1"
@@ -3637,6 +4062,10 @@ web_search = true
         assert!(!applied_config.contains("experimental_bearer_token"));
         assert!(!applied_config.contains("127.0.0.1:15721"));
         assert!(!applied_config.contains("[model_providers.router]"));
+        assert!(!applied_config.contains("profile = \"work\""));
+        assert!(!applied_config.contains("[profiles.work]"));
+        assert!(!applied_config.contains("chatgpt_base_url"));
+        assert!(!applied_config.contains("oss_provider"));
     }
 
     #[test]

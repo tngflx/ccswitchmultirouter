@@ -1,3 +1,4 @@
+import { parse as parseToml } from "smol-toml";
 import { describe, expect, it } from "vitest";
 import {
   extractCodexBaseUrl,
@@ -5,12 +6,15 @@ import {
   extractCodexModelName,
   extractCodexTopLevelInt,
   extractCodexWireApi,
-  isCodexGoalModeEnabled,
+  readCodexGoalModeOverride,
+  isCodexRemoteCompactionEnabled,
   removeCodexTopLevelField,
   setCodexBaseUrl,
-  setCodexGoalMode,
+  setCodexGoalModeOverride,
   setCodexModelName,
+  setCodexRemoteCompaction,
   setCodexTopLevelInt,
+  setCodexWireApi,
   updateCodexExperimentalBearerToken,
 } from "@/utils/providerConfigUtils";
 
@@ -204,6 +208,81 @@ describe("Codex TOML utils", () => {
     expect(extractCodexBaseUrl(output)).toBe("https://api.example.com/v1");
   });
 
+  it.each([
+    `model_providers = { "relay.one" = { base_url = 'https://relay.example/v1', name = 'Relay {east,west}' }, sibling = { base_url = 'https://sibling.example/v1' } } # keep me`,
+    `model_providers = { "relay.one".base_url = 'https://relay.example/v1', "relay.one".name = 'Relay {east,west}', sibling = { base_url = 'https://sibling.example/v1' } } # keep me`,
+    `model_providers."relay.one" = { name = 'Relay {east,west}', base_url = 'https://relay.example/v1' } # keep me
+model_providers.sibling = { base_url = 'https://sibling.example/v1' }`,
+    `model_providers.'relay.one'.name = 'Relay {east,west}'
+model_providers.'relay.one'.base_url = 'https://relay.example/v1' # keep me
+model_providers.sibling.base_url = 'https://sibling.example/v1'`,
+    `[model_providers]
+"relay.one".name = 'Relay {east,west}'
+"relay.one".base_url = 'https://relay.example/v1' # keep me
+sibling.base_url = 'https://sibling.example/v1'`,
+  ])(
+    "edits the active inline/dotted endpoint without redefining tables",
+    (providers) => {
+      const input = ['model_provider = "relay.one"', providers, ""].join("\n");
+      expect(extractCodexBaseUrl(input)).toBe("https://relay.example/v1");
+
+      const cleared = setCodexBaseUrl(input, "");
+      expect(extractCodexBaseUrl(cleared)).toBeUndefined();
+      expect(cleared).toContain("# keep me");
+      const edited = setCodexBaseUrl(cleared, "https://new.example/v1");
+      expect(extractCodexBaseUrl(edited)).toBe("https://new.example/v1");
+
+      // ProviderForm always normalizes wire_api on submit.
+      const saved = setCodexWireApi(edited, "responses");
+      expect(extractCodexWireApi(saved)).toBe("responses");
+      const parsed = parseToml(saved);
+      expect(parsed.model_providers).toEqual({
+        "relay.one": {
+          name: "Relay {east,west}",
+          base_url: "https://new.example/v1",
+          wire_api: "responses",
+        },
+        sibling: { base_url: "https://sibling.example/v1" },
+      });
+      expect(saved).not.toContain('[model_providers."relay.one"]');
+      expect(saved).toContain("# keep me");
+    },
+  );
+
+  it("upgrades an inline legacy OpenAI endpoint without discarding the catalog override", () => {
+    const input = `model_provider = "openai"
+model_providers = { openai = { model_catalog_url = 'https://chatgpt.com/backend-api/codex/models', base_url = 'https://old.example/v1' } }
+`;
+    const updated = setCodexBaseUrl(input, "https://new.example/v1");
+    expect(parseToml(updated)).toMatchObject({
+      openai_base_url: "https://new.example/v1",
+      model_providers: {
+        openai: {
+          model_catalog_url: "https://chatgpt.com/backend-api/codex/models",
+        },
+      },
+    });
+    expect(updated).not.toContain("https://old.example/v1");
+  });
+
+  it.each([
+    "model_providers = 2026-12-02",
+    "model_providers = { constructor = 2026-12-02 }",
+    "model_providers = { other = { base_url = 'https://other.example/v1' } }",
+  ])("ignores date values and absent provider keys: %s", (providers) => {
+    const input = `model_provider = "constructor"\n${providers}\n`;
+    expect(extractCodexBaseUrl(input)).toBeUndefined();
+    expect(extractCodexWireApi(input)).toBeUndefined();
+  });
+
+  it("reads explicitly defined provider IDs that match JavaScript object keys", () => {
+    const input = `model_provider = "constructor"
+model_providers = { constructor = { base_url = "https://relay.example/v1", wire_api = "responses" } }
+`;
+    expect(extractCodexBaseUrl(input)).toBe("https://relay.example/v1");
+    expect(extractCodexWireApi(input)).toBe("responses");
+  });
+
   it("recovers a single misplaced base_url from another section", () => {
     const input = [
       'model_provider = "custom"',
@@ -392,15 +471,15 @@ describe("Codex TOML utils", () => {
       "",
     ].join("\n");
 
-    const output = setCodexGoalMode(input, true);
+    const output = setCodexGoalModeOverride(input, true);
 
-    expect(isCodexGoalModeEnabled(output)).toBe(true);
+    expect(readCodexGoalModeOverride(output)).toBe(true);
     expect(output).toContain(
       'model = "gpt-5.4"\n\n[features]\ngoals = true\n\n[model_providers.custom]',
     );
   });
 
-  it("removes Goal mode without deleting other feature flags", () => {
+  it("clears the Goal mode override without deleting other feature flags", () => {
     const input = [
       'model_provider = "custom"',
       "",
@@ -413,14 +492,14 @@ describe("Codex TOML utils", () => {
       "",
     ].join("\n");
 
-    const output = setCodexGoalMode(input, false);
+    const output = setCodexGoalModeOverride(input, null);
 
-    expect(isCodexGoalModeEnabled(output)).toBe(false);
+    expect(readCodexGoalModeOverride(output)).toBeNull();
     expect(output).toContain("[features]\nexperimental_resume = true");
     expect(output).not.toMatch(/^\s*goals\s*=/m);
   });
 
-  it("removes the features table when disabling the only Goal mode flag", () => {
+  it("removes the features table when clearing the only Goal mode override", () => {
     const input = [
       'model_provider = "custom"',
       "",
@@ -432,14 +511,14 @@ describe("Codex TOML utils", () => {
       "",
     ].join("\n");
 
-    const output = setCodexGoalMode(input, false);
+    const output = setCodexGoalModeOverride(input, null);
 
-    expect(isCodexGoalModeEnabled(output)).toBe(false);
+    expect(readCodexGoalModeOverride(output)).toBeNull();
     expect(output).not.toContain("[features]");
     expect(output).toContain("[model_providers.custom]");
   });
 
-  it("preserves feature-section comments when disabling Goal mode", () => {
+  it("preserves feature-section comments when clearing the Goal mode override", () => {
     const input = [
       'model_provider = "custom"',
       "",
@@ -452,11 +531,101 @@ describe("Codex TOML utils", () => {
       "",
     ].join("\n");
 
-    const output = setCodexGoalMode(input, false);
+    const output = setCodexGoalModeOverride(input, null);
 
-    expect(isCodexGoalModeEnabled(output)).toBe(false);
+    expect(readCodexGoalModeOverride(output)).toBeNull();
     expect(output).toContain("[features]\n# Keep this note");
     expect(output).not.toMatch(/^\s*goals\s*=/m);
+  });
+
+  it.each([
+    `features = { goals = false, experimental_resume = true } # Keep`,
+    `features = { experimental_resume = true, "goals" = false } # Keep`,
+    `features = { experimental_resume = true, "goals" = false, nested = { goals = false } } # Keep`,
+    `"features" . 'goals' = false # Keep\nfeatures.experimental_resume = true`,
+    `["features"]\n"go\\u0061ls" = false # Keep\nexperimental_resume = true`,
+  ])("toggles Goal mode without rewriting sibling flags: %s", (features) => {
+    const input = `${features}\n[unrelated]\ngoals = false\n`;
+    const enabled = setCodexGoalModeOverride(input, true);
+    expect(enabled).toBe(
+      input.replace(/(goals['"]?|u0061ls") = false/, "$1 = true"),
+    );
+    const before = parseToml(input);
+    const { goals, ...siblings } = before.features as Record<string, unknown>;
+    expect(goals).toBe(false);
+    expect(parseToml(enabled)).toEqual({
+      ...before,
+      features: { ...siblings, goals: true },
+    });
+
+    const disabled = setCodexGoalModeOverride(enabled, false);
+    expect(disabled).toBe(input);
+    expect(readCodexGoalModeOverride(disabled)).toBe(false);
+
+    const inherited = setCodexGoalModeOverride(disabled, null);
+    expect(inherited).toContain("# Keep");
+    expect(parseToml(inherited)).toEqual({ ...before, features: siblings });
+  });
+
+  it.each([
+    'features = { note = "a,b } # keep", nested = { goals = false } }',
+    "features = {}",
+    '"features".experimental_resume = true',
+  ])(
+    "adds a missing goal using the existing features definition: %s",
+    (features) => {
+      const input = `${features}\n[unrelated]\ngoals = false\n`;
+      const before = parseToml(input);
+      expect(readCodexGoalModeOverride(input)).toBeNull();
+      for (const override of [true, false]) {
+        expect(parseToml(setCodexGoalModeOverride(input, override))).toEqual({
+          ...before,
+          features: { ...(before.features as object), goals: override },
+        });
+      }
+    },
+  );
+
+  it("keeps a byte-order mark while updating the first assignment", () => {
+    const input =
+      "\uFEFFfeatures.goals = false\r\nfeatures.experimental_resume = true\r\n";
+    const enabled = setCodexGoalModeOverride(input, true);
+    expect(enabled).toBe(input.replace("false", "true"));
+    expect(parseToml(enabled).features).toEqual({
+      goals: true,
+      experimental_resume: true,
+    });
+    expect(setCodexGoalModeOverride(enabled, false)).toBe(input);
+    expect(setCodexGoalModeOverride(enabled, null)).toBe(
+      "\uFEFFfeatures.experimental_resume = true\r\n",
+    );
+  });
+
+  it("does not edit header and assignment lookalikes in multiline values", () => {
+    const input = `note = """\n[features]\ngoals = false\n"""\nfeatures.goals = false\n`;
+    expect(setCodexGoalModeOverride(input, true)).toBe(
+      input.replace("features.goals = false", "features.goals = true"),
+    );
+  });
+
+  it.each([
+    'features = "invalid feature data"\n',
+    "[[features]]\n",
+    '[features]\ngoals = "false"\n',
+  ])(
+    "does not introduce a duplicate table when features has an incompatible shape",
+    (input) => {
+      expect(readCodexGoalModeOverride(input)).toBeUndefined();
+      expect(setCodexGoalModeOverride(input, true)).toBe(input);
+      expect(setCodexGoalModeOverride(input, false)).toBe(input);
+    },
+  );
+
+  it("writes false when no Goal mode override exists even in an empty snippet", () => {
+    const output = setCodexGoalModeOverride("", false);
+    expect(parseToml(output)).toEqual({ features: { goals: false } });
+    expect(readCodexGoalModeOverride(output)).toBe(false);
+    expect(setCodexGoalModeOverride(output, null)).toBe("");
   });
 
   // P3 回归: 不能在 config 没用 bearer token 模式时, 误为它新增一行
@@ -573,6 +742,40 @@ describe("Codex TOML utils", () => {
     ].join("\n");
 
     expect(extractCodexExperimentalBearerToken(input)).toBe("top-level-key");
+  });
+
+  it("leaves native GCP credentials and protocol alone", () => {
+    const config = [
+      'model_provider = "gcp"',
+      'experimental_bearer_token = "[legacy-redacted]"',
+      'model_providers = { gcp = { project_id = "fixture-project", location = "global" } }',
+      "",
+    ].join("\n");
+
+    expect(setCodexWireApi(config, "responses")).toBe(config);
+    expect(setCodexWireApi(config, "chat")).toBe(config);
+    expect(setCodexRemoteCompaction(config, true)).toBe(config);
+    expect(isCodexRemoteCompactionEnabled(config)).toBe(false);
+    expect(extractCodexExperimentalBearerToken(config)).toBeUndefined();
+    expect(updateCodexExperimentalBearerToken(config, "[redacted]")).toBe(
+      config,
+    );
+  });
+
+  it("keeps similarly named providers custom", () => {
+    const config = [
+      'model_provider = "GCP"',
+      "[model_providers.GCP]",
+      'experimental_bearer_token = "[legacy-redacted]"',
+      "",
+    ].join("\n");
+
+    const updated = updateCodexExperimentalBearerToken(config, "[redacted]");
+    expect(extractCodexExperimentalBearerToken(updated)).toBe("[redacted]");
+    expect(setCodexRemoteCompaction(config, true)).toContain('name = "OpenAI"');
+    expect(setCodexWireApi(config, "responses")).toContain(
+      'wire_api = "responses"',
+    );
   });
 
   it("extractCodexExperimentalBearerToken reads only top-level model_provider", () => {

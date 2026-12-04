@@ -514,11 +514,30 @@ fn push_status_filter(
     }
 }
 
+// Codex session logs can report the local route alias rather than the upstream
+// model. Match the exact alias recorded for this proxy request, not a suffix or
+// the current router configuration, which may have changed since the request.
+fn dedup_model_match_sql(proxy_alias: &str, session_model: &str) -> String {
+    format!(
+        "(
+            LOWER({proxy_alias}.model) = LOWER({session_model})
+            OR LOWER({proxy_alias}.model) = 'unknown'
+            OR LOWER({session_model}) = 'unknown'
+            OR (
+                {proxy_alias}.app_type = 'codex'
+                AND LOWER({proxy_alias}.request_model) = LOWER({session_model})
+                AND LOWER(TRIM({proxy_alias}.request_model)) NOT IN ('', 'unknown')
+            )
+        )"
+    )
+}
+
 pub(crate) fn effective_usage_log_filter(log_alias: &str) -> String {
     let data_source = data_source_expr(log_alias);
     let proxy_data_source = data_source_expr("proxy_dedup");
     let app_type_match =
         dedup_app_type_match_sql("proxy_dedup.app_type", &format!("{log_alias}.app_type"));
+    let model_match = dedup_model_match_sql("proxy_dedup", &format!("{log_alias}.model"));
     format!(
         "NOT (
             {data_source} IN ('session_log', 'codex_session', 'gemini_session', 'opencode_session')
@@ -542,11 +561,7 @@ pub(crate) fn effective_usage_log_filter(log_alias: &str) -> String {
                   AND proxy_dedup.created_at BETWEEN
                       {log_alias}.created_at - {SESSION_PROXY_DEDUP_WINDOW_SECONDS}
                       AND {log_alias}.created_at + {SESSION_PROXY_DEDUP_WINDOW_SECONDS}
-                  AND (
-                      LOWER(proxy_dedup.model) = LOWER({log_alias}.model)
-                      OR LOWER(proxy_dedup.model) = 'unknown'
-                      OR LOWER({log_alias}.model) = 'unknown'
-                  )
+                  AND {model_match}
             )
         )"
     )
@@ -593,6 +608,7 @@ fn proxy_request_id_exists(conn: &Connection, request_id: &str) -> Result<bool, 
 static MATCHING_PROXY_USAGE_LOG_SQL: LazyLock<String> = LazyLock::new(|| {
     let l_data_source = data_source_expr("l");
     let app_type_match = dedup_app_type_match_sql("l.app_type", "?1");
+    let model_match = dedup_model_match_sql("l", "?2");
     format!(
         "SELECT EXISTS (
             SELECT 1
@@ -606,11 +622,7 @@ static MATCHING_PROXY_USAGE_LOG_SQL: LazyLock<String> = LazyLock::new(|| {
               AND l.cache_read_tokens = ?5
               AND (l.cache_creation_tokens = ?6 OR ?9 = 1)
               AND l.created_at BETWEEN ?7 - ?8 AND ?7 + ?8
-              AND (
-                  LOWER(l.model) = LOWER(?2)
-                  OR LOWER(l.model) = 'unknown'
-                  OR LOWER(?2) = 'unknown'
-              )
+              AND {model_match}
         )"
     )
 });
@@ -3942,6 +3954,7 @@ mod tests {
                 request_id TEXT PRIMARY KEY,
                 app_type TEXT NOT NULL,
                 model TEXT NOT NULL,
+                request_model TEXT,
                 input_tokens INTEGER NOT NULL,
                 output_tokens INTEGER NOT NULL,
                 cache_read_tokens INTEGER NOT NULL,
@@ -4651,6 +4664,114 @@ mod tests {
         };
         assert!(has_matching_proxy_usage_log(&conn, &key)?);
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_codex_session_import_matches_the_proxy_request_model() -> Result<(), AppError> {
+        let conn = Connection::open_in_memory()?;
+        create_legacy_nullable_logs_table(&conn)?;
+        conn.execute(
+            "INSERT INTO proxy_request_logs (
+                request_id, app_type, model, request_model, input_tokens, output_tokens,
+                cache_read_tokens, cache_creation_tokens, status_code, created_at, data_source
+            ) VALUES ('proxy', 'codex', 'gpt-6.2-sol', 'GPT-6.2-SOL-SUBLYX',
+                      100, 20, 10, 5, 200, 1000, 'proxy')",
+            [],
+        )?;
+        let key = DedupKey {
+            app_type: "codex",
+            model: "gpt-6.2-sol-sublyx",
+            input_tokens: 100,
+            output_tokens: 20,
+            cache_read_tokens: 10,
+            cache_creation_tokens: 0,
+            created_at: 1060,
+        };
+        assert!(should_skip_session_insert(&conn, "import", &key)?);
+
+        for near_miss in [
+            DedupKey {
+                model: "gpt-6.2-sol-relay",
+                ..key
+            },
+            DedupKey {
+                output_tokens: key.output_tokens + 1,
+                ..key
+            },
+            DedupKey {
+                created_at: 1000 + SESSION_PROXY_DEDUP_WINDOW_SECONDS + 1,
+                ..key
+            },
+        ] {
+            assert!(!should_skip_session_insert(&conn, "import", &near_miss)?);
+        }
+        for placeholder in [None, Some(""), Some("unknown")] {
+            conn.execute(
+                "UPDATE proxy_request_logs SET request_model = ?1 WHERE request_id = 'proxy'",
+                [placeholder],
+            )?;
+            assert!(!should_skip_session_insert(&conn, "import", &key)?);
+        }
+        conn.execute(
+            "UPDATE proxy_request_logs SET app_type = 'gemini', request_model = ?1",
+            [key.model],
+        )?;
+        assert!(!should_skip_session_insert(
+            &conn,
+            "import",
+            &DedupKey {
+                app_type: "gemini",
+                ..key
+            }
+        )?);
+        Ok(())
+    }
+
+    #[test]
+    fn test_codex_session_first_prefers_the_proxy_with_a_matching_request_model(
+    ) -> Result<(), AppError> {
+        let db = Database::memory()?;
+        {
+            let conn = lock_conn!(db.conn);
+            conn.execute_batch(
+                "INSERT INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model, request_model, input_tokens,
+                    output_tokens, cache_read_tokens, cache_creation_tokens, latency_ms,
+                    status_code, created_at, data_source
+                ) VALUES
+                    ('session-first', '_codex_session', 'codex', 'gpt-6.2-sol-sublyx',
+                     'gpt-6.2-sol-sublyx', 100, 20, 10, 0, 0, 200, 1060, 'codex_session'),
+                    ('other-session', '_codex_session', 'codex', 'gpt-6.2-sol-relay',
+                     'gpt-6.2-sol-relay', 100, 20, 10, 0, 0, 200, 1060, 'codex_session')",
+            )?;
+        }
+        assert_eq!(db.get_request_logs(&LogFilters::default(), 0, 10)?.total, 2);
+
+        {
+            let conn = lock_conn!(db.conn);
+            conn.execute(
+                "INSERT INTO proxy_request_logs (
+                    request_id, provider_id, app_type, model, request_model, input_tokens,
+                    output_tokens, cache_read_tokens, cache_creation_tokens, latency_ms,
+                    status_code, created_at, data_source
+                ) VALUES ('proxy-later', 'sublyx', 'codex', 'gpt-6.2-sol',
+                          'gpt-6.2-sol-sublyx', 100, 20, 10, 5, 250, 200, 1000, 'proxy')",
+                [],
+            )?;
+        }
+        let logs = db.get_request_logs(&LogFilters::default(), 0, 10)?;
+        assert_eq!(logs.total, 2);
+        assert!(logs.data.iter().any(|log| log.request_id == "proxy-later"));
+        assert!(logs
+            .data
+            .iter()
+            .any(|log| log.request_id == "other-session"));
+        assert_eq!(
+            db.get_usage_summary(None, None, None, None, None)?
+                .total_requests,
+            2
+        );
         Ok(())
     }
 

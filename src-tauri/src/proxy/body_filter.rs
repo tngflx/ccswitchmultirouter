@@ -15,6 +15,7 @@
 //! - `_session_token`: 会话令牌
 //! - `_client_version`: 客户端版本
 
+use crate::provider::LocalProxyRequestOverrides;
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -114,6 +115,63 @@ fn filter_recursive_with_whitelist(
                 .collect(),
         ),
         other => other,
+    }
+}
+
+/// Merge an advanced provider patch without replacing transport-owned fields.
+/// Returning false for an ignored patch lets callers skip a second body pass.
+pub(super) fn apply_local_proxy_body_overrides(
+    body: &mut Value,
+    overrides: &LocalProxyRequestOverrides,
+    protect_model: bool,
+) -> bool {
+    let Some(patch) = overrides.body.as_ref() else {
+        return false;
+    };
+    if !patch.is_object() {
+        log::warn!("[LocalProxyOverrides] Ignoring body override because it is not an object");
+        return false;
+    }
+    merge_json_override(body, patch, true, protect_model)
+}
+
+fn merge_json_override(
+    target: &mut Value,
+    patch: &Value,
+    is_top_level: bool,
+    protect_model: bool,
+) -> bool {
+    match (target, patch) {
+        (Value::Object(target_map), Value::Object(patch_map)) => {
+            let mut changed = false;
+            for (key, patch_value) in patch_map {
+                if is_top_level && (key == "stream" || (protect_model && key == "model")) {
+                    log::warn!(
+                        "[LocalProxyOverrides] Ignoring body override for protected field: {key}"
+                    );
+                    continue;
+                }
+                match target_map.get_mut(key) {
+                    Some(target_value) => {
+                        changed |=
+                            merge_json_override(target_value, patch_value, false, protect_model);
+                    }
+                    None => {
+                        target_map.insert(key.clone(), patch_value.clone());
+                        changed = true;
+                    }
+                }
+            }
+            changed
+        }
+        (target_value, patch_value) => {
+            if target_value == patch_value {
+                false
+            } else {
+                *target_value = patch_value.clone();
+                true
+            }
+        }
     }
 }
 

@@ -4,6 +4,8 @@ import { StreamRetryActivityPanel } from "@/components/codex/StreamRetryActivity
 const mocks = vi.hoisted(() => ({
   settings: { streamRetryMode: "safe", enableStreamRetry: true },
   guardian: undefined as unknown,
+  guardianRefetch: vi.fn(),
+  guardianFetching: false,
   patch: vi.fn(),
   get: vi.fn(),
   toast: vi.fn(),
@@ -18,7 +20,12 @@ vi.mock("@/lib/query", () => ({
   useSettingsQuery: () => ({ data: mocks.settings }),
 }));
 vi.mock("@tanstack/react-query", () => ({
-  useQuery: () => ({ data: mocks.guardian, isError: !mocks.guardian }),
+  useQuery: () => ({
+    data: mocks.guardian,
+    isError: !mocks.guardian,
+    isFetching: mocks.guardianFetching,
+    refetch: mocks.guardianRefetch,
+  }),
   useQueryClient: () => ({
     cancelQueries: vi.fn(),
     setQueryData: mocks.setQueryData,
@@ -34,6 +41,8 @@ beforeEach(() => {
   mocks.settings = { streamRetryMode: "safe", enableStreamRetry: true };
   mocks.events = [];
   mocks.guardian = undefined;
+  mocks.guardianFetching = false;
+  mocks.guardianRefetch.mockReset().mockResolvedValue(undefined);
   mocks.patch.mockReset().mockResolvedValue(undefined);
   mocks.get.mockReset().mockResolvedValue({
     streamRetryMode: "aggressive",
@@ -57,16 +66,72 @@ it("explains that Safe does not continue a failed chat and enables it only throu
     }),
   );
 });
-it("does not present Aggressive as working when the Desktop bridge is unavailable", () => {
-  mocks.settings.streamRetryMode = "aggressive";
-  mocks.guardian = { codexRunning: true, cdpAvailable: false, injected: false };
-  render(<StreamRetryActivityPanel />);
-  expect(screen.getByRole("alert")).toHaveTextContent(
+it.each([
+  [
+    "noListener",
     "streamRetry.continuation.bridgeUnavailable",
-  );
-  expect(screen.getByRole("alert")).toHaveTextContent(
     "streamRetry.continuation.launchHelp",
-  );
+  ],
+  [
+    "closed",
+    "streamRetry.continuation.bridgeUnavailable",
+    "streamRetry.usageLimitResume.errors.desktopNotRunning.description",
+  ],
+  [
+    "connecting",
+    "streamRetry.usageLimitResume.errors.desktopConnecting.status",
+    "streamRetry.usageLimitResume.errors.desktopConnecting.description",
+  ],
+  [
+    "unconfirmed",
+    "streamRetry.continuation.readinessUnknown",
+    "streamRetry.continuation.checkHelp",
+  ],
+  [
+    undefined,
+    "streamRetry.continuation.readinessUnknown",
+    "streamRetry.continuation.checkHelp",
+  ],
+] as const)(
+  "uses the Desktop connection state (%s) to decide whether to advise restarting",
+  (desktopConnectionState, notice, help) => {
+    mocks.settings.streamRetryMode = "aggressive";
+    mocks.guardian = {
+      active: true,
+      codexRunning: desktopConnectionState !== "closed",
+      cdpAvailable: false,
+      injected: false,
+      desktopConnectionState,
+    };
+    render(<StreamRetryActivityPanel />);
+    expect(screen.getByRole("alert")).toHaveTextContent(notice);
+    expect(screen.getByRole("alert")).toHaveTextContent(help);
+    expect(
+      screen.queryByText("streamRetry.continuation.launchHelp") !== null,
+    ).toBe(desktopConnectionState === "noListener");
+  },
+);
+it("lets users check the connection again from the activity panel", () => {
+  mocks.settings.streamRetryMode = "aggressive";
+  mocks.guardian = {
+    active: true,
+    codexRunning: true,
+    cdpAvailable: false,
+    injected: false,
+    desktopConnectionState: "connecting",
+  };
+  const { rerender } = render(<StreamRetryActivityPanel />);
+  const check = screen.getByRole("button", {
+    name: "streamRetry.usageLimitResume.unavailable",
+  });
+  fireEvent.click(check);
+  expect(mocks.guardianRefetch).toHaveBeenCalledTimes(1);
+
+  mocks.guardianFetching = true;
+  rerender(<StreamRetryActivityPanel />);
+  expect(check).toBeDisabled();
+  fireEvent.click(check);
+  expect(mocks.guardianRefetch).toHaveBeenCalledTimes(1);
 });
 it("offers bridge repair without telling a running Desktop with CDP to restart", () => {
   mocks.settings.streamRetryMode = "aggressive";

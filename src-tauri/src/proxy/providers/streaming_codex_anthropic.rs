@@ -549,12 +549,7 @@ fn extract_anthropic_sse_error(value: &Value) -> Value {
     {
         converted["code"] = json!(code);
     }
-    // Preserve canonical retry metadata through SSE and JSON conversion. A
-    // refusal wins over true, and arbitrary provider metadata is not copied.
-    if let Some(retryable) = super::codex_terminal::explicit_retry_decision(value) {
-        converted["retryable"] = json!(retryable);
-    }
-    converted
+    super::codex_terminal::preserve_responses_terminal_error("error", value, converted)
 }
 
 fn process_anthropic_sse_block(

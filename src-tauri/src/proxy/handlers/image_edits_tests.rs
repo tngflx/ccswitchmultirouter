@@ -495,6 +495,7 @@ fn image_edits_v2_text_only_official_route_falls_back_without_text_model_overrid
 }
 
 #[test]
+#[serial_test::serial]
 fn image_requests_v2_desktop_login_route_falls_back_without_image_catalog() {
     use crate::proxy::providers::{CodexAdapter, ProviderAdapter};
 
@@ -590,6 +591,7 @@ fn image_requests_native_marker_does_not_make_nonofficial_oauth_an_image_target(
 }
 
 #[test]
+#[serial_test::serial]
 fn image_requests_disabled_or_ambiguous_catalog_identity_cannot_enter_official_fallback() {
     for auth_mode in [
         CodexOfficialAuthMode::DesktopCurrentLogin,
@@ -673,6 +675,7 @@ fn image_requests_disabled_or_ambiguous_catalog_identity_cannot_enter_official_f
 /// A user who explicitly routes `gpt-image-2` to a third-party Images API keeps
 /// that route: the endpoint-specific official fallback must step aside.
 #[test]
+#[serial_test::serial]
 fn image_edits_v2_explicit_third_party_image_route_is_not_hijacked() {
     let db = Arc::new(Database::memory().expect("memory db"));
     let router = v2_router(
@@ -814,6 +817,7 @@ fn codex_images_text_and_external_models_share_the_sqlite_route_plan() {
 /// Without an enabled official route there is nothing to fall back to: the
 /// resolver must return `None` so the normal fail-closed routing decides.
 #[test]
+#[serial_test::serial]
 fn image_edits_v2_disabled_or_missing_official_route_does_not_fallback() {
     let cases: Vec<(&str, serde_json::Value)> = vec![
         ("disabled official route", {

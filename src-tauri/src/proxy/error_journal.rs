@@ -14,35 +14,6 @@ use std::{
 const BODY_LIMIT: usize = 64 * 1024;
 const FILE_LIMIT: u64 = 2 * 1024 * 1024;
 
-pub(crate) fn capture_discarded_response(response: ProxyResponse) {
-    static SLOTS: LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
-        LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(32)));
-    let Ok(permit) = SLOTS.clone().try_acquire_owned() else {
-        let context = Context::new("discarded_response", response.headers());
-        record(context.event("discarded_body_capture_skipped", json!({"http_status":response.status().as_u16(),"reason":"capture concurrency limit","body":null})));
-        return;
-    };
-    tokio::spawn(async move {
-        let _permit = permit;
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            drain_error_response(response),
-        )
-        .await;
-    });
-}
-
-async fn drain_error_response(response: ProxyResponse) {
-    let mut stream = response.bytes_stream();
-    let mut consumed = 0usize;
-    while let Some(Ok(bytes)) = stream.next().await {
-        consumed = consumed.saturating_add(bytes.len());
-        if consumed >= BODY_LIMIT {
-            break;
-        }
-    }
-}
-
 #[derive(Clone)]
 pub(crate) struct Context(Value);
 
@@ -615,47 +586,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn journal_drains_discarded_error_bodies_with_a_byte_limit() {
-        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let stream_count = count.clone();
-        let stream = futures::stream::repeat_with(move || {
-            stream_count.fetch_add(1, Ordering::Relaxed);
-            Ok(Bytes::from(vec![b'x'; BODY_LIMIT]))
-        });
-        let response = ProxyResponse::streamed(
-            http::StatusCode::BAD_GATEWAY,
-            http::HeaderMap::new(),
-            stream,
-        );
-        drain_error_response(response).await;
-        assert_eq!(count.load(Ordering::Relaxed), 1);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn journal_discarded_body_timeout_does_not_block_caller() {
-        let response = ProxyResponse::streamed(
-            http::StatusCode::BAD_GATEWAY,
-            http::HeaderMap::new(),
-            futures::stream::pending::<Result<Bytes, std::io::Error>>(),
-        );
-        let before = tokio::time::Instant::now();
-        capture_discarded_response(response);
-        assert_eq!(tokio::time::Instant::now(), before);
-        tokio::time::advance(std::time::Duration::from_secs(2)).await;
-        let response = ProxyResponse::streamed(
-            http::StatusCode::BAD_GATEWAY,
-            http::HeaderMap::new(),
-            futures::stream::pending::<Result<Bytes, std::io::Error>>(),
-        );
-        assert!(tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            drain_error_response(response)
-        )
-        .await
-        .is_err());
-    }
 
     #[test]
     fn journal_keeps_safe_upstream_origin() {

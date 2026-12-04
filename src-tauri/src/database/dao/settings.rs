@@ -4,7 +4,10 @@
 
 use crate::database::{lock_conn, Database};
 use crate::error::AppError;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+
+// (snippet, cleared marker), retaining the exact stored text values and row absence.
+pub(crate) type ConfigSnippetRows = (Option<String>, Option<String>);
 
 impl Database {
     const LEGACY_COMMON_CONFIG_MIGRATED_KEY: &'static str = "common_config_legacy_migrated_v1";
@@ -97,6 +100,55 @@ impl Database {
     }
 
     // --- 通用配置片段 (Common Config Snippet) ---
+
+    pub(crate) fn get_config_snippet_rows(
+        &self,
+        app_type: &str,
+    ) -> Result<ConfigSnippetRows, AppError> {
+        let conn = lock_conn!(self.conn);
+        Self::read_config_snippet_rows(&conn, app_type)
+    }
+
+    fn read_config_snippet_rows(
+        conn: &Connection,
+        app_type: &str,
+    ) -> Result<ConfigSnippetRows, AppError> {
+        Ok(conn.query_row(
+            "SELECT (SELECT value FROM settings WHERE key = ?1),
+                    (SELECT value FROM settings WHERE key = ?2)",
+            params![
+                format!("common_config_{app_type}"),
+                Self::config_snippet_cleared_key(app_type)
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    }
+
+    /// Publish or restore both rows together without replacing a changed value.
+    pub(crate) fn compare_and_set_config_snippet_rows(
+        &self,
+        app_type: &str,
+        expected: &ConfigSnippetRows,
+        replacement: &ConfigSnippetRows,
+    ) -> Result<bool, AppError> {
+        let mut conn = lock_conn!(self.conn);
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if Self::read_config_snippet_rows(&transaction, app_type)? != *expected {
+            return Ok(false);
+        }
+        for (key, value) in [
+            (format!("common_config_{app_type}"), &replacement.0),
+            (Self::config_snippet_cleared_key(app_type), &replacement.1),
+        ] {
+            if let Some(value) = value {
+                Self::write_setting(&transaction, &key, value)?;
+            } else {
+                transaction.execute("DELETE FROM settings WHERE key = ?1", [&key])?;
+            }
+        }
+        transaction.commit()?;
+        Ok(true)
+    }
 
     /// 获取通用配置片段
     pub fn get_config_snippet(&self, app_type: &str) -> Result<Option<String>, AppError> {

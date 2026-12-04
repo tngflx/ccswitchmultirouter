@@ -1477,6 +1477,63 @@ return patchCodexScopedAppServerClients;`,
     }
   });
 
+  it("keeps Medium as the Sublyx picker default and scopes native Max per model", () => {
+    const harness = createHarness();
+    const fallbackModel = "gpt-5.4-sublyx";
+    const nativeMaxModel = "gpt-6.1-sol-sublyx";
+    const fallbackEfforts = ["low", "medium", "high", "xhigh", "ultra"];
+    const staleNativeRow = { ...raw.data[0], defaultReasoningEffort: "max" };
+    try {
+      harness.state.payload.modelNames = [fallbackModel, nativeMaxModel];
+      harness.state.payload.models = [
+        {
+          ...staleNativeRow,
+          model: fallbackModel,
+          default_reasoning_level: "medium",
+          supported_reasoning_levels: fallbackEfforts,
+        },
+        {
+          ...staleNativeRow,
+          model: nativeMaxModel,
+          default_reasoning_level: "medium",
+          supported_reasoning_levels: allEfforts,
+        },
+      ];
+      harness.client.setQueryData(key, {
+        data: [
+          { ...staleNativeRow, model: fallbackModel },
+          { ...staleNativeRow, model: nativeMaxModel },
+        ],
+      });
+      harness.patch();
+
+      const selection = harness.observer.getCurrentResult().data;
+      expect(selection).toMatchObject({
+        defaultModel: { model: fallbackModel, defaultReasoningEffort: "medium" },
+        hasModelSupportingMaxReasoningEffort: true,
+        hasModelSupportingUltraReasoningEffort: true,
+      });
+      expect(
+        selection?.models.map((model) => ({
+          model: model.model,
+          defaultEffort: model.defaultReasoningEffort,
+          efforts: model.supportedReasoningEfforts.map(
+            ({ reasoningEffort }) => reasoningEffort,
+          ),
+        })),
+      ).toEqual([
+        {
+          model: fallbackModel,
+          defaultEffort: "medium",
+          efforts: fallbackEfforts,
+        },
+        { model: nativeMaxModel, defaultEffort: "medium", efforts: allEfforts },
+      ]);
+    } finally {
+      harness.dispose();
+    }
+  });
+
   it("refreshes and clears reasoning summaries on a pre-existing cached picker row", () => {
     const harness = createHarness();
     const staleSummary = {

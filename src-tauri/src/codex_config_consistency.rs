@@ -350,6 +350,11 @@ fn merge_ccsm_owned_projection(
     for key in CCSM_MANAGED_TOP_LEVEL_KEYS {
         copy_or_remove_top_level_item(&mut target, &expected, key);
     }
+    // An empty canonical catalog cannot use Codex's native pointer on recent
+    // clients. Its managed revision is carried by a standalone CCSwitch
+    // comment instead; copy/remove that marker without disturbing user
+    // comments or other unmanaged document trivia.
+    codex_config::copy_codex_empty_catalog_revision(&mut target, &expected);
 
     match expected
         .get(crate::codex_config::CODEX_WEB_SEARCH_FIELD)

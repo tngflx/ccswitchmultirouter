@@ -757,7 +757,7 @@ mod tests {
     fn test_home_guard_restores_the_previous_settings_context() {
         let _outer_home = TestHomeGuard::new();
         let mut outer_settings = crate::settings::get_settings();
-        outer_settings.request_health.enabled = false;
+        outer_settings.request_health.enabled = true;
         crate::settings::update_settings(outer_settings).expect("save outer settings");
         let outer_path = get_home_dir();
 
@@ -765,11 +765,11 @@ mod tests {
             let inner_home = TestHomeGuard::new();
             assert_eq!(get_home_dir(), inner_home.path());
             assert_ne!(get_home_dir(), outer_path);
-            assert!(crate::settings::get_settings().request_health.enabled);
+            assert!(!crate::settings::get_settings().request_health.enabled);
         }
 
         assert_eq!(get_home_dir(), outer_path);
-        assert!(!crate::settings::get_settings().request_health.enabled);
+        assert!(crate::settings::get_settings().request_health.enabled);
     }
 
     #[cfg(windows)]

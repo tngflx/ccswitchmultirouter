@@ -7,12 +7,12 @@ import {
 } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { I18nextProvider } from "react-i18next";
+import { parse as parseToml } from "smol-toml";
 import type { i18n } from "i18next";
 import type { ReactNode } from "react";
 
 import { CodexGlobalConfigSettings } from "@/components/settings/CodexGlobalConfigSettings";
 import { configApi } from "@/lib/api";
-import { isCodexGoalModeEnabled } from "@/utils/providerConfigUtils";
 import { createLocalizedTestI18n } from "../utils/localizedTestI18n";
 
 vi.mock("@/components/JsonEditor", () => ({
@@ -81,22 +81,75 @@ describe("CodexGlobalConfigSettings", () => {
     );
   });
 
-  it("owns the Goal mode switch outside individual providers", async () => {
+  it("distinguishes no override, explicit enable, and explicit disable", async () => {
     render(<CodexGlobalConfigSettings />, { wrapper });
 
-    const goalMode = await screen.findByRole("checkbox", {
-      name: "Enable Goal mode",
+    const goalMode = await screen.findByRole("combobox", {
+      name: "Goal mode override",
     });
-    expect(goalMode).not.toBeChecked();
+    expect(goalMode).toHaveDisplayValue("No override");
+    const editor = screen.getByLabelText(
+      "Global Codex TOML",
+    ) as HTMLTextAreaElement;
+    expect(parseToml(editor.value).features).toBeUndefined();
 
-    fireEvent.click(goalMode);
+    fireEvent.change(goalMode, { target: { value: "true" } });
+    expect(goalMode).toHaveDisplayValue("Enable");
+    expect(parseToml(editor.value).features).toEqual({ goals: true });
 
-    expect(
-      isCodexGoalModeEnabled(
-        (screen.getByLabelText("Global Codex TOML") as HTMLTextAreaElement)
-          .value,
-      ),
-    ).toBe(true);
+    fireEvent.change(goalMode, { target: { value: "false" } });
+    expect(goalMode).toHaveDisplayValue("Disable");
+    expect(parseToml(editor.value).features).toEqual({ goals: false });
+
+    fireEvent.change(goalMode, { target: { value: "null" } });
+    expect(goalMode).toHaveDisplayValue("No override");
+    expect(parseToml(editor.value).features).toBeUndefined();
+  });
+
+  it("submits explicit false in an existing inline features table", async () => {
+    vi.mocked(configApi.getCommonConfigSnippet).mockResolvedValueOnce(
+      'features = { "goals" = true, experimental_resume = true } # Keep\n',
+    );
+    render(<CodexGlobalConfigSettings />, { wrapper });
+
+    const goalMode = await screen.findByRole("combobox", {
+      name: "Goal mode override",
+    });
+    expect(goalMode).toHaveDisplayValue("Enable");
+    fireEvent.change(goalMode, { target: { value: "false" } });
+    expect(goalMode).toHaveDisplayValue("Disable");
+    fireEvent.click(
+      screen.getByRole("button", { name: "Save global Codex configuration" }),
+    );
+
+    await waitFor(() =>
+      expect(configApi.setCommonConfigSnippet).toHaveBeenCalledTimes(1),
+    );
+    const [app, submitted] = vi.mocked(configApi.setCommonConfigSnippet).mock
+      .calls[0];
+    expect(app).toBe("codex");
+    expect(parseToml(submitted)).toEqual({
+      features: { goals: false, experimental_resume: true },
+    });
+    expect(submitted).toContain("# Keep");
+  });
+
+  it("does not display invalid drafts as if they had no override", async () => {
+    vi.mocked(configApi.getCommonConfigSnippet).mockResolvedValueOnce(
+      "[features",
+    );
+    render(<CodexGlobalConfigSettings />, { wrapper });
+
+    const goalMode = await screen.findByRole("combobox", {
+      name: "Goal mode override",
+    });
+    expect(goalMode).toHaveDisplayValue("Edit the TOML to change this value");
+    expect(goalMode).toBeDisabled();
+    fireEvent.change(screen.getByLabelText("Global Codex TOML"), {
+      target: { value: "[features]\ngoals = false" },
+    });
+    expect(goalMode).toHaveDisplayValue("Disable");
+    expect(goalMode).toBeEnabled();
   });
 
   it("fails closed after a load error and retries before exposing editable shared config", async () => {
@@ -113,7 +166,7 @@ describe("CodexGlobalConfigSettings", () => {
       screen.queryByLabelText("Global Codex TOML"),
     ).not.toBeInTheDocument();
     expect(
-      screen.queryByRole("checkbox", { name: "Enable Goal mode" }),
+      screen.queryByRole("combobox", { name: "Goal mode override" }),
     ).not.toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: "Save global Codex configuration" }),
@@ -126,7 +179,7 @@ describe("CodexGlobalConfigSettings", () => {
       'model_reasoning_summary = "none"\n',
     );
     expect(
-      screen.getByRole("checkbox", { name: "Enable Goal mode" }),
+      screen.getByRole("combobox", { name: "Goal mode override" }),
     ).toBeInTheDocument();
     expect(configApi.getCommonConfigSnippet).toHaveBeenCalledTimes(2);
   });

@@ -699,17 +699,10 @@ fn sync_codex_target(
         ledger.codex = next_ownership.clone();
         if let Err(error) = write_ownership_ledger(ledger) {
             ledger.codex = before_ownership;
-            let rollback_error = crate::codex_config::reconcile_codex_live_config_atomic(|live| {
-                if live != written {
-                    return Err(AppError::Config(
-                        "Codex environment injection rollback refused because config.toml changed concurrently"
-                            .to_string(),
-                    ));
-                }
-                Ok(before_live.clone())
-            })
-            .err()
-            .map(|error| error.to_string());
+            let rollback_error =
+                crate::codex_config::rollback_codex_live_config(&written, &before_live)
+                    .err()
+                    .map(|error| error.to_string());
             return EnvInjectionTargetSyncStatus::failed(error, rollback_error);
         }
     }

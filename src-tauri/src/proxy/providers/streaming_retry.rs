@@ -26,8 +26,9 @@
 //! 长思考误判为断流。
 
 use super::codex_terminal::{
-    classify_native_responses_terminal, terminal_error_code, terminal_error_code_from_body,
-    NativeResponsesEvidence, NativeResponsesTerminalDisposition,
+    classify_native_responses_terminal, preserve_responses_terminal_error,
+    terminal_continuation_exclusion, terminal_error_code, terminal_error_payload,
+    NativeResponsesEvidence, NativeResponsesTerminalDisposition, TerminalContinuationExclusion,
 };
 use super::streaming_responses::{
     anthropic_error_sse, anthropic_sse,
@@ -38,8 +39,10 @@ use crate::proxy::forwarder::{
     parse_retry_after_delay, CODEX_RATE_LIMIT_MAX_SINGLE_DELAY, CODEX_RATE_LIMIT_TOTAL_DELAY_BUDGET,
 };
 use crate::proxy::hyper_client::ProxyResponse;
-use crate::proxy::sse::{strip_sse_field, BoundedSseFrames, SseBlocks, SseFrame};
-use bytes::Bytes;
+use crate::proxy::sse::{
+    strip_sse_field, BoundedSseFrames, SseBlocks, SseFrame, SsePrefix, SsePrefixMatch,
+};
+use bytes::{Bytes, BytesMut};
 use futures::stream::{Stream, StreamExt};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -91,8 +94,19 @@ const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const UPSTREAM_SILENCE_KEEPALIVE_LIMIT: Duration = Duration::from_secs(300);
 
 pub(crate) type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>;
-type ConnectFuture = Pin<Box<dyn Future<Output = Result<ProxyResponse, ProxyError>> + Send>>;
-pub(crate) type ConnectFn = Box<dyn Fn() -> ConnectFuture + Send + Sync>;
+type ConnectFuture = Pin<Box<dyn Future<Output = Result<ProxyResponse, ConnectError>> + Send>>;
+#[cfg(test)]
+type TestConnectFuture = Pin<Box<dyn Future<Output = Result<ProxyResponse, ProxyError>> + Send>>;
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ConnectError {
+    #[error(transparent)]
+    Proxy(#[from] ProxyError),
+    #[error("capacity replay did not reach transport within the Codex Responses event window")]
+    CapacityDispatchDeadline,
+}
+
+pub(crate) type ConnectFn = Box<dyn Fn(StreamRetryAttempt) -> ConnectFuture + Send + Sync>;
 
 #[derive(Clone, Copy)]
 struct ReconnectTerminal {
@@ -107,7 +121,7 @@ impl ReconnectTerminal {
             "permission_denied" => "The upstream provider denied this request; review the provider permissions before retrying.",
             "insufficient_quota" => "The upstream provider has no usable quota; review the provider billing or usage limits before retrying.",
             "context_length_exceeded" => "The upstream request exceeds the context limit; reduce its context before retrying.",
-            "response_pending" => "The upstream request may still be running; automatic replay stopped because its outcome is unknown.",
+            "response_pending" => TerminalContinuationExclusion::Pending.message(),
             "overloaded_error" => "The upstream provider is overloaded; automatic capacity retry is disabled.",
             "capacity_retry_stopped" => "Upstream capacity recovery stopped because the reconnect did not produce another confirmed capacity response",
             "upstream_sse_frame_too_large" => "An upstream SSE event exceeded the proxy's size limit; automatic replay stopped because the event could not be classified.",
@@ -125,6 +139,13 @@ impl ReconnectTerminal {
             error["retryable"] = json!(false);
         }
         error
+    }
+
+    fn from_exclusion(exclusion: TerminalContinuationExclusion) -> Self {
+        Self {
+            code: exclusion.code(),
+            message: exclusion.message(),
+        }
     }
 
     #[cfg(test)]
@@ -169,11 +190,41 @@ enum ReconnectProgress {
     Finished(Result<ByteStream, ReconnectFailure>),
 }
 
+#[derive(Clone, Copy)]
+enum ReconnectStage {
+    NativeResponses,
+    CodexAnthropic,
+    ChatCompletions,
+    CodexChatCompletions,
+    ClaudeResponses,
+}
+
+impl ReconnectStage {
+    fn diagnostic_name(self) -> &'static str {
+        match self {
+            Self::NativeResponses => "native_responses",
+            Self::ChatCompletions | Self::CodexChatCompletions => "chat_completions",
+            Self::CodexAnthropic | Self::ClaudeResponses => "anthropic_messages",
+        }
+    }
+
+    fn verifies_codex_sse(self) -> bool {
+        matches!(
+            self,
+            Self::NativeResponses | Self::CodexAnthropic | Self::CodexChatCompletions
+        )
+    }
+}
+
+const RECONNECT_ERROR_BODY_LIMIT: usize = 16 * 1024;
+
 fn permanent_reconnect_status(status: http::StatusCode) -> Option<ReconnectTerminal> {
     let code = match status.as_u16() {
         401 => "authentication_error",
         402 => "insufficient_quota",
         403 => "permission_denied",
+        // The local proxy uses 424 when a sent request's outcome is unknown.
+        424 => "response_pending",
         400..=499 if !super::codex_terminal::http_error_status_is_retryable(status.as_u16()) => {
             "invalid_request_error"
         }
@@ -183,7 +234,11 @@ fn permanent_reconnect_status(status: http::StatusCode) -> Option<ReconnectTermi
 }
 
 fn permanent_reconnect_payload(payload: &Value) -> Option<ReconnectTerminal> {
-    terminal_error_code("response.failed", payload).map(permanent_reconnect_terminal)
+    terminal_continuation_exclusion("response.failed", payload)
+        .map(ReconnectTerminal::from_exclusion)
+        .or_else(|| {
+            terminal_error_code("response.failed", payload).map(permanent_reconnect_terminal)
+        })
 }
 
 fn permanent_reconnect_terminal(code: &'static str) -> ReconnectTerminal {
@@ -193,20 +248,37 @@ fn permanent_reconnect_terminal(code: &'static str) -> ReconnectTerminal {
         "insufficient_quota" => "insufficient_quota",
         "permission_denied" => "permission_denied",
         "context_length_exceeded" => "context_length_exceeded",
-        // Cancellation and all other permanent request categories remain
-        // terminal, but use the adapter's generic static request code.
+        // Other permanent request categories use the adapter's generic code.
         _ => "invalid_request_error",
     };
     ReconnectTerminal::new(code)
 }
 
 impl ReconnectFailure {
+    fn capacity_dispatch_deadline() -> Self {
+        Self {
+            reason: "capacity retry does not fit the Codex Responses event window".to_string(),
+            reason_class: CODEX_RESPONSES_CAPACITY_DEADLINE,
+            terminal: None,
+            retry_after: None,
+            long_wait_capacity: false,
+            capacity_retryable: false,
+        }
+    }
+
+    fn unverified_codex_replay(terminal: Option<ReconnectTerminal>) -> Self {
+        Self {
+            reason: "Codex reconnect returned no verified protocol outcome".to_string(),
+            reason_class: "reconnect_unverified_response",
+            terminal: Some(terminal.unwrap_or_else(|| ReconnectTerminal::new("response_pending"))),
+            retry_after: None,
+            long_wait_capacity: false,
+            capacity_retryable: false,
+        }
+    }
+
     fn from_error(error: &ProxyError, capacity_enabled: bool) -> Self {
-        let temporary_usage_limit = matches!(error,
-            ProxyError::UpstreamError { status, body }
-                if super::codex_terminal::http_error_status_is_retryable(*status)
-                    && body.as_deref().is_some_and(is_retryable_usage_limit_body)
-        );
+        let mut temporary_usage_limit = false;
         let terminal = match error {
             ProxyError::AuthError(_) => Some(ReconnectTerminal::new("authentication_error")),
             ProxyError::ResponsePending(_) => Some(ReconnectTerminal::new("response_pending")),
@@ -215,18 +287,36 @@ impl ReconnectFailure {
             | ProxyError::RequestHealthBlocked(_) => {
                 Some(ReconnectTerminal::new("invalid_request_error"))
             }
-            ProxyError::UpstreamError { .. } if temporary_usage_limit && !capacity_enabled => {
-                Some(ReconnectTerminal::new("overloaded_error"))
+            ProxyError::UpstreamError { status, body } => {
+                let payload = body.as_deref().map(terminal_error_payload);
+                let exclusion = payload.as_ref().and_then(|payload| {
+                    terminal_continuation_exclusion("response.failed", payload)
+                });
+                if let Some(exclusion) = exclusion {
+                    Some(ReconnectTerminal::from_exclusion(exclusion))
+                } else if *status == 424 {
+                    Some(ReconnectTerminal::new("response_pending"))
+                } else {
+                    temporary_usage_limit =
+                        super::codex_terminal::http_error_status_is_retryable(*status)
+                            && payload
+                                .as_ref()
+                                .is_some_and(is_retryable_usage_limit_payload);
+                    if temporary_usage_limit && !capacity_enabled {
+                        Some(ReconnectTerminal::new("overloaded_error"))
+                    } else {
+                        payload
+                            .as_ref()
+                            .and_then(|payload| terminal_error_code("response.failed", payload))
+                            .map(permanent_reconnect_terminal)
+                            .or_else(|| {
+                                http::StatusCode::from_u16(*status)
+                                    .ok()
+                                    .and_then(permanent_reconnect_status)
+                            })
+                    }
+                }
             }
-            ProxyError::UpstreamError { status, body } => body
-                .as_deref()
-                .and_then(terminal_error_code_from_body)
-                .map(permanent_reconnect_terminal)
-                .or_else(|| {
-                    http::StatusCode::from_u16(*status)
-                        .ok()
-                        .and_then(permanent_reconnect_status)
-                }),
             _ => None,
         };
         Self {
@@ -250,15 +340,12 @@ impl ReconnectFailure {
             long_wait_capacity: false,
             capacity_retryable: false,
         };
-        if failure.terminal.is_some() {
-            crate::proxy::error_journal::capture_discarded_response(response);
-            return failure;
-        }
-        const ERROR_BODY_LIMIT: usize = 16 * 1024;
+        // Even a permanent HTTP status can carry a more specific exclusion.
+        // Inspect it once under the same time/decoded-byte cap as capacity errors.
         let encoding = crate::proxy::content_encoding::get_content_encoding(response.headers());
         let body = match tokio::time::timeout(
             Duration::from_secs(5),
-            response.bytes_with_limit(ERROR_BODY_LIMIT),
+            response.bytes_with_limit(RECONNECT_ERROR_BODY_LIMIT),
         )
         .await
         {
@@ -266,7 +353,7 @@ impl ReconnectFailure {
                 Some(encoding) => crate::proxy::content_encoding::decompress_body_with_limit(
                     &encoding,
                     &bytes,
-                    ERROR_BODY_LIMIT,
+                    RECONNECT_ERROR_BODY_LIMIT,
                 )
                 .ok()
                 .flatten(),
@@ -274,34 +361,100 @@ impl ReconnectFailure {
             },
             _ => None,
         };
-        let text = body
+        let payload = body
             .as_deref()
-            .and_then(|bytes| std::str::from_utf8(bytes).ok());
-        let payload = text.and_then(|text| serde_json::from_str::<Value>(text).ok());
-        let temporary_usage_limit =
-            capacity_enabled && text.is_some_and(is_retryable_usage_limit_body);
-        failure.terminal = (!temporary_usage_limit)
-            .then(|| text.and_then(terminal_error_code_from_body))
-            .flatten()
-            .map(permanent_reconnect_terminal);
-        if failure.terminal.is_none() {
-            if capacity_enabled
-                && body.is_some()
-                && text.is_some()
-                && is_capacity_error_response(status, text)
-            {
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .filter(|body| !body.trim().is_empty())
+            .map(terminal_error_payload);
+        let Some(payload) = payload.as_ref() else {
+            return failure;
+        };
+        if let Some(exclusion) = terminal_continuation_exclusion("response.failed", payload) {
+            failure.terminal = Some(ReconnectTerminal::from_exclusion(exclusion));
+            return failure;
+        }
+        if failure.terminal.is_some() {
+            return failure;
+        }
+        failure.terminal =
+            terminal_error_code("response.failed", payload).map(permanent_reconnect_terminal);
+        if failure.terminal.is_none() && is_capacity_error_payload(payload, Some(status)) {
+            if capacity_enabled {
                 failure.capacity_retryable = true;
-                failure.long_wait_capacity = capacity_error_body_requires_long_wait(text);
-            } else if !capacity_enabled
-                && (payload
-                    .as_ref()
-                    .is_some_and(|payload| is_capacity_error_payload(payload, Some(status)))
-                    || text.is_some_and(is_retryable_usage_limit_body))
-            {
+                failure.long_wait_capacity = capacity_error_requires_long_wait(payload);
+            } else if payload.is_object() || is_retryable_usage_limit_payload(payload) {
+                // Preserve the existing silent fallback for untyped plaintext
+                // overloads when capacity retry is disabled.
                 failure.terminal = Some(ReconnectTerminal::new("overloaded_error"));
             }
         }
         failure
+    }
+}
+
+// Codex's default parsed-SSE idle timeout is 300s; comments do not reset it.
+// Leave a minute for the upstream reconnect and delivery of actual SSE data.
+const CODEX_RESPONSES_CAPACITY_DISPATCH_WINDOW: Duration = Duration::from_secs(240);
+const CODEX_RESPONSES_FIRST_CAPACITY_MIN_DELAY: Duration = Duration::from_secs(210);
+// Leave room for timer wakeup and polling before the absolute dispatch cutoff.
+const CODEX_RESPONSES_CAPACITY_WAKE_MARGIN: Duration = Duration::from_secs(1);
+const CODEX_RESPONSES_CAPACITY_DEADLINE: &str = "codex_responses_capacity_deadline";
+
+#[derive(Clone, Default)]
+pub(crate) struct CodexResponsesRetryWindow(
+    std::sync::Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
+);
+
+impl CodexResponsesRetryWindow {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn start(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get_or_insert_with(tokio::time::Instant::now);
+    }
+
+    pub(crate) fn note_event(&self) {
+        *self.0.lock().unwrap_or_else(|error| error.into_inner()) =
+            Some(tokio::time::Instant::now());
+    }
+
+    fn dispatch_deadline(&self) -> tokio::time::Instant {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get_or_insert_with(tokio::time::Instant::now)
+            + CODEX_RESPONSES_CAPACITY_DISPATCH_WINDOW
+    }
+}
+
+/// Observe only generated Responses frames: callers never pass raw provider bytes.
+pub(crate) fn observe_codex_responses_retry_events<E: Send>(
+    stream: impl Stream<Item = Result<Bytes, E>> + Send,
+    window: Option<CodexResponsesRetryWindow>,
+) -> impl Stream<Item = Result<Bytes, E>> + Send {
+    // Keep the adapter in one place rather than moving its entire nested
+    // stream state out of `once` and into `flatten` on the worker stack.
+    let mut stream = Box::pin(stream);
+    async_stream::stream! {
+        if let Some(window) = &window {
+            window.start();
+        }
+        while let Some(item) = stream.next().await {
+            if let Some(window) = &window {
+                if item
+                    .as_ref()
+                    .is_ok_and(|bytes| bytes.starts_with(b"event: "))
+                {
+                    window.note_event();
+                }
+            }
+            yield item;
+        }
     }
 }
 
@@ -330,9 +483,14 @@ impl ReconnectWaitState {
         self.total_delay >= self.budget(long_wait)
     }
 
-    fn delay(&mut self, attempt: u32, long_wait: bool, unlimited: bool) -> Duration {
-        self.long_wait_capacity |= long_wait;
-        let long_wait = self.long_wait_capacity;
+    fn plan_delay(
+        &self,
+        attempt: u32,
+        long_wait: bool,
+        unlimited: bool,
+        dispatch_deadline: Option<tokio::time::Instant>,
+    ) -> Option<Duration> {
+        let long_wait = self.long_wait_capacity || long_wait;
         let fallback = if long_wait {
             capacity_retry_delay(attempt)
         } else {
@@ -343,16 +501,49 @@ impl ReconnectWaitState {
         } else {
             CODEX_RATE_LIMIT_MAX_SINGLE_DELAY
         };
-        // Clamp before adding to an Instant: Retry-After can contain u64::MAX.
-        let requested = self.retry_after.take().unwrap_or(fallback).min(single_cap);
+        let remaining = dispatch_deadline.map(|deadline| {
+            deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .saturating_sub(CODEX_RESPONSES_CAPACITY_WAKE_MARGIN)
+        });
+        if remaining.is_some_and(|remaining| remaining.is_zero()) {
+            return None;
+        }
+        let requested = if let Some(remaining) = remaining {
+            match self.retry_after {
+                // A committed SSE cannot outwait the client. Reject instead of
+                // replaying earlier than an explicit Retry-After.
+                Some(delay) if delay > single_cap || delay > remaining => return None,
+                Some(delay) => delay,
+                None if long_wait && attempt == 1 => {
+                    let delay = fallback.min(remaining);
+                    if delay < CODEX_RESPONSES_FIRST_CAPACITY_MIN_DELAY {
+                        return None;
+                    }
+                    delay
+                }
+                None => fallback,
+            }
+        } else {
+            // Clamp before adding to an Instant: Retry-After can contain u64::MAX.
+            self.retry_after.unwrap_or(fallback).min(single_cap)
+        };
         let delay = if unlimited {
             // A gateway returning Retry-After: 0 must not create a busy loop.
             requested.max(UNLIMITED_RETRY_MIN_DELAY)
         } else {
             requested.min(self.budget(long_wait).saturating_sub(self.total_delay))
         };
+        if remaining.is_some_and(|remaining| delay > remaining || delay < requested) {
+            return None;
+        }
+        Some(delay)
+    }
+
+    fn commit_delay(&mut self, long_wait: bool, delay: Duration) {
+        self.long_wait_capacity |= long_wait;
+        self.retry_after = None;
         self.total_delay = self.total_delay.saturating_add(delay);
-        delay
     }
 }
 
@@ -367,6 +558,11 @@ pub struct StreamReconnector {
     max_retries: u32,
     capacity_retry_enabled: bool,
     unlimited_reconnects: Option<Box<dyn Fn() -> bool + Send + Sync>>,
+    codex_responses_retry_window: Option<CodexResponsesRetryWindow>,
+    /// Codex's Chat bridge can receive a JSON error envelope after the retry
+    /// heartbeat even when the upstream declares `text/event-stream`. Generic
+    /// Chat callers retain the historical pass-through behavior.
+    codex_chat_bridge: bool,
 }
 
 /// 上游原生 Responses SSE 的最小排障关联信息。
@@ -402,6 +598,57 @@ fn append_stream_diagnostic(event: &str, fields: &[(&str, String)]) {
     });
     #[cfg(not(test))]
     crate::proxy::codex_router_log::append_event(event, fields);
+}
+
+/// Correlates a scheduled retry with its eventual transport invocation. The
+/// reconnect factory can fail policy/auth checks without dispatching a request.
+pub(crate) struct StreamRetryAttempt {
+    trace_and_provider: Option<(String, String)>,
+    stage: &'static str,
+    attempt: u32,
+    dispatch_deadline: Option<tokio::time::Instant>,
+}
+
+impl StreamRetryAttempt {
+    pub(crate) fn begin_dispatch(self, transport: &'static str) -> Result<(), ConnectError> {
+        if self
+            .dispatch_deadline
+            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+        {
+            return Err(ConnectError::CapacityDispatchDeadline);
+        }
+        if let Some((trace, provider)) = self.trace_and_provider {
+            log_stream_retry_attempt(
+                trace,
+                &provider,
+                "stream_retry_dispatch",
+                self.stage,
+                self.attempt,
+                ("transport", transport),
+            );
+        }
+        Ok(())
+    }
+}
+
+fn log_stream_retry_attempt(
+    trace: String,
+    provider: &str,
+    event: &str,
+    stage: &str,
+    attempt: u32,
+    detail: (&str, &str),
+) {
+    append_stream_diagnostic(
+        event,
+        &[
+            ("trace", trace),
+            ("provider", sanitize_diagnostic_token(provider)),
+            ("stage", stage.to_string()),
+            ("attempt", attempt.to_string()),
+            (detail.0, detail.1.to_string()),
+        ],
+    );
 }
 
 #[derive(Clone, Copy)]
@@ -533,6 +780,16 @@ impl StreamRetryActivityGuard {
         reason_class: Option<&str>,
     ) {
         if !self.finished {
+            if let Some(context) = self.context.as_ref().filter(|_| event == "retry_scheduled") {
+                log_stream_retry_attempt(
+                    context.request_trace.clone(),
+                    &context.provider_id,
+                    "stream_retry_scheduled",
+                    stage,
+                    attempt,
+                    ("reason_class", reason_class.unwrap_or("unknown")),
+                );
+            }
             self.retry_started |= matches!(event, "retry_scheduled" | "reconnect_failed");
             self.report(event, attempt, reason_class);
         }
@@ -607,14 +864,169 @@ fn capture_test_dev_retry_activity(
     }
 }
 
+fn classify_codex_replay_json(
+    body: Option<&[u8]>,
+    stage: ReconnectStage,
+) -> Result<ByteStream, ReconnectFailure> {
+    let Some(mut payload) = body
+        .and_then(|body| serde_json::from_slice::<Value>(body).ok())
+        .filter(Value::is_object)
+    else {
+        return Err(ReconnectFailure::unverified_codex_replay(None));
+    };
+    let event = if matches!(stage, ReconnectStage::CodexChatCompletions) {
+        if let Some(exclusion) = terminal_continuation_exclusion("error", &payload) {
+            return Err(ReconnectFailure::unverified_codex_replay(Some(
+                ReconnectTerminal::from_exclusion(exclusion),
+            )));
+        }
+        if !is_settled_chat_replay_error(&payload) {
+            return Err(ReconnectFailure::unverified_codex_replay(None));
+        }
+        // Reuse the Chat error path after the retry heartbeat selected SSE.
+        // The converter retains the original error category and retry metadata.
+        Bytes::from(format!("event: error\ndata: {payload}\n\n"))
+    } else {
+        if let Some(terminal) = permanent_reconnect_payload(&payload) {
+            return Err(ReconnectFailure::unverified_codex_replay(Some(terminal)));
+        }
+        if !matches!(stage, ReconnectStage::CodexAnthropic)
+            || !payload
+                .get("type")
+                .is_none_or(|kind| kind.as_str() == Some("error"))
+            || !["/error/type", "/error/code"].iter().any(|field| {
+                payload
+                    .pointer(field)
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| !value.trim().is_empty())
+            })
+        {
+            return Err(ReconnectFailure::unverified_codex_replay(None));
+        }
+        payload["type"] = json!("error");
+        anthropic_sse("error", &payload)
+    };
+    Ok(Box::pin(futures::stream::once(async move { Ok(event) })))
+}
+
+fn is_settled_chat_replay_error(payload: &Value) -> bool {
+    // A response that also carries Chat choices or a non-failure lifecycle
+    // status cannot prove that it is safe to retry a dispatched POST.
+    if payload.get("choices").is_some()
+        || payload.get("status").is_some_and(|status| {
+            !status.is_null()
+                && !matches!(status.as_str(), Some("error" | "failed"))
+                && !status
+                    .as_u64()
+                    .is_some_and(|code| (400..=599).contains(&code))
+        })
+    {
+        return false;
+    }
+    let nonempty_text = |value: &Value| value.as_str().is_some_and(|text| !text.trim().is_empty());
+    match payload.get("error") {
+        Some(error) => {
+            nonempty_text(error)
+                || ["type", "code", "message", "detail"]
+                    .iter()
+                    .any(|field| error.get(field).is_some_and(nonempty_text))
+        }
+        None if payload.get("type").and_then(Value::as_str) == Some("error") => {
+            ["code", "message", "detail"]
+                .iter()
+                .any(|field| payload.get(field).is_some_and(nonempty_text))
+        }
+        None => false,
+    }
+}
+
+/// Gate a replay of an already-dispatched Codex streaming request. HTTP 2xx
+/// is not evidence that the replay produced SSE (or failed safely).
+async fn inspect_codex_replay_response(
+    response: ProxyResponse,
+    stage: ReconnectStage,
+) -> Result<ByteStream, ReconnectFailure> {
+    let unverified = || ReconnectFailure::unverified_codex_replay(None);
+    if crate::proxy::content_encoding::get_content_encoding(response.headers()).is_some() {
+        return Err(unverified());
+    }
+    let mut prefix = SsePrefix::new(response.is_sse());
+    let mut stream: ByteStream = Box::pin(response.bytes_stream());
+    let mut prefetched = Vec::new();
+    let mut json = None::<BytesMut>;
+    let mut empty_chunks = 0;
+    loop {
+        let chunk = match stream.next().await {
+            Some(Ok(chunk)) if chunk.is_empty() => {
+                // Keep the deadline effective even for a stream that yields
+                // empty chunks without ever returning Pending.
+                empty_chunks += 1;
+                if empty_chunks == 32 {
+                    return Err(unverified());
+                }
+                continue;
+            }
+            Some(Ok(chunk)) => chunk,
+            None => return classify_codex_replay_json(json.as_deref(), stage),
+            Some(Err(_)) => return Err(unverified()),
+        };
+        empty_chunks = 0;
+        if let Some(body) = json.as_mut() {
+            if chunk.len() > RECONNECT_ERROR_BODY_LIMIT - body.len() {
+                return Err(unverified());
+            }
+            body.extend_from_slice(&chunk);
+            continue;
+        }
+        match prefix.push(&chunk) {
+            SsePrefixMatch::NeedMore => prefetched.push(chunk),
+            SsePrefixMatch::Other => return Err(unverified()),
+            SsePrefixMatch::EventStream => {
+                prefetched.push(chunk);
+                return Ok(Box::pin(
+                    futures::stream::iter(prefetched.into_iter().map(Ok)).chain(stream),
+                ));
+            }
+            SsePrefixMatch::Json => {
+                let prefix_len: usize = prefetched.iter().map(Bytes::len).sum();
+                if chunk.len() > RECONNECT_ERROR_BODY_LIMIT - prefix_len {
+                    return Err(unverified());
+                }
+                let mut body = BytesMut::with_capacity(prefix_len + chunk.len());
+                for part in prefetched.drain(..) {
+                    body.extend_from_slice(&part);
+                }
+                body.extend_from_slice(&chunk);
+                json = Some(body);
+            }
+        }
+    }
+}
+
 impl StreamReconnector {
-    pub fn new(connect: ConnectFn, first_byte_timeout: Duration) -> Self {
+    #[cfg(test)]
+    pub fn new(
+        connect: Box<dyn Fn() -> TestConnectFuture + Send + Sync>,
+        first_byte_timeout: Duration,
+    ) -> Self {
+        Self::new_with_retry_attempt(
+            Box::new(move |_| {
+                let connect = connect();
+                Box::pin(async move { connect.await.map_err(Into::into) })
+            }),
+            first_byte_timeout,
+        )
+    }
+
+    pub(crate) fn new_with_retry_attempt(connect: ConnectFn, first_byte_timeout: Duration) -> Self {
         Self {
             connect,
             first_byte_timeout,
             max_retries: STREAM_MAX_RETRIES,
             capacity_retry_enabled: false,
             unlimited_reconnects: None,
+            codex_responses_retry_window: None,
+            codex_chat_bridge: false,
         }
     }
 
@@ -626,6 +1038,48 @@ impl StreamReconnector {
     pub fn with_capacity_retry(mut self, enabled: bool) -> Self {
         self.capacity_retry_enabled = enabled;
         self
+    }
+
+    pub(crate) fn for_codex_responses(
+        reconnector: Option<Self>,
+    ) -> (Option<Self>, Option<CodexResponsesRetryWindow>) {
+        match reconnector {
+            Some(reconnector) if reconnector.capacity_retry_enabled => {
+                let window = CodexResponsesRetryWindow::new();
+                let reconnector = reconnector.with_codex_responses_retry_window(window.clone());
+                (Some(reconnector), Some(window))
+            }
+            other => (other, None),
+        }
+    }
+
+    fn with_codex_responses_retry_window(mut self, window: CodexResponsesRetryWindow) -> Self {
+        self.codex_responses_retry_window = Some(window);
+        self
+    }
+
+    pub(crate) fn for_codex_chat_responses(
+        reconnector: Option<Self>,
+    ) -> (Option<Self>, Option<CodexResponsesRetryWindow>) {
+        let (mut reconnector, retry_window) = Self::for_codex_responses(reconnector);
+        if let Some(reconnector) = reconnector.as_mut() {
+            reconnector.codex_chat_bridge = true;
+        }
+        (reconnector, retry_window)
+    }
+
+    fn chat_reconnect_stage(&self) -> ReconnectStage {
+        if self.codex_chat_bridge {
+            ReconnectStage::CodexChatCompletions
+        } else {
+            ReconnectStage::ChatCompletions
+        }
+    }
+
+    fn capacity_dispatch_deadline(&self) -> Option<tokio::time::Instant> {
+        self.codex_responses_retry_window
+            .as_ref()
+            .map(CodexResponsesRetryWindow::dispatch_deadline)
     }
 
     pub(crate) fn with_unlimited_reconnects(
@@ -656,16 +1110,19 @@ impl StreamReconnector {
         !self.unlimited() && (attempts >= self.max_retries || wait.exhausted(long_wait))
     }
 
-    async fn connect(&self) -> Result<ProxyResponse, ReconnectFailure> {
+    async fn connect(
+        &self,
+        attempt: StreamRetryAttempt,
+    ) -> Result<ProxyResponse, ReconnectFailure> {
         let diagnostic = crate::proxy::error_journal::Context::new(
             "responses_reconnect",
             &http::HeaderMap::new(),
         );
         let result = async {
             if self.first_byte_timeout.is_zero() {
-                (self.connect)().await
+                (self.connect)(attempt).await
             } else {
-                tokio::time::timeout(self.first_byte_timeout, (self.connect)())
+                tokio::time::timeout(self.first_byte_timeout, (self.connect)(attempt))
                     .await
                     .map_err(|_| {
                         // The factory can have sent a POST. No headers means
@@ -690,7 +1147,10 @@ impl StreamReconnector {
                     )
                 }
             }
-            Err(error) => {
+            Err(ConnectError::CapacityDispatchDeadline) => {
+                Err(ReconnectFailure::capacity_dispatch_deadline())
+            }
+            Err(ConnectError::Proxy(error)) => {
                 diagnostic.failed(&error);
                 Err(ReconnectFailure::from_error(
                     &error,
@@ -707,24 +1167,35 @@ impl StreamReconnector {
         &'a self,
         wait: &'a mut ReconnectWaitState,
         activity: &'a mut StreamRetryActivityGuard,
-        stage: &'static str,
+        reconnect_stage: ReconnectStage,
         attempt: u32,
         long_wait: bool,
+        capacity_retry: bool,
     ) -> impl Stream<Item = ReconnectProgress> + Send + 'a {
         async_stream::stream! {
+            let stage = reconnect_stage.diagnostic_name();
+            let prior_delay = wait.total_delay;
+            let dispatch_deadline = capacity_retry.then(|| self.capacity_dispatch_deadline()).flatten();
+            let Some(delay) = wait.plan_delay(attempt, long_wait, self.unlimited(), dispatch_deadline) else {
+                activity.emit(stage, "reconnect_skipped", attempt, self.retry_limit(), Some(CODEX_RESPONSES_CAPACITY_DEADLINE));
+                yield ReconnectProgress::Finished(Err(ReconnectFailure::capacity_dispatch_deadline()));
+                return;
+            };
+            let wake_at = tokio::time::Instant::now() + delay;
+            wait.commit_delay(long_wait, delay);
             // A cold scheduled retry must reach the downstream before either
             // sleeping or refreshing credentials/dispatching another request.
             yield ReconnectProgress::Heartbeat;
-            let prior_delay = wait.total_delay;
-            let mut remaining = wait.delay(attempt, long_wait, self.unlimited());
             let requires_unlimited = attempt > self.max_retries
                 || prior_delay >= wait.budget(long_wait)
                 || wait.total_delay > wait.budget(long_wait);
-            while !remaining.is_zero() && (!requires_unlimited || self.unlimited()) {
-                let slice = remaining.min(KEEPALIVE_INTERVAL);
-                tokio::time::sleep(slice).await;
-                remaining = remaining.saturating_sub(slice);
-                if !remaining.is_zero() {
+            while !requires_unlimited || self.unlimited() {
+                let now = tokio::time::Instant::now();
+                if now >= wake_at {
+                    break;
+                }
+                tokio::time::sleep_until((now + KEEPALIVE_INTERVAL).min(wake_at)).await;
+                if tokio::time::Instant::now() < wake_at {
                     yield ReconnectProgress::Heartbeat;
                 }
             }
@@ -743,7 +1214,36 @@ impl StreamReconnector {
                 return;
             }
 
-            let connect = self.connect();
+            if dispatch_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+                activity.emit(stage, "reconnect_skipped", attempt, self.retry_limit(), Some(CODEX_RESPONSES_CAPACITY_DEADLINE));
+                yield ReconnectProgress::Finished(Err(ReconnectFailure::capacity_dispatch_deadline()));
+                return;
+            }
+
+            let retry_attempt = StreamRetryAttempt {
+                trace_and_provider: activity.context.as_ref().map(|context| {
+                    (context.request_trace.clone(), context.provider_id.clone())
+                }),
+                stage,
+                attempt,
+                dispatch_deadline,
+            };
+            let connect = async {
+                let response = self.connect(retry_attempt).await?;
+                if !reconnect_stage.verifies_codex_sse() {
+                    return Ok(Box::pin(response.bytes_stream()) as ByteStream);
+                }
+                // Use one absolute window for the entire prefix/JSON probe.
+                // Keepalive polling must not reset it on a fragmented body.
+                let timeout = if self.first_byte_timeout.is_zero() {
+                    UPSTREAM_SILENCE_KEEPALIVE_LIMIT
+                } else {
+                    self.first_byte_timeout
+                };
+                tokio::time::timeout(timeout, inspect_codex_replay_response(response, reconnect_stage))
+                    .await
+                    .unwrap_or_else(|_| Err(ReconnectFailure::unverified_codex_replay(None)))
+            };
             futures::pin_mut!(connect);
             let result = loop {
                 match tokio::time::timeout(KEEPALIVE_INTERVAL, connect.as_mut()).await {
@@ -753,6 +1253,9 @@ impl StreamReconnector {
             };
             match &result {
                 Ok(_) => activity.emit(stage, "reconnected", attempt, self.retry_limit(), None),
+                Err(failure) if failure.reason_class == CODEX_RESPONSES_CAPACITY_DEADLINE => {
+                    activity.emit(stage, "reconnect_skipped", attempt, self.retry_limit(), Some(CODEX_RESPONSES_CAPACITY_DEADLINE));
+                }
                 Err(failure) => {
                     activity.emit(
                         stage,
@@ -766,9 +1269,7 @@ impl StreamReconnector {
                     }
                 }
             }
-            yield ReconnectProgress::Finished(result.map(|response| {
-                Box::pin(response.bytes_stream()) as ByteStream
-            }));
+            yield ReconnectProgress::Finished(result);
         }
     }
 }
@@ -973,9 +1474,10 @@ pub(crate) fn create_resilient_anthropic_upstream_sse_stream(
                     let progress = reconnector.connect_with_keepalives(
                         &mut retry_wait,
                         &mut retry_activity,
-                        "anthropic_messages",
+                        ReconnectStage::CodexAnthropic,
                         retry_attempt,
                         is_capacity_retry && long_wait_capacity_mode,
+                        is_capacity_retry,
                     );
                     futures::pin_mut!(progress);
                     loop {
@@ -995,6 +1497,13 @@ pub(crate) fn create_resilient_anthropic_upstream_sse_stream(
                         if let Some(terminal) = failure.terminal {
                             retry_activity.finish();
                             yield Ok(terminal.anthropic());
+                            break 'attempts;
+                        }
+                        if failure.reason_class == CODEX_RESPONSES_CAPACITY_DEADLINE {
+                            retry_activity.finish();
+                            if let Some(block) = swallowed_capacity_block {
+                                yield Ok(block);
+                            }
                             break 'attempts;
                         }
                         if is_capacity_retry && !failure.capacity_retryable {
@@ -1224,6 +1733,7 @@ pub(crate) fn is_capacity_error_payload(
         .get("message")
         .and_then(Value::as_str)
         .or_else(|| payload.get("message").and_then(Value::as_str))
+        .or_else(|| payload.as_str())
         .unwrap_or("")
         .to_ascii_lowercase();
 
@@ -1293,11 +1803,11 @@ pub(crate) fn is_retryable_usage_limit_body(body: &str) -> bool {
 /// Whether an otherwise replayable capacity error explicitly asks the caller
 /// to wait for a high-demand/concurrency window to clear.
 pub(crate) fn capacity_error_requires_long_wait(payload: &Value) -> bool {
-    if is_retryable_usage_limit_payload(payload) {
-        return true;
-    }
     if permanent_reconnect_payload(payload).is_some() {
         return false;
+    }
+    if is_retryable_usage_limit_payload(payload) {
+        return true;
     }
     let error = payload
         .pointer("/response/error")
@@ -1310,6 +1820,7 @@ pub(crate) fn capacity_error_requires_long_wait(payload: &Value) -> bool {
         .get("message")
         .and_then(Value::as_str)
         .or_else(|| payload.get("message").and_then(Value::as_str))
+        .or_else(|| payload.as_str())
         .unwrap_or("")
         .to_ascii_lowercase();
 
@@ -1507,9 +2018,9 @@ fn normalize_native_responses_failure(
     event_name: Option<&str>,
     response_id: Option<&str>,
 ) -> NativeResponsesFrame {
-    if !matches!(event_name, Some("error" | "response.error")) {
+    let Some(event_name @ ("error" | "response.error")) = event_name else {
         return frame;
-    }
+    };
     let Some(payload) = frame.payload.as_ref() else {
         return frame;
     };
@@ -1517,7 +2028,7 @@ fn normalize_native_responses_failure(
         .pointer("/response/error")
         .or_else(|| payload.get("error"))
         .unwrap_or(payload);
-    if !original.is_object() {
+    if !original.is_object() && terminal_continuation_exclusion(event_name, payload).is_none() {
         return frame;
     }
     let mut error = serde_json::Map::new();
@@ -1526,11 +2037,7 @@ fn normalize_native_responses_failure(
             error.insert(field.to_string(), value.clone());
         }
     }
-    // Preserve a refusal from any canonical envelope even when a different
-    // envelope supplies the selected display message or a permissive flag.
-    if let Some(retryable) = super::codex_terminal::explicit_retry_decision(payload) {
-        error.insert("retryable".to_string(), json!(retryable));
-    }
+    let error = preserve_responses_terminal_error(event_name, payload, Value::Object(error));
     let mut response = json!({"status":"failed","error":error});
     for field in ["id", "model", "usage"] {
         if let Some(value) = payload
@@ -1609,13 +2116,14 @@ fn native_responses_failed_terminal_sse(
     code: &str,
     message: &str,
 ) -> NativeResponsesFrame {
-    let mut response = json!({
-        "status": "failed",
-        "error": {
-            "code": code,
-            "message": message,
-        },
-    });
+    native_responses_failure_with_error(response_id, json!({"code": code, "message": message}))
+}
+
+fn native_responses_failure_with_error(
+    response_id: Option<&str>,
+    error: Value,
+) -> NativeResponsesFrame {
+    let mut response = json!({"status": "failed", "error": error});
     if let Some(id) = response_id {
         response["id"] = json!(id);
     }
@@ -1690,7 +2198,16 @@ pub(crate) fn create_resilient_responses_sse_frames(
     track_usage: bool,
 ) -> impl Stream<Item = Result<NativeResponsesFrame, std::io::Error>> + Send {
     let mut stream_outcome = NativeStreamOutcomeGuard::new(log_context.as_ref());
+    let window =
+        (capacity_retry_enabled && reconnector.is_some()).then(CodexResponsesRetryWindow::new);
+    let reconnector = reconnector.map(|reconnector| match &window {
+        Some(window) => reconnector.with_codex_responses_retry_window(window.clone()),
+        None => reconnector,
+    });
     async_stream::stream! {
+        if let Some(window) = &window {
+            window.start();
+        }
         stream_outcome.started = true;
         let mut retry_activity = StreamRetryActivityGuard::new(log_context.clone());
         let mut retry_attempt = 0;
@@ -1709,6 +2226,7 @@ pub(crate) fn create_resilient_responses_sse_frames(
             let mut silence = Duration::ZERO;
 
             let mut retrying_capacity = false;
+            let mut capacity_terminal = None;
             let mut reason = 'stream: loop {
                 let item = match tokio::time::timeout(KEEPALIVE_INTERVAL, stream.next()).await {
                     Ok(item) => {
@@ -1803,6 +2321,9 @@ pub(crate) fn create_resilient_responses_sse_frames(
                         (Some("response.created"), _) if verified_created => {
                             created_forwarded = true;
                             response_id = payload.as_ref().and_then(|value| value.pointer("/response/id")).and_then(Value::as_str).map(str::to_string);
+                            if let Some(window) = &window {
+                                window.note_event();
+                            }
                             yield Ok(NativeResponsesFrame::new(block, payload, collect_usage));
                         }
                         (None, _) if raw_sse_block_is_comment(&block) => {
@@ -1834,6 +2355,14 @@ pub(crate) fn create_resilient_responses_sse_frames(
                                     });
                                     let long_wait = capacity_retry_long_wait_mode
                                         || (capacity_failure && payload.as_ref().is_some_and(capacity_error_requires_long_wait));
+                                    let deadline_allows_retry = reconnector.as_ref().is_none_or(|reconnector| {
+                                        !capacity_failure || retry_wait.plan_delay(
+                                            retry_attempt.saturating_add(1),
+                                            long_wait,
+                                            reconnector.unlimited(),
+                                            reconnector.capacity_dispatch_deadline(),
+                                        ).is_some()
+                                    });
                                     if let Some(context) = log_context.as_ref() {
                                         let reason = match reconnector.as_ref() {
                                             _ if !capacity_retry_enabled => "retry_disabled",
@@ -1841,6 +2370,7 @@ pub(crate) fn create_resilient_responses_sse_frames(
                                             _ if !capacity_failure => "not_capacity",
                                             None => "reconnector_unavailable",
                                             Some(reconnector) if reconnector.exhausted(retry_attempt, &retry_wait, long_wait) => "budget_exhausted",
+                                            Some(_) if !deadline_allows_retry => CODEX_RESPONSES_CAPACITY_DEADLINE,
                                             Some(_) => "retry_started",
                                         };
                                         let event_class = match event_name.as_deref() {
@@ -1869,10 +2399,12 @@ pub(crate) fn create_resilient_responses_sse_frames(
                                     if capacity_retry_enabled
                                         && !capacity_replay_blocked
                                         && capacity_failure
+                                        && deadline_allows_retry
                                         && reconnector.is_some()
                                     {
                                         capacity_retry_long_wait_mode = long_wait;
                                         retrying_capacity = true;
+                                        capacity_terminal = Some((block, payload, collect_usage, event_name));
                                         break 'stream "upstream reported model capacity pressure".into();
                                     }
                                     retry_activity.finish();
@@ -1890,13 +2422,28 @@ pub(crate) fn create_resilient_responses_sse_frames(
                                     log::error!(
                                         "[Codex/Responses] rejected invalid terminal event: code={code}; {message}"
                                     );
+                                    // Fix the invalid lifecycle without erasing an authoritative
+                                    // pending, cancellation, or retry veto in the original frame.
+                                    let mut error = json!({"code": code, "message": message});
+                                    if let (Some(event), Some(payload)) =
+                                        (event_name.as_deref(), payload.as_ref())
+                                    {
+                                        error = preserve_responses_terminal_error(event, payload, error);
+                                        // A positive retry flag is not evidence that an invalid
+                                        // terminal frame is replayable. Keep the ordinary fallback.
+                                        if let Some(fields) = error.as_object_mut().filter(|fields| {
+                                            fields.get("retryable") == Some(&Value::Bool(true))
+                                        }) {
+                                            fields.remove("retryable");
+                                        }
+                                    }
                                     retry_activity.finish();
-                                    stream_outcome.finish(NativeStreamOutcome::ProtocolError);
-                                    yield Ok(native_responses_failed_terminal_sse(
-                                        response_id.as_deref(),
-                                        code,
-                                        &message,
-                                    ));
+                                    stream_outcome.finish(match error.get("code").and_then(Value::as_str) {
+                                        Some("response_pending") => NativeStreamOutcome::Unknown,
+                                        Some("cancelled") => NativeStreamOutcome::Cancelled,
+                                        _ => NativeStreamOutcome::ProtocolError,
+                                    });
+                                    yield Ok(native_responses_failure_with_error(response_id.as_deref(), error));
                                 }
                             }
                             break 'attempts;
@@ -1904,10 +2451,16 @@ pub(crate) fn create_resilient_responses_sse_frames(
                         _ => {
                             // Explicit capacity rejection can be replayed after validated
                             // empty progress. An ambiguous transport failure still cannot.
-                            capacity_replay_blocked |= !native_responses_empty_progress(
+                            let empty_progress = native_responses_empty_progress(
                                 event_name.as_deref(),
                                 payload.as_ref(),
                             );
+                            if empty_progress {
+                                if let Some(window) = &window {
+                                    window.note_event();
+                                }
+                            }
+                            capacity_replay_blocked |= !empty_progress;
                             semantic_output_forwarded = true;
                             yield Ok(NativeResponsesFrame::new(block, payload, collect_usage));
                         }
@@ -1988,9 +2541,10 @@ pub(crate) fn create_resilient_responses_sse_frames(
                     let progress = reconnector.connect_with_keepalives(
                         &mut retry_wait,
                         &mut retry_activity,
-                        "native_responses",
+                        ReconnectStage::NativeResponses,
                         retry_attempt,
                         retrying_capacity && capacity_retry_long_wait_mode,
+                        retrying_capacity,
                     );
                     futures::pin_mut!(progress);
                     loop {
@@ -2006,6 +2560,18 @@ pub(crate) fn create_resilient_responses_sse_frames(
                         continue 'attempts;
                     }
                     Err(failure) => {
+                        if failure.reason_class == CODEX_RESPONSES_CAPACITY_DEADLINE {
+                            retry_activity.finish();
+                            stream_outcome.finish(NativeStreamOutcome::UpstreamFailed);
+                            if let Some((block, payload, collect_usage, event_name)) = capacity_terminal {
+                                yield Ok(normalize_native_responses_failure(
+                                    NativeResponsesFrame::new(block, payload, collect_usage),
+                                    event_name.as_deref(),
+                                    response_id.as_deref(),
+                                ));
+                            }
+                            break 'attempts;
+                        }
                         reason = failure.reason.clone();
                         if let Some(terminal) = failure.terminal {
                             retry_activity.finish();
@@ -2061,6 +2627,7 @@ pub(crate) fn create_resilient_chat_sse_stream_with_context(
             let mut frames = BoundedSseFrames::default();
             let mut silence = Duration::ZERO;
             let mut failure: Option<(String, String)> = None;
+            let mut capacity_block = None;
             let mut terminal = false;
 
             loop {
@@ -2168,6 +2735,7 @@ pub(crate) fn create_resilient_chat_sse_stream_with_context(
                                     reason_class.to_string(),
                                     "upstream Chat SSE reported temporary capacity exhaustion".to_string(),
                                 ));
+                                capacity_block = Some(block);
                                 break;
                             }
                             semantic_output_forwarded = true;
@@ -2251,7 +2819,11 @@ pub(crate) fn create_resilient_chat_sse_stream_with_context(
                             log_chat_stream_drop(context, "retries_exhausted", &reason, attempt);
                         }
                         retry_activity.finish();
-                        yield Ok(chat_retries_exhausted_error_sse(message));
+                        if let Some(block) = capacity_block.filter(|_| reconnector.codex_chat_bridge) {
+                            yield Ok(block);
+                        } else {
+                            yield Ok(chat_retries_exhausted_error_sse(message));
+                        }
                         break 'attempts;
                     }
 
@@ -2279,9 +2851,10 @@ pub(crate) fn create_resilient_chat_sse_stream_with_context(
                         let progress = reconnector.connect_with_keepalives(
                             &mut retry_wait,
                             &mut retry_activity,
-                            "chat_completions",
+                            reconnector.chat_reconnect_stage(),
                             attempt,
                             capacity_retry && capacity_long_wait_mode,
+                            capacity_retry,
                         );
                         futures::pin_mut!(progress);
                         loop {
@@ -2302,6 +2875,13 @@ pub(crate) fn create_resilient_chat_sse_stream_with_context(
                             if let Some(terminal) = failure.terminal {
                                 retry_activity.finish();
                                 yield Ok(terminal.chat());
+                                break 'attempts;
+                            }
+                            if failure.reason_class == CODEX_RESPONSES_CAPACITY_DEADLINE {
+                                retry_activity.finish();
+                                if let Some(block) = capacity_block {
+                                    yield Ok(block);
+                                }
                                 break 'attempts;
                             }
                             if capacity_retry && !failure.capacity_retryable {
@@ -2794,8 +3374,9 @@ pub(crate) fn create_resilient_anthropic_sse_stream_from_responses_with_web_sear
                     let progress = reconnector.connect_with_keepalives(
                         &mut retry_wait,
                         &mut retry_activity,
-                        "anthropic_messages",
+                        ReconnectStage::ClaudeResponses,
                         attempt,
+                        false,
                         false,
                     );
                     futures::pin_mut!(progress);
@@ -2845,6 +3426,42 @@ mod tests {
         assert_eq!(result["response"]["id"], "resp-upstream");
         assert_eq!(result["response"]["model"], "model-a");
         assert_eq!(result["response"]["usage"]["input_tokens"], 10);
+    }
+
+    #[test]
+    fn native_error_normalization_projects_pending_over_mixed_nested_error() {
+        let payload = json!({
+            "type": "error",
+            "code": "cc_switch_response_pending",
+            "message": "request outcome unknown",
+            "error": {"code": "server_error", "message": "safe to retry"},
+        });
+        let block = Bytes::from(format!("event: error\ndata: {payload}\n\n"));
+        let normalized =
+            native_responses_client_failure(block, Some("error"), Some(&payload), None);
+        let result = raw_responses_sse_payload(&normalized).unwrap();
+        assert_eq!(result["response"]["error"]["code"], "response_pending");
+        assert_eq!(result["response"]["error"]["retryable"], false);
+        assert!(!result["response"]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("safe to retry"));
+    }
+
+    #[test]
+    fn reconnect_error_prioritizes_pending_over_permanent_status() {
+        let failure = ReconnectFailure::from_error(
+            &ProxyError::UpstreamError {
+                status: 503,
+                body: Some(r#"{"code":"cc_switch_response_pending","error":{"code":"server_error","message":"retry"}}"#.to_string()),
+            },
+            true,
+        );
+        assert_eq!(
+            failure.terminal.map(|terminal| terminal.code),
+            Some("response_pending")
+        );
+        assert!(!failure.capacity_retryable);
     }
     use futures::stream;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -2945,6 +3562,22 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         let events = take_stream_diagnostics(trace);
         assert_stream_outcome(&events, "completed", "1");
+        let attempts: Vec<_> = events
+            .iter()
+            .filter(|(event, _)| event.starts_with("stream_retry_"))
+            .collect();
+        assert_eq!(attempts.len(), 2, "{events:?}");
+        assert_eq!(attempts[0].0, "stream_retry_scheduled");
+        assert_eq!(attempts[0].1["reason_class"], "capacity_pressure");
+        assert_eq!(attempts[1].0, "stream_retry_dispatch");
+        assert_eq!(attempts[1].1["transport"], "fixture");
+        for (_, fields) in attempts {
+            assert_eq!(fields["trace"], trace);
+            assert_eq!(fields["provider"], "fixture-provider");
+            assert_eq!(fields["stage"], "native_responses");
+            assert_eq!(fields["attempt"], "1");
+            assert_eq!(fields.len(), 5, "only bounded diagnostic metadata");
+        }
         assert!(events
             .iter()
             .any(|(event, _)| event == "upstream_sse_error"));
@@ -3002,7 +3635,62 @@ mod tests {
         assert!(stream.next().await.unwrap().unwrap().starts_with(b": ping"));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         drop(stream);
-        assert_stream_outcome(&take_stream_diagnostics(trace), "cancelled", "1");
+        let events = take_stream_diagnostics(trace);
+        assert_stream_outcome(&events, "cancelled", "1");
+        let attempts: Vec<_> = events
+            .iter()
+            .filter(|(event, _)| event.starts_with("stream_retry_"))
+            .collect();
+        assert_eq!(attempts.len(), 1, "{events:?}");
+        assert_eq!(attempts[0].0, "stream_retry_scheduled");
+        assert_eq!(attempts[0].1["attempt"], "1");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_capacity_retry_preflight_rejection_is_not_transport_dispatch() {
+        let trace = "gateway-retry-preflight-rejected";
+        take_stream_diagnostics(trace);
+        let failure = gateway_capacity_failure();
+        let reconnector = StreamReconnector::new(
+            Box::new(|| {
+                Box::pin(async { Err(ProxyError::AuthError("fixture auth rejected".into())) })
+            }),
+            Duration::ZERO,
+        );
+        let output = collect(create_resilient_responses_sse_stream_with_context(
+            ok_chunks(&[&failure]),
+            Some(reconnector.with_capacity_retry(true)),
+            Some(diagnostic_context(trace)),
+            true,
+        ))
+        .await;
+        assert!(output.contains("authentication_error"));
+        let events = take_stream_diagnostics(trace);
+        assert_stream_outcome(&events, "upstream_failed", "1");
+        assert!(events
+            .iter()
+            .any(|(event, _)| event == "stream_retry_scheduled"));
+        assert!(!events
+            .iter()
+            .any(|(event, _)| event == "stream_retry_dispatch"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_capacity_retry_does_not_log_attempts_without_context() {
+        TEST_STREAM_DIAGNOSTICS.with(|events| events.borrow_mut().clear());
+        let failure = gateway_capacity_failure();
+        let recovered = [created(), text_delta("fixture output"), completed()].concat();
+        let (reconnector, calls) = scripted_reconnector(vec![Ok(streamed_response(&[&recovered]))]);
+        let output = collect(create_resilient_responses_sse_stream_with_context(
+            ok_chunks(&[&failure]),
+            Some(reconnector.with_capacity_retry(true)),
+            None,
+            true,
+        ))
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(output.contains("event: response.completed"));
+        TEST_STREAM_DIAGNOSTICS.with(|events| assert!(events.borrow().is_empty()));
     }
 
     #[tokio::test(start_paused = true)]
@@ -3069,9 +3757,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn native_stream_unlimited_retry_decision_matches_exhausted_finite_budget() {
-        let trace = "unlimited-finite-budget-exhausted";
-        take_stream_diagnostics(trace);
+    async fn native_capacity_wait_dispatches_before_client_deadline_after_delayed_error() {
         let failure = gateway_capacity_failure();
         let recovered = [
             created(),
@@ -3079,40 +3765,140 @@ mod tests {
             completed(),
         ]
         .concat();
-        // The scripted reconnector consumes Vec::pop. Put recovery first so
-        // five capacity failures are consumed before the final recovery.
-        let mut script = vec![Ok(streamed_response(&[&recovered]))];
-        script.extend((0..5).map(|_| Ok(streamed_response(&[&failure]))));
-        let (reconnector, calls) = scripted_reconnector(script);
-        let reconnector = reconnector
-            .with_capacity_retry(true)
-            .with_unlimited_reconnects(|| true);
+        let (reconnector, calls) = scripted_reconnector(vec![Ok(streamed_response(&[&recovered]))]);
+        let started = tokio::time::Instant::now();
+        let output = collect(create_resilient_responses_sse_stream_with_context(
+            Box::pin(futures::stream::once(async move {
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                Ok(Bytes::from(failure))
+            })),
+            Some(reconnector.with_capacity_retry(true)),
+            None,
+            true,
+        ))
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(started.elapsed(), Duration::from_secs(239));
+        assert!(output.contains("fixture recovered output"));
+        assert!(!output.contains("gateway_concurrency_limit"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_capacity_retry_does_not_send_after_slow_preflight() {
+        let trace = "gateway-deadline-preflight-overrun";
+        take_stream_diagnostics(trace);
+        let failure = gateway_capacity_failure();
+        let sends = Arc::new(AtomicU32::new(0));
+        let send_counter = sends.clone();
+        let reconnector = StreamReconnector::new_with_retry_attempt(
+            Box::new(move |attempt| {
+                let send_counter = send_counter.clone();
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    attempt.begin_dispatch("fixture")?;
+                    send_counter.fetch_add(1, Ordering::SeqCst);
+                    Ok(streamed_response(&[&completed()]))
+                })
+            }),
+            Duration::ZERO,
+        );
         let started = tokio::time::Instant::now();
         let output = collect(create_resilient_responses_sse_stream_with_context(
             ok_chunks(&[&failure]),
-            Some(reconnector),
+            Some(reconnector.with_capacity_retry(true)),
             Some(diagnostic_context(trace)),
             true,
         ))
         .await;
-        assert!(
-            started.elapsed() > CAPACITY_RETRY_LONG_TOTAL_DELAY_BUDGET,
-            "six long waits must exceed the finite budget; elapsed={:?}, reconnects={}",
-            started.elapsed(),
-            calls.load(Ordering::SeqCst),
-        );
-        assert!(output.contains("event: response.completed"));
-        assert_eq!(calls.load(Ordering::SeqCst), 6);
+        assert_eq!(sends.load(Ordering::SeqCst), 0);
+        assert_eq!(started.elapsed(), Duration::from_secs(242));
+        assert!(output.contains("gateway_concurrency_limit"));
         let events = take_stream_diagnostics(trace);
-        let decisions: Vec<_> = events
+        assert!(!events
             .iter()
-            .filter(|(event, _)| event == "capacity_retry_decision")
-            .collect();
-        assert_eq!(decisions.len(), 6);
-        assert!(decisions
-            .iter()
-            .all(|(_, fields)| fields["reason"] == "retry_started"));
-        assert_stream_outcome(&events, "completed", "6");
+            .any(|(event, _)| event == "stream_retry_dispatch"));
+        assert_stream_outcome(&events, "upstream_failed", "1");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_capacity_wait_returns_original_error_when_it_cannot_fit() {
+        let trace = "gateway-deadline-no-fit";
+        take_stream_diagnostics(trace);
+        let failure = gateway_capacity_failure();
+        let (reconnector, calls) = scripted_reconnector(vec![]);
+        let started = tokio::time::Instant::now();
+        let output = collect(create_resilient_responses_sse_stream_with_context(
+            Box::pin(futures::stream::once(async move {
+                tokio::time::sleep(Duration::from_secs(40)).await;
+                Ok(Bytes::from(failure))
+            })),
+            Some(reconnector.with_capacity_retry(true)),
+            Some(diagnostic_context(trace)),
+            true,
+        ))
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(started.elapsed(), Duration::from_secs(40));
+        assert!(output.contains("gateway_concurrency_limit"));
+        let events = take_stream_diagnostics(trace);
+        assert!(events.iter().any(|(event, fields)| {
+            event == "capacity_retry_decision"
+                && fields["reason"] == CODEX_RESPONSES_CAPACITY_DEADLINE
+        }));
+        assert_stream_outcome(&events, "upstream_failed", "0");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_unlimited_retry_cannot_cross_the_capacity_dispatch_deadline() {
+        let trace = "unlimited-capacity-deadline";
+        take_stream_diagnostics(trace);
+        let failure = gateway_capacity_failure();
+        let (reconnector, calls) = scripted_reconnector(vec![Ok(streamed_response(&[&failure]))]);
+        let started = tokio::time::Instant::now();
+        let output = collect(create_resilient_responses_sse_stream_with_context(
+            ok_chunks(&[&failure]),
+            Some(
+                reconnector
+                    .with_capacity_retry(true)
+                    .with_unlimited_reconnects(|| true),
+            ),
+            Some(diagnostic_context(trace)),
+            true,
+        ))
+        .await;
+        assert_eq!(started.elapsed(), Duration::from_secs(239));
+        assert!(output.contains("gateway_concurrency_limit"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let events = take_stream_diagnostics(trace);
+        assert!(events.iter().any(|(event, fields)| {
+            event == "capacity_retry_decision"
+                && fields["reason"] == CODEX_RESPONSES_CAPACITY_DEADLINE
+        }));
+        assert_stream_outcome(&events, "upstream_failed", "1");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_capacity_wait_does_not_shorten_explicit_retry_after() {
+        let failure = gateway_capacity_failure();
+        let mut headers = http::HeaderMap::new();
+        headers.insert(http::header::RETRY_AFTER, "5".parse().unwrap());
+        let rejected = ProxyResponse::buffered(
+            http::StatusCode::TOO_MANY_REQUESTS,
+            headers,
+            Bytes::from_static(br#"{"error":{"code":"gateway_concurrency_limit","message":"fixture gateway is busy"}}"#),
+        );
+        let (reconnector, calls) = scripted_reconnector(vec![Ok(rejected)]);
+        let started = tokio::time::Instant::now();
+        let output = collect(create_resilient_responses_sse_stream_with_context(
+            ok_chunks(&[&failure]),
+            Some(reconnector.with_capacity_retry(true)),
+            None,
+            true,
+        ))
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(started.elapsed(), Duration::from_secs(239));
+        assert!(output.contains("gateway_concurrency_limit"));
     }
 
     #[test]
@@ -3163,6 +3949,202 @@ mod tests {
             assert_eq!(calls.load(Ordering::SeqCst), 0);
             assert!(!out.contains("event: response.completed"));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outer_native_error_stays_manual_after_stream_retry_normalization() {
+        use crate::proxy::codex_turn_recovery::{
+            mark_turn_completed, observe_responses_turn_stream, proxy_usage_limit_turns,
+            recovery_reserved_for_test, TurnRecoveryContext,
+        };
+
+        for (event, cause, expected) in [
+            ("error", "invalid_api_key", "authentication_error"),
+            (
+                "response.error",
+                "context_length_exceeded",
+                "context_length_exceeded",
+            ),
+        ] {
+            let mut payload = json!({"type": event, "code": cause});
+            let transient = json!({
+                "code": "overloaded_error",
+                "message": "Model is at capacity",
+                "retryable": true,
+            });
+            if event == "error" {
+                payload["error"] = transient;
+            } else {
+                payload["response"] = json!({"error": transient});
+            }
+            assert_eq!(terminal_error_code(event, &payload), Some(expected));
+
+            let thread_id = uuid::Uuid::new_v4().to_string();
+            let turn_id = uuid::Uuid::new_v4().to_string();
+            let context = TurnRecoveryContext {
+                session_id: thread_id.clone(),
+                desktop_thread_id: thread_id.clone(),
+                desktop_turn_id: Some(turn_id.clone()),
+                recovery_id: uuid::Uuid::new_v4().to_string(),
+                observed_at_ms: chrono::Utc::now().timestamp_millis(),
+                model: "gpt-test".to_owned(),
+                desktop_model: "gpt-test".to_owned(),
+                provider_id: "provider-test".to_owned(),
+                durable_provider_id: "provider-test".to_owned(),
+                provider_fingerprint: "fingerprint-test".to_owned(),
+                desktop_eligible: true,
+                max_recoveries: 3,
+            };
+            let (reconnector, calls) = scripted_reconnector(vec![]);
+            let upstream = ok_chunks(&[&created(), &sse(event, payload)]);
+            let retried = create_resilient_responses_sse_stream_with_context(
+                upstream,
+                Some(reconnector.with_capacity_retry(true)),
+                None,
+                true,
+            );
+            let output = collect(observe_responses_turn_stream(retried, context)).await;
+            let failure = output
+                .split("\n\n")
+                .find(|block| block.starts_with("event: response.failed"))
+                .and_then(|block| raw_responses_sse_payload(block.as_bytes()))
+                .expect("expected normalized client failure");
+            let reserved = recovery_reserved_for_test(&thread_id);
+            let candidate = proxy_usage_limit_turns()
+                .into_iter()
+                .find(|candidate| candidate.thread_id == thread_id);
+            mark_turn_completed(&thread_id);
+
+            assert_eq!(
+                terminal_error_code("response.failed", &failure),
+                Some(expected)
+            );
+            assert_eq!(failure["response"]["error"]["retryable"], false);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(!reserved, "authoritative rejection must not auto-continue");
+            assert_eq!(candidate.map(|candidate| candidate.turn_id), Some(turn_id));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn malformed_native_terminal_keeps_recovery_exclusions_and_retry_veto() {
+        use crate::proxy::codex_turn_recovery::{
+            mark_turn_completed, observe_responses_turn_stream, proxy_usage_limit_turns,
+            recovery_reserved_for_test, TurnRecoveryContext,
+        };
+
+        const EVENT: &str = "response.failed";
+        for (status, outer, inner, expected, manual) in [
+            (
+                "in_progress",
+                json!({"code": "cc_switch_response_pending"}),
+                json!({"code": "overloaded_error", "retryable": true}),
+                "response_pending",
+                false,
+            ),
+            (
+                "in_progress",
+                json!({}),
+                json!({"code": "cc_switch_response_result_unknown", "retryable": true}),
+                "response_pending",
+                false,
+            ),
+            (
+                "cancelled",
+                json!({}),
+                json!({"code": "overloaded_error", "retryable": true}),
+                "cancelled",
+                false,
+            ),
+            (
+                "in_progress",
+                json!({"retryable": false}),
+                json!({"code": "overloaded_error", "retryable": true}),
+                "upstream_terminal_status_mismatch",
+                true,
+            ),
+        ] {
+            let mut payload = outer;
+            payload["type"] = json!(EVENT);
+            payload["response"] = json!({"status": status, "error": inner});
+            assert!(matches!(
+                classify_native_responses_terminal(
+                    EVENT,
+                    &payload,
+                    NativeResponsesEvidence::default()
+                ),
+                Some(NativeResponsesTerminalDisposition::ProtocolError { .. })
+            ));
+
+            let thread = uuid::Uuid::new_v4().to_string();
+            let turn = uuid::Uuid::new_v4().to_string();
+            let context = TurnRecoveryContext {
+                session_id: thread.clone(),
+                desktop_thread_id: thread.clone(),
+                desktop_turn_id: Some(turn.clone()),
+                recovery_id: uuid::Uuid::new_v4().to_string(),
+                observed_at_ms: chrono::Utc::now().timestamp_millis(),
+                model: "gpt-test".to_owned(),
+                desktop_model: "gpt-test".to_owned(),
+                provider_id: "provider-test".to_owned(),
+                durable_provider_id: "provider-test".to_owned(),
+                provider_fingerprint: "fingerprint-test".to_owned(),
+                desktop_eligible: true,
+                max_recoveries: 3,
+            };
+            let (reconnector, calls) = scripted_reconnector(vec![]);
+            let retried = create_resilient_responses_sse_stream_with_context(
+                ok_chunks(&[&created(), &sse(EVENT, payload)]),
+                Some(reconnector.with_capacity_retry(true)),
+                None,
+                true,
+            );
+            let output = collect(observe_responses_turn_stream(retried, context)).await;
+            let reserved = recovery_reserved_for_test(&thread);
+            let candidate = proxy_usage_limit_turns()
+                .into_iter()
+                .find(|candidate| candidate.thread_id == thread);
+            mark_turn_completed(&thread);
+
+            let failure = output
+                .split("\n\n")
+                .find(|block| block.starts_with("event: response.failed"))
+                .and_then(|block| raw_responses_sse_payload(block.as_bytes()))
+                .expect("expected normalized client failure");
+            assert_eq!(failure["response"]["status"], "failed");
+            assert_eq!(failure["response"]["error"]["code"], expected);
+            assert_eq!(failure["response"]["error"]["retryable"], false);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(!reserved, "an authoritative guard must not auto-continue");
+            assert_eq!(
+                candidate.map(|candidate| candidate.turn_id),
+                manual.then_some(turn)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_native_terminal_without_veto_keeps_generic_protocol_failure() {
+        let payload = json!({"type":"response.failed", "response":{
+            "status": "in_progress", "error": {"code":"overloaded_error", "retryable": true}
+        }});
+        let output = collect(create_resilient_responses_sse_stream(
+            ok_chunks(&[&created(), &sse("response.failed", payload)]),
+            None,
+        ))
+        .await;
+        let failure = output
+            .split("\n\n")
+            .find(|block| block.starts_with("event: response.failed"))
+            .and_then(|block| raw_responses_sse_payload(block.as_bytes()))
+            .expect("expected normalized client failure");
+        assert_eq!(failure["response"]["status"], "failed");
+        assert_eq!(failure["response"]["id"], "resp_1");
+        assert_eq!(
+            failure["response"]["error"]["code"],
+            "upstream_terminal_status_mismatch"
+        );
+        assert!(failure["response"]["error"].get("retryable").is_none());
     }
 
     fn created() -> String {
@@ -3751,15 +4733,18 @@ mod tests {
         let calls = Arc::new(AtomicU32::new(0));
         let calls_clone = calls.clone();
         let script = Arc::new(Mutex::new(script));
-        let reconnector = StreamReconnector::new(
-            Box::new(move || {
+        let reconnector = StreamReconnector::new_with_retry_attempt(
+            Box::new(move |attempt| {
                 calls_clone.fetch_add(1, Ordering::SeqCst);
                 let next = script
                     .lock()
                     .unwrap()
                     .pop()
                     .unwrap_or_else(|| Err(ProxyError::ForwardFailed("script empty".into())));
-                Box::pin(async move { next })
+                Box::pin(async move {
+                    attempt.begin_dispatch("fixture")?;
+                    next.map_err(Into::into)
+                })
             }),
             first_byte_timeout,
         );
@@ -3811,6 +4796,374 @@ mod tests {
         assert_eq!(out.matches("event: response.created").count(), 1);
         assert!(out.contains("hello"));
         assert!(out.contains("event: response.completed"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_replay_accepts_fragmented_sse_despite_json_media_type() {
+        let body = Bytes::from([created(), text_delta("redacted-output"), completed()].concat());
+        let fragments: Vec<_> = (0..body.len()).map(|i| Ok(body.slice(i..i + 1))).collect();
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        );
+        let response =
+            ProxyResponse::streamed(http::StatusCode::OK, headers, stream::iter(fragments));
+        let (reconnector, calls) = scripted_reconnector(vec![Ok(response)]);
+        let output = collect(create_resilient_responses_sse_stream(
+            chunks_then_error(&[&created()]),
+            Some(reconnector),
+        ))
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(output.matches("event: response.created").count(), 1);
+        assert!(output.contains("redacted-output"));
+        assert!(output.contains("event: response.completed"));
+        assert!(!output.contains("event: response.failed"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_replay_accepts_fragmented_sse_after_declared_extension_field() {
+        let body = Bytes::from(
+            [
+                "x-gateway: trace\r\n".to_owned(),
+                created(),
+                text_delta("recovered output"),
+                completed(),
+            ]
+            .concat(),
+        );
+        let fragments = (0..body.len()).map(move |i| Ok(body.slice(i..i + 1)));
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("text/event-stream; charset=utf-8"),
+        );
+        let replay =
+            ProxyResponse::streamed(http::StatusCode::OK, headers, stream::iter(fragments));
+        let (reconnector, calls) = scripted_reconnector(vec![Ok(replay)]);
+        let output = collect(create_resilient_responses_sse_stream(
+            chunks_then_error(&[&created()]),
+            Some(reconnector),
+        ))
+        .await;
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(output.matches("event: response.created").count(), 1);
+        assert!(output.contains("recovered output"));
+        assert!(output.contains("event: response.completed"));
+        assert!(!output.contains("event: response.failed"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_success_status_json_replay_cannot_authorize_recovery_or_another_post() {
+        use crate::proxy::codex_turn_recovery::{
+            mark_turn_completed, observe_responses_turn_stream, proxy_usage_limit_turns,
+            recovery_reserved_for_test, TurnRecoveryContext,
+        };
+
+        for (body, expected_code) in [
+            (
+                r#"{"status":"completed","id":"redacted-id"}"#,
+                "response_pending",
+            ),
+            (
+                r#"{"error":{"code":"response_pending","retryable":false}}"#,
+                "response_pending",
+            ),
+            (
+                r#"{"status":"cancelled","error":{"retryable":true}}"#,
+                "cancelled",
+            ),
+        ] {
+            let thread_id = uuid::Uuid::new_v4().to_string();
+            let context = TurnRecoveryContext {
+                session_id: thread_id.clone(),
+                desktop_thread_id: thread_id.clone(),
+                desktop_turn_id: Some(uuid::Uuid::new_v4().to_string()),
+                recovery_id: uuid::Uuid::new_v4().to_string(),
+                observed_at_ms: chrono::Utc::now().timestamp_millis(),
+                model: "gpt-test".to_owned(),
+                desktop_model: "gpt-test".to_owned(),
+                provider_id: "provider-test".to_owned(),
+                durable_provider_id: "provider-test".to_owned(),
+                provider_fingerprint: "fingerprint-test".to_owned(),
+                desktop_eligible: true,
+                max_recoveries: 3,
+            };
+            // A JSON body with an SSE blank line used to pass through raw,
+            // followed by a synthetic and otherwise eligible protocol error.
+            let replay = streamed_response(&[&body[..1], &body[1..], "\n\n"]);
+            let (reconnector, calls) = scripted_reconnector(vec![Ok(replay)]);
+            let output = collect(observe_responses_turn_stream(
+                create_resilient_responses_sse_stream(
+                    chunks_then_error(&[&created()]),
+                    Some(reconnector),
+                ),
+                context,
+            ))
+            .await;
+            let failure = output
+                .split("\n\n")
+                .find(|block| block.starts_with("event: response.failed"))
+                .and_then(|block| raw_responses_sse_payload(block.as_bytes()))
+                .expect("expected a normalized replay veto");
+            assert_eq!(failure["response"]["error"]["code"], expected_code);
+            assert_eq!(failure["response"]["error"]["retryable"], false);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert!(!output.contains(body));
+            assert!(!recovery_reserved_for_test(&thread_id));
+            assert!(!proxy_usage_limit_turns()
+                .iter()
+                .any(|candidate| candidate.thread_id == thread_id));
+            mark_turn_completed(&thread_id);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn codex_chat_json_replay_after_heartbeat_never_dispatches_duplicate_post() {
+        let body = r#"{"error":{"code":"response_pending","retryable":false}}"#;
+        for suffix in ["", "\n\n"] {
+            let mut headers = http::HeaderMap::new();
+            headers.insert(
+                http::header::CONTENT_TYPE,
+                http::HeaderValue::from_static("text/event-stream"),
+            );
+            let mut tail = body.as_bytes()[8..].to_vec();
+            tail.extend_from_slice(suffix.as_bytes());
+            let replay = ProxyResponse::streamed(
+                http::StatusCode::OK,
+                headers,
+                stream::iter([
+                    Ok(Bytes::copy_from_slice(&body.as_bytes()[..8])),
+                    Ok(Bytes::from(tail)),
+                ]),
+            );
+            let (reconnector, calls) = scripted_reconnector(vec![Ok(replay)]);
+            let (reconnector, _) = StreamReconnector::for_codex_chat_responses(Some(reconnector));
+            let initial = chunks_then_error(&[
+                "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+            ]);
+            let out = collect(create_resilient_chat_sse_stream_with_context(
+                initial,
+                reconnector,
+                None,
+            ))
+            .await;
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{suffix:?}: {out}");
+            assert!(out.contains("response_pending"), "{suffix:?}: {out}");
+            assert!(
+                !out.contains("ccswitch_chat_stream_retries_exhausted"),
+                "{suffix:?}: {out}"
+            );
+            assert!(
+                !out.contains("ccswitch_chat_stream_interrupted"),
+                "{suffix:?}: {out}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn codex_chat_json_pending_replay_stays_nonretryable() {
+        for (body, expected_code) in [
+            (
+                r#"{"status":"cancelled","error":{"code":"overloaded_error","retryable":true}}"#,
+                "cancelled",
+            ),
+            (
+                r#"{"status":"in_progress","error":{"code":"overloaded_error"}}"#,
+                "response_pending",
+            ),
+            (
+                r#"{"choices":[],"error":{"code":"overloaded_error"}}"#,
+                "response_pending",
+            ),
+            (r#"{"type":"error"}"#, "response_pending"),
+        ] {
+            let (out, calls) = codex_chat_replay_output(vec![streamed_response(&[body])], 2).await;
+            assert_eq!(calls, 1, "{body}: {out}");
+            let error = codex_chat_replay_terminal_error(&out);
+            assert_eq!(error["code"], expected_code, "{body}: {out}");
+            assert_eq!(error["retryable"], false, "{body}: {out}");
+        }
+    }
+
+    async fn codex_chat_replay_output(
+        replays: Vec<ProxyResponse>,
+        retry_limit: u32,
+    ) -> (String, u32) {
+        use super::super::streaming_codex_chat::create_responses_sse_stream_from_chat;
+
+        let (reconnector, calls) =
+            scripted_reconnector(replays.into_iter().rev().map(Ok).collect());
+        let (reconnector, _) = StreamReconnector::for_codex_chat_responses(Some(
+            reconnector
+                .with_max_retries(retry_limit)
+                .with_capacity_retry(true),
+        ));
+        let upstream = create_resilient_chat_sse_stream_with_context(
+            chunks_then_error(&[]),
+            reconnector,
+            None,
+        );
+        let output = collect(create_responses_sse_stream_from_chat(upstream)).await;
+        (output, calls.load(Ordering::SeqCst))
+    }
+
+    fn codex_chat_replay_terminal_error(output: &str) -> Value {
+        let mut terminal_events = output
+            .split("\n\n")
+            .filter(|block| block.starts_with("event: response.failed"));
+        let mut failure = terminal_events
+            .next()
+            .and_then(|block| raw_responses_sse_payload(block.as_bytes()))
+            .unwrap_or_else(|| panic!("expected a translated replay failure: {output}"));
+        assert!(terminal_events.next().is_none(), "{output}");
+        assert!(!output.contains("event: response.completed"), "{output}");
+        failure["response"]["error"].take()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn codex_chat_json_replay_preserves_terminal_failure_and_quota_evidence() {
+        use super::super::codex_terminal::deferred_usage_limit_period;
+
+        for (body, expected_code, denied, period) in [
+            (
+                r#"{"error":{"code":"server_error","message":"Provider rejected this request.","retryable":false}}"#,
+                "server_error",
+                true,
+                None,
+            ),
+            (
+                r#"{"error":{"code":"usage_limit_reached","message":"Daily usage limit reached."}}"#,
+                "usage_limit_reached",
+                false,
+                Some("daily"),
+            ),
+        ] {
+            let replay = streamed_response(&[&body[..1], &body[1..], "\r\n\r\n"]);
+            let (out, calls) = codex_chat_replay_output(vec![replay], 2).await;
+            assert_eq!(calls, 1, "{out}");
+            let error = codex_chat_replay_terminal_error(&out);
+            assert_eq!(error["code"], expected_code, "{out}");
+            assert_eq!(error.get("retryable").is_some(), denied, "{out}");
+            if denied {
+                assert_eq!(error["retryable"], false, "{out}");
+            }
+            assert_eq!(
+                deferred_usage_limit_period(
+                    "response.failed",
+                    &json!({"response": {"error": error}})
+                ),
+                period,
+                "{out}",
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn codex_chat_json_capacity_replay_uses_the_remaining_retry_budget() {
+        let overload = || {
+            streamed_response(&[
+                r#"{"error":{"type":"overloaded_error","code":"model_at_capacity","message":"The model is at capacity."}}"#,
+            ])
+        };
+        let success = streamed_response(&[
+            "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ]);
+        let (out, calls) = codex_chat_replay_output(vec![overload(), success], 2).await;
+        assert_eq!(calls, 2, "{out}");
+        assert!(out.contains("recovered"), "{out}");
+        assert!(out.contains("event: response.completed"), "{out}");
+        assert!(!out.contains("event: response.failed"), "{out}");
+
+        let (out, calls) = codex_chat_replay_output(vec![overload()], 1).await;
+        assert_eq!(calls, 1, "{out}");
+        let error = codex_chat_replay_terminal_error(&out);
+        assert_eq!(error["code"], "model_at_capacity", "{out}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_unverified_empty_or_unreadable_replay_stops_after_one_post() {
+        for failed_body in [false, true] {
+            let chunks = failed_body.then(|| Err(std::io::Error::other("redacted")));
+            let replay = ProxyResponse::streamed(
+                http::StatusCode::OK,
+                http::HeaderMap::new(),
+                stream::iter(chunks),
+            );
+            let (reconnector, calls) = scripted_reconnector(vec![Ok(replay)]);
+            let output = collect(create_resilient_responses_sse_stream(
+                chunks_then_error(&[&created()]),
+                Some(reconnector),
+            ))
+            .await;
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert!(output.contains("response_pending"), "{output}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_replay_prefix_uses_total_deadline_without_another_post() {
+        let prefix_timeout = Duration::from_secs(12);
+        let replay = ProxyResponse::streamed(
+            http::StatusCode::OK,
+            http::HeaderMap::new(),
+            async_stream::stream! {
+                yield Ok::<_, std::io::Error>(Bytes::from_static(b"e"));
+                tokio::time::sleep(Duration::from_secs(8)).await;
+                yield Ok(Bytes::from_static(b"v"));
+                tokio::time::sleep(Duration::from_secs(8)).await;
+                yield Ok(Bytes::from_static(b"ent: response.completed\n\n"));
+            },
+        );
+        let (reconnector, calls) =
+            scripted_reconnector_with_timeout(vec![Ok(replay)], prefix_timeout);
+        let started = tokio::time::Instant::now();
+        let output = collect(create_resilient_responses_sse_stream(
+            chunks_then_error(&[&created()]),
+            Some(reconnector),
+        ))
+        .await;
+        assert_eq!(started.elapsed(), backoff_delay(1) + prefix_timeout);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(output.contains("response_pending"), "{output}");
+        assert!(output.contains(": ping\n\n"), "{output}");
+        assert!(!output.contains("event: response.completed"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn native_replay_json_probe_stops_reading_at_byte_limit() {
+        for stage in [
+            ReconnectStage::NativeResponses,
+            ReconnectStage::CodexAnthropic,
+            ReconnectStage::CodexChatCompletions,
+        ] {
+            assert!(stage.verifies_codex_sse());
+            for chunks in [
+                RECONNECT_ERROR_BODY_LIMIT + 1,
+                RECONNECT_ERROR_BODY_LIMIT * 4,
+            ] {
+                let reads = Arc::new(AtomicU32::new(0));
+                let counted = reads.clone();
+                let stream = stream::iter((0..chunks).map(move |i| {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    Ok(Bytes::from_static(if i == 0 { b"{" } else { b" " }))
+                }));
+                let response =
+                    ProxyResponse::streamed(http::StatusCode::OK, http::HeaderMap::new(), stream);
+                let failure = match inspect_codex_replay_response(response, stage).await {
+                    Err(failure) => failure,
+                    Ok(_) => panic!("unbounded JSON must not enter the SSE pipeline"),
+                };
+                assert_eq!(failure.terminal.unwrap().code, "response_pending");
+                assert_eq!(
+                    reads.load(Ordering::SeqCst) as usize,
+                    RECONNECT_ERROR_BODY_LIMIT + 1
+                );
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -3906,8 +5259,8 @@ mod tests {
         assert_eq!(out.matches("event: response.created").count(), 1);
         assert!(out.contains("recovered"));
         assert!(
-            out.matches(": ping").count() >= 30,
-            "five-minute capacity wait must keep the downstream stream alive"
+            out.matches(": ping").count() >= 23,
+            "capacity wait must keep the downstream byte stream alive"
         );
         assert!(!out.contains("server_is_overloaded"));
     }
@@ -4223,11 +5576,13 @@ mod tests {
             ),
         ] {
             let recovered = [created(), text_delta("capacity-recovered"), completed()].concat();
+            let mut headers = http::HeaderMap::new();
+            headers.insert(http::header::RETRY_AFTER, "0".parse().unwrap());
             let (reconnector, calls) = scripted_reconnector(vec![
                 Ok(streamed_response(&[&recovered])),
                 Ok(ProxyResponse::buffered(
                     http::StatusCode::SERVICE_UNAVAILABLE,
-                    http::HeaderMap::new(),
+                    headers,
                     body,
                 )),
             ]);
@@ -4439,7 +5794,11 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             tokio::time::Instant::now() - started_at,
-            capacity_retry_delay(1)
+            if matches!(protocol, DevWatchdogProtocol::Responses) {
+                Duration::from_secs(239)
+            } else {
+                capacity_retry_delay(1)
+            }
         );
         assert!(
             out.contains("recovered-output"),
@@ -4449,7 +5808,7 @@ mod tests {
         assert!(out.contains("event: response.completed"));
         assert!(!out.contains("event: response.failed"));
         assert!(
-            out.matches(": ping").count() >= 29,
+            out.matches(": ping").count() >= 23,
             "retry heartbeats were lost: {out}"
         );
         if !scaffold_first {
@@ -5353,6 +6712,85 @@ mod tests {
             !out.contains("stream_error"),
             "unexpected terminal error: {out}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn anthropic_json_replay_preserves_terminal_evidence_after_keepalive() {
+        use super::super::streaming_codex_anthropic::create_responses_sse_stream_from_anthropic;
+
+        for (body, expected_code, expected_retryable) in [
+            (
+                r#"{"type":"error","error":{"code":"response_pending","retryable":false}}"#,
+                "response_pending",
+                json!(false),
+            ),
+            (
+                r#"{"type":"error","error":{"code":"turn_cancelled","retryable":true}}"#,
+                "cancelled",
+                json!(false),
+            ),
+            (
+                r#"{"type":"message","content":[]}"#,
+                "response_pending",
+                json!(false),
+            ),
+            (
+                r#"{"type":"error","error":{"type":"api_error","code":"server_error","message":"redacted upstream failure"}}"#,
+                "server_error",
+                Value::Null,
+            ),
+        ] {
+            // The scheduled transport replay emits a heartbeat before its
+            // response arrives, permanently selecting SSE in the converter.
+            // Split the replay JSON and add an SSE-looking blank line to make
+            // sure it cannot vanish and become a synthetic stream truncation.
+            let replay = streamed_response(&[&body[..1], &body[1..], "\n\n"]);
+            let (reconnector, calls) = scripted_reconnector(vec![Ok(replay)]);
+            let upstream = create_resilient_anthropic_upstream_sse_stream(
+                chunks_then_error(&[]),
+                Some(reconnector),
+                true,
+                None,
+            );
+            let output = collect(create_responses_sse_stream_from_anthropic(upstream)).await;
+            assert!(output.starts_with(": ping\n\n"), "{output}");
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{output}");
+            assert!(!output.contains("event: response.completed"), "{output}");
+            assert!(!output.contains("stream_truncated"), "{output}");
+            let failure = output
+                .split("\n\n")
+                .find(|block| block.starts_with("event: response.failed"))
+                .and_then(|block| raw_responses_sse_payload(block.as_bytes()))
+                .expect("expected a translated replay error");
+            assert_eq!(failure["response"]["error"]["code"], expected_code);
+            assert_eq!(
+                failure["response"]["error"]["retryable"],
+                expected_retryable
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn anthropic_json_capacity_replay_uses_the_existing_retry_budget() {
+        let body = r#"{"type":"error","error":{"type":"overloaded_error","message":"redacted capacity error"}}"#;
+        let replay = streamed_response(&[&body[..1], &body[1..], "\n\n"]);
+        let (reconnector, calls) = scripted_reconnector(vec![Ok(replay)]);
+        let upstream = create_resilient_anthropic_upstream_sse_stream(
+            chunks_then_error(&[]),
+            Some(reconnector.with_max_retries(1)),
+            true,
+            None,
+        );
+        let output = collect(
+            super::super::streaming_codex_anthropic::create_responses_sse_stream_from_anthropic(
+                upstream,
+            ),
+        )
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "{output}");
+        assert!(output.contains("event: response.failed"), "{output}");
+        assert!(output.contains("overloaded_error"), "{output}");
+        assert!(!output.contains("stream_truncated"), "{output}");
     }
 
     #[tokio::test(start_paused = true)]

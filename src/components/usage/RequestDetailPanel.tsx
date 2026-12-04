@@ -113,14 +113,14 @@ export function RequestDetailPanel({
               </div>
               <div>
                 <dt className="text-muted-foreground">
-                  {t("usage.model", "Model")}
+                  {t("usage.recordedModel")}
                 </dt>
                 <dd className="font-mono">{request.model}</dd>
                 {request.requestModel &&
                   request.requestModel !== request.model && (
                     <>
                       <dt className="mt-1 text-muted-foreground">
-                        {t("usage.requestModel", "Request model")}
+                        {t("usage.requestModel")}
                       </dt>
                       <dd className="font-mono text-xs">
                         {request.requestModel}

@@ -34,13 +34,7 @@
   "temporaryUsageLimit": {
     "categoryCode": "insufficient_quota",
     "usageMarkers": ["usage limit"],
-    "retryMessagePaths": [
-      "/response/error/message",
-      "/error/message",
-      "/message",
-      "/error",
-      ""
-    ],
+    "retryErrorPaths": ["/response/error", "/error", ""],
     "retryMarkers": ["try again", "retry", "reset", "wait", "available in"],
     "retryDenialMarkers": [
       "do not retry",
@@ -109,6 +103,10 @@
       ]
     },
     {
+      "code": "permission_denied",
+      "markers": ["permission", "forbidden", "safety", "access denied"]
+    },
+    {
       "code": "insufficient_quota",
       "markers": [
         "quota",
@@ -139,21 +137,11 @@
     },
     {
       "code": "permission_denied",
-      "markers": [
-        "permission",
-        "forbidden",
-        "policy",
-        "safety",
-        "access denied"
-      ],
+      "markers": ["policy"],
       "serializedMarkers": [
-        "permission",
-        "forbidden",
         "content policy",
         "policy violation",
-        "request blocked by policy",
-        "safety",
-        "access denied"
+        "request blocked by policy"
       ]
     },
     {

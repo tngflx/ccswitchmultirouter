@@ -528,11 +528,27 @@ pub(crate) fn record_usage(
     input_tokens: u32,
     cache_read_tokens: u32,
 ) -> Option<RequestHealthFinding> {
-    if trace_id.is_empty() || input_tokens == 0 {
+    record_usage_using(
+        trace_id,
+        input_tokens,
+        cache_read_tokens,
+        crate::settings::current_request_health_diagnostics_active,
+        diagnostics_store,
+    )
+}
+
+fn record_usage_using<'a>(
+    trace_id: &str,
+    input_tokens: u32,
+    cache_read_tokens: u32,
+    diagnostics_active: impl FnOnce() -> bool,
+    get_store: impl FnOnce() -> &'a Mutex<VecDeque<RequestHealthDiagnostic>>,
+) -> Option<RequestHealthFinding> {
+    if trace_id.is_empty() || input_tokens == 0 || !diagnostics_active() {
         return None;
     }
 
-    let mut store = diagnostics_store()
+    let mut store = get_store()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let target_index = store
@@ -1812,6 +1828,13 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn enabled_config() -> RequestHealthConfig {
+        RequestHealthConfig {
+            enabled: true,
+            ..RequestHealthConfig::default()
+        }
+    }
+
     fn context() -> RequestHealthContext<'static> {
         RequestHealthContext {
             trace_id: Some("trace-1"),
@@ -1838,6 +1861,21 @@ mod tests {
             .map(|(diagnostic, _)| diagnostic)
     }
 
+    fn record_usage_for_config(
+        config: &RequestHealthConfig,
+        trace_id: &str,
+        input_tokens: u32,
+        cache_read_tokens: u32,
+    ) -> Option<RequestHealthFinding> {
+        record_usage_using(
+            trace_id,
+            input_tokens,
+            cache_read_tokens,
+            || crate::settings::request_health_diagnostics_active(config),
+            diagnostics_store,
+        )
+    }
+
     #[test]
     fn disabled_diagnostics_skip_serialization_item_analysis_and_optimization() {
         let original = json!({"input": [{
@@ -1845,11 +1883,7 @@ mod tests {
             "internal_chat_message_metadata_passthrough": {"fixture": true}
         }]});
         let mut body = original.clone();
-        let config = RequestHealthConfig {
-            enabled: false,
-            optimization_mode: RequestOptimizationMode::Safe,
-            ..RequestHealthConfig::default()
-        };
+        let config = RequestHealthConfig::default();
         REQUEST_JSON_SERIALIZATIONS.with(|count| count.set(0));
         DIAGNOSTIC_SIZE_MEASUREMENTS.with(|count| count.set(0));
         assert!(inspect_and_serialize(&mut body, &config, context())
@@ -1858,6 +1892,73 @@ mod tests {
         REQUEST_JSON_SERIALIZATIONS.with(|count| assert_eq!(count.get(), 0));
         DIAGNOSTIC_SIZE_MEASUREMENTS.with(|count| assert_eq!(count.get(), 0));
         assert_eq!(body, original);
+
+        let trace_id = "response-usage-opt-in-retained";
+        let mut fixture_context = context();
+        fixture_context.trace_id = Some(trace_id);
+        fixture_context.session_id = trace_id;
+        fixture_context.session_client_provided = false;
+        let enabled = RequestHealthConfig {
+            enabled: true,
+            optimization_mode: RequestOptimizationMode::Off,
+            review_mode: RequestHealthReviewMode::Off,
+            windows_notifications_enabled: false,
+            ..config.clone()
+        };
+        let diagnostic =
+            inspect_and_optimize(&mut json!({"input": "fixture"}), &enabled, fixture_context)
+                .expect("diagnostics enabled with review and optimization off");
+
+        for retained in [1, MAX_DIAGNOSTICS] {
+            let store = Mutex::new(VecDeque::from_iter((0..retained).map(|index| {
+                let mut entry = diagnostic.clone();
+                if index != 0 {
+                    entry.trace_id = Some(format!("response-usage-opt-in-peer-{index}"));
+                }
+                entry
+            })));
+            let store_accesses = Cell::new(0);
+            for _ in 0..8 {
+                for trace in ["response-usage-opt-in-miss", trace_id] {
+                    assert!(record_usage_using(
+                        trace,
+                        24,
+                        6,
+                        || crate::settings::request_health_diagnostics_active(&config),
+                        || {
+                            store_accesses.set(store_accesses.get() + 1);
+                            &store
+                        },
+                    )
+                    .is_none());
+                }
+            }
+            assert_eq!(
+                store_accesses.get(),
+                0,
+                "disabled usage never searches history"
+            );
+            assert_eq!(store.lock().unwrap()[0].actual_input_tokens, None);
+
+            assert!(record_usage_using(
+                trace_id,
+                24,
+                6,
+                || crate::settings::request_health_diagnostics_active(&enabled),
+                || {
+                    store_accesses.set(store_accesses.get() + 1);
+                    &store
+                },
+            )
+            .is_none());
+            assert_eq!(store_accesses.get(), 1);
+            let store = store.lock().unwrap();
+            assert_eq!(store.len(), retained);
+            assert_eq!(store[0].actual_input_tokens, Some(24));
+            assert_eq!(store[0].cached_input_tokens, Some(6));
+            assert_eq!(store[0].fresh_input_tokens, Some(18));
+            assert_eq!(store[0].cache_hit_ratio, Some(0.25));
+        }
     }
 
     #[test]
@@ -1953,7 +2054,7 @@ mod tests {
                         &mut body,
                         &RequestHealthConfig {
                             optimization_mode: mode,
-                            ..RequestHealthConfig::default()
+                            ..enabled_config()
                         },
                         context(),
                     )
@@ -2013,7 +2114,7 @@ mod tests {
             let mut body = original.clone();
             let config = RequestHealthConfig {
                 optimization_mode: mode,
-                ..RequestHealthConfig::default()
+                ..enabled_config()
             };
             let (diagnostic, serialized) = inspect_and_serialize(
                 &mut body,
@@ -2045,7 +2146,7 @@ mod tests {
         let before = body.clone();
         let diagnostic = inspect_and_optimize(
             &mut body,
-            &RequestHealthConfig::default(),
+            &enabled_config(),
             RequestHealthContext {
                 trace_id: Some("category-redaction"),
                 session_id: "category-redaction-session",
@@ -2087,8 +2188,7 @@ mod tests {
             }]
         });
         let diagnostic =
-            inspect_and_optimize(&mut body, &RequestHealthConfig::default(), context())
-                .expect("diagnostic");
+            inspect_and_optimize(&mut body, &enabled_config(), context()).expect("diagnostic");
 
         assert!(diagnostic
             .findings
@@ -2122,7 +2222,7 @@ mod tests {
         });
         let diagnostic = inspect_and_optimize(
             &mut matched,
-            &RequestHealthConfig::default(),
+            &enabled_config(),
             RequestHealthContext {
                 trace_id: Some("item-id-matched-output"),
                 session_id: "item-id-matched-session",
@@ -2155,7 +2255,7 @@ mod tests {
         });
         let diagnostic = inspect_and_optimize(
             &mut output_only,
-            &RequestHealthConfig::default(),
+            &enabled_config(),
             RequestHealthContext {
                 trace_id: Some("item-id-only-output"),
                 session_id: "item-id-only-session",
@@ -2183,7 +2283,7 @@ mod tests {
         });
         let diagnostic = inspect_and_optimize(
             &mut mismatched,
-            &RequestHealthConfig::default(),
+            &enabled_config(),
             RequestHealthContext {
                 trace_id: Some("item-id-mismatched-output"),
                 session_id: "item-id-mismatched-session",
@@ -2206,10 +2306,9 @@ mod tests {
                 "output": "secret tool output"
             }]
         });
-        inspect_and_optimize(&mut body, &RequestHealthConfig::default(), context())
-            .expect("diagnostic");
+        inspect_and_optimize(&mut body, &enabled_config(), context()).expect("diagnostic");
 
-        let mut disabled = RequestHealthConfig::default();
+        let mut disabled = enabled_config();
         disabled.enabled = false;
         assert!(snapshot(disabled).diagnostics.is_empty());
     }
@@ -2223,12 +2322,11 @@ mod tests {
                 "output": "secret tool output"
             }]
         });
-        inspect_and_optimize(&mut body, &RequestHealthConfig::default(), context())
-            .expect("diagnostic");
+        inspect_and_optimize(&mut body, &enabled_config(), context()).expect("diagnostic");
 
         let disabled_notifications = RequestHealthConfig {
             windows_notifications_enabled: false,
-            ..RequestHealthConfig::default()
+            ..enabled_config()
         };
         assert!(!snapshot(disabled_notifications).diagnostics.is_empty());
     }
@@ -2244,7 +2342,7 @@ mod tests {
         });
         let config = RequestHealthConfig {
             review_mode: RequestHealthReviewMode::Off,
-            ..RequestHealthConfig::default()
+            ..enabled_config()
         };
 
         let request_context = RequestHealthContext {
@@ -2274,12 +2372,9 @@ mod tests {
             });
             let mut request_context = context();
             request_context.model = "gpt-6.1-sol";
-            let diagnostic = inspect_and_optimize(
-                &mut body,
-                &RequestHealthConfig::default(),
-                request_context.clone(),
-            )
-            .unwrap();
+            let diagnostic =
+                inspect_and_optimize(&mut body, &enabled_config(), request_context.clone())
+                    .unwrap();
             assert!(diagnostic.findings.iter().any(|finding| {
                 finding.code == "undeclared_web_search_history" && finding.count == 1
             }));
@@ -2290,8 +2385,7 @@ mod tests {
                 &mut body, lite
             ));
             let diagnostic =
-                inspect_and_optimize(&mut body, &RequestHealthConfig::default(), request_context)
-                    .unwrap();
+                inspect_and_optimize(&mut body, &enabled_config(), request_context).unwrap();
             assert!(!diagnostic
                 .findings
                 .iter()
@@ -2315,8 +2409,7 @@ mod tests {
             request_context.model = model;
             let mut body = json!({"input":[{"type":"web_search_call"}]});
             let diagnostic =
-                inspect_and_optimize(&mut body, &RequestHealthConfig::default(), request_context)
-                    .unwrap();
+                inspect_and_optimize(&mut body, &enabled_config(), request_context).unwrap();
             assert!(!diagnostic
                 .findings
                 .iter()
@@ -2334,9 +2427,7 @@ mod tests {
             body.as_object_mut()
                 .unwrap()
                 .extend(server_context.as_object().unwrap().clone());
-            let diagnostic =
-                inspect_and_optimize(&mut body, &RequestHealthConfig::default(), context())
-                    .unwrap();
+            let diagnostic = inspect_and_optimize(&mut body, &enabled_config(), context()).unwrap();
             assert!(!diagnostic
                 .findings
                 .iter()
@@ -2345,14 +2436,12 @@ mod tests {
         let mut body = json!({"model":false,"stream":"private"});
         let mut converted = context();
         converted.wire_responses = false;
-        let diagnostic =
-            inspect_and_optimize(&mut body, &RequestHealthConfig::default(), converted).unwrap();
+        let diagnostic = inspect_and_optimize(&mut body, &enabled_config(), converted).unwrap();
         assert!(!diagnostic
             .findings
             .iter()
             .any(|finding| finding.code.starts_with("responses_")));
-        let diagnostic =
-            inspect_and_optimize(&mut body, &RequestHealthConfig::default(), context()).unwrap();
+        let diagnostic = inspect_and_optimize(&mut body, &enabled_config(), context()).unwrap();
         assert!(diagnostic
             .findings
             .iter()
@@ -2364,7 +2453,7 @@ mod tests {
     fn image_bytes_are_counted_from_nested_payload_and_bypass_preflight_risk() {
         let config = RequestHealthConfig {
             large_request_threshold_bytes: 64 * 1024,
-            ..RequestHealthConfig::default()
+            ..enabled_config()
         };
         let mut body = json!({
             "input": [{
@@ -2399,8 +2488,7 @@ mod tests {
             }]
         });
         let diagnostic =
-            inspect_and_optimize(&mut body, &RequestHealthConfig::default(), context())
-                .expect("diagnostic");
+            inspect_and_optimize(&mut body, &enabled_config(), context()).expect("diagnostic");
 
         assert_eq!(body["input"][0]["content"], "keep");
         assert!(body["input"][0]
@@ -2455,7 +2543,7 @@ mod tests {
 
         let diagnostic = inspect_and_optimize(
             &mut body,
-            &RequestHealthConfig::default(),
+            &enabled_config(),
             RequestHealthContext {
                 trace_id: Some("safe-schema-preservation"),
                 session_id: "safe-schema-session",
@@ -2511,7 +2599,7 @@ mod tests {
         let original = body.clone();
         let config = RequestHealthConfig {
             optimization_mode: RequestOptimizationMode::Diagnose,
-            ..RequestHealthConfig::default()
+            ..enabled_config()
         };
 
         inspect_and_optimize(&mut body, &config, context()).expect("diagnostic");
@@ -2520,7 +2608,7 @@ mod tests {
 
     #[test]
     fn first_oversized_codex_turn_arms_pre_dispatch_review() {
-        let config = RequestHealthConfig::default();
+        let config = enabled_config();
         let mut oversized_context = context();
         oversized_context.session_id = "session-oversized-diagnostic-only";
         oversized_context.trace_id = Some("trace-oversized-first");
@@ -2579,18 +2667,17 @@ mod tests {
         let mut request_context = context();
         request_context.session_id = session_id;
         request_context.trace_id = Some(trace_id);
-        inspect_and_optimize(&mut body, &RequestHealthConfig::default(), request_context)
-            .expect("diagnostic");
+        inspect_and_optimize(&mut body, &enabled_config(), request_context).expect("diagnostic");
 
         let delayed = RequestHealthConfig {
             review_mode: RequestHealthReviewMode::SustainedGrowth,
-            ..RequestHealthConfig::default()
+            ..enabled_config()
         };
         assert!(review_finding(&delayed, trace_id, session_id).is_none());
 
         let disabled = RequestHealthConfig {
             review_mode: RequestHealthReviewMode::Off,
-            ..RequestHealthConfig::default()
+            ..enabled_config()
         };
         assert!(review_finding(&disabled, trace_id, session_id).is_none());
     }
@@ -2601,15 +2688,13 @@ mod tests {
         let mut missing_thread = context();
         missing_thread.session_client_provided = false;
         let without_thread =
-            inspect_and_optimize(&mut body, &RequestHealthConfig::default(), missing_thread)
-                .expect("diagnostic");
+            inspect_and_optimize(&mut body, &enabled_config(), missing_thread).expect("diagnostic");
         assert!(!without_thread.compaction_recommended);
 
         let mut non_codex = context();
         non_codex.app_type = "claude";
         let for_other_app =
-            inspect_and_optimize(&mut body, &RequestHealthConfig::default(), non_codex)
-                .expect("diagnostic");
+            inspect_and_optimize(&mut body, &enabled_config(), non_codex).expect("diagnostic");
         assert!(!for_other_app.compaction_recommended);
     }
 
@@ -2617,7 +2702,7 @@ mod tests {
     fn flags_sustained_uncached_growth_only_after_warmup() {
         let config = RequestHealthConfig {
             large_request_threshold_bytes: 64 * 1024,
-            ..RequestHealthConfig::default()
+            ..enabled_config()
         };
         for (trace, input_tokens, expected_alert) in [
             ("health-growth-1", 100_000, false),
@@ -2641,7 +2726,7 @@ mod tests {
                 session_client_provided: true,
             };
             inspect_and_optimize(&mut body, &config, context).expect("diagnostic");
-            let alert = record_usage(trace, input_tokens, 0);
+            let alert = record_usage_for_config(&config, trace, input_tokens, 0);
             assert_eq!(alert.is_some(), expected_alert);
         }
     }
@@ -2650,7 +2735,7 @@ mod tests {
     fn arms_preflight_from_sustained_finalized_body_growth_without_usage() {
         let config = RequestHealthConfig {
             large_request_threshold_bytes: 64 * 1024,
-            ..RequestHealthConfig::default()
+            ..enabled_config()
         };
         let session_id = "body-growth-session";
         for (trace, payload_bytes) in [
@@ -2681,7 +2766,7 @@ mod tests {
         let config = RequestHealthConfig {
             large_request_threshold_bytes: 64 * 1024,
             review_mode: RequestHealthReviewMode::SustainedGrowth,
-            ..RequestHealthConfig::default()
+            ..enabled_config()
         };
         for (kind, session_id) in [
             ("small", "growth-reset-small-session"),
@@ -2753,7 +2838,7 @@ mod tests {
     fn regression_preflight_risk_uses_current_threshold() {
         let inspected_config = RequestHealthConfig {
             large_request_threshold_bytes: 64 * 1024,
-            ..RequestHealthConfig::default()
+            ..enabled_config()
         };
         let session_id = "current-review-threshold-session";
         for (index, payload_bytes) in [70_000, 75_000, 80_000].into_iter().enumerate() {
@@ -2792,7 +2877,7 @@ mod tests {
         let config = RequestHealthConfig {
             large_request_threshold_bytes: 64 * 1024,
             review_mode: RequestHealthReviewMode::SustainedGrowth,
-            ..RequestHealthConfig::default()
+            ..enabled_config()
         };
         let session_id = "delayed-usage-current-growth-session";
         let mut small = json!({"input":"small fixture"});
@@ -2821,7 +2906,7 @@ mod tests {
             .expect("diagnostic");
         }
 
-        assert!(record_usage("delayed-usage-old-small", 100, 0).is_some());
+        assert!(record_usage_for_config(&config, "delayed-usage-old-small", 100, 0).is_some());
         assert!(review_finding(&config, "delayed-usage-large-2", session_id).is_some());
         assert!(session_review_risks()
             .lock()
@@ -2833,7 +2918,7 @@ mod tests {
     fn fallback_replaces_the_same_trace_without_counting_as_another_turn() {
         let config = RequestHealthConfig {
             large_request_threshold_bytes: 64 * 1024,
-            ..RequestHealthConfig::default()
+            ..enabled_config()
         };
         let session_id = "fallback-contract-session";
         for (trace, payload_bytes, provider, expected_count) in [
@@ -2856,7 +2941,7 @@ mod tests {
             assert_eq!(turns[0].provider_id, provider);
             assert!(turns[0].anomaly.is_none());
         }
-        assert!(record_usage("fallback-contract-2", 100_000, 0).is_none());
+        assert!(record_usage_for_config(&config, "fallback-contract-2", 100_000, 0).is_none());
         let mut third = json!({"input":"x".repeat(90_000)});
         let mut request_context = context();
         request_context.session_id = session_id;
@@ -2989,15 +3074,15 @@ mod tests {
             },
             RequestHealthConfig {
                 review_mode: RequestHealthReviewMode::Off,
-                ..RequestHealthConfig::default()
+                ..enabled_config()
             },
             RequestHealthConfig {
                 windows_notifications_enabled: false,
-                ..RequestHealthConfig::default()
+                ..enabled_config()
             },
             RequestHealthConfig {
                 windows_notifications_snoozed_until_ms: Some(i64::MAX),
-                ..RequestHealthConfig::default()
+                ..enabled_config()
             },
         ] {
             let reviews = Mutex::new(HashMap::new());
@@ -3086,7 +3171,7 @@ mod tests {
             &reviews,
             "failed-display-token",
             pending_review_fixture(sender),
-            RequestHealthConfig::default,
+            enabled_config,
             |_| {
                 overlay_visible.set(true);
                 Err("fixture display failure".to_string())
@@ -3129,7 +3214,7 @@ mod tests {
         let trace_id = "portable-request-review-trace";
         let config = RequestHealthConfig {
             large_request_threshold_bytes: 64 * 1024,
-            ..RequestHealthConfig::default()
+            ..enabled_config()
         };
         let mut body = json!({"input": "x".repeat(70_000)});
         let mut request_context = context();
@@ -3159,7 +3244,7 @@ mod tests {
         let session_id = "summary-handoff-preflight-session";
         let _guard = begin_summary_handoff(session_id).expect("acquire handoff guard");
         let result = review_before_upstream_with_config(
-            RequestHealthConfig::default,
+            enabled_config,
             "retry-trace",
             session_id,
             true,
@@ -3190,7 +3275,7 @@ mod tests {
         .expect("summary body");
 
         let result = review_before_upstream_with_config(
-            RequestHealthConfig::default,
+            enabled_config,
             "summary-trace",
             session_id,
             true,
@@ -3225,7 +3310,7 @@ mod tests {
     async fn disabled_windows_notifications_continue_without_creating_a_review() {
         let config = RequestHealthConfig {
             windows_notifications_enabled: false,
-            ..RequestHealthConfig::default()
+            ..enabled_config()
         };
         let result = review_before_upstream_with_config(
             || config.clone(),
@@ -3251,7 +3336,7 @@ mod tests {
     fn healthy_usage_clears_an_armed_session_review() {
         let config = RequestHealthConfig {
             large_request_threshold_bytes: 64 * 1024,
-            ..RequestHealthConfig::default()
+            ..enabled_config()
         };
         let session_id = "health-recovery-session";
         for (trace, input_tokens) in [
@@ -3266,7 +3351,7 @@ mod tests {
             request_context.trace_id = Some(trace);
             request_context.session_id = session_id;
             inspect_and_optimize(&mut body, &config, request_context).expect("diagnostic");
-            let _ = record_usage(trace, input_tokens, 0);
+            let _ = record_usage_for_config(&config, trace, input_tokens, 0);
         }
         assert!(session_review_risks()
             .lock()
@@ -3280,7 +3365,7 @@ mod tests {
         request_context.trace_id = Some("health-recovery-4");
         request_context.session_id = session_id;
         inspect_and_optimize(&mut body, &config, request_context).expect("diagnostic");
-        assert!(record_usage("health-recovery-4", 120_000, 110_000).is_none());
+        assert!(record_usage_for_config(&config, "health-recovery-4", 120_000, 110_000).is_none());
         assert!(!session_review_risks()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())

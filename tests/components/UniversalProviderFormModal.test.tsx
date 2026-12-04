@@ -5,6 +5,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import { parse as parseToml } from "smol-toml";
 import { describe, expect, it, vi } from "vitest";
 import { UniversalProviderFormModal } from "@/components/universal/UniversalProviderFormModal";
 import type { UniversalProvider } from "@/types";
@@ -28,6 +29,47 @@ const editingProvider: UniversalProvider = {
 function syncDialog() {
   return screen.getByRole("dialog", { name: "同步统一供应商" });
 }
+
+describe("UniversalProviderFormModal Codex preview", () => {
+  it("previews native routing fields without the obsolete key or credentials", () => {
+    render(
+      <UniversalProviderFormModal
+        isOpen
+        editingProvider={{
+          ...editingProvider,
+          baseUrl: "https://gateway.example",
+          apiKey: "test-only-placeholder",
+          apps: { claude: false, codex: true, gemini: false },
+        }}
+        onSaveAndSync={vi.fn(async () => undefined)}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const preview = screen.getByText(
+      (text, node) => node?.tagName === "PRE" && text.includes('"config"'),
+    );
+    const data = JSON.parse(preview.textContent ?? "") as {
+      config: string;
+      auth: Record<string, string>;
+    };
+    const config = parseToml(data.config);
+    expect(config).not.toHaveProperty("disable_response_storage");
+    expect(config).toMatchObject({
+      model_provider: "custom",
+      model: "qwen-visible",
+      model_reasoning_effort: "medium",
+      model_providers: {
+        custom: {
+          name: "NewAPI",
+          base_url: "https://gateway.example/v1",
+          wire_api: "responses",
+        },
+      },
+    });
+    expect(data.auth).toEqual({ OPENAI_API_KEY: "" });
+  });
+});
 
 describe("UniversalProviderFormModal async persistence", () => {
   it("keeps the edited form and confirmation open when save-and-sync rejects", async () => {

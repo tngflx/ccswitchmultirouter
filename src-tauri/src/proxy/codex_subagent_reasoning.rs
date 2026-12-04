@@ -129,7 +129,9 @@ pub(super) fn desktop_recovery_metadata(
     headers: &HeaderMap,
     body: &Value,
 ) -> Result<Option<(String, String)>, ()> {
-    if is_subagent_request(headers, body) {
+    // Recovery requires an unambiguous main turn. Any worker header blocks
+    // it, including a blank first value followed by a duplicate marker.
+    if headers.contains_key("x-openai-subagent") || is_subagent_request(headers, body) {
         return Err(());
     }
     let metadata = TurnMetadata::read(headers, body, &["turn"])?;

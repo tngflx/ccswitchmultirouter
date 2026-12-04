@@ -1746,6 +1746,8 @@ fn schema_model_pricing_seeds_current_upstream_price_rows() {
     let conn = db.conn.lock().expect("lock conn");
 
     let expected = [
+        ("gpt-6.2-sol", "2", "10", "0.10", "2.50"),
+        ("gpt-6.2-astra", "8", "40", "0.40", "10"),
         ("grok-4.6", "2", "6", "0.50", "0"),
         ("grok-4.5", "2", "6", "0.30", "0"),
         ("deepseek-v4-flash-0731", "0.44", "1.32", "0.014", "0"),
@@ -1776,6 +1778,66 @@ fn schema_model_pricing_seeds_current_upstream_price_rows() {
                 cache_creation.to_string()
             ),
             "{model_id} pricing mismatch"
+        );
+    }
+}
+
+#[test]
+fn gpt_6_2_pricing_reseed_adds_missing_defaults_and_keeps_custom_price() {
+    let db = Database::memory().expect("create memory db");
+    {
+        let conn = db.conn.lock().expect("lock conn");
+        conn.execute(
+            "DELETE FROM model_pricing WHERE model_id IN ('gpt-6.2-sol', 'gpt-6.2-astra')",
+            [],
+        )
+        .expect("simulate missing built-in prices in a pre-upgrade database");
+        conn.execute(
+            "INSERT INTO model_pricing (
+                model_id, display_name, input_cost_per_million, output_cost_per_million,
+                cache_read_cost_per_million, cache_creation_cost_per_million
+             ) VALUES ('gpt-6.2-sol', 'Custom Sol', '9', '8', '7', '6')",
+            [],
+        )
+        .expect("simulate a user-entered price in a pre-upgrade database");
+    }
+
+    db.ensure_model_pricing_seeded()
+        .expect("append missing built-in prices on upgrade");
+
+    let conn = db.conn.lock().expect("lock conn");
+    let expected = [
+        ("gpt-6.2-sol", "Custom Sol", "9", "8", "7", "6"),
+        ("gpt-6.2-astra", "GPT-6.2 Astra", "8", "40", "0.40", "10"),
+    ];
+    for (model_id, display_name, input, output, cache_read, cache_creation) in expected {
+        let actual: (String, String, String, String, String) = conn
+            .query_row(
+                "SELECT display_name, input_cost_per_million, output_cost_per_million,
+                        cache_read_cost_per_million, cache_creation_cost_per_million
+                 FROM model_pricing WHERE model_id = ?1",
+                [model_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .expect("query upgraded price");
+        assert_eq!(
+            actual,
+            (
+                display_name.to_string(),
+                input.to_string(),
+                output.to_string(),
+                cache_read.to_string(),
+                cache_creation.to_string()
+            ),
+            "{model_id} pricing mismatch on upgrade"
         );
     }
 }

@@ -5,6 +5,119 @@ use std::borrow::Cow;
 // arbitrarily many frames, but the decoder never retains more than one frame.
 pub(crate) const MAX_SSE_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
+const UTF8_BOM: [u8; 3] = [0xef, 0xbb, 0xbf];
+const MAX_SSE_PREFIX_BYTES: usize = 256;
+pub(crate) const SSE_FIELD_PREFIXES: &[&[u8]] = &[b"data:", b"event:", b"id:", b"retry:", b":"];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SsePrefixMatch {
+    NeedMore,
+    EventStream,
+    Json,
+    Other,
+}
+
+#[derive(Clone, Copy)]
+enum SsePrefixState {
+    Leading { allows_bom: bool },
+    Bom(usize),
+    Field(&'static [u8]),
+    ExtensionLine,
+    Settled(SsePrefixMatch),
+}
+
+/// Classify only an initial wire prefix, not the validity of the whole body.
+/// Push each chunk once. A terminal classification never looks at later bytes;
+/// if the body ends or times out while we still need more, the caller can
+/// treat it as unrecognized. The caller retains and replays the original bytes.
+pub(crate) struct SsePrefix {
+    state: SsePrefixState,
+    scanned_bytes: usize,
+    declared_event_stream: bool,
+}
+
+impl Default for SsePrefix {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+impl SsePrefix {
+    pub(crate) fn new(declared_event_stream: bool) -> Self {
+        Self {
+            state: SsePrefixState::Leading { allows_bom: true },
+            scanned_bytes: 0,
+            declared_event_stream,
+        }
+    }
+
+    pub(crate) fn push(&mut self, chunk: &[u8]) -> SsePrefixMatch {
+        use SsePrefixMatch::{EventStream, Json, NeedMore, Other};
+        use SsePrefixState::{Bom, Field, Leading, Settled};
+
+        if let Settled(result) = self.state {
+            return result;
+        }
+        for &byte in chunk.iter().take(MAX_SSE_PREFIX_BYTES - self.scanned_bytes) {
+            self.scanned_bytes += 1;
+            self.state = match self.state {
+                Leading { .. } if byte.is_ascii_whitespace() => self.state,
+                Leading { allows_bom: true } if byte == UTF8_BOM[0] => Bom(1),
+                Leading { .. } if matches!(byte, b'{' | b'[') => Settled(Json),
+                Leading { .. } => SSE_FIELD_PREFIXES
+                    .iter()
+                    .find_map(|prefix| match **prefix {
+                        [first, ref rest @ ..] if byte == first => Some(rest),
+                        _ => None,
+                    })
+                    .map_or_else(
+                        || self.unrecognized_field(byte),
+                        |rest| match rest {
+                            [] => Settled(EventStream),
+                            _ => Field(rest),
+                        },
+                    ),
+                Bom(matched) if byte == UTF8_BOM[matched] => {
+                    if matched + 1 == UTF8_BOM.len() {
+                        Leading { allows_bom: false }
+                    } else {
+                        Bom(matched + 1)
+                    }
+                }
+                Field([expected, rest @ ..]) if byte == *expected => match rest {
+                    [] => Settled(EventStream),
+                    _ => Field(rest),
+                },
+                Field(_) | SsePrefixState::ExtensionLine => self.unrecognized_field(byte),
+                Bom(_) => Settled(Other),
+                Settled(result) => Settled(result),
+            };
+            if let Settled(result) = self.state {
+                return result;
+            }
+        }
+        if self.scanned_bytes == MAX_SSE_PREFIX_BYTES {
+            self.state = Settled(Other);
+            Other
+        } else {
+            NeedMore
+        }
+    }
+
+    fn unrecognized_field(&self, byte: u8) -> SsePrefixState {
+        if !self.declared_event_stream {
+            return SsePrefixState::Settled(SsePrefixMatch::Other);
+        }
+        // A declared stream may start with ignored SSE fields. Seek another
+        // field only at the next line boundary, within the same byte budget.
+        if matches!(byte, b'\r' | b'\n') {
+            SsePrefixState::Leading { allows_bom: false }
+        } else {
+            SsePrefixState::ExtensionLine
+        }
+    }
+}
+
 pub(crate) enum SseFrame {
     Complete(Bytes),
     Oversized,
@@ -20,17 +133,21 @@ pub(crate) struct BoundedSseFrames {
 }
 
 #[derive(Default)]
-struct SseDelimiter(u32);
+pub(super) struct SseDelimiter(u32);
 
 impl SseDelimiter {
-    fn push(&mut self, byte: u8) -> Option<usize> {
+    pub(super) fn push(&mut self, byte: u8) -> Option<usize> {
         self.0 = (self.0 << 8) | u32::from(byte);
-        if self.0 & 0xffff == 0x0a0a {
-            Some(2)
-        } else if self.0 == 0x0d0a0d0a {
-            Some(4)
-        } else {
-            None
+        if byte != b'\n' {
+            return None;
+        }
+        // Choose the longest match: CRLF followed by LF is a three-byte
+        // boundary, not LF/LF with a stray CR at the end of the block.
+        match self.0 & 0x00ff_ffff {
+            0x0a0d0a if self.0 == 0x0d0a0d0a => Some(4),
+            0x0a0d0a | 0x0d0a0a => Some(3),
+            suffix if suffix & 0xffff == 0x0a0a => Some(2),
+            _ => None,
         }
     }
 }
@@ -74,16 +191,14 @@ impl Default for SseOrJsonFrames {
 
 impl SseOrJsonFrames {
     pub(crate) fn read(&mut self, input: &mut &[u8], eof: bool) -> Option<SseOrJsonItem> {
-        const BOM: [u8; 3] = [0xef, 0xbb, 0xbf];
-
         if self.closed {
             return None;
         }
         if self.mode == SseOrJsonMode::Unknown {
             let mut count = 0;
             for &byte in input.iter() {
-                if BOM[self.bom_bytes] == byte {
-                    self.bom_bytes = (self.bom_bytes + 1) % BOM.len();
+                if UTF8_BOM[self.bom_bytes] == byte {
+                    self.bom_bytes = (self.bom_bytes + 1) % UTF8_BOM.len();
                 } else if self.bom_bytes != 0 || !byte.is_ascii_whitespace() {
                     self.mode = if self.bom_bytes == 0 && matches!(byte, b'{' | b'[') {
                         SseOrJsonMode::Json
@@ -165,7 +280,7 @@ impl Default for BoundedSseFrames {
 }
 
 impl BoundedSseFrames {
-    fn new(limit: usize) -> Self {
+    pub(super) fn new(limit: usize) -> Self {
         Self {
             pending: BytesMut::new(),
             delimiter: SseDelimiter::default(),
@@ -303,20 +418,18 @@ impl<'a> Iterator for SseBlocks<'a> {
         if self.finished {
             return None;
         }
-        let bytes = self.remaining.as_bytes();
-        for (index, &byte) in bytes.iter().enumerate() {
+        let mut delimiter = SseDelimiter::default();
+        for (index, &byte) in self.remaining.as_bytes().iter().enumerate() {
             #[cfg(test)]
             {
                 self.scanned_bytes += 1;
             }
-            let delimiter_len = match byte {
-                b'\n' if bytes[index..].starts_with(b"\n\n") => 2,
-                b'\r' if bytes[index..].starts_with(b"\r\n\r\n") => 4,
-                _ => continue,
-            };
-            let block = &self.remaining[..index];
-            self.remaining = &self.remaining[index + delimiter_len..];
-            return Some(block);
+            if let Some(delimiter_len) = delimiter.push(byte) {
+                let end = index + 1;
+                let block = &self.remaining[..end - delimiter_len];
+                self.remaining = &self.remaining[end..];
+                return Some(block);
+            }
         }
         self.finished = true;
         None
@@ -392,6 +505,142 @@ mod tests {
         append_utf8_safe, strip_sse_field, BoundedSseFrames, SseBlocks, SseFrame, SseOrJsonFrames,
         SseOrJsonItem, TextSseFrames,
     };
+
+    const LF_CRLF_DELIMITERS: [&str; 4] = ["\n\n", "\r\n\r\n", "\n\r\n", "\r\n\n"];
+
+    #[test]
+    fn sse_prefix_recognizes_only_complete_fields_across_fragments() {
+        use super::{SsePrefix, SsePrefixMatch, SSE_FIELD_PREFIXES, UTF8_BOM};
+
+        for field in SSE_FIELD_PREFIXES {
+            let mut wire = b" \t\r\n".to_vec();
+            wire.extend_from_slice(&UTF8_BOM);
+            wire.extend_from_slice(b" \n");
+            wire.extend_from_slice(field);
+            for chunk_size in [1, 2, 3, 63] {
+                let mut prefix = SsePrefix::default();
+                let (pending, last) = wire.split_at(wire.len() - 1);
+                for chunk in pending.chunks(chunk_size) {
+                    assert_eq!(prefix.push(chunk), SsePrefixMatch::NeedMore);
+                    assert_eq!(prefix.push(b""), SsePrefixMatch::NeedMore);
+                }
+                assert_eq!(prefix.push(last), SsePrefixMatch::EventStream);
+                assert_eq!(prefix.push(b"unrelated"), SsePrefixMatch::EventStream);
+                assert_eq!(prefix.scanned_bytes, wire.len());
+            }
+        }
+    }
+
+    #[test]
+    fn sse_prefix_does_not_guess_on_json_text_or_a_malformed_bom() {
+        use super::{SsePrefix, SsePrefixMatch};
+
+        for (wire, expected, scanned) in [
+            (
+                &b" \xef\xbb\xbf \t[ still needs parsing"[..],
+                SsePrefixMatch::Json,
+                7,
+            ),
+            (&b"{ anything"[..], SsePrefixMatch::Json, 1),
+            (&b"eventually"[..], SsePrefixMatch::Other, 6),
+            (&b"gateway error: data:"[..], SsePrefixMatch::Other, 1),
+            (&b"\xef\xbb!data:"[..], SsePrefixMatch::Other, 3),
+            (
+                &b"\xef\xbb\xbf\xef\xbb\xbfdata:"[..],
+                SsePrefixMatch::Other,
+                4,
+            ),
+        ] {
+            let mut prefix = SsePrefix::default();
+            for byte in wire.chunks(1) {
+                prefix.push(byte);
+            }
+            assert_eq!(prefix.push(b""), expected, "{wire:?}");
+            assert_eq!(prefix.push(b"data:"), expected);
+            assert_eq!(prefix.scanned_bytes, scanned);
+        }
+    }
+
+    #[test]
+    fn declared_sse_prefix_skips_fragmented_extension_fields_within_the_byte_budget() {
+        use super::{SsePrefix, SsePrefixMatch, MAX_SSE_PREFIX_BYTES};
+
+        let wire = b"data-extra: data: ignored\r\nevent\r\ndata:";
+        let mut declared = SsePrefix::new(true);
+        let mut undeclared = SsePrefix::default();
+        for byte in wire[..wire.len() - 1].chunks(1) {
+            assert_eq!(declared.push(byte), SsePrefixMatch::NeedMore);
+            undeclared.push(byte);
+        }
+        assert_eq!(declared.push(b":"), SsePrefixMatch::EventStream);
+        assert_eq!(declared.scanned_bytes, wire.len());
+        assert_eq!(undeclared.push(b":"), SsePrefixMatch::Other);
+        assert_eq!(undeclared.scanned_bytes, b"data-".len());
+
+        let next_field = b"\r\ndata:";
+        for extra in [0, 1] {
+            let mut wire = b"x-extension: ".to_vec();
+            wire.resize(MAX_SSE_PREFIX_BYTES - next_field.len() + extra, b'x');
+            wire.extend_from_slice(next_field);
+            wire.resize(1024 * 1024, b'x');
+            let expected = if extra == 0 {
+                SsePrefixMatch::EventStream
+            } else {
+                SsePrefixMatch::Other
+            };
+            for chunk_size in [1, 127, wire.len()] {
+                let mut prefix = SsePrefix::new(true);
+                for chunk in wire.chunks(chunk_size) {
+                    if prefix.push(chunk) != SsePrefixMatch::NeedMore {
+                        break;
+                    }
+                }
+                assert_eq!(prefix.push(b"data:"), expected);
+                assert_eq!(prefix.scanned_bytes, MAX_SSE_PREFIX_BYTES);
+            }
+        }
+    }
+
+    #[test]
+    fn sse_prefix_caps_work_and_exits_early_for_large_chunks() {
+        use super::{SsePrefix, SsePrefixMatch, MAX_SSE_PREFIX_BYTES};
+
+        for size in [32, 1024 * 1024] {
+            for (lead, result) in [
+                (&b"event:"[..], SsePrefixMatch::EventStream),
+                (&b"["[..], SsePrefixMatch::Json),
+                (&b"<!"[..], SsePrefixMatch::Other),
+            ] {
+                let mut wire = lead.to_vec();
+                wire.resize(size, b'x');
+                let mut prefix = SsePrefix::default();
+                assert_eq!(prefix.push(&wire), result);
+                assert_eq!(prefix.push(&wire), result);
+                assert_eq!(
+                    prefix.scanned_bytes,
+                    if lead == b"<!" { 1 } else { lead.len() }
+                );
+            }
+        }
+
+        for size in [MAX_SSE_PREFIX_BYTES - 1, MAX_SSE_PREFIX_BYTES] {
+            let mut wire = vec![b' '; size];
+            wire.push(b':');
+            for chunk_size in [1, 32, wire.len()] {
+                let mut prefix = SsePrefix::default();
+                for chunk in wire.chunks(chunk_size) {
+                    prefix.push(chunk);
+                }
+                let result = if size == MAX_SSE_PREFIX_BYTES {
+                    SsePrefixMatch::Other
+                } else {
+                    SsePrefixMatch::EventStream
+                };
+                assert_eq!(prefix.push(b"data:"), result);
+                assert_eq!(prefix.scanned_bytes, MAX_SSE_PREFIX_BYTES);
+            }
+        }
+    }
 
     #[test]
     fn hybrid_reader_keeps_pretty_json_bounded_and_emits_only_at_eof() {
@@ -474,13 +723,18 @@ mod tests {
     fn bounded_sse_frames_scan_each_wire_byte_once_across_fragment_sizes() {
         for size in [32, 64 * 1024] {
             let oversized = "x".repeat(size + 20);
-            let accepted = format!("data: {}\r\n\r\n", "y".repeat(size / 2));
-            let wire = format!("{oversized}\r\n\r\n{accepted}");
+            let accepted = LF_CRLF_DELIMITERS.map(|ending| {
+                bytes::Bytes::from(format!("data: {}{ending}", "y".repeat(size / 2)))
+            });
+            let mut wire = format!("{oversized}\n\r\n").into_bytes();
+            for frame in &accepted {
+                wire.extend_from_slice(frame);
+            }
             for chunk_size in [1, 63, 8192] {
                 let mut reader = BoundedSseFrames::new(size + 10);
                 let mut rejected = 0;
                 let mut frames = Vec::new();
-                for chunk in wire.as_bytes().chunks(chunk_size) {
+                for chunk in wire.chunks(chunk_size) {
                     let mut input = chunk;
                     while let Some(frame) = reader.read(&mut input) {
                         match frame {
@@ -492,7 +746,7 @@ mod tests {
                 }
                 assert_eq!(reader.scanned_bytes, wire.len());
                 assert_eq!(rejected, 1);
-                assert_eq!(frames, [bytes::Bytes::from(accepted.clone())]);
+                assert_eq!(frames, accepted);
                 assert!(reader.pending.is_empty());
             }
         }
@@ -541,12 +795,12 @@ mod tests {
     fn text_sse_frames_scan_each_wire_byte_once_across_fragment_sizes() {
         let frame = "data: café";
         let tail = "data: unterminated";
-        for (frame_count, large_frame_size) in [(2, 32), (10_000, 64 * 1024)] {
+        for (frame_count, large_frame_size) in [(4, 32), (10_000, 64 * 1024)] {
             let large_frame = format!("data: {}🙂", "x".repeat(large_frame_size));
             let mut wire = format!("{large_frame}\r\n\r\n");
             for index in 0..frame_count {
                 wire.push_str(frame);
-                wire.push_str(if index % 2 == 0 { "\n\n" } else { "\r\n\r\n" });
+                wire.push_str(LF_CRLF_DELIMITERS[index % LF_CRLF_DELIMITERS.len()]);
             }
             wire.push_str(tail);
 
@@ -581,11 +835,11 @@ mod tests {
     fn complete_sse_blocks_scan_each_frame_once() {
         let frame = "data: café";
         let tail = "data: unterminated";
-        for frame_count in [2, 10_000] {
+        for frame_count in [4, 10_000] {
             let mut body = String::new();
             for index in 0..frame_count {
                 body.push_str(frame);
-                body.push_str(if index % 2 == 0 { "\n\n" } else { "\r\n\r\n" });
+                body.push_str(LF_CRLF_DELIMITERS[index % LF_CRLF_DELIMITERS.len()]);
             }
             body.push_str(tail);
             let mut blocks = SseBlocks::new(&body);
@@ -595,10 +849,7 @@ mod tests {
             for _ in 0..3 {
                 assert_eq!(blocks.next(), None);
                 assert_eq!(blocks.remaining(), tail);
-                assert_eq!(
-                    blocks.scanned_bytes,
-                    frame_count * (frame.len() + 1) + tail.len()
-                );
+                assert_eq!(blocks.scanned_bytes, body.len());
             }
         }
     }

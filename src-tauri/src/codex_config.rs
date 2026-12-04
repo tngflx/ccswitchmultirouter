@@ -42,7 +42,7 @@ use crate::proxy::providers::{
     is_codex_official_provider, resolve_codex_primary_route_from_settings,
 };
 use crate::reasoning_capabilities::resolve_codex_model_capability_for_indexed_settings;
-use crate::services::ProviderService;
+use crate::services::{provider::CodexCommonConfigEdit, ProviderService};
 use crate::store::AppState;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -62,6 +62,9 @@ pub const CC_SWITCH_CODEX_ROUTER_MODEL_PROVIDER_ID: &str = "codex_model_router_v
 pub const CC_SWITCH_CODEX_MODEL_CATALOG_FILENAME: &str = "cc-switch-model-catalog.json";
 const CODEX_CATALOG_REVISION_FIELD: &str = "ccSwitchModelCatalogRevision";
 const CODEX_CATALOG_REVISION_COMMENT: &str = "# ccswitch-model-catalog-revision:";
+/// Marker used when recent Codex clients reject an empty native model catalog.
+const CODEX_EMPTY_CATALOG_REVISION_COMMENT: &str = "# ccswitch-empty-model-catalog-revision:";
+const RETIRED_CODEX_RESPONSE_STORAGE_KEY: &str = "disable_response_storage";
 /// CCSM 托管 Codex provider 的重试预算。
 ///
 /// `request_max_retries` 只覆盖流建立前的传输/HTTP 5xx 重试；`error sending request`
@@ -258,10 +261,12 @@ impl CodexCatalogToolProfile {
 const CODEX_RESERVED_MODEL_PROVIDER_IDS: &[&str] = &[
     "amazon-bedrock",
     "amazon-bedrock-runtime",
+    CODEX_GCP_MODEL_PROVIDER_ID,
     "openai",
     "ollama",
     "lmstudio",
 ];
+const CODEX_GCP_MODEL_PROVIDER_ID: &str = "gcp";
 
 /// 获取 Codex 配置目录路径
 pub fn get_codex_config_dir() -> PathBuf {
@@ -381,6 +386,8 @@ pub fn delete_codex_provider_config(
 }
 
 /// 原子写 Codex 的 `auth.json` 与 `config.toml`，在第二步失败时回滚第一步
+// Low-level snapshot writer. Unlike a managed provider publication, restoring
+// a snapshot must not migrate away settings from the original configuration.
 pub fn write_codex_live_atomic(
     auth: &Value,
     config_text_opt: Option<&str>,
@@ -685,6 +692,66 @@ fn with_codex_env_injection(config_text: &str) -> String {
     }
 }
 
+/// Keep fork-owned settings and imported snapshots intact. Only native live
+/// publications drop the retired root key. Codex's local `[history]` policy
+/// is independent of Responses storage and must not be changed here.
+pub(crate) fn filter_retired_codex_live_settings(
+    mut config_text: String,
+) -> Result<String, AppError> {
+    let document = toml_edit::ImDocument::parse(config_text.as_str()).map_err(|_| {
+        AppError::Config("Invalid Codex config.toml during managed publication".to_string())
+    })?;
+    let Some((key, item)) = document
+        .as_table()
+        .get_key_value(RETIRED_CODEX_RESPONSE_STORAGE_KEY)
+    else {
+        return Ok(config_text);
+    };
+    if let (Some(key_span), Some(value_span)) = (key.span(), item.as_value().and_then(|v| v.span()))
+    {
+        // The parser identified a root assignment (including quoted/escaped
+        // keys). Drop that assignment's lines without changing adjacent
+        // comments, catalog revision markers or the user's line endings.
+        let start = config_text[..key_span.start]
+            .rfind('\n')
+            .map_or(0, |i| i + 1);
+        let end = config_text[value_span.end..]
+            .find('\n')
+            .map_or(config_text.len(), |i| value_span.end + i + 1);
+        config_text.replace_range(start..end, "");
+        return Ok(config_text);
+    }
+    // Also exclude a root table accidentally stored under the retired name.
+    let mut document = document.into_mut();
+    document
+        .as_table_mut()
+        .remove(RETIRED_CODEX_RESPONSE_STORAGE_KEY);
+    Ok(document.to_string())
+}
+
+/// Reattach fork-owned data that cannot be recovered from a native projection.
+/// An older native file may still carry this key with a different value, but
+/// only the saved provider or Common Config owns the already persisted value.
+pub(crate) fn restore_retired_codex_settings_for_backfill(
+    observed: &str,
+    saved: &str,
+) -> Result<Option<String>, AppError> {
+    let saved = saved.parse::<DocumentMut>().map_err(|_| {
+        AppError::Config("Invalid saved Codex TOML during config backfill".to_string())
+    })?;
+    let Some((key, item)) = saved
+        .as_table()
+        .get_key_value(RETIRED_CODEX_RESPONSE_STORAGE_KEY)
+    else {
+        return Ok(None);
+    };
+    let mut document = observed.parse::<DocumentMut>().map_err(|_| {
+        AppError::Config("Invalid observed Codex TOML during config backfill".to_string())
+    })?;
+    document.as_table_mut().insert_formatted(key, item.clone());
+    Ok(Some(document.to_string()))
+}
+
 fn write_codex_live_config_atomic_locked(config_text_opt: Option<&str>) -> Result<(), AppError> {
     let config_path = get_codex_config_path();
     let cfg_text = match config_text_opt {
@@ -694,10 +761,7 @@ fn write_codex_live_config_atomic_locked(config_text_opt: Option<&str>) -> Resul
         None => String::new(),
     };
 
-    if !cfg_text.trim().is_empty() {
-        toml::from_str::<toml::Table>(&cfg_text).map_err(|e| AppError::toml(&config_path, e))?;
-    }
-
+    let cfg_text = filter_retired_codex_live_settings(cfg_text)?;
     write_text_file(&config_path, &cfg_text)?;
     record_codex_managed_config_write(&cfg_text);
     Ok(())
@@ -771,6 +835,25 @@ where
     reconcile_codex_live_with_auth_atomic(None, build)
 }
 
+/// Restore an earlier snapshot only if the live config is still our write.
+/// Unlike a managed update, rollback preserves legacy settings in that snapshot.
+pub(crate) fn rollback_codex_live_config(written: &str, snapshot: &str) -> Result<(), AppError> {
+    reconcile_codex_live_config_atomic_impl(
+        None,
+        CodexLiveConfigWrite::SnapshotRestore,
+        |live| {
+            if live != written {
+                return Err(AppError::Config(
+                    "Codex rollback refused because config.toml changed concurrently".to_string(),
+                ));
+            }
+            Ok(Some((snapshot.to_string(), ())))
+        },
+        |_, (), commit| commit(),
+    )
+    .map(|_| ())
+}
+
 /// Reconcile only if the current live config still qualifies for the change.
 pub(crate) fn reconcile_codex_live_config_if<F>(mut build: F) -> Result<String, AppError>
 where
@@ -778,6 +861,7 @@ where
 {
     reconcile_codex_live_config_atomic_impl(
         None,
+        CodexLiveConfigWrite::Managed,
         |before| build(before).map(|config| config.map(|text| (text, ()))),
         |_, (), commit| commit(),
     )
@@ -792,6 +876,7 @@ where
 {
     reconcile_codex_live_config_atomic_impl(
         auth,
+        CodexLiveConfigWrite::Managed,
         |before| build(before).map(|config| Some((config, ()))),
         |_, (), commit| commit(),
     )
@@ -810,6 +895,7 @@ where
     let mut publish = publish;
     reconcile_codex_live_config_atomic_impl(
         None,
+        CodexLiveConfigWrite::Managed,
         |before| build(before).map(|config| Some((config, ()))),
         |before, (), commit| publish(before, commit),
     )
@@ -825,13 +911,20 @@ where
 {
     reconcile_codex_live_config_atomic_impl(
         None,
+        CodexLiveConfigWrite::Managed,
         |before| build(before).map(Some),
         |_, publication, commit| publish(publication, commit),
     )
 }
 
+enum CodexLiveConfigWrite {
+    Managed,
+    SnapshotRestore,
+}
+
 fn reconcile_codex_live_config_atomic_impl<T, F, P>(
     auth: Option<&Value>,
+    write: CodexLiveConfigWrite,
     mut build: F,
     mut publish_and_commit: P,
 ) -> Result<String, AppError>
@@ -856,16 +949,27 @@ where
                 std::str::from_utf8(before.as_deref().unwrap_or_default()).map_err(|error| {
                     AppError::Config(format!("Codex config.toml is not valid UTF-8: {error}"))
                 })?;
-            let normalized_before = normalize_codex_config_text_for_live_read(before_text)?;
-            let Some((config, publication)) = build(&normalized_before)? else {
+            let build_input = match write {
+                CodexLiveConfigWrite::Managed => {
+                    std::borrow::Cow::Owned(normalize_codex_config_text_for_live_read(before_text)?)
+                }
+                CodexLiveConfigWrite::SnapshotRestore => std::borrow::Cow::Borrowed(before_text),
+            };
+            let Some((config, publication)) = build(&build_input)? else {
                 return Ok(before_text.to_owned());
             };
-            let built = with_codex_env_injection(&config);
-            let candidate = normalize_codex_config_text_for_live_read(&built)?;
-            if !candidate.trim().is_empty() {
-                toml::from_str::<toml::Table>(&candidate)
-                    .map_err(|error| AppError::toml(&config_path, error))?;
-            }
+            let candidate = match write {
+                CodexLiveConfigWrite::Managed => {
+                    let built = with_codex_env_injection(&config);
+                    filter_retired_codex_live_settings(normalize_codex_config_text_for_live_read(
+                        &built,
+                    )?)?
+                }
+                CodexLiveConfigWrite::SnapshotRestore => {
+                    validate_config_toml(&config)?;
+                    config
+                }
+            };
 
             #[cfg(test)]
             apply_test_codex_reconcile_mutation(&config_path)?;
@@ -2889,8 +2993,17 @@ fn parse_codex_desktop_version(version: &str) -> Option<Vec<u32>> {
         .map(str::parse)
         .collect::<Result<Vec<u32>, _>>()
         .ok()?;
+    is_codex_desktop_version(&components).then_some(components)
+}
+
+fn is_codex_desktop_version(version: &[u32]) -> bool {
     // Desktop release trains use YY.MDD.build[.revision], not CLI semver.
-    (matches!(components.len(), 3 | 4) && (26..100).contains(&components[0])).then_some(components)
+    match version {
+        [26..=99, date, _] | [26..=99, date, _, _] => {
+            (1..=12).contains(&(date / 100)) && (1..=31).contains(&(date % 100))
+        }
+        _ => false,
+    }
 }
 
 fn declared_codex_runtime(config_text: &str) -> Option<DeclaredCodexRuntime> {
@@ -3852,23 +3965,21 @@ fn set_active_codex_provider_models(
         return;
     }
 
-    if doc.get("model_providers").is_none() {
-        doc["model_providers"] = toml_edit::table();
-    }
     let Some(model_providers) = doc
-        .get_mut("model_providers")
-        .and_then(|item| item.as_table_mut())
+        .entry("model_providers")
+        .or_insert_with(toml_edit::table)
+        .as_table_like_mut()
     else {
         return;
     };
     if !model_providers.contains_key(&provider_id) {
-        model_providers[&provider_id] = toml_edit::table();
+        model_providers.insert(&provider_id, toml_edit::table());
     }
     if let Some(provider_table) = model_providers
         .get_mut(provider_id.as_str())
-        .and_then(|item| item.as_table_mut())
+        .and_then(Item::as_table_like_mut)
     {
-        provider_table["models"] = codex_provider_models_toml_array(specs, catalog);
+        provider_table.insert("models", codex_provider_models_toml_array(specs, catalog));
     }
 }
 
@@ -3882,12 +3993,41 @@ fn remove_active_codex_provider_models(doc: &mut DocumentMut) {
     }
     if let Some(provider_table) = doc
         .get_mut("model_providers")
-        .and_then(|item| item.as_table_mut())
+        .and_then(Item::as_table_like_mut)
         .and_then(|table| table.get_mut(provider_id.as_str()))
-        .and_then(|item| item.as_table_mut())
+        .and_then(Item::as_table_like_mut)
     {
         provider_table.remove("models");
     }
+}
+
+/// A generated history alias can inherit the Router's old private model list
+/// when auth planning clones its table before catalog projection runs.
+/// Return whether it drifted so readback can reject an old Ready receipt.
+fn managed_codex_history_alias_has_models(doc: &DocumentMut) -> bool {
+    doc.get("model_providers")
+        .and_then(Item::as_table_like)
+        .and_then(|providers| providers.get(CC_SWITCH_CODEX_MODEL_PROVIDER_ID))
+        .is_some_and(|alias| {
+            codex_provider_table_has_custom_history_alias_marker(alias)
+                && alias
+                    .as_table_like()
+                    .is_some_and(|table| table.get("models").is_some())
+        })
+}
+
+fn remove_managed_codex_history_alias_models(doc: &mut DocumentMut) -> bool {
+    let Some(alias) = doc
+        .get_mut("model_providers")
+        .and_then(Item::as_table_like_mut)
+        .and_then(|providers| providers.get_mut(CC_SWITCH_CODEX_MODEL_PROVIDER_ID))
+    else {
+        return false;
+    };
+    codex_provider_table_has_custom_history_alias_marker(alias)
+        && alias
+            .as_table_like_mut()
+            .is_some_and(|table| table.remove("models").is_some())
 }
 
 #[cfg(test)]
@@ -3927,15 +4067,6 @@ fn set_codex_model_catalog_json_field(
 /// Desktop 包版本作为门控信号。
 const CODEX_DESKTOP_STRICT_CONFIG_MIN_VERSION: [u32; 3] = [26, 912, 0];
 
-/// 给定版本是否会触发 "unrecognized configuration settings" 警告。
-///
-/// 只信 YY.MDD.build[.revision] 的 Desktop 版本形状，不把 CLI semver 当作包版本。
-fn codex_desktop_warns_on_unrecognized_settings(version: &[u32]) -> bool {
-    matches!(version.len(), 3 | 4)
-        && (26..100).contains(&version[0])
-        && desktop_version_is_at_least(version, CODEX_DESKTOP_STRICT_CONFIG_MIN_VERSION)
-}
-
 /// 版本逐位比较，缺位按 0 补齐。
 fn desktop_version_is_at_least(version: &[u32], minimum: [u32; 3]) -> bool {
     (0..minimum.len())
@@ -3944,11 +4075,13 @@ fn desktop_version_is_at_least(version: &[u32], minimum: [u32; 3]) -> bool {
         .is_ge()
 }
 
-/// 已知 Desktop 版本下，是否应写入 provider 内联 `models` 投影。
-///
-/// `None` 表示未探测到版本，按"版本未知"保留旧行为。
+/// The private provider `models` field is only for a declared, matching legacy
+/// Desktop runtime. All other consumers get the documented catalog pointer.
 fn projection_write_inline_provider_models_for(version: Option<&[u32]>) -> bool {
-    !version.is_some_and(codex_desktop_warns_on_unrecognized_settings)
+    version.is_some_and(|version| {
+        is_codex_desktop_version(version)
+            && !desktop_version_is_at_least(version, CODEX_DESKTOP_STRICT_CONFIG_MIN_VERSION)
+    })
 }
 
 /// 官方模型目录刷新的单次时间预算：只用于后台调度，任何调用者都不等待它。
@@ -4021,9 +4154,8 @@ fn codex_desktop_version_for_projection(config_text: &str) -> Option<Vec<u32>> {
     codex_desktop_version_for_consumer(&codex_consumer_context(config_text))
 }
 
-/// Known matching Desktop runtimes omit private inline `models`; unknown or
-/// malformed compatibility preserves the legacy behavior. CLI help flags and
-/// fallback/static catalogs are deliberately not used as capability evidence.
+/// Never infer legacy inline-model support from discovery, CLI help, or
+/// fallback/static catalogs. Use the paired declaration for this snapshot.
 fn projection_write_inline_provider_models(config_text: &str) -> bool {
     projection_write_inline_provider_models_for(
         codex_desktop_version_for_projection(config_text).as_deref(),
@@ -4044,22 +4176,49 @@ fn set_codex_model_catalog_projection_fields(
 
     match (catalog_path, specs) {
         (Some(path), Some(specs)) => {
-            let mut pointer = toml_edit::Value::from(path.to_string_lossy().as_ref());
-            if let Some(revision) = catalog
+            let revision = catalog
                 .and_then(|catalog| catalog.get(CODEX_CATALOG_REVISION_FIELD))
-                .and_then(Value::as_str)
-            {
+                .and_then(Value::as_str);
+            let empty_native_catalog = catalog
+                .and_then(|catalog| catalog.get("models"))
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty);
+            // Keep the canonical artifact/cache paired with this exact config
+            // revision. An existing external pointer remains user-owned.
+            let existing_pointer_is_external = doc
+                .get("model_catalog_json")
+                .and_then(Item::as_str)
+                .is_some_and(|pointer| !codex_model_catalog_path_is_cc_switch_owned(pointer));
+            let mut pointer = toml_edit::Value::from(path.to_string_lossy().as_ref());
+            if let Some(revision) = revision {
                 pointer
                     .decor_mut()
                     .set_suffix(format!(" {CODEX_CATALOG_REVISION_COMMENT} {revision}"));
             }
-            doc["model_catalog_json"] = Item::Value(pointer);
+            // Recent Codex clients reject an empty native catalog payload. For
+            // a canonical empty inventory, omit a CCSwitch-owned pointer and
+            // carry the catalog revision in a standalone marker instead. A
+            // user-owned external pointer remains untouched while the marker
+            // keeps the canonical empty catalog authoritative to CCSwitch.
+            let updated = if empty_native_catalog {
+                if !existing_pointer_is_external {
+                    doc.as_table_mut().remove("model_catalog_json");
+                }
+                replace_codex_empty_catalog_revision_marker(&doc.to_string(), revision)
+            } else {
+                doc["model_catalog_json"] = Item::Value(pointer);
+                replace_codex_empty_catalog_revision_marker(&doc.to_string(), None)
+            };
+            doc.clone_from(&updated.parse::<DocumentMut>().map_err(|e| {
+                AppError::Message(format!(
+                    "Invalid Codex config.toml after catalog marker cleanup: {e}"
+                ))
+            })?);
             if write_inline_provider_models {
                 set_active_codex_provider_models(&mut doc, specs, catalog);
             } else {
-                // 新版 Desktop 的严格诊断会把内联 `models` 当成未识别键：不写入，
-                // 并清理旧版本留下的残留，让两条入口都不留半套。
                 remove_active_codex_provider_models(&mut doc);
+                remove_managed_codex_history_alias_models(&mut doc);
             }
             ensure_codex_agents_defaults(&mut doc);
             ensure_codex_multi_agent_reserved_schema_compatible(
@@ -4076,8 +4235,19 @@ fn set_codex_model_catalog_projection_fields(
                 .unwrap_or(false);
             if should_remove {
                 doc.as_table_mut().remove("model_catalog_json");
-                remove_active_codex_provider_models(&mut doc);
             }
+            // Inline provider models and marked history-alias models are
+            // generated CCSwitch projections, independent of whether the
+            // catalog pointer itself is user-owned. Remove them when this
+            // projection relinquishes catalog ownership, but preserve any
+            // external catalog pointer above.
+            remove_active_codex_provider_models(&mut doc);
+            remove_managed_codex_history_alias_models(&mut doc);
+            // The standalone marker is CCSwitch-owned state just like the
+            // managed pointer. Clear it whenever this projection relinquishes
+            // catalog ownership, including direct no-catalog calls that do not
+            // pass through provider-merge cleanup.
+            remove_codex_empty_catalog_revision_marker(&mut doc);
         }
     }
 
@@ -7518,6 +7688,88 @@ fn codex_catalog_revision_in_document(doc: &DocumentMut) -> Option<&str> {
     )
 }
 
+fn codex_empty_catalog_revision_in_text(config_text: &str) -> Option<String> {
+    config_text.lines().find_map(|line| {
+        line.trim_start()
+            .strip_prefix(CODEX_EMPTY_CATALOG_REVISION_COMMENT)
+            .map(str::trim)
+            .filter(|revision| !revision.is_empty())
+            .map(ToString::to_string)
+    })
+}
+
+/// Return the CCSwitch-owned revision marker used when Codex's native
+/// `model_catalog_json` pointer is intentionally omitted for an empty
+/// canonical catalog. The marker is kept outside the TOML document so
+/// current Codex clients do not reject an empty native catalog payload.
+pub(crate) fn codex_empty_catalog_revision_from_config(config_text: &str) -> Option<String> {
+    codex_empty_catalog_revision_in_text(config_text)
+}
+
+fn codex_empty_catalog_revision_is_valid(revision: &str) -> bool {
+    revision.strip_prefix("sha256-").is_some_and(|digest| {
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
+}
+
+pub(crate) fn codex_empty_catalog_marker_is_valid(config_text: &str) -> bool {
+    codex_empty_catalog_revision_from_config(config_text)
+        .as_deref()
+        .is_some_and(codex_empty_catalog_revision_is_valid)
+}
+
+fn replace_codex_empty_catalog_revision_marker(
+    config_text: &str,
+    revision: Option<&str>,
+) -> String {
+    let mut output = config_text
+        .lines()
+        .filter(|line| {
+            !line
+                .trim_start()
+                .starts_with(CODEX_EMPTY_CATALOG_REVISION_COMMENT)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if let Some(revision) = revision.filter(|revision| !revision.trim().is_empty()) {
+        if !output.is_empty() && !output.ends_with('\n') {
+            output.push('\n');
+        }
+        output.push_str(CODEX_EMPTY_CATALOG_REVISION_COMMENT);
+        output.push(' ');
+        output.push_str(revision.trim());
+        output.push('\n');
+    } else if config_text.ends_with('\n') && !output.is_empty() {
+        output.push('\n');
+    }
+    output
+}
+
+/// Copy the managed empty-catalog marker while preserving all unrelated TOML
+/// comments and formatting. This marker is deliberately not a TOML key.
+pub(crate) fn copy_codex_empty_catalog_revision(target: &mut DocumentMut, expected: &DocumentMut) {
+    let expected_text = expected.to_string();
+    let target_text = target.to_string();
+    let revision = codex_empty_catalog_revision_in_text(&expected_text);
+    let updated = replace_codex_empty_catalog_revision_marker(&target_text, revision.as_deref());
+    if let Ok(parsed) = updated.parse::<DocumentMut>() {
+        *target = parsed;
+    }
+}
+
+fn synchronize_codex_empty_catalog_revision_marker(target: &mut DocumentMut, source: &DocumentMut) {
+    let source_text = source.to_string();
+    let target_text = target.to_string();
+    let revision = codex_empty_catalog_revision_in_text(&source_text);
+    let updated = replace_codex_empty_catalog_revision_marker(&target_text, revision.as_deref());
+    if let Ok(parsed) = updated.parse::<DocumentMut>() {
+        *target = parsed;
+    }
+}
+
 fn bind_codex_catalog_revision(catalog: &mut Value, logical_provider: Option<&str>) -> String {
     use sha2::{Digest, Sha256};
 
@@ -7546,11 +7798,12 @@ fn codex_catalog_router_id(settings: &Value) -> Option<&str> {
 }
 
 pub(crate) fn codex_model_catalog_revision_from_config(config_text: &str) -> Option<String> {
-    if !config_text.contains(CODEX_CATALOG_REVISION_COMMENT) {
-        return None;
-    }
-    let document = config_text.parse::<DocumentMut>().ok()?;
-    codex_catalog_revision_in_document(&document).map(str::to_string)
+    let document = config_text.parse::<DocumentMut>().ok();
+    document
+        .as_ref()
+        .and_then(codex_catalog_revision_in_document)
+        .map(str::to_string)
+        .or_else(|| codex_empty_catalog_revision_in_text(config_text))
 }
 
 pub(crate) fn codex_model_catalog_matches_live_snapshot(
@@ -8858,6 +9111,7 @@ where
     let mut refresh_scheduled = false;
     reconcile_codex_live_config_atomic_impl(
         auth,
+        CodexLiveConfigWrite::Managed,
         |live| {
             let prepared = plan(live)?;
             Ok(Some((prepared.config_text, prepared.catalog)))
@@ -8878,9 +9132,10 @@ where
     )
 }
 
-/// Rebuild a catalog from a provider backup when its Provider record is no
-/// longer available. Route classification uses the backup's inline data.
-pub(crate) fn reconcile_codex_catalog_for_verbatim_restore_without_provider_context(
+/// Rebuild a catalog from a provider-derived backup when its Provider record
+/// is no longer available. This is a new projection from inline inventory, not
+/// a byte-for-byte restore of a captured native config and catalog.
+pub(crate) fn reconcile_codex_catalog_from_provider_backup_without_provider_context(
     settings: &Value,
     auth: Option<&Value>,
     mut prepare_config: impl FnMut(&str) -> Result<String, AppError>,
@@ -9127,7 +9382,7 @@ pub(crate) fn publish_codex_multirouter_projection_with_provider_config(
 ) -> Result<ProjectionReadBack, AppError> {
     let providers = db.get_all_providers("codex")?.into_iter().collect();
     CodexProjectionInputs::new(db, artifact, &providers)?
-        .publish_with_provider_config(provider_config)
+        .publish_with_provider_config(provider_config, None)
 }
 
 /// Provider-derived inputs shared within one live projection attempt.
@@ -9169,8 +9424,15 @@ impl<'a> CodexProjectionInputs<'a> {
     pub(crate) fn publish_with_provider_config(
         &self,
         provider_config: Option<&str>,
+        common_edit: Option<&CodexCommonConfigEdit>,
     ) -> Result<ProjectionReadBack, AppError> {
-        self.publish(provider_config, None)
+        self.publish(
+            CodexRouterConfigOverlay {
+                provider_config,
+                common_edit,
+            },
+            None,
+        )
     }
 
     pub(crate) fn publish_after_official_refresh(
@@ -9179,7 +9441,7 @@ impl<'a> CodexProjectionInputs<'a> {
         verify_provider_revision: &dyn Fn() -> Result<(), AppError>,
     ) -> Result<ProjectionReadBack, AppError> {
         self.publish(
-            None,
+            CodexRouterConfigOverlay::default(),
             Some(OfficialCatalogRefreshPublication {
                 scope,
                 verify_provider_revision,
@@ -9189,7 +9451,7 @@ impl<'a> CodexProjectionInputs<'a> {
 
     fn publish(
         &self,
-        provider_config: Option<&str>,
+        overlay: CodexRouterConfigOverlay<'_>,
         refresh: Option<OfficialCatalogRefreshPublication<'_>>,
     ) -> Result<ProjectionReadBack, AppError> {
         publish_codex_multirouter_projection_compiled(
@@ -9197,7 +9459,7 @@ impl<'a> CodexProjectionInputs<'a> {
             Some(&self.provider_context),
             Some(&self.compiled_reasoning),
             self.artifact.common_reasoning_effort(),
-            provider_config,
+            overlay,
             refresh,
             Some(&|live: &str| self.plan_auth(live)),
         )
@@ -9223,7 +9485,7 @@ fn publish_codex_multirouter_projection_impl(
         provider_context,
         None,
         None,
-        None,
+        CodexRouterConfigOverlay::default(),
         None,
         None,
     )
@@ -9268,12 +9530,14 @@ fn codex_router_projection_config<'a>(
             !matches!(
                 key,
                 "model_provider"
+                    | "model_catalog_json"
                     | "openai_base_url"
                     | "base_url"
                     | "wire_api"
                     | "experimental_bearer_token"
             )
         });
+        remove_multi_router_context_overrides(&mut live_document);
         apply_codex_desktop_reasoning_efforts(&mut live_document);
         return Ok(live_document.to_string().into());
     }
@@ -9292,12 +9556,18 @@ fn codex_router_projection_config<'a>(
     ))
 }
 
+#[derive(Default)]
+struct CodexRouterConfigOverlay<'a> {
+    provider_config: Option<&'a str>,
+    common_edit: Option<&'a CodexCommonConfigEdit>,
+}
+
 fn publish_codex_multirouter_projection_compiled(
     projection_settings: &Value,
     provider_context: Option<&ProviderClassificationContext>,
     compiled_reasoning: Option<&CompiledReasoning>,
     common_reasoning_effort: Option<SubagentReasoningEffort>,
-    provider_config: Option<&str>,
+    overlay: CodexRouterConfigOverlay<'_>,
     refresh: Option<OfficialCatalogRefreshPublication<'_>>,
     plan_auth: Option<&PlanCodexAuthConfig<'_>>,
 ) -> Result<crate::codex_multirouter::projection::ProjectionReadBack, AppError> {
@@ -9327,7 +9597,14 @@ fn publish_codex_multirouter_projection_compiled(
                     .map_err(|reason| AppError::Config(reason.to_string()))?;
             }
             // Provider preferences and the compiled catalog share one config write.
-            let config = codex_router_projection_config(live_config, provider_config)?;
+            let config = codex_router_projection_config(live_config, overlay.provider_config)?;
+            // A Common Config save applies to the current live snapshot even when
+            // proxy takeover suppresses the provider TOML overlay. Preserve the
+            // existing separation between live MCP and provider settings.
+            let config = match overlay.common_edit {
+                Some(edit) => edit.apply_without_mcp(&config)?.into(),
+                None => config,
+            };
             let config = config.as_ref();
             let auth_config = plan_auth.map(|plan| plan(config)).transpose()?.flatten();
             plan_codex_config_with_model_catalog_compiled(
@@ -9428,10 +9705,8 @@ fn read_back_codex_multirouter_projection_compiled(
         codex_catalog_router_id(projection_settings),
     );
     let live_document = live_after.parse::<DocumentMut>().ok();
-    let config_revision_matches = live_document
-        .as_ref()
-        .and_then(codex_catalog_revision_in_document)
-        == Some(expected_revision.as_str());
+    let live_revision = codex_model_catalog_revision_from_config(&live_after);
+    let config_revision_matches = live_revision.as_deref() == Some(expected_revision.as_str());
     let catalog: Value = read_json_file(&get_codex_model_catalog_path())?;
     let read_fingerprint = catalog
         .get("ccSwitchRoutingDependencyFingerprint")
@@ -9455,7 +9730,16 @@ fn read_back_codex_multirouter_projection_compiled(
                 .get("model_catalog_json")
                 .and_then(|value| value.as_str())
                 .is_some_and(|path| Path::new(path) == get_codex_model_catalog_path());
-            if !pointer_matches {
+            let expected_catalog_is_empty = expected_catalog
+                .get("models")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty);
+            if !pointer_matches && !expected_catalog_is_empty {
+                return false;
+            }
+            if !projection_write_inline_provider_models(&live_after)
+                && managed_codex_history_alias_has_models(&document)
+            {
                 return false;
             }
             let mut expected_document = document.clone();
@@ -9467,6 +9751,7 @@ fn read_back_codex_multirouter_projection_compiled(
                 );
             } else {
                 remove_active_codex_provider_models(&mut expected_document);
+                remove_managed_codex_history_alias_models(&mut expected_document);
             }
             let Ok(observed_config) = live_after.parse::<toml::Value>() else {
                 return false;
@@ -9565,7 +9850,9 @@ pub(crate) fn read_codex_model_catalog_snapshot(
     let document = config_text
         .parse::<DocumentMut>()
         .map_err(|error| AppError::Config(format!("Invalid Codex config.toml: {error}")))?;
-    let revision = codex_catalog_revision_in_document(&document);
+    let revision = codex_catalog_revision_in_document(&document)
+        .map(str::to_string)
+        .or_else(|| codex_empty_catalog_revision_in_text(config_text));
     let missing = || {
         if revision.is_some() {
             Err(AppError::Config(
@@ -9575,9 +9862,15 @@ pub(crate) fn read_codex_model_catalog_snapshot(
             Ok(None)
         }
     };
-    let Some(catalog_path) =
+    let catalog_path = if codex_empty_catalog_revision_in_text(config_text).is_some() {
+        // The standalone marker is authoritative for an intentionally empty
+        // catalog, even when an external native pointer is preserved.
+        get_codex_model_catalog_path()
+    } else if let Some(path) =
         resolve_cc_switch_catalog_path_in_document(&document, &get_codex_config_dir())
-    else {
+    {
+        path
+    } else {
         return missing();
     };
     let text = match read_codex_model_catalog_text(&catalog_path) {
@@ -9594,7 +9887,7 @@ pub(crate) fn read_codex_model_catalog_snapshot(
         || !codex_model_catalog_matches_live_snapshot(
             &catalog,
             active_codex_model_provider_id(&document).as_deref(),
-            revision,
+            revision.as_deref(),
             true,
         )
     {
@@ -9626,10 +9919,28 @@ pub(crate) fn restore_codex_model_catalog_snapshot(
     let document = config_text
         .parse::<DocumentMut>()
         .map_err(|error| AppError::Config(format!("Invalid Codex config.toml: {error}")))?;
-    let catalog_path = resolve_cc_switch_catalog_path_in_document(&document, &config_dir)
-        .ok_or_else(|| AppError::Config("Codex catalog restore pointer is invalid".into()))?;
+    let empty_marker_revision = codex_empty_catalog_revision_in_text(config_text);
+    let has_managed_pointer = document
+        .get("model_catalog_json")
+        .and_then(Item::as_str)
+        .is_some_and(codex_model_catalog_path_is_cc_switch_owned);
+    // When the native client rejects an empty catalog pointer, the projection
+    // keeps the user's external pointer and stores the CCSwitch revision in a
+    // comment-only marker. Restore the managed canonical artifact in that case
+    // without rewriting the user's pointer.
+    let marker_only_empty_catalog = empty_marker_revision.is_some() && !has_managed_pointer;
+    let catalog_path = if marker_only_empty_catalog {
+        get_codex_model_catalog_path()
+    } else {
+        resolve_cc_switch_catalog_path_in_document(&document, &config_dir)
+            .ok_or_else(|| AppError::Config("Codex catalog restore pointer is invalid".into()))?
+    };
     let parent = catalog_path.parent().expect("catalog path has a parent");
-    let config_revision = codex_catalog_revision_in_document(&document);
+    let config_revision = if marker_only_empty_catalog {
+        empty_marker_revision.as_deref()
+    } else {
+        codex_catalog_revision_in_document(&document)
+    };
     let real_parent = fs::canonicalize(parent).map_err(|error| AppError::io(parent, error))?;
     let real_config_dir =
         fs::canonicalize(&config_dir).map_err(|error| AppError::io(&config_dir, error))?;
@@ -9640,6 +9951,11 @@ pub(crate) fn restore_codex_model_catalog_snapshot(
             config_revision,
             true,
         )
+        || (marker_only_empty_catalog
+            && !catalog
+                .get("models")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty))
     {
         return Err(AppError::Config(
             "Codex catalog restore does not match the backed-up config".into(),
@@ -9809,6 +10125,15 @@ impl OfficialCatalogRefreshScope {
         {
             return Err("provider_not_cc_switch_router");
         }
+        // A canonical empty catalog intentionally omits the native pointer for
+        // current Codex clients. The standalone marker is CCSwitch-owned state,
+        // but only a properly formed catalog revision qualifies; arbitrary
+        // comments must never be treated as ownership evidence. This applies to
+        // both takeover and active-router refreshes, including a preserved
+        // external user pointer.
+        if codex_empty_catalog_marker_is_valid(config_text) {
+            return Ok(());
+        }
         // An explicit request for the active V2 router may recover a lost pointer.
         if matches!(self, Self::ActiveRouter) && document.get("model_catalog_json").is_none() {
             return Ok(());
@@ -9896,12 +10221,25 @@ fn build_simplified_catalog_from_texts(config_text: &str, catalog_text: &str) ->
 
 /// 判断 TOML 节点是否是表结构。
 ///
-/// provider 切换时，顶层标量（model / model_provider / catalog 指针等）
-/// 属于当前 provider；而 `[features]`、`[desktop]`、`[memories]`、
-/// `[projects]`、`[mcp_servers]` 等表结构属于用户全局配置，不能被历史
-/// provider 快照覆盖。
-fn codex_toml_item_is_table_like(item: &Item) -> bool {
-    item.as_table().is_some() || item.as_array_of_tables().is_some()
+/// A provider snapshot may contain the entire old config.toml. Only routing
+/// and model-specific settings can replace a native preference on switch.
+fn codex_provider_owns_root_setting(key: &str) -> bool {
+    matches!(
+        key,
+        "model"
+            | "model_provider"
+            | "review_model"
+            | "model_catalog_json"
+            | "openai_base_url"
+            | "base_url"
+            | "wire_api"
+            | "experimental_bearer_token"
+            | "model_reasoning_effort"
+            | "model_reasoning_summary"
+            | "model_verbosity"
+            | "model_context_window"
+            | "model_auto_compact_token_limit"
+    )
 }
 
 /// 将 provider 需要的配置叠加到 live 表里，冲突时保留 provider。
@@ -9962,6 +10300,14 @@ fn merge_missing_codex_toml_table_like(target: &mut dyn TableLike, source: &dyn 
 }
 
 // 只移除 CC Switch 自己生成的模型目录指针，避免误删用户手写的 catalog。
+fn remove_codex_empty_catalog_revision_marker(doc: &mut DocumentMut) {
+    let updated = replace_codex_empty_catalog_revision_marker(&doc.to_string(), None);
+    if let Ok(parsed) = updated.parse::<DocumentMut>() {
+        *doc = parsed;
+    }
+}
+
+// 只移除 CC Switch 自己生成的模型目录指针，避免误删用户手写的 catalog。
 fn remove_cc_switch_model_catalog_json_if_stale(doc: &mut DocumentMut) {
     let should_remove = doc
         .get("model_catalog_json")
@@ -9971,6 +10317,10 @@ fn remove_cc_switch_model_catalog_json_if_stale(doc: &mut DocumentMut) {
     if should_remove {
         doc.as_table_mut().remove("model_catalog_json");
     }
+    // A marker-only empty catalog has no native pointer for recent Codex
+    // clients. It is still CCSwitch-owned state and must not outlive the
+    // provider switch that removes the managed catalog.
+    remove_codex_empty_catalog_revision_marker(doc);
 }
 
 // 退出官方兜底时清掉当前自定义 provider 表，避免旧 router 的本地 base_url 残留。
@@ -10232,12 +10582,6 @@ fn remove_codex_provider_owned_fields_missing_from_provider(
     }
 
     remove_stale_cc_switch_model_provider_sections(live_doc, provider_doc);
-
-    // `codex_model_router_v2` 的模型会在同一 session 内切换。顶层覆盖会掩盖
-    // catalog 的逐模型窗口，进而阻止 Codex 在长窗口切短窗口时按旧模型预压缩。
-    if codex_document_uses_multi_router(provider_doc) {
-        remove_multi_router_context_overrides(live_doc);
-    }
 }
 
 // 空 official provider 配置表示回到 Codex 默认 provider，同时保留用户全局配置。
@@ -10408,13 +10752,8 @@ fn write_codex_desktop_reasoning_efforts(doc: &mut DocumentMut, efforts: Vec<Str
     true
 }
 
-/// 将待切换 provider 的 Codex 配置叠加到当前 live `config.toml`。
-///
-/// CC Switch 的 provider 记录只应该负责 provider 相关的字段；如果直接把
-/// DB 中保存的 `config` 原样写回 `~/.codex/config.toml`，会清空用户后来新增
-/// 的 memories、desktop、projects、MCP 和插件等配置，导致切换模型后 Codex
-/// 行为突然退回旧状态。这里以 live 配置为底，叠加 provider 顶层标量和当前
-/// provider 的 `[model_providers.<id>]` 表，从而既完成模型切换，又保留用户配置。
+/// Overlay the active route and model settings on the live native config.
+/// Other settings in provider snapshots are defaults, not edits to live config.
 pub(crate) fn merge_codex_provider_config_texts(
     live_config_text: &str,
     provider_config_text: &str,
@@ -10431,60 +10770,140 @@ pub(crate) fn merge_codex_provider_config_texts_preserving_desktop_settings(
     live_config_text: &str,
     provider_config_text: &str,
 ) -> Result<String, AppError> {
+    merge_codex_provider_config(
+        live_config_text,
+        provider_config_text,
+        CodexProviderConfigMerge::Direct,
+    )
+}
+
+/// Proxy hot switches replace the routing table map and apply effective
+/// MCP definitions. Other native settings have the same precedence as direct
+/// provider switches.
+pub(crate) fn merge_codex_proxy_switch_config(
+    live_config_text: &str,
+    provider_config_text: &str,
+) -> Result<String, AppError> {
+    merge_codex_provider_config(
+        live_config_text,
+        provider_config_text,
+        CodexProviderConfigMerge::ProxySwitch,
+    )
+}
+
+/// An empty Official snapshot selects the built-in route, not the old target.
+pub(crate) fn merge_codex_proxy_switch_to_default_official_config(
+    live_config_text: &str,
+) -> Result<String, AppError> {
+    merge_codex_provider_config(
+        live_config_text,
+        "",
+        CodexProviderConfigMerge::ProxySwitchDefaultOfficial,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum CodexProviderConfigMerge {
+    Direct,
+    ProxySwitch,
+    ProxySwitchDefaultOfficial,
+}
+
+fn merge_codex_provider_config(
+    live_config_text: &str,
+    provider_config_text: &str,
+    kind: CodexProviderConfigMerge,
+) -> Result<String, AppError> {
     let live_config_text = normalize_codex_config_text_for_live_read(live_config_text)?;
     let provider_config_text = normalize_codex_config_text_for_live_read(provider_config_text)?;
 
     if provider_config_text.trim().is_empty() {
-        return strip_codex_provider_owned_fields_from_live(&live_config_text);
+        match kind {
+            CodexProviderConfigMerge::Direct => {
+                return strip_codex_provider_owned_fields_from_live(&live_config_text);
+            }
+            CodexProviderConfigMerge::ProxySwitch => return Ok(live_config_text),
+            // Process the empty document as a real target, clearing inherited
+            // inference routing but keeping a safe native OpenAI catalog override.
+            CodexProviderConfigMerge::ProxySwitchDefaultOfficial => {}
+        }
     }
 
+    let mut provider_doc = if provider_config_text.trim().is_empty()
+        && matches!(kind, CodexProviderConfigMerge::ProxySwitchDefaultOfficial)
+    {
+        DocumentMut::new()
+    } else {
+        provider_config_text
+            .parse::<DocumentMut>()
+            .map_err(|e| AppError::Message(format!("Invalid provider Codex config.toml: {e}")))?
+    };
+    reject_legacy_codex_gcp_provider(&provider_doc)?;
+    // The Router's catalog owns per-model windows; discard global overrides
+    // from either the incoming provider snapshot or the live file.
+    let is_router = codex_document_uses_multi_router(&provider_doc);
+    if is_router {
+        remove_multi_router_context_overrides(&mut provider_doc);
+    }
     if live_config_text.trim().is_empty() {
-        return Ok(provider_config_text);
+        return Ok(provider_doc.to_string());
     }
 
     let mut live_doc = live_config_text
         .parse::<DocumentMut>()
         .map_err(|e| AppError::Message(format!("Invalid live Codex config.toml: {e}")))?;
-    let provider_doc = provider_config_text
-        .parse::<DocumentMut>()
-        .map_err(|e| AppError::Message(format!("Invalid provider Codex config.toml: {e}")))?;
-
     remove_codex_provider_owned_fields_missing_from_provider(&mut live_doc, &provider_doc);
-
     merge_codex_provider_preferences(&mut live_doc, &provider_doc, |_| true);
+    // The empty-catalog marker is an owned projection field outside TOML keys.
+    // Copy it from the incoming snapshot or remove a stale live marker.
+    synchronize_codex_empty_catalog_revision_marker(&mut live_doc, &provider_doc);
+    if is_router {
+        remove_multi_router_context_overrides(&mut live_doc);
+    }
+    if !matches!(kind, CodexProviderConfigMerge::Direct) {
+        if let (Some(target), Some(source)) = (
+            live_doc.get_mut("mcp_servers"),
+            provider_doc.get("mcp_servers"),
+        ) {
+            merge_codex_toml_item_prefer_provider(target, source);
+        }
+        replace_codex_proxy_provider_tables(&mut live_doc, &provider_doc);
+        return Ok(live_doc.to_string());
+    }
 
+    // The built-in OpenAI provider can have a native catalog override even
+    // when the source relies on implicit model_provider selection.
     let provider_id = active_codex_model_provider_id(&provider_doc);
-    if let Some(provider_id) = provider_id.as_deref() {
-        if let Some(provider_item) = provider_doc
-            .get("model_providers")
-            .and_then(|item| item.as_table())
-            .and_then(|table| table.get(provider_id))
-            .cloned()
+    let provider_id = provider_id
+        .as_deref()
+        .unwrap_or(CODEX_OPENAI_MODEL_PROVIDER_ID);
+    if let Some(provider_item) = provider_doc
+        .get("model_providers")
+        .and_then(Item::as_table_like)
+        .and_then(|table| table.get(provider_id))
+        .cloned()
+    {
+        if live_doc.get("model_providers").is_none() {
+            live_doc["model_providers"] = toml_edit::table();
+        }
+        if let Some(live_providers) = live_doc
+            .get_mut("model_providers")
+            .and_then(Item::as_table_like_mut)
         {
-            if live_doc.get("model_providers").is_none() {
-                live_doc["model_providers"] = toml_edit::table();
-            }
-            if let Some(live_providers) = live_doc
-                .get_mut("model_providers")
-                .and_then(|item| item.as_table_mut())
-            {
-                match live_providers.get_mut(provider_id) {
-                    Some(live_item) => {
-                        if codex_provider_table_has_takeover_artifact(live_item) {
-                            *live_item = provider_item;
-                        } else {
-                            // Inline models are a projection of the incoming provider catalog.
-                            if provider_item.get("models").is_none() {
-                                if let Some(live_table) = live_item.as_table_like_mut() {
-                                    live_table.remove("models");
-                                }
-                            }
-                            merge_codex_toml_item_prefer_provider(live_item, &provider_item);
-                        }
-                    }
-                    None => {
-                        live_providers.insert(provider_id, provider_item);
-                    }
+            match live_providers.get_mut(provider_id) {
+                Some(live_item)
+                    if provider_id == CODEX_OPENAI_MODEL_PROVIDER_ID
+                        && codex_builtin_openai_catalog_override(live_item)
+                        && codex_builtin_openai_catalog_override(&provider_item) =>
+                {
+                    merge_missing_codex_toml_item(live_item, &provider_item);
+                }
+                Some(live_item) if !codex_provider_table_has_takeover_artifact(live_item) => {
+                    remove_inherited_codex_provider_fields(live_item, &provider_item);
+                    merge_codex_toml_item_prefer_provider(live_item, &provider_item);
+                }
+                _ => {
+                    live_providers.insert(provider_id, provider_item);
                 }
             }
         }
@@ -10493,20 +10912,136 @@ pub(crate) fn merge_codex_provider_config_texts_preserving_desktop_settings(
     Ok(live_doc.to_string())
 }
 
+fn replace_codex_proxy_provider_tables(live: &mut DocumentMut, provider: &DocumentMut) {
+    let openai = live
+        .remove("model_providers")
+        .and_then(|providers| providers.get(CODEX_OPENAI_MODEL_PROVIDER_ID).cloned())
+        .filter(codex_builtin_openai_catalog_override);
+    if let Some(providers) = provider.get("model_providers") {
+        live.insert("model_providers", providers.clone());
+    }
+    if let Some(mut openai) = openai {
+        let providers = live
+            .entry("model_providers")
+            .or_insert_with(toml_edit::table);
+        if let Some(providers) = providers.as_table_like_mut() {
+            match providers.get(CODEX_OPENAI_MODEL_PROVIDER_ID) {
+                Some(target) if codex_builtin_openai_catalog_override(target) => {
+                    merge_missing_codex_toml_item(&mut openai, target);
+                }
+                Some(_) => return,
+                None => {}
+            }
+            providers.insert(CODEX_OPENAI_MODEL_PROVIDER_ID, openai);
+        }
+    }
+}
+
+fn reject_legacy_codex_gcp_provider(doc: &DocumentMut) -> Result<(), AppError> {
+    if active_codex_model_provider_id(doc).as_deref() != Some(CODEX_GCP_MODEL_PROVIDER_ID) {
+        return Ok(());
+    }
+    let Some(provider) = doc
+        .get("model_providers")
+        .and_then(|providers| providers.get(CODEX_GCP_MODEL_PROVIDER_ID))
+        .and_then(Item::as_table_like)
+    else {
+        return Ok(());
+    };
+    // These fields identify a non-default custom provider, not a supported
+    // native GCP override. Do not rename or mutate a saved provider or profile.
+    let custom = [
+        "env_key",
+        "experimental_bearer_token",
+        "aws",
+        "gateway_oauth",
+    ]
+    .iter()
+    .any(|key| provider.contains_key(key))
+        || provider.get("requires_openai_auth").and_then(Item::as_bool) == Some(true)
+        || provider
+            .get("name")
+            .and_then(Item::as_str)
+            .is_some_and(|name| !name.is_empty() && name != "Google Cloud Vertex AI");
+    if custom {
+        return Err(AppError::Config(
+            "Codex reserves the provider ID 'gcp' for Google Cloud Vertex AI. For a custom relay, rename both model_provider and model_providers.gcp to an unused provider ID in the saved provider TOML.".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn remove_inherited_codex_provider_fields(live: &mut Item, provider: &Item) {
+    let (Some(live), Some(provider)) = (live.as_table_like_mut(), provider.as_table_like()) else {
+        return;
+    };
+    // Inline models are a projection of the incoming provider catalog.
+    if !provider.contains_key("models") {
+        live.remove("models");
+    }
+    // Codex sends the active provider's credentials to its usage endpoint.
+    // Never retain a previous provider's endpoint when IDs are reused.
+    if !provider.contains_key("usage_url") {
+        live.remove("usage_url");
+    }
+    let gateway_authorization = codex_gateway_oauth_owns_authorization(provider);
+    let replaces_auth = ["auth", "aws", "env_key", "experimental_bearer_token"]
+        .iter()
+        .any(|key| provider.contains_key(key))
+        || provider.get("requires_openai_auth").and_then(Item::as_bool) == Some(true)
+        || gateway_authorization;
+    if replaces_auth {
+        // Auth belongs to the incoming route. Do not mix fields from two
+        // mechanisms or inherit nested options from an old auth command.
+        for key in [
+            "env_key",
+            "env_key_instructions",
+            "requires_openai_auth",
+            "experimental_bearer_token",
+            "auth",
+            "aws",
+        ] {
+            live.remove(key);
+        }
+        if codex_gateway_oauth_owns_authorization(live) {
+            live.remove("gateway_oauth");
+        }
+    }
+    if provider.contains_key("gateway_oauth") {
+        live.remove("gateway_oauth");
+    }
+    if !gateway_authorization {
+        return;
+    }
+    for key in ["http_headers", "env_http_headers"] {
+        if let Some(headers) = live.get_mut(key).and_then(Item::as_table_like_mut) {
+            let authorization = headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                .map(|(name, _)| name.to_owned())
+                .collect::<Vec<_>>();
+            for header in authorization {
+                headers.remove(&header);
+            }
+        }
+    }
+}
+
 fn merge_codex_provider_preferences(
     live_doc: &mut DocumentMut,
     provider_doc: &DocumentMut,
     include: impl Fn(&str) -> bool,
 ) {
     for (key, item) in provider_doc.as_table().iter() {
-        if key == "model_providers" || !include(key) || codex_toml_item_is_table_like(item) {
+        // Profiles are native configuration selectors, not provider route
+        // preferences. Never import a saved provider's legacy selector or
+        // profile table during a switch; explicit Common Config edits still
+        // write them intentionally and native validation can report them.
+        if matches!(key, "model_providers" | "profile" | "profiles") || !include(key) {
             continue;
         }
-        live_doc[key] = item.clone();
-    }
-
-    for (key, item) in provider_doc.as_table().iter() {
-        if key == "model_providers" || !include(key) || !codex_toml_item_is_table_like(item) {
+        if codex_provider_owns_root_setting(key) {
+            live_doc[key] = item.clone();
             continue;
         }
         match live_doc.as_table_mut().get_mut(key) {
@@ -10629,6 +11164,7 @@ pub(crate) fn write_codex_provider_live_with_catalog_and_provider_context(
         Some(provider_context),
         context_provider,
         None,
+        None,
     )
 }
 
@@ -10652,6 +11188,7 @@ pub(crate) fn write_codex_provider_live_with_catalog_and_provider_context_and_pr
         Some(provider_context),
         context_provider,
         Some(artifact),
+        None,
     )
 }
 
@@ -10672,11 +11209,12 @@ pub(crate) fn write_codex_provider_live_with_catalog_without_provider_context(
         None,
         context_provider,
         None,
+        None,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_codex_provider_live_with_catalog(
+pub(crate) fn write_codex_provider_live_with_catalog(
     settings: &Value,
     category: Option<&str>,
     auth: &Value,
@@ -10685,14 +11223,27 @@ fn write_codex_provider_live_with_catalog(
     provider_context: Option<&ProviderClassificationContext>,
     context_provider: Option<&Provider>,
     artifact: Option<&crate::codex_multirouter::projection::CodexRoutingProjectionArtifact>,
+    common_edit: Option<&crate::services::provider::CodexCommonConfigEdit>,
 ) -> Result<(), AppError> {
     let (effective_settings, is_official) =
         codex_context_projection(settings, category, context_provider);
     let unified = unified_official_codex_config(category, config_text)?;
-    let Some(provider_config) = unified.as_deref().or(config_text) else {
-        return write_codex_live_for_provider_with_context(category, auth, None, is_official);
-    };
     let auth_to_write = codex_provider_live_auth_to_write(category, auth);
+    let Some(provider_config) = unified.as_deref().or(config_text) else {
+        let Some(edit) = common_edit else {
+            return write_codex_live_for_provider_with_context(category, auth, None, is_official);
+        };
+        // Preserve the config-less provider's native route and catalog. This
+        // is an edit of the locked live document, not a route re-projection.
+        return reconcile_codex_live_with_auth_atomic(auth_to_write, |live| {
+            if auth_to_write.is_some() {
+                edit.apply_without_mcp(live)
+            } else {
+                edit.apply_without_mcp(&prepare_codex_provider_live_config(auth, live)?)
+            }
+        })
+        .map(|_| ());
+    };
     let logical_provider = artifact
         .map(|artifact| artifact.router_provider_id.as_str())
         .or_else(|| context_provider.map(|provider| provider.id.as_str()));
@@ -10708,6 +11259,10 @@ fn write_codex_provider_live_with_catalog(
                 auth,
                 auth_to_write.is_some(),
             )?;
+            let candidate = match common_edit {
+                Some(edit) => edit.apply_without_mcp(&candidate)?,
+                None => candidate,
+            };
             plan_codex_config_with_model_catalog(
                 &effective_settings,
                 &candidate,
@@ -10742,11 +11297,12 @@ pub fn extract_codex_experimental_bearer_token(config_text: &str) -> Option<Stri
             .and_then(|item| item.as_str())
     };
     let token = match provider_id.as_deref() {
+        Some(CODEX_GCP_MODEL_PROVIDER_ID) => None,
         Some(id) if is_custom_codex_model_provider_id(id) => doc
             .get("model_providers")
-            .and_then(|item| item.as_table())
+            .and_then(Item::as_table_like)
             .and_then(|table| table.get(id))
-            .and_then(|item| item.as_table())
+            .and_then(Item::as_table_like)
             .and_then(|table| table.get("experimental_bearer_token"))
             .and_then(|item| item.as_str())
             .or_else(top_level_token),
@@ -10769,6 +11325,7 @@ fn codex_provider_table_falls_back_to_official_auth(table: &dyn toml_edit::Table
         && table.get("experimental_bearer_token").is_none()
         && table.get("auth").is_none()
         && table.get("aws").is_none()
+        && !codex_gateway_oauth_owns_authorization(table)
 }
 
 fn codex_header_table_declares_authorization(item: Option<&toml_edit::Item>) -> bool {
@@ -10780,6 +11337,24 @@ fn codex_header_table_declares_authorization(item: Option<&toml_edit::Item>) -> 
         })
 }
 
+fn codex_gateway_oauth_owns_authorization(table: &dyn TableLike) -> bool {
+    let Some(gateway) = table.get("gateway_oauth").and_then(Item::as_table_like) else {
+        return false;
+    };
+    // With no explicit delivery Codex sends the gateway token in Authorization.
+    // A custom header or cookie can coexist with the provider's own bearer token.
+    match gateway.get("delivery") {
+        None => true,
+        Some(delivery) => delivery.as_table_like().is_some_and(|delivery| {
+            delivery.get("kind").and_then(Item::as_str) == Some("header")
+                && delivery
+                    .get("name")
+                    .and_then(Item::as_str)
+                    .is_some_and(|name| name.eq_ignore_ascii_case("authorization"))
+        }),
+    }
+}
+
 fn codex_provider_table_blocks_bearer_injection(table: &dyn toml_edit::TableLike) -> bool {
     let requires_openai_auth = table
         .get("requires_openai_auth")
@@ -10788,6 +11363,7 @@ fn codex_provider_table_blocks_bearer_injection(table: &dyn toml_edit::TableLike
     table.get("env_key").is_some()
         || table.get("auth").is_some()
         || table.get("aws").is_some()
+        || codex_gateway_oauth_owns_authorization(table)
         || (!requires_openai_auth
             && (codex_header_table_declares_authorization(table.get("http_headers"))
                 || codex_header_table_declares_authorization(table.get("env_http_headers"))))
@@ -10795,6 +11371,17 @@ fn codex_provider_table_blocks_bearer_injection(table: &dyn toml_edit::TableLike
 
 const CODEX_MIGRATED_PROVIDER_ID: &str = "cc-switch";
 const CODEX_STALE_RESERVED_TABLE_IDS: &[&str] = &["openai", "ollama", "lmstudio"];
+
+/// Recent Codex permits a catalog-only overlay on built-in OpenAI. Leave URL
+/// validation to Codex; this distinguishes a native preference from a legacy
+/// table that overrides OpenAI's inference endpoint or credentials.
+pub(crate) fn codex_builtin_openai_catalog_override(item: &Item) -> bool {
+    item.as_table_like().is_some_and(|table| {
+        table
+            .iter()
+            .all(|(key, value)| key == "model_catalog_url" && value.as_str().is_some())
+    })
+}
 
 fn first_free_codex_migrated_provider_id(providers: Option<&dyn toml_edit::TableLike>) -> String {
     let mut candidate = CODEX_MIGRATED_PROVIDER_ID.to_string();
@@ -10807,7 +11394,7 @@ fn first_free_codex_migrated_provider_id(providers: Option<&dyn toml_edit::Table
 }
 
 /// Rename stale overrides of Codex built-ins without losing their contents.
-/// Codex 0.148+ rejects these tables before starting. Only routes that cannot
+/// Codex rejects inference overrides on these built-ins. Only routes that cannot
 /// fall through to the preserved official `auth.json` follow the new ID.
 fn migrate_stale_reserved_codex_provider_tables(
     config_text: &str,
@@ -10826,8 +11413,11 @@ fn migrate_stale_reserved_codex_provider_tables(
             doc.get("model_providers")
                 .and_then(|item| item.as_table_like())
                 .and_then(|providers| providers.get(id))
-                .and_then(|item| item.as_table_like())
-                .is_some()
+                .is_some_and(|item| {
+                    item.as_table_like().is_some()
+                        && (*id != CODEX_OPENAI_MODEL_PROVIDER_ID
+                            || !codex_builtin_openai_catalog_override(item))
+                })
         })
         .collect();
     if stale_ids.is_empty() {
@@ -10896,6 +11486,12 @@ fn set_codex_experimental_bearer_token(config_text: &str, token: &str) -> Result
         return Ok(doc.to_string());
     };
 
+    if provider_id == CODEX_GCP_MODEL_PROVIDER_ID {
+        // Native GCP owns its credential configuration. A switcher API key
+        // is not a GCP credential and must not be projected at either scope.
+        return Ok(config_text.to_string());
+    }
+
     if !is_custom_codex_model_provider_id(&provider_id) {
         // Reserved Codex provider IDs are owned by the CLI. Keep third-party
         // bearer tokens at the top level so we do not shadow built-in tables.
@@ -10938,9 +11534,9 @@ pub fn remove_codex_experimental_bearer_token_if(
     if let Some(provider_id) = active_codex_model_provider_id(&doc) {
         if let Some(provider_table) = doc
             .get_mut("model_providers")
-            .and_then(|item| item.as_table_mut())
+            .and_then(Item::as_table_like_mut)
             .and_then(|table| table.get_mut(provider_id.as_str()))
-            .and_then(|item| item.as_table_mut())
+            .and_then(Item::as_table_like_mut)
         {
             let should_remove = provider_table
                 .get("experimental_bearer_token")
@@ -11145,12 +11741,12 @@ pub fn set_codex_respect_system_proxy(
     }
     let features = doc
         .get_mut("features")
-        .and_then(|item| item.as_table_mut())
+        .and_then(Item::as_table_like_mut)
         .ok_or_else(|| {
             AppError::Message("Invalid Codex config.toml: features must be a table".to_string())
         })?;
     if enabled {
-        features["respect_system_proxy"] = toml_edit::value(true);
+        features.insert("respect_system_proxy", toml_edit::value(true));
     } else {
         features.remove("respect_system_proxy");
     }
@@ -11659,6 +12255,19 @@ pub fn restore_codex_settings_for_backfill(
     if restore_provider_token {
         restore_codex_provider_token_for_backfill(settings, template_settings)?;
     }
+
+    // Native projection omits this key, but that omission is not an edit to
+    // a saved/imported provider snapshot. Keep it through switch-away backfill.
+    if let Some((text, saved)) = settings
+        .get_mut("config")
+        .zip(template_settings.get("config").and_then(Value::as_str))
+    {
+        if let Some(observed) = text.as_str() {
+            if let Some(restored) = restore_retired_codex_settings_for_backfill(observed, saved)? {
+                *text = Value::String(restored);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -11699,6 +12308,11 @@ pub fn update_codex_toml_field(toml_str: &str, field: &str, value: &str) -> Resu
                 return Ok(doc.to_string());
             }
 
+            let is_native_gcp = model_provider.as_deref() == Some(CODEX_GCP_MODEL_PROVIDER_ID);
+            if is_native_gcp && field == "wire_api" {
+                return Ok(toml_str.to_string());
+            }
+
             if let Some(provider_key) = model_provider {
                 // Ensure [model_providers] table exists
                 //
@@ -11736,12 +12350,13 @@ pub fn update_codex_toml_field(toml_str: &str, field: &str, value: &str) -> Resu
                         .get_mut(&provider_key)
                         .and_then(toml_edit::Item::as_table_like_mut)
                     {
-                        if provider_table
-                            .get("name")
-                            .and_then(|item| item.as_str())
-                            .map(str::trim)
-                            .filter(|name| !name.is_empty())
-                            .is_none()
+                        if !is_native_gcp
+                            && provider_table
+                                .get("name")
+                                .and_then(|item| item.as_str())
+                                .map(str::trim)
+                                .filter(|name| !name.is_empty())
+                                .is_none()
                         {
                             provider_table.insert("name", toml_edit::value(provider_key.as_str()));
                         }
@@ -11754,6 +12369,9 @@ pub fn update_codex_toml_field(toml_str: &str, field: &str, value: &str) -> Resu
                     }
                 }
 
+                if is_native_gcp {
+                    return Err("model_providers.gcp must be a table".to_string());
+                }
                 log::warn!(
                     "config.toml 的 [model_providers.{provider_key}] 结构异常，{field} 改写为顶层字段"
                 );
@@ -15818,20 +16436,20 @@ wire_api = "responses"
     }
 
     #[test]
-    fn codex_verbatim_restore_has_an_explicit_no_provider_context_prepare_boundary() {
+    fn codex_provider_backup_restore_has_an_explicit_no_provider_context_boundary() {
         let config_source = include_str!("codex_config.rs");
         let proxy_source = include_str!("services/proxy.rs");
         let boundary = concat!(
-            "reconcile_codex_catalog_for_verbatim_restore_",
+            "reconcile_codex_catalog_from_provider_backup_",
             "without_provider_context"
         );
         assert!(
-            config_source.contains(boundary),
-            "deleted-provider restore must have a named no-context boundary"
+            config_source.contains(&format!("pub(crate) fn {boundary}(")),
+            "provider-derived backup projection must have a named no-context boundary"
         );
         assert!(
-            proxy_source.contains(boundary),
-            "verbatim restore must call only the named no-context boundary"
+            proxy_source.contains(&format!("codex_config::{boundary}(")),
+            "provider-derived backup restore must call the named no-context boundary"
         );
         assert!(
             !config_source.contains(concat!(
@@ -15988,6 +16606,77 @@ wire_api = "responses"
             parsed["projects"][r"C:\Users\sunda\Documents\LLMservice"]["trust_level"].as_str(),
             Some("trusted")
         );
+    }
+
+    #[test]
+    #[serial]
+    fn managed_codex_write_removes_only_the_retired_root_setting() {
+        let _home = TestHomeGuard::new();
+        let revision = format!("sha256-{}", "a".repeat(64));
+        let original = format!(
+            r#"{CODEX_EMPTY_CATALOG_REVISION_COMMENT} {revision}
+# Preserve this comment above the removed key.
+"disable_response_storag\u0065" = false # Retired
+model_catalog_json = "external-models.json"
+developer_instructions = '''disable_response_storage = true'''
+
+[history]
+persistence = "save-all"
+
+[mcp_servers.example.env]
+disable_response_storage = "literal environment variable"
+"#
+        );
+        write_codex_live_config_atomic(Some(&original)).expect("publish native config");
+        let published = read_codex_config_text().unwrap();
+        assert_eq!(
+            published,
+            original.replace("\"disable_response_storag\\u0065\" = false # Retired\n", "")
+        );
+        let config: toml::Value = toml::from_str(&published).unwrap();
+        assert!(config.get(RETIRED_CODEX_RESPONSE_STORAGE_KEY).is_none());
+        assert_eq!(config["history"]["persistence"].as_str(), Some("save-all"));
+        assert_eq!(
+            config["mcp_servers"]["example"]["env"][RETIRED_CODEX_RESPONSE_STORAGE_KEY].as_str(),
+            Some("literal environment variable")
+        );
+        assert_eq!(
+            config["developer_instructions"].as_str(),
+            Some("disable_response_storage = true")
+        );
+        assert_eq!(
+            config["model_catalog_json"].as_str(),
+            Some("external-models.json")
+        );
+        assert_eq!(
+            codex_empty_catalog_revision_in_text(&published).as_deref(),
+            Some(revision.as_str())
+        );
+        write_codex_live_config_atomic(Some(&published)).unwrap();
+        assert_eq!(read_codex_config_text().unwrap(), published);
+    }
+
+    #[test]
+    #[serial]
+    fn reconcile_keeps_the_raw_rollback_snapshot_and_respects_external_edits() {
+        let _home = TestHomeGuard::new();
+        let original = "disable_response_storage = true\n[history]\npersistence = \"none\"\n";
+        write_text_file(&get_codex_config_path(), original).unwrap();
+
+        let untouched = reconcile_codex_live_config_if(|_| Ok(None)).unwrap();
+        assert_eq!(untouched, original, "a skipped write is not a migration");
+        let published = reconcile_codex_live_config_atomic(|live| Ok(live.to_string())).unwrap();
+        let config: toml::Value = toml::from_str(&published).unwrap();
+        assert!(config.get(RETIRED_CODEX_RESPONSE_STORAGE_KEY).is_none());
+        assert_eq!(config["history"]["persistence"].as_str(), Some("none"));
+
+        rollback_codex_live_config(&published, original).expect("restore original bytes");
+        assert_eq!(read_codex_config_text().unwrap(), original);
+
+        let external = "[history]\npersistence = \"save-all\"\n";
+        write_text_file(&get_codex_config_path(), external).unwrap();
+        assert!(rollback_codex_live_config(&published, original).is_err());
+        assert_eq!(read_codex_config_text().unwrap(), external);
     }
 
     #[test]
@@ -17615,6 +18304,126 @@ auth = { type = "oauth" }
     }
 
     #[test]
+    fn prepare_provider_live_config_preserves_native_openai_catalog_overlay() {
+        for input in [
+            r#"model_provider = "openai"
+[model_providers.openai]
+model_catalog_url = "https://chatgpt.com/backend-api/codex/models"
+"#,
+            r#"model_providers = { openai = { model_catalog_url = "https://chatgpt.com/backend-api/codex/models" } }
+"#,
+            "[model_providers.openai]\n",
+        ] {
+            let output = prepare_codex_provider_live_config(&json!({}), input)
+                .expect("prepare built-in OpenAI config");
+            assert_eq!(
+                output, input,
+                "native OpenAI catalog preferences must not be migrated"
+            );
+        }
+    }
+
+    #[test]
+    fn prepare_provider_live_config_preserves_native_gateway_oauth_delivery() {
+        let base = r#"model_provider = "gateway"
+[model_providers.gateway]
+name = "Gateway"
+base_url = "https://gateway.example/v1"
+wire_api = "responses"
+
+[model_providers.gateway.gateway_oauth]
+authorization_url = "https://auth.example/authorize"
+token_url = "https://auth.example/token"
+client_id = "fixture-client"
+"#;
+        for (delivery, expects_provider_bearer) in [
+            ("", false),
+            (
+                r#"delivery = { kind = "header", name = "authorization" }"#,
+                false,
+            ),
+            (
+                r#"delivery = { kind = "header", name = "X-Gateway-Auth" }"#,
+                true,
+            ),
+            (r#"delivery = { kind = "cookie", name = "gateway" }"#, true),
+        ] {
+            let input = format!("{base}{delivery}\n");
+            let output = prepare_codex_provider_live_config(
+                &json!({"OPENAI_API_KEY": "[redacted]"}),
+                &input,
+            )
+            .expect("prepare gateway provider");
+            let output: toml::Value = output.parse().expect("parse prepared gateway config");
+            let expected: toml::Value = input.parse().expect("parse gateway fixture");
+            let provider = &output["model_providers"]["gateway"];
+            assert_eq!(
+                provider["gateway_oauth"],
+                expected["model_providers"]["gateway"]["gateway_oauth"]
+            );
+            assert_eq!(
+                provider.get("experimental_bearer_token").is_some(),
+                expects_provider_bearer,
+                "only secondary gateway delivery can coexist with a provider bearer"
+            );
+            assert!(output.get("experimental_bearer_token").is_none());
+        }
+    }
+
+    #[test]
+    fn prepare_provider_live_config_preserves_native_gcp_credentials_and_exact_id() {
+        for input in [
+            "model_provider = 'gcp'\n",
+            "model_provider = 'gcp'\n[model_providers.gcp]\nproject_id = 'fixture-project'\nlocation = 'global'\n",
+            "model_provider = 'gcp'\nmodel_providers = { gcp = { credential_file = '/fixture/adcs.json' } }\n",
+        ] {
+            let prepared = prepare_codex_provider_live_config(
+                &json!({"OPENAI_API_KEY": "[redacted]"}),
+                input,
+            )
+            .expect("prepare native GCP config");
+            assert_eq!(prepared, input);
+        }
+
+        let native_with_legacy_root =
+            "model_provider = 'gcp'\nexperimental_bearer_token = '[redacted]'\n";
+        assert_eq!(
+            extract_codex_experimental_bearer_token(native_with_legacy_root),
+            None
+        );
+
+        let custom = "model_provider = 'GCP'\n[model_providers.GCP]\nname = 'Custom relay'\n";
+        let prepared =
+            prepare_codex_provider_live_config(&json!({"OPENAI_API_KEY": "[redacted]"}), custom)
+                .expect("prepare case-sensitive custom provider");
+        let parsed: toml::Value = prepared.parse().expect("parse custom provider");
+        assert!(parsed.get("experimental_bearer_token").is_none());
+        assert_eq!(
+            parsed["model_providers"]["GCP"]["experimental_bearer_token"].as_str(),
+            Some("[redacted]")
+        );
+    }
+
+    #[test]
+    fn upstream_codex_loadable_native_gcp_editor_preserves_native_fields() {
+        for input in [
+            "model_provider = 'gcp'\n[model_providers.gcp]\nlocation = 'global'\n",
+            "model_provider = 'gcp'\nmodel_providers = { gcp = { location = 'global' } }\n",
+        ] {
+            let updated = update_codex_toml_field(input, "base_url", "https://gcp.example/v1")
+                .expect("update native GCP endpoint");
+            let wire_unchanged = update_codex_toml_field(&updated, "wire_api", "chat")
+                .expect("do not write wire_api for native GCP");
+            assert_eq!(wire_unchanged, updated);
+            let parsed: toml::Value = updated.parse().expect("parse native GCP config");
+            let gcp = parsed["model_providers"]["gcp"].as_table().unwrap();
+            assert_eq!(gcp.len(), 2);
+            assert_eq!(gcp["base_url"].as_str(), Some("https://gcp.example/v1"));
+            assert_eq!(gcp["location"].as_str(), Some("global"));
+        }
+    }
+
+    #[test]
     fn upstream_codex_loadable_provider_editor_backfills_non_empty_name() {
         let created = update_codex_toml_field(
             "model_provider = \"relay\"\n",
@@ -17965,6 +18774,356 @@ wire_api = "responses"
     }
 
     #[test]
+    fn codex_native_preferences_outlive_provider_snapshots_in_both_toml_shapes() {
+        let live = r#"model = 'previous'
+model_reasoning_effort = 'high'
+approval_policy = 'on-request'
+notify = ['live-notifier']
+features = { goals = false }
+model_providers = { kept = { name = 'User provider', base_url = 'https://kept.example.test/v1' } }
+[desktop]
+composerPlainTextMode = true
+"#;
+        let incoming = r#"model = 'next'
+model_provider = 'relay'
+model_reasoning_effort = 'low'
+approval_policy = 'never'
+notify = ['old-notifier']
+desktop = { composerPlainTextMode = false, notificationMode = 'fixture' }
+[features]
+goals = true
+shell_tool = true
+[model_providers.relay]
+name = 'Selected relay'
+base_url = 'https://relay.example.test/v1'
+wire_api = 'responses'
+"#;
+        let direct: toml::Value = merge_codex_provider_config_texts(live, incoming)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let takeover: toml::Value = merge_codex_proxy_switch_config(live, incoming)
+            .unwrap()
+            .parse()
+            .unwrap();
+        for doc in [&direct, &takeover] {
+            assert_eq!(doc["model"].as_str(), Some("next"));
+            assert_eq!(doc["model_reasoning_effort"].as_str(), Some("low"));
+            assert_eq!(doc["approval_policy"].as_str(), Some("on-request"));
+            assert_eq!(doc["notify"][0].as_str(), Some("live-notifier"));
+            assert_eq!(doc["features"]["goals"].as_bool(), Some(false));
+            assert_eq!(doc["features"]["shell_tool"].as_bool(), Some(true));
+            assert_eq!(
+                doc["desktop"]["composerPlainTextMode"].as_bool(),
+                Some(true)
+            );
+            assert_eq!(doc["desktop"]["notificationMode"].as_str(), Some("fixture"));
+            assert_eq!(
+                doc["model_providers"]["relay"]["base_url"].as_str(),
+                Some("https://relay.example.test/v1")
+            );
+        }
+        assert_eq!(
+            direct["model_providers"]["kept"]["name"].as_str(),
+            Some("User provider")
+        );
+        assert!(takeover["model_providers"].get("kept").is_none());
+    }
+
+    #[test]
+    fn codex_switch_preserves_implicit_openai_catalog_override_and_user_pointer() {
+        let live = "model_catalog_json = 'my-catalog.json'\napproval_policy = 'on-request'\n";
+        let incoming = r#"model_providers = { openai = { model_catalog_url = 'https://chatgpt.com/backend-api/codex/models' } }
+"#;
+        for merge in [
+            merge_codex_provider_config_texts_preserving_desktop_settings,
+            merge_codex_proxy_switch_config,
+        ] {
+            let result: toml::Value = merge(live, incoming).unwrap().parse().unwrap();
+            assert!(result.get("model_provider").is_none());
+            assert_eq!(
+                result["model_catalog_json"].as_str(),
+                Some("my-catalog.json")
+            );
+            assert_eq!(
+                result["model_providers"]["openai"]["model_catalog_url"].as_str(),
+                Some("https://chatgpt.com/backend-api/codex/models")
+            );
+        }
+    }
+
+    #[test]
+    fn codex_router_refresh_keeps_the_installed_facade_and_alias() {
+        let live = r#"model_provider = 'codex_model_router_v2'
+model_catalog_json = 'cc-switch-model-catalog.json'
+model_context_window = 64000
+model_auto_compact_token_limit = 58000
+[model_providers.codex_model_router_v2]
+base_url = 'http://127.0.0.1:15721/v1'
+[model_providers.custom]
+base_url = 'http://127.0.0.1:15721/v1'
+"#;
+        let stored = r#"model_provider = 'old-relay'
+model_catalog_json = 'old-catalog.json'
+model_context_window = 128000
+model_auto_compact_token_limit = 120000
+[features]
+goals = false
+[model_providers.old-relay]
+base_url = 'https://old.example.test/v1'
+"#;
+        let result = codex_router_projection_config(live, Some(stored)).unwrap();
+        let doc: toml::Value = result.parse().unwrap();
+        assert_eq!(
+            doc["model_provider"].as_str(),
+            Some("codex_model_router_v2")
+        );
+        assert_eq!(
+            doc["model_catalog_json"].as_str(),
+            Some("cc-switch-model-catalog.json")
+        );
+        for provider in ["codex_model_router_v2", "custom"] {
+            assert_eq!(
+                doc["model_providers"][provider]["base_url"].as_str(),
+                Some("http://127.0.0.1:15721/v1")
+            );
+        }
+        assert!(doc["model_providers"].get("old-relay").is_none());
+        assert!(doc.get("model_context_window").is_none());
+        assert!(doc.get("model_auto_compact_token_limit").is_none());
+        assert_eq!(doc["features"]["goals"].as_bool(), Some(false));
+    }
+
+    #[test]
+    fn codex_same_id_switch_does_not_combine_incompatible_auth_mechanisms() {
+        let gateway = r#"model_provider = 'relay'
+[model_providers.relay]
+name = 'Gateway'
+base_url = 'https://gateway.example.test/v1'
+gateway_oauth = { authorization_url = 'https://login.example.test/authorize', token_url = 'https://login.example.test/token', client_id = 'fixture-client' }
+"#;
+        let bearer = r#"model_provider = 'relay'
+[model_providers.relay]
+name = 'Relay'
+base_url = 'https://relay.example.test/v1'
+experimental_bearer_token = '[redacted]'
+env_http_headers = { AUTHORIZATION = 'RELAY_AUTH', 'X-Trace' = 'RELAY_TRACE' }
+"#;
+        let command = r#"model_provider = 'relay'
+model_providers = { relay = { name = 'Command relay', auth = { command = 'fixture-auth' } } }
+"#;
+        let provider_after = |live, incoming| -> toml::Value {
+            let result: toml::Value = merge_codex_provider_config_texts(live, incoming)
+                .unwrap()
+                .parse()
+                .unwrap();
+            result["model_providers"]["relay"].clone()
+        };
+        let doc = provider_after(bearer, gateway);
+        assert!(doc.get("gateway_oauth").is_some());
+        assert!(doc.get("experimental_bearer_token").is_none());
+        assert!(doc["env_http_headers"].get("AUTHORIZATION").is_none());
+        assert_eq!(
+            doc["env_http_headers"]["X-Trace"].as_str(),
+            Some("RELAY_TRACE")
+        );
+        let doc = provider_after(gateway, bearer);
+        assert!(doc.get("gateway_oauth").is_none());
+        assert!(doc.get("experimental_bearer_token").is_some());
+        let doc = provider_after(bearer, command);
+        assert_eq!(doc["auth"]["command"].as_str(), Some("fixture-auth"));
+        assert!(doc.get("experimental_bearer_token").is_none());
+    }
+
+    #[test]
+    fn codex_switch_reports_legacy_custom_gcp_id_without_renaming_it() {
+        let custom = r#"model_provider = 'gcp'
+model_providers = { gcp = { name = 'Existing custom relay', env_key = 'RELAY_KEY' } }
+"#;
+        let native = r#"model_provider = 'gcp'
+model_providers = { gcp = { project_id = 'fixture-project', location = 'global' } }
+"#;
+        for merge in [
+            merge_codex_provider_config_texts_preserving_desktop_settings,
+            merge_codex_proxy_switch_config,
+        ] {
+            let error = merge("", custom).unwrap_err().to_string();
+            assert!(error.contains("reserves the provider ID 'gcp'"));
+            let result: toml::Value = merge("", native).unwrap().parse().unwrap();
+            assert_eq!(result["model_provider"].as_str(), Some("gcp"));
+            assert_eq!(
+                result["model_providers"]["gcp"]["project_id"].as_str(),
+                Some("fixture-project")
+            );
+        }
+    }
+
+    #[test]
+    fn merge_provider_config_does_not_import_saved_legacy_profiles() {
+        let live_config = r#"model_provider = "vendor"
+
+[model_providers.vendor]
+name = "Live Vendor"
+base_url = "https://live.example/v1"
+"#;
+        let provider_config = r#"model_provider = "vendor"
+profile = "work"
+
+[profiles.work]
+model_provider = "vendor"
+model = "saved-work-model"
+
+[profiles.stale]
+model_provider = "vendor"
+model = "saved-stale-model"
+
+[model_providers.vendor]
+name = "Saved Vendor"
+base_url = "https://saved.example/v1"
+"#;
+
+        let merged =
+            merge_codex_provider_config_texts(live_config, provider_config).expect("merge config");
+        let parsed: toml::Value = toml::from_str(&merged).expect("parse merged config");
+
+        assert!(
+            parsed.get("profile").is_none(),
+            "provider snapshots must not backfill Codex's legacy top-level profile selector"
+        );
+        assert!(
+            parsed.get("profiles").is_none(),
+            "provider snapshots must not backfill legacy [profiles.*] tables"
+        );
+    }
+
+    #[test]
+    fn merge_provider_config_preserves_live_legacy_profiles_without_backfill() {
+        let live_config = r#"model_provider = "vendor"
+profile = "live"
+
+[profiles.live]
+model_provider = "vendor"
+model = "live-model"
+
+[profiles.keep]
+model_provider = "vendor"
+model = "keep-model"
+
+[model_providers.vendor]
+name = "Live Vendor"
+base_url = "https://live.example/v1"
+"#;
+        let provider_config = r#"model_provider = "vendor"
+profile = "saved"
+
+[profiles.live]
+model_provider = "saved-vendor"
+model = "saved-live-model"
+
+[profiles.saved]
+model_provider = "vendor"
+model = "saved-model"
+
+[model_providers.vendor]
+name = "Saved Vendor"
+base_url = "https://saved.example/v1"
+"#;
+
+        let merged =
+            merge_codex_provider_config_texts(live_config, provider_config).expect("merge config");
+        let parsed: toml::Value = toml::from_str(&merged).expect("parse merged config");
+
+        assert_eq!(
+            parsed.get("profile").and_then(toml::Value::as_str),
+            Some("live")
+        );
+        assert_eq!(
+            parsed["profiles"]["live"]["model"].as_str(),
+            Some("live-model")
+        );
+        assert_eq!(
+            parsed["profiles"]["keep"]["model"].as_str(),
+            Some("keep-model")
+        );
+        assert!(
+            parsed["profiles"].get("saved").is_none(),
+            "provider snapshots must not add new legacy profile entries"
+        );
+    }
+
+    #[test]
+    fn merge_provider_config_syncs_empty_catalog_marker_across_inventory_changes() {
+        let marker = "# ccswitch-empty-model-catalog-revision: sha256-empty\n";
+        let live_empty = format!("model_provider = \"custom\"\n{marker}");
+        let stripped = merge_codex_provider_config_texts(&live_empty, "")
+            .expect("strip provider-owned fields");
+        assert!(
+            !stripped.contains(CODEX_EMPTY_CATALOG_REVISION_COMMENT),
+            "stripping provider-owned fields must clear the stale empty marker"
+        );
+
+        let provider_nonempty = "model_provider = \"relay\"\n";
+        let merged = merge_codex_provider_config_texts(&live_empty, provider_nonempty)
+            .expect("empty to non-empty merge");
+        assert!(
+            !merged.contains(CODEX_EMPTY_CATALOG_REVISION_COMMENT),
+            "a non-empty provider snapshot must clear the stale empty marker"
+        );
+
+        let live_nonempty = "model_provider = \"relay\"\n";
+        let provider_empty = format!("model_provider = \"custom\"\n{marker}");
+        let merged = merge_codex_provider_config_texts(live_nonempty, &provider_empty)
+            .expect("non-empty to empty merge");
+        assert!(
+            merged.contains(marker.trim_end()),
+            "an empty provider snapshot must carry its catalog revision marker"
+        );
+    }
+
+    #[test]
+    fn merge_provider_config_preserves_external_catalog_pointer_while_clearing_marker() {
+        let marker = "# ccswitch-empty-model-catalog-revision: sha256-stale\n";
+        let live = format!(
+            "model_provider = \"openai\"\nmodel_catalog_json = \"/home/user/catalog.json\"\n{marker}"
+        );
+        let provider = "model_provider = \"openai\"\n";
+        let merged =
+            merge_codex_provider_config_texts(&live, provider).expect("external pointer merge");
+        let parsed: toml::Value = toml::from_str(&merged).expect("parse merged config");
+        assert_eq!(
+            parsed
+                .get("model_catalog_json")
+                .and_then(toml::Value::as_str),
+            Some("/home/user/catalog.json")
+        );
+        assert!(
+            !merged.contains(CODEX_EMPTY_CATALOG_REVISION_COMMENT),
+            "clearing a stale managed marker must not remove an external pointer"
+        );
+    }
+
+    #[test]
+    fn merge_provider_config_clears_marker_for_unrelated_provider_switch() {
+        let marker = "# ccswitch-empty-model-catalog-revision: sha256-stale\n";
+        let live = format!(
+            "model_provider = \"custom\"\nmodel_catalog_json = \"cc-switch-model-catalog.json\"\n{marker}"
+        );
+        let provider = r#"model_provider = "relay"
+
+[model_providers.relay]
+base_url = "https://relay.example.test/v1"
+"#;
+        let merged =
+            merge_codex_provider_config_texts(&live, provider).expect("unrelated provider switch");
+        assert!(
+            !merged.contains(CODEX_EMPTY_CATALOG_REVISION_COMMENT),
+            "an unrelated provider switch must not retain stale empty-catalog state"
+        );
+        let parsed: toml::Value = toml::from_str(&merged).expect("parse merged config");
+        assert!(parsed.get("model_catalog_json").is_none());
+    }
+
+    #[test]
     fn merge_provider_config_replaces_same_custom_provider_table() {
         // 同名自定义 provider 恢复时，live 表可能来自接管态并带本地代理字段；
         // 备份/provider 表缺少这些字段时，必须整表替换而不是只覆盖已有键。
@@ -18059,6 +19218,57 @@ wire_api = "responses"
             providers["other"]["models"][0]["slug"].as_str(),
             Some("other-model")
         );
+    }
+
+    #[test]
+    fn merge_same_provider_config_keeps_usage_url_owned_by_incoming_provider() {
+        const OLD_USAGE: &str = "https://old.example.invalid/v1/usage/me";
+        const NEW_USAGE: &str = "https://new.example.invalid/v1/usage/me";
+        const OTHER_USAGE: &str = "https://other.example.invalid/v1/usage/me";
+        let config = |inline: bool, host: &str, usage: Option<&str>| {
+            let mut fields = vec![
+                format!("name = '{host}'"),
+                format!("base_url = 'https://{host}.example.invalid/v1'"),
+                "wire_api = 'responses'".to_string(),
+            ];
+            fields.push(match usage {
+                Some(url) => format!("usage_url = '{url}'"),
+                None => "requires_openai_auth = true".to_string(),
+            });
+            let provider = if inline {
+                format!("[model_providers]\ncustom = {{ {} }}", fields.join(", "))
+            } else {
+                format!("[model_providers.custom]\n{}", fields.join("\n"))
+            };
+            format!("model_provider = 'custom'\n\n{provider}\n")
+        };
+        for live_inline in [false, true] {
+            let mut live = config(live_inline, "old", Some(OLD_USAGE));
+            live.push_str(&format!(
+                "\n# unrelated provider comment\n[model_providers.other]\nname = 'other'\nwire_api = 'responses'\nusage_url = '{OTHER_USAGE}' # unrelated usage endpoint\n"
+            ));
+            for incoming_inline in [false, true] {
+                for expected in [None, Some(NEW_USAGE)] {
+                    let incoming = config(incoming_inline, "new", expected);
+                    let merged = merge_codex_provider_config_texts(&live, &incoming)
+                        .expect("merge provider usage config");
+                    let parsed: toml::Value = toml::from_str(&merged).expect("parse merged config");
+                    let providers = &parsed["model_providers"];
+                    assert_eq!(providers["custom"]["name"].as_str(), Some("new"));
+                    assert_eq!(
+                        providers["custom"]
+                            .get("usage_url")
+                            .and_then(toml::Value::as_str),
+                        expected,
+                        "usage_url must come from incoming provider (live inline={live_inline}, incoming inline={incoming_inline})"
+                    );
+                    assert_eq!(providers["other"]["usage_url"].as_str(), Some(OTHER_USAGE));
+                    assert!(merged.contains("# unrelated provider comment"));
+                    assert!(merged.contains("# unrelated usage endpoint"));
+                    assert!(!merged.contains(OLD_USAGE));
+                }
+            }
+        }
     }
 
     #[test]
@@ -21447,7 +22657,6 @@ base_url = "http://127.0.0.1:15721/v1"
         );
     }
 
-    /// 严格诊断版本门控：只有 26.MDD 包版本体系且 >= 26.912.0 才视为触发警告。
     #[test]
     fn consumer_compatibility_version_comparison_is_lexicographic() {
         assert!(desktop_version_is_at_least(&[26, 1100, 0], [26, 1007, 1]));
@@ -21460,60 +22669,35 @@ base_url = "http://127.0.0.1:15721/v1"
 
     #[test]
     fn consumer_compatibility_recognizes_later_desktop_trains() {
-        assert!(codex_desktop_warns_on_unrecognized_settings(&[27, 101, 0]));
-        assert!(!codex_desktop_warns_on_unrecognized_settings(&[123]));
+        let version = [27, 101, 0];
+        assert!(is_codex_desktop_version(&version));
+        assert!(!projection_write_inline_provider_models_for(Some(&version)));
+        assert!(!is_codex_desktop_version(&[123]));
     }
 
     #[test]
     fn strict_config_version_gate_matrix() {
-        let versions = [
-            Vec::<u32>::new(),
-            vec![123],
-            vec![25, 999, 999, 9],
-            vec![26, 911, 999, 9],
+        let cases: [(Option<&[u32]>, bool); 12] = [
+            (None, false),
+            (Some(&[]), false),
+            (Some(&[123]), false),
+            (Some(&[0, 173, 0]), false),
+            (Some(&[25, 999, 999, 9]), false),
+            (Some(&[26, 12, 999]), false),
+            (Some(&[26, 900, 999]), false),
+            (Some(&[26, 101, 0]), true),
+            (Some(&[26, 911, 999, 9]), true),
+            (Some(&[26, 912, 0]), false),
+            (Some(&[26, 915, 4065, 0]), false),
+            (Some(&[26, 999, 1, 0]), false),
         ];
-        for version in versions {
-            assert!(
-                !codex_desktop_warns_on_unrecognized_settings(&version),
-                "{version:?} 不应触发严格诊断警告"
+        for (version, expected) in cases {
+            assert_eq!(
+                projection_write_inline_provider_models_for(version),
+                expected,
+                "{version:?}"
             );
         }
-        let versions = [
-            vec![26, 912, 0, 0],
-            vec![26, 915, 4065, 0],
-            vec![26, 999, 1, 0],
-        ];
-        for version in versions {
-            assert!(
-                codex_desktop_warns_on_unrecognized_settings(&version),
-                "{version:?} 应触发严格诊断警告"
-            );
-        }
-    }
-
-    /// 投影门控跟随 Desktop 版本：新版停写，旧版与未知版本保留旧行为。
-    #[test]
-    fn projection_gate_follows_desktop_version_detection() {
-        assert!(
-            !projection_write_inline_provider_models_for(Some(&[26u32, 915, 4065, 0])),
-            "新版 Desktop 应停写内联模型"
-        );
-        assert!(
-            projection_write_inline_provider_models_for(Some(&[26, 911, 999, 9])),
-            "旧版 Desktop 应保留内联模型写入"
-        );
-        assert!(
-            projection_write_inline_provider_models_for(Some(&[25, 999, 999, 9])),
-            "非 26 版本体系应按未知处理并保留旧行为"
-        );
-        assert!(
-            projection_write_inline_provider_models_for(Some(&[123u32])),
-            "非标准版本应按未知处理并保留旧行为"
-        );
-        assert!(
-            projection_write_inline_provider_models_for(None),
-            "探测失败应按版本未知处理并保留旧行为"
-        );
     }
 
     #[test]
@@ -21556,42 +22740,58 @@ base_url = "http://127.0.0.1:15721/v1"
             reasoning_source: "unknown".to_string(),
             sort_index: None,
         }];
-        let config = r#"model_provider = "codex_model_router_v2"
+        let configs = [
+            r#"model_provider = "codex_model_router_v2"
 
 [model_providers.codex_model_router_v2]
 base_url = "http://127.0.0.1:15721/v1"
 models = [
     { model = "stale-model", visibility = "list" }
 ]
-"#;
-
-        let projected = set_codex_model_catalog_projection_fields(
-            config,
-            Some(Path::new("catalog")),
-            Some(&specs),
-            None,
-            false,
-        )
-        .expect("project catalog fields");
-        let parsed: toml::Value = toml::from_str(&projected).expect("parse projected config");
-        let provider = parsed
-            .get("model_providers")
-            .and_then(|providers| providers.get("codex_model_router_v2"))
-            .expect("custom provider");
-        assert!(
-            provider.get("models").is_none(),
-            "严格诊断模式不应留下内联模型：\n{projected}"
-        );
-        assert_eq!(
-            provider.get("base_url").and_then(|value| value.as_str()),
-            Some("http://127.0.0.1:15721/v1")
-        );
-        assert_eq!(
-            parsed
-                .get("model_catalog_json")
-                .and_then(|value| value.as_str()),
-            Some("catalog")
-        );
+[model_providers.other]
+models = [ { model = "unrelated" } ]
+"#,
+            r#"model_provider = "codex_model_router_v2"
+[model_providers]
+codex_model_router_v2 = { base_url = "http://127.0.0.1:15721/v1", models = [{ model = "stale-model" }] }
+other = { models = [{ model = "unrelated" }] }
+"#,
+            r#"model_provider = "codex_model_router_v2"
+model_providers = { codex_model_router_v2 = { base_url = "http://127.0.0.1:15721/v1", models = [{ model = "stale-model" }] }, other = { models = [{ model = "unrelated" }] } }
+"#,
+        ];
+        for config in configs {
+            for (version, inline_expected) in [(None, false), (Some(&[26, 911, 0][..]), true)] {
+                let projected = set_codex_model_catalog_projection_fields(
+                    config,
+                    Some(Path::new("catalog")),
+                    Some(&specs),
+                    None,
+                    projection_write_inline_provider_models_for(version),
+                )
+                .expect("project catalog fields");
+                let parsed: toml::Value =
+                    toml::from_str(&projected).expect("parse projected config");
+                let providers = &parsed["model_providers"];
+                let provider = &providers["codex_model_router_v2"];
+                if inline_expected {
+                    let models = provider["models"].as_array().expect("legacy inline models");
+                    assert_eq!(models.len(), 1);
+                    assert_eq!(models[0]["model"].as_str(), Some("gpt-5.6-sol"));
+                } else {
+                    assert!(provider.get("models").is_none(), "{projected}");
+                }
+                assert_eq!(
+                    provider["base_url"].as_str(),
+                    Some("http://127.0.0.1:15721/v1")
+                );
+                assert_eq!(
+                    providers["other"]["models"][0]["model"].as_str(),
+                    Some("unrelated")
+                );
+                assert_eq!(parsed["model_catalog_json"].as_str(), Some("catalog"));
+            }
+        }
     }
 
     #[test]
@@ -23566,22 +24766,40 @@ trust_level = "trusted"
                 .is_some(),
             "legacy matching runtime must keep the inline projection"
         );
+        let mut without_declaration: DocumentMut = legacy.parse().unwrap();
+        without_declaration.remove("mcp_servers");
+        for config in [
+            without_declaration.to_string(),
+            config_for("0.173.0"),
+            config_for("invalid"),
+        ] {
+            let result = prepare_codex_config_text_with_model_catalog_without_provider_context(
+                &settings,
+                &config,
+                CodexCatalogToolProfile::NativeResponses,
+            )
+            .unwrap();
+            let result: toml::Value = toml::from_str(&result).unwrap();
+            assert!(result["model_providers"]["custom"].get("models").is_none());
+            assert!(result.get("model_catalog_json").is_some());
+        }
         let override_executable = get_home_dir().join("terminal-runtime/codex.exe");
         write_test_codex_executable(&override_executable, "another-offline-runtime");
         std::env::set_var("CODEX_CLI_PATH", &override_executable);
         let overridden = prepare_codex_config_text_with_model_catalog_without_provider_context(
             &settings,
-            &config_for("26.1029.61003"),
+            &legacy,
             CodexCatalogToolProfile::NativeResponses,
         )
         .unwrap();
         let overridden: toml::Value = toml::from_str(&overridden).unwrap();
         assert!(
-            overridden["model_providers"]["custom"]["models"]
-                .as_array()
-                .is_some(),
-            "a different explicit CLI must not inherit Desktop's strict gate"
+            overridden["model_providers"]["custom"]
+                .get("models")
+                .is_none(),
+            "a different explicit CLI must not inherit the legacy Desktop exception"
         );
+        assert!(overridden.get("model_catalog_json").is_some());
     }
 
     fn write_test_codex_executable(path: &Path, content: &str) {
@@ -23592,6 +24810,16 @@ trust_level = "trusted"
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
         }
+    }
+
+    fn with_legacy_desktop_declaration(config: &str) -> String {
+        let executable = get_home_dir().join("legacy-desktop-fixture/codex.exe");
+        write_test_codex_executable(&executable, "offline-fixture-never-executed");
+        let mut config: DocumentMut = config.parse().expect("valid test fixture config");
+        let env = &mut config["mcp_servers"]["node_repl"]["env"];
+        env["CODEX_CLI_PATH"] = toml_edit::value(executable.to_string_lossy().as_ref());
+        env["BROWSER_USE_CODEX_APP_VERSION"] = toml_edit::value("26.911.0");
+        config.to_string()
     }
 
     fn test_codex_consumer_key(name: &str) -> CodexConsumerKey {
@@ -24182,6 +25410,98 @@ model = "glm-5"
     }
 
     #[test]
+    fn no_catalog_projection_clears_standalone_empty_catalog_marker() {
+        let revision = "sha256-0000000000000000000000000000000000000000000000000000000000000000";
+        let input = format!(
+            "model_provider = \"custom\"\nmodel_catalog_json = \"user-catalog.json\"\n{CODEX_EMPTY_CATALOG_REVISION_COMMENT} {revision}\n"
+        );
+        let projected = set_codex_model_catalog_projection_fields(&input, None, None, None, false)
+            .expect("direct no-catalog projection");
+        let parsed: toml::Value = toml::from_str(&projected).expect("parse projected config");
+        assert_eq!(
+            parsed
+                .get("model_catalog_json")
+                .and_then(toml::Value::as_str),
+            Some("user-catalog.json"),
+            "user-owned external pointer must remain intact"
+        );
+        assert!(
+            codex_empty_catalog_revision_from_config(&projected).is_none(),
+            "CCSwitch-owned empty-catalog marker must not survive ownership release"
+        );
+    }
+
+    #[test]
+    fn no_catalog_projection_removes_stale_inline_models_but_preserves_external_pointer() {
+        let input = r#"model_provider = "custom"
+model_catalog_json = "user-catalog.json"
+
+[model_providers.custom]
+base_url = "https://user-provider.example.invalid/v1"
+models = [{ model = "stale-ccswitch-model" }]
+"#;
+        let projected = set_codex_model_catalog_projection_fields(&input, None, None, None, false)
+            .expect("direct no-catalog projection");
+        let parsed: toml::Value = toml::from_str(&projected).expect("parse projected config");
+        assert_eq!(
+            parsed
+                .get("model_catalog_json")
+                .and_then(toml::Value::as_str),
+            Some("user-catalog.json"),
+            "user-owned external pointer must remain intact"
+        );
+        assert!(
+            parsed["model_providers"]["custom"].get("models").is_none(),
+            "CCSwitch inline projection must not survive catalog ownership release"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn restore_marker_only_empty_catalog_uses_managed_path_and_preserves_external_pointer() {
+        let _home = TestHomeGuard::new();
+        let mut catalog = json!({
+            "models": [],
+            "ccSwitchModelProvider": "custom"
+        });
+        let revision = bind_codex_catalog_revision(&mut catalog, Some("custom"));
+        let config = format!(
+            "model_provider = \"custom\"\nmodel_catalog_json = \"user-catalog.json\"\n{CODEX_EMPTY_CATALOG_REVISION_COMMENT} {revision}\n"
+        );
+        write_codex_live_config_atomic(Some(&config)).expect("seed marker-only config");
+
+        restore_codex_model_catalog_snapshot(&catalog, &config, None)
+            .expect("restore marker-only empty catalog");
+
+        let restored = read_codex_config_text().expect("read restored config");
+        assert_eq!(restored, config);
+        assert!(get_codex_model_catalog_path().exists());
+        let written: Value =
+            read_json_file(&get_codex_model_catalog_path()).expect("read restored managed catalog");
+        assert_eq!(written, catalog);
+    }
+
+    #[test]
+    #[serial]
+    fn restore_marker_only_catalog_rejects_non_empty_snapshot() {
+        let _home = TestHomeGuard::new();
+        let mut catalog = json!({
+            "models": [{"slug": "must-not-restore"}],
+            "ccSwitchModelProvider": "custom"
+        });
+        let revision = bind_codex_catalog_revision(&mut catalog, Some("custom"));
+        let config = format!(
+            "model_provider = \"custom\"\nmodel_catalog_json = \"user-catalog.json\"\n{CODEX_EMPTY_CATALOG_REVISION_COMMENT} {revision}\n"
+        );
+        write_codex_live_config_atomic(Some(&config)).expect("seed marker-only config");
+
+        let error = restore_codex_model_catalog_snapshot(&catalog, &config, None)
+            .expect_err("marker-only restore must require an empty models array");
+        assert!(error.to_string().contains("does not match"));
+        assert!(!get_codex_model_catalog_path().exists());
+    }
+
+    #[test]
     fn resolve_catalog_finds_relative_filename() {
         let config_text = r#"model_provider = "custom"
 model_catalog_json = "cc-switch-model-catalog.json"
@@ -24645,11 +25965,14 @@ model_catalog_json = "cc-switch-model-catalog.json"
             "tool_mode": "direct",
             "apply_patch_tool_type": "freeform"
         }]));
-        let config = r#"model_provider = "custom"
+        let _cli = TestCodexCliPathGuard::new(None);
+        let config = with_legacy_desktop_declaration(
+            r#"model_provider = "custom"
 
 [model_providers.custom]
 base_url = "https://provider.example/v1"
-"#;
+"#,
+        );
         for (mut reasoning, expected_efforts, expected_default) in [
             (
                 json!({
@@ -24715,7 +26038,7 @@ base_url = "https://provider.example/v1"
                 let prepared =
                     prepare_codex_config_text_with_model_catalog_without_provider_context(
                         &settings,
-                        config,
+                        &config,
                         CodexCatalogToolProfile::ProxyChat,
                     )
                     .expect("publish provider reasoning without restoring stale official efforts");
@@ -25181,6 +26504,7 @@ base_url = "https://provider.example/v1"
     #[serial]
     fn all_excluded_provider_catalog_publishes_empty_picker_models() {
         let _home = TestHomeGuard::new();
+        let _cli = TestCodexCliPathGuard::new(None);
         let official_models = json!([{
             "slug": "official-only",
             "base_instructions": "Native official instructions"
@@ -25189,20 +26513,29 @@ base_url = "https://provider.example/v1"
         let settings = json!({
             "modelCatalog": {"models": [{"model": "hidden", "enabled": false}]}
         });
-        let config = r#"model_provider = "custom"
+        let config = with_legacy_desktop_declaration(
+            r#"model_provider = "custom"
 [model_providers.custom]
 base_url = "https://example.org/v1"
 models = [{ model = "stale-model" }]
-"#;
+"#,
+        );
 
         let prepared = prepare_codex_config_text_with_model_catalog_without_provider_context(
             &settings,
-            config,
+            &config,
             CodexCatalogToolProfile::ProxyChat,
         )
         .expect("publish explicitly empty included list");
         let document: toml::Value = toml::from_str(&prepared).expect("prepared config");
-        assert!(document.get("model_catalog_json").is_some());
+        assert!(
+            document.get("model_catalog_json").is_none(),
+            "recent Codex rejects a native pointer to an empty catalog"
+        );
+        assert!(
+            codex_empty_catalog_revision_from_config(&prepared).is_some(),
+            "empty catalog projection must retain its CCSwitch revision marker"
+        );
         assert_eq!(
             document["model_providers"]["custom"]["models"].as_array(),
             Some(&Vec::new())
@@ -25220,19 +26553,22 @@ models = [{ model = "stale-model" }]
     #[serial]
     fn explicit_empty_catalog_keeps_managed_picker_ownership_without_router_fingerprint() {
         let _home = TestHomeGuard::new();
+        let _cli = TestCodexCliPathGuard::new(None);
         let official_models = json!([{
             "slug": "official-only",
             "base_instructions": "Native official instructions"
         }]);
         seed_codex_models_cache(official_models.clone());
-        let config = "model_provider = \"custom\"\n\
-            [model_providers.custom]\nbase_url = \"https://example.org/v1\"\n";
+        let config = with_legacy_desktop_declaration(
+            "model_provider = \"custom\"\n\
+             [model_providers.custom]\nbase_url = \"https://example.org/v1\"\n",
+        );
         let previous = prepare_codex_config_text_with_model_catalog_without_provider_context(
             &json!({
                 "modelCatalog": {"models": [{"model": "previous"}]},
                 "codexRoutingProjection": {"dependencyFingerprint": "previous-dependencies"}
             }),
-            config,
+            &config,
             CodexCatalogToolProfile::NativeResponses,
         )
         .expect("publish previous inventory");
@@ -25247,10 +26583,11 @@ models = [{ model = "stale-model" }]
         )
         .expect("publish authoritative empty inventory");
         let document: toml::Value = toml::from_str(&prepared).expect("prepared config");
-        assert_eq!(
-            document["model_catalog_json"].as_str(),
-            get_codex_model_catalog_path().to_str()
+        assert!(
+            document.get("model_catalog_json").is_none(),
+            "empty canonical catalogs must omit the CCSwitch-owned native pointer"
         );
+        assert!(codex_empty_catalog_revision_from_config(&prepared).is_some());
         assert_eq!(
             document["model_providers"]["custom"]["models"].as_array(),
             Some(&Vec::new())
@@ -25272,9 +26609,35 @@ models = [{ model = "stale-model" }]
 
     #[test]
     #[serial]
+    fn empty_catalog_preserves_user_owned_external_pointer_and_marks_revision() {
+        let _home = TestHomeGuard::new();
+        let _cli = TestCodexCliPathGuard::new(None);
+        let config = with_legacy_desktop_declaration(
+            "model_provider = \"custom\"\nmodel_catalog_json = \"user-catalog.json\"\n[model_providers.custom]\nbase_url = \"https://example.org/v1\"\n",
+        );
+        let prepared = prepare_codex_config_text_with_model_catalog_without_provider_context(
+            &json!({"modelCatalog": {"models": []}}),
+            &config,
+            CodexCatalogToolProfile::NativeResponses,
+        )
+        .expect("prepare empty catalog with external pointer");
+        let document: toml::Value = toml::from_str(&prepared).expect("parse prepared config");
+        assert_eq!(
+            document
+                .get("model_catalog_json")
+                .and_then(|value| value.as_str()),
+            Some("user-catalog.json"),
+            "user-owned catalog pointers must not be overwritten"
+        );
+        assert!(codex_empty_catalog_revision_from_config(&prepared).is_some());
+    }
+
+    #[test]
+    #[serial]
     /// custom MultiRouter 应同步 models_cache，让运行中的 Codex 菜单能看到 Qwen/DeepSeek。
     fn model_catalog_syncs_codex_models_cache_for_custom_provider_picker() {
         let _home = TestHomeGuard::new();
+        let _cli = TestCodexCliPathGuard::new(None);
         seed_codex_models_cache(json!([{
             "slug": "gpt-5.5",
             "priority": 1,
@@ -25314,17 +26677,19 @@ models = [{ model = "stale-model" }]
                 ]
             }
         });
-        let config = r#"model_provider = "custom"
+        let config = with_legacy_desktop_declaration(
+            r#"model_provider = "custom"
 model_context_window = 128000
 model_auto_compact_token_limit = 96000
 
 [model_providers.custom]
 base_url = "http://127.0.0.1:15721/v1"
-"#;
+"#,
+        );
 
         let prepared = prepare_codex_config_text_with_model_catalog_without_provider_context(
             &settings,
-            config,
+            &config,
             CodexCatalogToolProfile::ProxyChat,
         )
         .expect("prepare config");
@@ -25917,14 +27282,19 @@ model_catalog_json = "cc-switch-model-catalog.json"
     #[serial]
     fn multirouter_projection_publish_writes_and_reads_back_dependency_fingerprint() {
         let _guard = TestHomeGuard::new();
-        write_codex_live_config_atomic(Some(
+        write_text_file(
+            &get_codex_config_path(),
             r#"model_provider = "codex_model_router_v2"
+disable_response_storage = true
+
+[history]
+persistence = "save-all"
 
 [model_providers.codex_model_router_v2]
 base_url = "http://127.0.0.1:15721/v1"
 wire_api = "responses"
 "#,
-        ))
+        )
         .expect("seed live config");
         seed_codex_models_cache(json!([]));
         let settings = json!({
@@ -25952,6 +27322,14 @@ wire_api = "responses"
         assert!(read_back.config_verified);
         assert!(read_back.cache_verified);
         assert!(read_back.agent_files_verified);
+        let published: DocumentMut = read_codex_config_text().unwrap().parse().unwrap();
+        assert!(!published.contains_key(RETIRED_CODEX_RESPONSE_STORAGE_KEY));
+        assert!(codex_router_facade_is_installed(&published));
+        assert!(codex_catalog_revision_in_document(&published).is_some());
+        assert_eq!(
+            published["history"]["persistence"].as_str(),
+            Some("save-all")
+        );
         let catalog: Value = read_json_file(&get_codex_model_catalog_path()).expect("read catalog");
         assert_eq!(
             catalog["ccSwitchRoutingDependencyFingerprint"],
@@ -25963,6 +27341,58 @@ wire_api = "responses"
         assert_eq!(
             cache["ccSwitchRoutingDependencyFingerprint"],
             "fingerprint-v2"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn multirouter_projection_only_clears_private_models_from_a_managed_history_alias() {
+        let _guard = TestHomeGuard::new();
+        let settings = json!({
+            "modelCatalog": {"models": [{"model": "qwen3.8"}]},
+            "codexRouting": {"schemaVersion": 2, "enabled": true, "routes": []},
+            "codexRoutingProjection": {"dependencyFingerprint": "history-alias"}
+        });
+        let config = r#"model_provider = "codex_model_router_v2"
+
+[model_providers.codex_model_router_v2]
+base_url = "http://127.0.0.1:15721/v1"
+wire_api = "responses"
+
+[model_providers.custom]
+base_url = "https://user-provider.example.invalid/v1"
+models = [{ model = "stale-model" }]
+"#;
+        write_codex_live_config_atomic(Some(config)).unwrap();
+        let unmarked = publish_codex_multirouter_projection(&settings).unwrap();
+        assert!(unmarked.config_verified);
+        let observed: DocumentMut = read_codex_config_text().unwrap().parse().unwrap();
+        let observed_alias = &observed["model_providers"]["custom"];
+        assert!(observed_alias.get("models").is_some());
+        assert!(!codex_provider_table_has_custom_history_alias_marker(
+            observed_alias
+        ));
+
+        let mut document = observed;
+        let alias = &mut document["model_providers"]["custom"];
+        alias["base_url"] = toml_edit::value("http://127.0.0.1:15721/v1");
+        mark_codex_custom_history_proxy_alias(alias).unwrap();
+        write_codex_live_config_atomic(Some(&document.to_string())).unwrap();
+        let drifted = read_back_codex_multirouter_projection_impl(&settings, None).unwrap();
+        assert!(drifted.catalog_verified);
+        assert!(!drifted.config_verified);
+
+        let repaired = publish_codex_multirouter_projection(&settings).unwrap();
+        assert!(repaired.config_verified);
+        let observed: DocumentMut = read_codex_config_text().unwrap().parse().unwrap();
+        let observed_alias = &observed["model_providers"]["custom"];
+        assert!(observed_alias.get("models").is_none());
+        assert!(codex_provider_table_has_custom_history_alias_marker(
+            observed_alias
+        ));
+        assert_eq!(
+            observed_alias["base_url"].as_str(),
+            Some("http://127.0.0.1:15721/v1")
         );
     }
 
@@ -26408,15 +27838,13 @@ wire_api = "responses"
         let verified = publish_codex_multirouter_projection(&settings).unwrap();
         assert!(verified.config_verified && verified.catalog_verified && verified.cache_verified);
         let config = read_codex_config_text().unwrap();
-        let revision = codex_model_catalog_revision_from_config(&config).unwrap();
+        let revision = codex_empty_catalog_revision_from_config(&config).unwrap();
         let wrong_revision = format!("sha256-{}", "0".repeat(64));
-        for replacement in [
-            String::new(),
-            format!(" {CODEX_CATALOG_REVISION_COMMENT} {wrong_revision}"),
-        ] {
-            let drifted = config.replace(
-                &format!(" {CODEX_CATALOG_REVISION_COMMENT} {revision}"),
-                &replacement,
+        for replacement in [None, Some(wrong_revision.as_str())] {
+            let drifted = replace_codex_empty_catalog_revision_marker(&config, replacement);
+            assert_eq!(
+                codex_model_catalog_revision_from_config(&drifted).as_deref(),
+                replacement
             );
             write_codex_live_config_atomic(Some(&drifted)).unwrap();
             let readback = read_back_codex_multirouter_projection_impl(&settings, None).unwrap();
@@ -26554,6 +27982,7 @@ wire_api = "responses"
     #[serial]
     fn orchestration_save_projects_and_removes_models_from_every_codex_picker_file() {
         let _home = TestHomeGuard::new();
+        let _cli = TestCodexCliPathGuard::new(None);
         let db = crate::database::Database::memory().expect("memory database");
         let mut source = Provider::with_id(
             "source".into(),
@@ -26577,11 +28006,11 @@ wire_api = "responses"
         );
         db.save_provider("codex", &source).unwrap();
         db.save_provider("codex", &router).unwrap();
-        write_codex_live_config_atomic(Some(
+        write_codex_live_config_atomic(Some(&with_legacy_desktop_declaration(
             "model_provider = \"codex_model_router_v2\"\n\
              [model_providers.codex_model_router_v2]\n\
              base_url = \"http://127.0.0.1:15721/v1\"\nwire_api = \"responses\"\n",
-        ))
+        )))
         .unwrap();
         seed_codex_models_cache(json!([]));
         let mut settings = crate::orchestration::fixture();
@@ -26670,6 +28099,7 @@ wire_api = "responses"
     #[serial]
     fn multirouter_included_models_reach_every_picker_projection_without_inventory_loss() {
         let _home = TestHomeGuard::new();
+        let _cli = TestCodexCliPathGuard::new(None);
         let db = crate::database::Database::memory().expect("memory database");
         let mut source = Provider::with_id(
             "curated-source".to_string(),
@@ -26711,11 +28141,11 @@ wire_api = "responses"
             None,
         );
         db.save_provider("codex", &router).expect("save router");
-        write_codex_live_config_atomic(Some(
+        write_codex_live_config_atomic(Some(&with_legacy_desktop_declaration(
             "model_provider = \"codex_model_router_v2\"\n\
              [model_providers.codex_model_router_v2]\n\
              base_url = \"http://127.0.0.1:15721/v1\"\nwire_api = \"responses\"\n",
-        ))
+        )))
         .expect("seed live config");
         seed_codex_models_cache(json!([
             {"slug": "official-only"},
@@ -26840,6 +28270,7 @@ wire_api = "responses"
     fn included_model_reasoning_fixture_reaches_all_picker_projections_without_cross_provider_leaks(
     ) {
         let _home = TestHomeGuard::new();
+        let _cli = TestCodexCliPathGuard::new(None);
         let fixture: Value = serde_json::from_str(include_str!(
             "../../tests/fixtures/codexIncludedModelReasoning.json"
         ))
@@ -26928,13 +28359,13 @@ wire_api = "responses"
             );
             db.save_provider("codex", &router)
                 .expect("save fixture router");
-            write_codex_live_config_atomic(Some(
+            write_codex_live_config_atomic(Some(&with_legacy_desktop_declaration(
                 r#"model_provider = "codex_model_router_v2"
 [model_providers.codex_model_router_v2]
 base_url = "http://127.0.0.1:15721/v1"
 wire_api = "responses"
 "#,
-            ))
+            )))
             .expect("seed live config");
             // Generic OpenAI-compatible relays intentionally derive GPT facts
             // from the trusted official cache. Seed that source with the exact
@@ -27282,6 +28713,7 @@ wire_api = "responses"
     #[serial]
     fn multirouter_provider_blocks_reach_every_picker_projection_with_stale_model_order() {
         let _home = TestHomeGuard::new();
+        let _cli = TestCodexCliPathGuard::new(None);
         let db = crate::database::Database::memory().expect("memory database");
         for (id, name, models) in [
             (
@@ -27328,13 +28760,13 @@ wire_api = "responses"
             None,
         );
         db.save_provider("codex", &router).expect("save router");
-        write_codex_live_config_atomic(Some(
+        write_codex_live_config_atomic(Some(&with_legacy_desktop_declaration(
             r#"model_provider = "codex_model_router_v2"
 [model_providers.codex_model_router_v2]
 base_url = "http://127.0.0.1:15721/v1"
 wire_api = "responses"
 "#,
-        ))
+        )))
         .expect("seed live config");
         seed_codex_models_cache(json!([
             {"slug": "beta-first", "priority": 0}, {"slug": "alpha-first", "priority": 1}
@@ -28249,6 +29681,29 @@ wire_api = "responses"
             OfficialCatalogRefreshScope::ActiveRouter.verify_live_config(router, base),
             Ok(())
         );
+
+        let valid_marker = "# ccswitch-empty-model-catalog-revision: sha256-0000000000000000000000000000000000000000000000000000000000000000";
+        for scope in [
+            OfficialCatalogRefreshScope::Takeover,
+            OfficialCatalogRefreshScope::ActiveRouter,
+        ] {
+            let marker_only = format!("{router}{valid_marker}");
+            assert_eq!(scope.verify_live_config(&marker_only, base), Ok(()));
+            let marker_with_external =
+                format!("{router}model_catalog_json = \"user-models.json\"\n{valid_marker}");
+            assert_eq!(
+                scope.verify_live_config(&marker_with_external, base),
+                Ok(()),
+                "valid empty-catalog marker should preserve ownership despite an external pointer"
+            );
+            let malformed_marker = format!(
+                "{router}model_catalog_json = \"user-models.json\"\n# ccswitch-empty-model-catalog-revision: sha256-not-a-digest"
+            );
+            assert_eq!(
+                scope.verify_live_config(&malformed_marker, base),
+                Err("catalog_not_cc_switch_owned")
+            );
+        }
     }
 
     #[test]

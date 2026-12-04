@@ -21,8 +21,8 @@ use crate::codex_config::{
 };
 use crate::codex_multirouter::catalog::{CatalogModelIndex, CatalogModelLookup};
 use crate::proxy::codex_turn_recovery::{
-    valid_continuation_identifier, ObservedUsageLimitTurn, ProxyUsageLimitTurn,
-    UnreadyUsageLimitTurn,
+    proxy_recovery_request_model, valid_continuation_identifier, ObservedUsageLimitTurn,
+    ProxyUsageLimitTurn, UnreadyUsageLimitTurn,
 };
 
 #[cfg(any(target_os = "windows", test))]
@@ -39,7 +39,7 @@ const CDP_COMMAND_TIMEOUT: Duration = Duration::from_secs(4);
 const CODEX_CONTINUATION_PREPARATION_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) const CODEX_CONTINUATION_ACK_TIMEOUT: Duration = Duration::from_secs(20);
 // Native process/listener probes share the configured monitor's eight-second budget.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
 pub(crate) const CODEX_NATIVE_QUERY_TIMEOUT: Duration = Duration::from_secs(8);
 const MODEL_PICKER_PATCH_KEY: &str = "__ccSwitchCodexAppCompatibilityV9";
 const REMEMBERED_CODEX_DESKTOP_EXECUTABLE_FILENAME: &str = "codex-desktop-executable.json";
@@ -168,15 +168,7 @@ async fn sync_codex_request_health_warnings() -> Result<usize, String> {
         patch_key = MODEL_PICKER_PATCH_KEY,
     );
     let mut updated_targets = 0usize;
-    for port in candidate_debug_ports(DEFAULT_CODEX_DEBUG_PORT) {
-        let targets = match list_cdp_targets(port).await {
-            Ok(targets) => targets,
-            Err(_) => continue,
-        };
-        let targets = match pick_codex_page_targets_async(&targets, port).await {
-            Ok(targets) => targets,
-            Err(_) => continue,
-        };
+    for (_, targets) in discover_codex_page_targets().await.pages_by_port {
         for target in targets {
             let Some(websocket_url) = target.web_socket_debugger_url.as_deref() else {
                 continue;
@@ -441,29 +433,28 @@ fn resolve_codex_model_picker_catalog(
 /// - 若发现已开放 CDP 的 Codex renderer，会触发新版历史目录同步并修复模型菜单；
 /// - 若未发现 CDP 且 Codex 未运行，会以 remote debugging 参数启动 Codex。
 pub async fn unlock_codex_model_picker() -> Result<CodexModelPickerUnlockResult, String> {
+    unlock_codex_model_picker_with_launch_port(DEFAULT_CODEX_DEBUG_PORT).await
+}
+
+pub(crate) async fn unlock_codex_model_picker_with_launch_port(
+    launch_port: u16,
+) -> Result<CodexModelPickerUnlockResult, String> {
     let (catalog, catalog_released) =
         resolve_codex_model_picker_catalog(load_cc_switch_model_catalog_projection_outcome())?;
-    let attempted_ports = candidate_debug_ports(DEFAULT_CODEX_DEBUG_PORT);
+    let discovery = discover_codex_page_targets().await;
 
     if let Some(result) =
-        try_inject_on_candidate_ports_with_state(&catalog, &attempted_ports, catalog_released, None)
-            .await
+        try_inject_on_discovered_targets(&catalog, &discovery, catalog_released, None).await
     {
         return Ok(result);
     }
 
-    // A renderer target can be reachable over CDP while the compatibility
-    // script is still converging (or while one of its optional discovery
-    // hooks is unavailable). Distinguish that state from a plain Codex launch
-    // with no CDP port so the UI does not tell the user to restart a healthy,
-    // injectable process.
-    let renderer_port = first_codex_renderer_debug_port(&attempted_ports).await;
-    let running_main = detect_running_codex_main_process_async().await;
-    if let Some(running_main) = running_main {
+    if let Some(running_main) = detect_running_codex_desktop().await? {
         let remembered = remember_codex_desktop_executable(&running_main).ok();
         return Ok(CodexModelPickerUnlockResult {
-            attempted_ports,
-            debug_port: renderer_port,
+            debug_port: discovery.page_port().or(discovery.pending_port),
+            message: codex_renderer_injection_failure_message(&discovery).to_string(),
+            attempted_ports: discovery.attempted_ports,
             target_id: None,
             target_title: None,
             target_url: None,
@@ -483,23 +474,20 @@ pub async fn unlock_codex_model_picker() -> Result<CodexModelPickerUnlockResult,
             history_catalog_count: None,
             all_provider_history_patched: false,
             history_refresh_requested: false,
-            message: codex_renderer_injection_failure_message(renderer_port.is_some()).to_string(),
         });
+    }
+    if !discovery.complete || discovery.page_port().is_some() {
+        return Err("Codex Desktop changed or its connection could not be verified. Check again before launching Codex.".to_string());
     }
 
     let executable =
         resolve_codex_executable().ok_or_else(codex_desktop_executable_not_found_message)?;
-    launch_codex_with_debug_port(&executable, DEFAULT_CODEX_DEBUG_PORT)?;
+    launch_codex_with_debug_port(&executable, launch_port)?;
 
-    let mut last_result = None;
     for _ in 0..30 {
-        if let Some(result) = try_inject_on_candidate_ports_with_state(
-            &catalog,
-            &[DEFAULT_CODEX_DEBUG_PORT],
-            catalog_released,
-            None,
-        )
-        .await
+        let discovery = discover_codex_page_targets_at_ports(Some(&[launch_port])).await;
+        if let Some(result) =
+            try_inject_on_discovered_targets(&catalog, &discovery, catalog_released, None).await
         {
             return Ok(CodexModelPickerUnlockResult {
                 launched: true,
@@ -507,31 +495,12 @@ pub async fn unlock_codex_model_picker() -> Result<CodexModelPickerUnlockResult,
                 ..result
             });
         }
-        last_result = Some(CodexModelPickerUnlockResult {
-            attempted_ports: vec![DEFAULT_CODEX_DEBUG_PORT],
-            debug_port: Some(DEFAULT_CODEX_DEBUG_PORT),
-            target_id: None,
-            target_title: None,
-            target_url: None,
-            model_count: catalog.model_names.len(),
-            model_names: catalog.model_names.clone(),
-            injected: false,
-            launched: true,
-            codex_executable: Some(executable.display().to_string()),
-            history_sync_requested: false,
-            history_catalog_complete: None,
-            history_catalog_count: None,
-            all_provider_history_patched: false,
-            history_refresh_requested: false,
-            message: "Codex was launched with remote debugging; waiting for the renderer target."
-                .to_string(),
-        });
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 
-    Ok(last_result.unwrap_or(CodexModelPickerUnlockResult {
-        attempted_ports: vec![DEFAULT_CODEX_DEBUG_PORT],
-        debug_port: Some(DEFAULT_CODEX_DEBUG_PORT),
+    Ok(CodexModelPickerUnlockResult {
+        attempted_ports: vec![launch_port],
+        debug_port: Some(launch_port),
         target_id: None,
         target_title: None,
         target_url: None,
@@ -545,28 +514,23 @@ pub async fn unlock_codex_model_picker() -> Result<CodexModelPickerUnlockResult,
         history_catalog_count: None,
         all_provider_history_patched: false,
         history_refresh_requested: false,
-        message: "Codex was launched, but no injectable renderer target appeared before timeout."
-            .to_string(),
-    }))
+        message: "Codex launched with remote debugging. The renderer connection is still pending. Check again to retry.".to_string(),
+    })
 }
 
-async fn first_codex_renderer_debug_port(ports: &[u16]) -> Option<u16> {
-    for port in ports {
-        let Ok(targets) = list_cdp_targets(*port).await else {
-            continue;
-        };
-        if pick_codex_page_targets_async(&targets, *port).await.is_ok() {
-            return Some(*port);
-        }
-    }
-    None
+pub(crate) async fn verified_codex_desktop_debug_port() -> Option<u16> {
+    discover_codex_page_targets().await.page_port()
 }
 
-fn codex_renderer_injection_failure_message(cdp_target_seen: bool) -> &'static str {
-    if cdp_target_seen {
-        "Codex renderer target detected on a CDP port, but the compatibility layer did not finish installing. Retry the renderer compatibility check before restarting Codex."
+fn codex_renderer_injection_failure_message(discovery: &CodexCdpDiscovery) -> &'static str {
+    if discovery.page_port().is_some() {
+        "Codex renderer target detected on a CDP port. The compatibility layer is still pending. Retry the renderer compatibility check."
+    } else if discovery.pending_port.is_some() {
+        "Codex Desktop's debugging listener is available. The renderer is still connecting. Check again to retry."
+    } else if !discovery.complete {
+        "CCSwitchMulti could not verify the Codex Desktop debugging connection. Check again to retry."
     } else {
-        "Codex App is already running without an injectable CDP port. Fully quit Codex, then launch it from CCSwitchMulti so the history catalog and model compatibility layer can be installed."
+        "Codex Desktop is already running without an injectable CDP port. Fully quit Codex Desktop, then launch it from CCSwitchMulti to enable the connection."
     }
 }
 
@@ -575,7 +539,10 @@ fn codex_renderer_injection_failure_message(cdp_target_seen: bool) -> &'static s
 /// 这个入口不属于系统自启注册流程；调用方必须先读取独立设置。已有 Codex
 /// 主进程时保持幂等，不重复拉起或干扰现有会话。
 pub(crate) fn launch_codex_desktop_with_ccswitch(enabled: bool) -> Result<bool, String> {
-    let codex_running = is_codex_desktop_running();
+    if !enabled {
+        return Ok(false);
+    }
+    let codex_running = checked_running_codex_desktop()?.is_some();
     if !should_launch_codex_desktop_with_ccswitch(enabled, codex_running) {
         return Ok(false);
     }
@@ -621,7 +588,19 @@ fn codex_catalog_path_from_live_snapshot(
     config_text: &str,
     config_dir: &Path,
 ) -> Result<Option<PathBuf>, String> {
+    let empty_catalog_marker =
+        crate::codex_config::codex_empty_catalog_marker_is_valid(config_text);
     let Some(pointer) = config.get("model_catalog_json") else {
+        // Codex 0.173+ rejects a native catalog containing `models = []`.
+        // CCSwitch therefore omits its managed pointer for a canonical empty
+        // catalog and carries only this standalone revision marker. Resolve
+        // that marker to the managed file so the Desktop renderer sees the
+        // authoritative empty catalog instead of stale cache/inline rows.
+        if empty_catalog_marker {
+            return Ok(Some(config_dir.join(
+                crate::codex_config::CC_SWITCH_CODEX_MODEL_CATALOG_FILENAME,
+            )));
+        }
         return Ok(None);
     };
     let pointer = pointer
@@ -629,6 +608,21 @@ fn codex_catalog_path_from_live_snapshot(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| "The active Codex catalog pointer is malformed".to_string())?;
+    // A canonical empty catalog intentionally omits CCSwitch's native pointer
+    // on current Codex runtimes. When a user-owned pointer is present alongside
+    // the standalone marker, preserve that pointer in config.toml but keep the
+    // CCSwitch canonical empty catalog authoritative for the renderer. A
+    // CCSwitch-owned pointer still follows the normal containment/revision
+    // resolution path below.
+    let pointer_is_cc_switch_owned = Path::new(pointer)
+        .file_name()
+        .and_then(|name| name.to_str())
+        == Some(crate::codex_config::CC_SWITCH_CODEX_MODEL_CATALOG_FILENAME);
+    if empty_catalog_marker && !pointer_is_cc_switch_owned {
+        return Ok(Some(config_dir.join(
+            crate::codex_config::CC_SWITCH_CODEX_MODEL_CATALOG_FILENAME,
+        )));
+    }
     let resolved = crate::codex_config::resolve_cc_switch_catalog_path(config_text, config_dir);
     if resolved.is_none()
         && Path::new(pointer)
@@ -930,12 +924,13 @@ pub(crate) async fn try_inject_on_guardian_targets(
     {
         return None;
     }
-    try_inject_on_candidate_ports_with_state(catalog, &[port], false, Some(websocket_urls)).await
+    let discovery = discover_codex_page_targets_at_ports(Some(&[port])).await;
+    try_inject_on_discovered_targets(catalog, &discovery, false, Some(websocket_urls)).await
 }
 
-async fn try_inject_on_candidate_ports_with_state(
+async fn try_inject_on_discovered_targets(
     catalog: &CodexModelCatalogProjection,
-    ports: &[u16],
+    discovery: &CodexCdpDiscovery,
     catalog_released: bool,
     websocket_urls: Option<&[&str]>,
 ) -> Option<CodexModelPickerUnlockResult> {
@@ -943,15 +938,7 @@ async fn try_inject_on_candidate_ports_with_state(
         websocket_urls.map(|urls| urls.iter().copied().collect());
     let launch_timezone =
         crate::codex_egress_timezone::resolve_launch_timezone(&crate::settings::get_settings());
-    for port in ports {
-        let targets = match list_cdp_targets(*port).await {
-            Ok(targets) => targets,
-            Err(_) => continue,
-        };
-        let targets = match pick_codex_page_targets_async(&targets, *port).await {
-            Ok(targets) => targets,
-            Err(_) => continue,
-        };
+    for (port, targets) in &discovery.pages_by_port {
         let script = build_model_picker_unlock_script_with_state(catalog, catalog_released);
         let mut injected_target = None;
         let mut compatibility_evidence = CodexAppCompatibilityEvidence::default();
@@ -994,17 +981,19 @@ async fn try_inject_on_candidate_ports_with_state(
             codex_renderer_runtime_fingerprint(),
         );
         return Some(CodexModelPickerUnlockResult {
-            attempted_ports: ports.to_vec(),
+            attempted_ports: discovery.attempted_ports.clone(),
             debug_port: Some(*port),
-            target_id: Some(target.id),
-            target_title: Some(target.title),
-            target_url: Some(target.url),
+            target_id: Some(target.id.clone()),
+            target_title: Some(target.title.clone()),
+            target_url: Some(target.url.clone()),
             model_count: catalog.model_names.len(),
             model_names: catalog.model_names.clone(),
             injected: true,
             launched: false,
-            codex_executable: detect_running_codex_main_process_async()
+            codex_executable: detect_running_codex_desktop()
                 .await
+                .ok()
+                .flatten()
                 .map(|path| path.display().to_string()),
             history_sync_requested: compatibility_evidence.history_sync_requested,
             history_catalog_complete: compatibility_evidence.history_catalog_complete,
@@ -1040,13 +1029,13 @@ async fn try_inject_on_candidate_ports_with_state(
     None
 }
 
-/// 生成去重后的 CDP 端口探测列表。
-pub(crate) fn candidate_debug_ports(preferred: u16) -> Vec<u16> {
-    let mut ports = vec![preferred, DEFAULT_CODEX_DEBUG_PORT, 9222, 9223, 9230, 9231];
-    ports.sort_unstable();
-    ports.dedup();
-    ports
-}
+const CDP_LOOPBACK_ENDPOINTS: [IpAddr; 2] = [
+    IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+    IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+];
+
+#[cfg(any(target_os = "windows", test))]
+const MAX_CODEX_CDP_DISCOVERY_PORTS: usize = 16;
 
 /// 查询 CDP 页面 target。
 fn codex_cdp_http_client() -> Result<reqwest::Client, String> {
@@ -1065,22 +1054,6 @@ async fn run_codex_native_query<T: Send + 'static>(
     // Child deadlines are enforced by the shared runner. Offload native queries
     // rather than blocking the guardian/CDP executor while that deadline elapses.
     tokio::task::spawn_blocking(query).await.ok()
-}
-
-pub(crate) async fn list_cdp_targets(debug_port: u16) -> Result<Vec<CdpTarget>, String> {
-    let client = codex_cdp_http_client()?;
-    list_cdp_targets_with_endpoint_checks(
-        debug_port,
-        |endpoint| async move {
-            run_codex_native_query(move || {
-                codex_debug_endpoint_has_verified_desktop_listener(debug_port, endpoint)
-            })
-            .await
-            .unwrap_or(false)
-        },
-        |endpoint| read_cdp_targets(&client, debug_port, endpoint),
-    )
-    .await
 }
 
 async fn read_cdp_targets(
@@ -1102,23 +1075,31 @@ async fn read_cdp_targets(
         .map_err(|error| format!("{url}: invalid target JSON: {error}"))
 }
 
-pub(crate) struct GuardianCdpDiscovery {
+#[derive(Default)]
+pub(crate) struct CodexCdpDiscovery {
     pub(crate) pages_by_port: Vec<(u16, Vec<CdpTarget>)>,
     pub(crate) complete: bool,
+    pub(crate) pending_port: Option<u16>,
+    attempted_ports: Vec<u16>,
 }
 
-pub(crate) async fn discover_codex_page_targets_for_guardian(
-    ports: &[u16],
-) -> GuardianCdpDiscovery {
+impl CodexCdpDiscovery {
+    fn page_port(&self) -> Option<u16> {
+        self.pages_by_port.first().map(|(port, _)| *port)
+    }
+}
+
+pub(crate) async fn discover_codex_page_targets() -> CodexCdpDiscovery {
+    discover_codex_page_targets_at_ports(None).await
+}
+
+async fn discover_codex_page_targets_at_ports(ports: Option<&[u16]>) -> CodexCdpDiscovery {
     #[cfg(target_os = "windows")]
     {
         let Ok(client) = codex_cdp_http_client() else {
-            return GuardianCdpDiscovery {
-                pages_by_port: Vec::new(),
-                complete: false,
-            };
+            return CodexCdpDiscovery::default();
         };
-        discover_guardian_cdp_targets_with_snapshots(
+        discover_cdp_targets_with_snapshots(
             ports,
             read_windows_cdp_listener_snapshot,
             |port, endpoint| read_cdp_targets(&client, port, endpoint),
@@ -1127,79 +1108,131 @@ pub(crate) async fn discover_codex_page_targets_for_guardian(
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let mut pages_by_port = Vec::new();
-        for &port in ports {
-            let Ok(targets) = list_cdp_targets(port).await else {
-                continue;
-            };
-            let Ok(pages) = pick_codex_page_targets_async(&targets, port).await else {
-                continue;
-            };
-            pages_by_port.push((port, pages));
-        }
-        GuardianCdpDiscovery {
-            pages_by_port,
-            complete: true,
-        }
+        let Ok(client) = codex_cdp_http_client() else {
+            return CodexCdpDiscovery::default();
+        };
+        let ports = ports.unwrap_or(&[9222, 9223, DEFAULT_CODEX_DEBUG_PORT, 9230, 9231]);
+        discover_cdp_targets_on_unix_ports(
+            ports,
+            |port| async move {
+                run_codex_native_query(move || probe_unix_cdp_listener(port))
+                    .await
+                    .ok_or(())?
+            },
+            |port, endpoint| read_cdp_targets(&client, port, endpoint),
+        )
+        .await
     }
 }
 
-#[cfg(any(target_os = "windows", test))]
-async fn discover_guardian_cdp_targets_with_snapshots<S, Q, H, R>(
+#[cfg(any(not(target_os = "windows"), test))]
+async fn discover_cdp_targets_on_unix_ports<S, Q, H, R>(
     ports: &[u16],
+    mut read_listener: S,
+    read_targets: H,
+) -> CodexCdpDiscovery
+where
+    S: FnMut(u16) -> Q,
+    Q: std::future::Future<Output = Result<Option<Vec<u32>>, ()>>,
+    H: Fn(u16, IpAddr) -> R,
+    R: std::future::Future<Output = Result<Vec<CdpTarget>, String>>,
+{
+    let mut discovery = CodexCdpDiscovery {
+        complete: true,
+        attempted_ports: ports.to_vec(),
+        ..Default::default()
+    };
+    for &port in ports {
+        let owners = match read_listener(port).await {
+            Ok(Some(owners)) => owners,
+            Ok(None) => continue,
+            Err(()) => {
+                discovery.complete = false;
+                continue;
+            }
+        };
+        // The Unix native query verifies every listener on the port. Keep
+        // the shared transport checks binding each target to its HTTP origin.
+        let pages = list_cdp_targets_with_endpoint_checks(
+            port,
+            |_| futures::future::ready(true),
+            |endpoint| read_targets(port, endpoint),
+        )
+        .await;
+        match pages {
+            Ok(pages) => {
+                if read_listener(port).await == Ok(Some(owners)) {
+                    discovery.pages_by_port.push((port, pages));
+                } else {
+                    discovery.complete = false;
+                }
+            }
+            Err(_) => {
+                discovery.pending_port.get_or_insert(port);
+                discovery.complete = false;
+            }
+        }
+    }
+    discovery
+}
+
+#[cfg(any(target_os = "windows", test))]
+async fn discover_cdp_targets_with_snapshots<S, Q, H, R>(
+    ports: Option<&[u16]>,
     mut read_snapshot: S,
     read_targets: H,
-) -> GuardianCdpDiscovery
+) -> CodexCdpDiscovery
 where
-    S: FnMut(Vec<u16>) -> Q,
+    S: FnMut(Option<Vec<u16>>) -> Q,
     Q: std::future::Future<Output = Option<WindowsCdpListenerSnapshot>>,
     H: Fn(u16, IpAddr) -> R,
     R: std::future::Future<Output = Result<Vec<CdpTarget>, String>>,
 {
-    let mut discovery = GuardianCdpDiscovery {
-        pages_by_port: Vec::new(),
-        complete: true,
-    };
-    if ports.is_empty() {
-        return discovery;
-    }
     // Bound native discovery work independently of the number of candidate ports.
-    let Some(before_http) = read_snapshot(ports.to_vec()).await else {
-        discovery.complete = false;
-        return discovery;
+    let Some(before_http) = read_snapshot(ports.map(<[u16]>::to_vec)).await else {
+        return CodexCdpDiscovery::default();
+    };
+    let (mut attempted_ports, mut complete) = before_http.verified_ports();
+    if attempted_ports.len() > MAX_CODEX_CDP_DISCOVERY_PORTS {
+        attempted_ports.truncate(MAX_CODEX_CDP_DISCOVERY_PORTS);
+        complete = false;
+    }
+    let mut discovery = CodexCdpDiscovery {
+        attempted_ports,
+        complete,
+        ..Default::default()
     };
     let verification = &before_http;
     let read_targets = &read_targets;
-    let found = futures::future::join_all(ports.iter().copied().map(|port| async move {
-        let mut verified_endpoint = false;
-        let pages = list_cdp_targets_with_endpoint_checks(
-            port,
-            |endpoint| {
-                let verified = verification.verified_owners(port, endpoint).is_some();
-                verified_endpoint |= verified;
-                futures::future::ready(verified)
-            },
-            |endpoint| read_targets(port, endpoint),
-        )
-        .await;
-        (port, pages, verified_endpoint)
-    }))
+    let found = futures::future::join_all(discovery.attempted_ports.iter().copied().map(
+        |port| async move {
+            let pages = list_cdp_targets_with_endpoint_checks(
+                port,
+                |endpoint| {
+                    futures::future::ready(verification.verified_owners(port, endpoint).is_some())
+                },
+                |endpoint| read_targets(port, endpoint),
+            )
+            .await;
+            (port, pages)
+        },
+    ))
     .await;
     let mut discovered = Vec::new();
-    for (port, pages, verified_endpoint) in found {
+    for (port, pages) in found {
         match pages {
             Ok(pages) => discovered.push((port, pages)),
-            // A missing listener is a known empty port. A verified listener with no
-            // readable Codex page may still be starting up or have failed discovery.
-            Err(_) if verified_endpoint => discovery.complete = false,
-            Err(_) => {}
+            Err(_) => {
+                discovery.pending_port.get_or_insert(port);
+                discovery.complete = false;
+            }
         }
     }
     if discovered.is_empty() {
         return discovery;
     }
     let successful_ports = discovered.iter().map(|(port, _)| *port).collect();
-    let Some(after_http) = read_snapshot(successful_ports).await else {
+    let Some(after_http) = read_snapshot(Some(successful_ports)).await else {
         discovery.complete = false;
         return discovery;
     };
@@ -1233,12 +1266,8 @@ where
     T: std::future::Future<Output = Result<Vec<CdpTarget>, String>>,
     U: std::future::Future<Output = bool>,
 {
-    let endpoints = [
-        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-    ];
     let mut errors = Vec::new();
-    for endpoint in endpoints {
+    for endpoint in CDP_LOOPBACK_ENDPOINTS {
         // An unknown IPv4 owner cannot authorize HTTP or a WebSocket there,
         // but must not prevent trying a separately verified IPv6 endpoint.
         if !verify_listener(endpoint).await {
@@ -1287,17 +1316,8 @@ fn cdp_websocket_url_is_local(websocket_url: &str, debug_port: u16) -> bool {
     cdp_websocket_endpoint(websocket_url, debug_port).is_some()
 }
 
-pub(crate) async fn pick_codex_page_targets_async(
-    targets: &[CdpTarget],
-    debug_port: u16,
-) -> Result<Vec<CdpTarget>, String> {
-    let targets = targets.to_vec();
-    run_codex_native_query(move || pick_codex_page_targets(&targets, debug_port))
-        .await
-        .unwrap_or_else(|| Err("Codex native listener query failed".to_string()))
-}
-
-pub(crate) fn pick_codex_page_targets(
+#[cfg(test)]
+fn pick_codex_page_targets(
     targets: &[CdpTarget],
     debug_port: u16,
 ) -> Result<Vec<CdpTarget>, String> {
@@ -1369,7 +1389,7 @@ fn target_matches_codex_desktop(target: &CdpTarget, verified_listener: bool) -> 
             && matches!(url.path(), "/" | "/index.html"))
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(test)]
 fn parse_cdp_listener_process_ids(output: &str) -> Vec<u32> {
     output
         .lines()
@@ -1383,7 +1403,7 @@ fn parse_cdp_listener_process_ids(output: &str) -> Vec<u32> {
         .collect()
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(test)]
 fn cdp_listener_belongs_to_verified_codex_shell(
     listener_pids: &[u32],
     processes: &[crate::commands::CodexAppServerProcessDiagnostics],
@@ -1429,7 +1449,7 @@ fn cdp_listener_address_covers_endpoint(listener: IpAddr, endpoint: IpAddr) -> b
     }
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(test)]
 fn cdp_endpoint_listener_queries_verify_codex_shell(
     listener_output: Option<&str>,
     processes: Option<&[crate::commands::CodexAppServerProcessDiagnostics]>,
@@ -1469,13 +1489,13 @@ fn cdp_endpoint_listener_queries_verify_codex_shell(
 #[cfg(any(target_os = "windows", test))]
 struct WindowsCdpListenerSnapshot {
     listeners: HashMap<u16, Vec<(IpAddr, u32)>>,
-    shell_pids: BTreeSet<u32>,
+    shells: HashMap<u32, Option<(String, String)>>,
 }
 
 #[cfg(any(target_os = "windows", test))]
 impl WindowsCdpListenerSnapshot {
     fn parse(
-        ports: &[u16],
+        ports: Option<&[u16]>,
         listener_output: Option<&str>,
         processes: Option<&[crate::commands::CodexAppServerProcessDiagnostics]>,
     ) -> Option<Self> {
@@ -1488,25 +1508,47 @@ impl WindowsCdpListenerSnapshot {
             let (port, owner) = line.split_once('|')?;
             let (address, pid) = owner.split_once('|')?;
             let port: u16 = port.parse().ok()?;
-            let address: IpAddr = address.parse().ok()?;
+            let address: IpAddr = address
+                .split_once('%')
+                .filter(|(ip, scope)| ip.contains(':') && scope.parse::<u32>().is_ok())
+                .map_or(address, |(ip, _)| ip)
+                .parse()
+                .ok()?;
             let pid: u32 = pid.parse().ok()?;
-            if !ports.contains(&port) || pid == 0 {
+            if ports.is_some_and(|ports| !ports.contains(&port)) || port == 0 || pid == 0 {
                 return None;
             }
-            listeners.entry(port).or_default().push((address, pid));
+            if CDP_LOOPBACK_ENDPOINTS
+                .iter()
+                .any(|endpoint| cdp_listener_address_covers_endpoint(address, *endpoint))
+            {
+                listeners.entry(port).or_default().push((address, pid));
+            }
         }
-        let shell_pids = processes?
+        let shells = processes?
             .iter()
             .filter(|process| !process.is_app_server)
-            .map(|process| process.pid)
+            .map(|process| {
+                let identity = process
+                    .executable_path
+                    .as_ref()
+                    .zip(process.started_at.as_ref())
+                    .filter(|(path, start)| {
+                        !path.is_empty()
+                            && chrono::DateTime::parse_from_rfc3339(start).is_ok()
+                            && process
+                                .command_line
+                                .as_ref()
+                                .is_some_and(|line| !line.is_empty())
+                    })
+                    .map(|(path, start)| (path.clone(), start.clone()));
+                (process.pid, identity)
+            })
             .collect();
-        Some(Self {
-            listeners,
-            shell_pids,
-        })
+        Some(Self { listeners, shells })
     }
 
-    fn verified_owners(&self, port: u16, endpoint: IpAddr) -> Option<BTreeSet<u32>> {
+    fn verified_owners(&self, port: u16, endpoint: IpAddr) -> Option<Vec<(u32, &str, &str)>> {
         if !endpoint.is_loopback() {
             return None;
         }
@@ -1517,11 +1559,44 @@ impl WindowsCdpListenerSnapshot {
             .filter(|(address, _)| cdp_listener_address_covers_endpoint(*address, endpoint))
             .map(|(_, pid)| *pid)
             .collect();
-        (!owners.is_empty() && owners.is_subset(&self.shell_pids)).then_some(owners)
+        if owners.is_empty() {
+            return None;
+        }
+        owners
+            .into_iter()
+            .map(|pid| {
+                let (path, started_at) = self.shells.get(&pid)?.as_ref()?;
+                Some((pid, path.as_str(), started_at.as_str()))
+            })
+            .collect()
+    }
+
+    fn verified_ports(&self) -> (Vec<u16>, bool) {
+        let mut ports = Vec::new();
+        let mut complete = true;
+        for (&port, listeners) in &self.listeners {
+            let mut verified = false;
+            for endpoint in CDP_LOOPBACK_ENDPOINTS {
+                if self.verified_owners(port, endpoint).is_some() {
+                    verified = true;
+                } else if listeners.iter().any(|(address, pid)| {
+                    self.shells.contains_key(pid)
+                        && cdp_listener_address_covers_endpoint(*address, endpoint)
+                }) {
+                    // Ambiguous or unreadable owner for a Codex listener.
+                    complete = false;
+                }
+            }
+            if verified {
+                ports.push(port);
+            }
+        }
+        ports.sort_unstable();
+        (ports, complete)
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", test))]
 fn codex_cdp_listener_query_script(debug_port: u16) -> String {
     codex_cdp_listener_query_script_with_output(
         &format!("-LocalPort {debug_port}"),
@@ -1530,16 +1605,17 @@ fn codex_cdp_listener_query_script(debug_port: u16) -> String {
 }
 
 #[cfg(target_os = "windows")]
-fn codex_cdp_listener_snapshot_query_script(ports: &[u16]) -> String {
-    let ports = ports
-        .iter()
-        .map(u16::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
+fn codex_cdp_listener_snapshot_query_script(ports: Option<&[u16]>) -> String {
     // Filter after enumeration so missing ports in the batch cannot generate a partial CIM query.
-    let output = format!(
-        "$listeners | Where-Object {{ @({ports}) -contains $_.LocalPort }} | ForEach-Object {{ '{{0}}|{{1}}|{{2}}' -f $_.LocalPort, $_.LocalAddress, $_.OwningProcess }}"
-    );
+    let filter = ports.map_or_else(String::new, |ports| {
+        let ports = ports
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(" | Where-Object {{ @({ports}) -contains $_.LocalPort }}")
+    });
+    let output = format!("$listeners{filter} | ForEach-Object {{ '{{0}}|{{1}}|{{2}}' -f $_.LocalPort, $_.LocalAddress, $_.OwningProcess }}");
     codex_cdp_listener_query_script_with_output("", &output)
 }
 
@@ -1558,8 +1634,10 @@ if (@($listenerErrors | Where-Object {{ $_.CategoryInfo.Category -ne 'ObjectNotF
 }
 
 #[cfg(target_os = "windows")]
-async fn read_windows_cdp_listener_snapshot(ports: Vec<u16>) -> Option<WindowsCdpListenerSnapshot> {
-    let script = codex_cdp_listener_snapshot_query_script(&ports);
+async fn read_windows_cdp_listener_snapshot(
+    ports: Option<Vec<u16>>,
+) -> Option<WindowsCdpListenerSnapshot> {
+    let script = codex_cdp_listener_snapshot_query_script(ports.as_deref());
     let (processes, listeners) = tokio::join!(
         run_codex_native_query(crate::commands::query_codex_processes),
         run_codex_native_query(move || run_windows_cdp_listener_query(&script)),
@@ -1567,10 +1645,24 @@ async fn read_windows_cdp_listener_snapshot(ports: Vec<u16>) -> Option<WindowsCd
     let (processes, process_error) = processes?;
     let listeners = listeners.flatten()?;
     WindowsCdpListenerSnapshot::parse(
-        &ports,
+        ports.as_deref(),
         Some(&listeners),
         process_error.is_none().then_some(processes.as_slice()),
     )
+}
+
+// The remote owner flow does its own exact endpoint and config revalidation.
+// Supply the same verified candidates, including both address families.
+async fn verified_codex_debug_listener_ports() -> Option<Vec<u16>> {
+    #[cfg(target_os = "windows")]
+    {
+        let (ports, complete) = read_windows_cdp_listener_snapshot(None)
+            .await?
+            .verified_ports();
+        (complete && ports.len() <= MAX_CODEX_CDP_DISCOVERY_PORTS).then_some(ports)
+    }
+    #[cfg(not(target_os = "windows"))]
+    None
 }
 
 #[cfg(target_os = "windows")]
@@ -1587,7 +1679,7 @@ fn run_windows_cdp_listener_query(script: &str) -> Option<String> {
     String::from_utf8(output.stdout).ok()
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", test))]
 fn codex_debug_endpoint_has_verified_desktop_listener(debug_port: u16, endpoint: IpAddr) -> bool {
     let (processes, error) = crate::commands::query_codex_processes();
     let listener_output =
@@ -1599,55 +1691,187 @@ fn codex_debug_endpoint_has_verified_desktop_listener(debug_port: u16, endpoint:
     )
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(all(not(target_os = "windows"), test))]
 fn codex_debug_endpoint_has_verified_desktop_listener(debug_port: u16, endpoint: IpAddr) -> bool {
-    // Retain the conservative all-port native authority on non-Windows hosts.
-    if !endpoint.is_loopback() {
-        return false;
+    endpoint.is_loopback() && matches!(probe_unix_cdp_listener(debug_port), Ok(Some(_)))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn parse_unix_cdp_listener_pids(
+    status: Option<i32>,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Result<Vec<u32>, ()> {
+    let stdout = std::str::from_utf8(stdout).map_err(|_| ())?.trim();
+    if !stderr.is_empty() {
+        return Err(());
     }
-    let Some(output) = command_stdout_trimmed(Command::new("lsof").args([
-        "-nP",
-        "-a",
-        &format!("-iTCP:{debug_port}"),
-        "-sTCP:LISTEN",
-        "-Fp",
-    ])) else {
-        return false;
-    };
-    let listener_pids = parse_cdp_listener_process_ids(&output);
-    !listener_pids.is_empty()
-        && listener_pids.into_iter().all(|pid| {
-            let Some(args) = command_stdout_trimmed(Command::new("ps").args([
-                "-p",
-                &pid.to_string(),
-                "-o",
-                "args=",
-            ])) else {
-                return false;
-            };
-            if args.split_whitespace().any(|arg| {
-                let arg = arg.trim_matches('"');
-                arg == "--type" || arg.starts_with("--type=")
-            }) {
-                return false;
+    match (status, stdout.is_empty()) {
+        // lsof reports no matching entries with exit status 1 and no output.
+        (Some(0 | 1), true) => Ok(Vec::new()),
+        (Some(0), false) => stdout
+            .lines()
+            .map(|line| {
+                line.strip_prefix('p')
+                    .and_then(|pid| pid.parse::<u32>().ok())
+                    .filter(|pid| *pid != 0)
+                    .ok_or(())
+            })
+            .collect::<Result<BTreeSet<_>, _>>()
+            .map(|pids| pids.into_iter().collect()),
+        _ => Err(()),
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn confirm_linux_cdp_listener_absence(
+    debug_port: u16,
+    tcp4: impl std::io::BufRead,
+    tcp6: impl std::io::BufRead,
+    deadline: Instant,
+) -> Result<Option<Vec<u32>>, ()> {
+    fn require_no_listener(
+        mut table: impl std::io::BufRead,
+        debug_port: u16,
+        address_width: usize,
+        deadline: Instant,
+    ) -> Result<(), ()> {
+        let mut line = String::new();
+        table.read_line(&mut line).map_err(|_| ())?;
+        let mut columns = line.split_ascii_whitespace();
+        if !line.ends_with('\n')
+            || columns.next() != Some("sl")
+            || columns.next() != Some("local_address")
+            || !matches!(columns.next(), Some("rem_address" | "remote_address"))
+            || columns.next() != Some("st")
+        {
+            return Err(());
+        }
+        loop {
+            if Instant::now() >= deadline {
+                return Err(());
             }
-            #[cfg(target_os = "linux")]
-            let executable = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
-            #[cfg(target_os = "macos")]
-            let executable = command_stdout_trimmed(Command::new("ps").args([
-                "-p",
-                &pid.to_string(),
-                "-o",
-                "comm=",
-            ]))
-            .map(PathBuf::from);
-            executable.is_some_and(|path| canonical_codex_desktop_executable_path(&path).is_ok())
-        })
+            line.clear();
+            if table.read_line(&mut line).map_err(|_| ())? == 0 {
+                return Ok(());
+            }
+            let mut fields = line.split_ascii_whitespace();
+            let slot = fields.next().ok_or(())?;
+            let local = fields.next().ok_or(())?;
+            let remote = fields.next().ok_or(())?;
+            let state = fields.next().ok_or(())?;
+            let parse_address = |value: &str| {
+                let (address, port) = value.split_once(':').ok_or(())?;
+                if address.len() != address_width
+                    || !address.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    || port.len() != 4
+                {
+                    return Err(());
+                }
+                u16::from_str_radix(port, 16).map_err(|_| ())
+            };
+            if !line.ends_with('\n')
+                || slot
+                    .strip_suffix(':')
+                    .and_then(|slot| slot.parse::<u32>().ok())
+                    .is_none()
+                || state.len() != 2
+            {
+                return Err(());
+            }
+            let port = parse_address(local)?;
+            parse_address(remote)?;
+            let state = u8::from_str_radix(state, 16).map_err(|_| ())?;
+            if port == debug_port && state == 0x0a {
+                return Err(());
+            }
+        }
+    }
+
+    // The kernel tables describe the current network namespace. A listener on either
+    // family requires lsof ownership proof before HTTP, even on a non-loopback address.
+    require_no_listener(tcp4, debug_port, 8, deadline)?;
+    require_no_listener(tcp6, debug_port, 32, deadline)?;
+    Ok(None)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn probe_unix_cdp_listener(debug_port: u16) -> Result<Option<Vec<u32>>, ()> {
+    let deadline = Instant::now() + CODEX_NATIVE_QUERY_TIMEOUT;
+    // macOS GUI launches may omit the system administration tools from PATH.
+    let lsof = if cfg!(target_os = "macos") {
+        "/usr/sbin/lsof"
+    } else {
+        "lsof"
+    };
+    let output = command_output_with_timeout(
+        Command::new(lsof).args([
+            "-nP",
+            "-a",
+            &format!("-iTCP:{debug_port}"),
+            "-sTCP:LISTEN",
+            "-Fp",
+        ]),
+        deadline.saturating_duration_since(Instant::now()),
+    );
+    #[cfg(target_os = "linux")]
+    if output.is_none() && Instant::now() < deadline {
+        use std::fs::File;
+        use std::io::BufReader;
+        let tcp4 = BufReader::new(File::open("/proc/self/net/tcp").map_err(|_| ())?);
+        let tcp6 = BufReader::new(File::open("/proc/self/net/tcp6").map_err(|_| ())?);
+        return confirm_linux_cdp_listener_absence(debug_port, tcp4, tcp6, deadline);
+    }
+    let output = output.ok_or(())?;
+    let pids = parse_unix_cdp_listener_pids(output.status.code(), &output.stdout, &output.stderr)?;
+    let mut codex_owners = 0;
+    for &pid in &pids {
+        let ps_field = |field| {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(());
+            }
+            let output = command_output_with_timeout(
+                Command::new("ps").args(["-p", &pid.to_string(), "-o", field]),
+                remaining,
+            )
+            .ok_or(())?;
+            if !output.status.success() || !output.stderr.is_empty() {
+                return Err(());
+            }
+            let text = String::from_utf8(output.stdout).map_err(|_| ())?;
+            if text.trim().is_empty() {
+                return Err(());
+            }
+            Ok(text)
+        };
+        let args = ps_field("args=")?;
+        if args.split_whitespace().any(|arg| {
+            let arg = arg.trim_matches('"');
+            arg == "--type" || arg.starts_with("--type=")
+        }) {
+            continue;
+        }
+        #[cfg(target_os = "linux")]
+        let executable = std::fs::read_link(format!("/proc/{pid}/exe")).map_err(|_| ())?;
+        #[cfg(target_os = "macos")]
+        let executable = PathBuf::from(ps_field("comm=")?.trim());
+        if is_codex_desktop_executable_path(&executable) {
+            canonical_codex_desktop_executable_path(&executable).map_err(|_| ())?;
+            codex_owners += 1;
+        }
+    }
+    // Apply the same conservative all-port ownership requirement as before.
+    match codex_owners {
+        0 => Ok(None),
+        count if count == pids.len() => Ok(Some(pids)),
+        _ => Err(()),
+    }
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-fn codex_debug_endpoint_has_verified_desktop_listener(_debug_port: u16, _endpoint: IpAddr) -> bool {
-    false
+fn probe_unix_cdp_listener(_debug_port: u16) -> Result<Option<Vec<u32>>, ()> {
+    Err(())
 }
 
 /// Patch the current document through CDP. New-document registrations are
@@ -1863,12 +2087,15 @@ pub(crate) async fn inspect_codex_renderer_compatibility(
     probe_script: &str,
 ) -> Result<CodexRendererCompatibilityObservation, String> {
     let evaluation = evaluate_cdp_expression(websocket_url, probe_script).await?;
+    // A failed read is not an observation that the installed runtime is stale.
+    // Preserve that distinction so the guardian does not replace a working
+    // renderer compatibility layer during a transient CDP evaluation failure.
     if evaluation.pointer("/result/exceptionDetails").is_some() {
-        return Ok(CodexRendererCompatibilityObservation::default());
+        return Err("Codex renderer compatibility evaluation failed".to_string());
     }
-    let Some(value) = evaluation.pointer("/result/result/value") else {
-        return Ok(CodexRendererCompatibilityObservation::default());
-    };
+    let value = evaluation
+        .pointer("/result/result/value")
+        .ok_or_else(|| "Codex renderer returned no compatibility observation".to_string())?;
     let observation: CodexRendererCompatibilityObservation = serde_json::from_value(value.clone())
         .map_err(|_| "Codex renderer returned an invalid compatibility observation".to_string())?;
     if !observation.current && observation.picker_verification_issues.is_empty() {
@@ -2075,27 +2302,13 @@ async fn connect_cdp_runtime(
 /// Read the timezone from a currently running Codex renderer. This verifies the
 /// child-process `TZ` result instead of inferring it from Windows settings.
 pub(crate) async fn inspect_codex_runtime_timezone() -> Result<CodexRuntimeTimezone, String> {
-    let ports = candidate_debug_ports(DEFAULT_CODEX_DEBUG_PORT);
+    let discovery = discover_codex_page_targets().await;
     let expression = r#"(() => ({
       timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       utcOffsetMinutes: -new Date().getTimezoneOffset()
     }))()"#;
     let mut errors = Vec::new();
-    for port in ports {
-        let targets = match list_cdp_targets(port).await {
-            Ok(targets) => targets,
-            Err(error) => {
-                errors.push(format!("port {port}: {error}"));
-                continue;
-            }
-        };
-        let targets = match pick_codex_page_targets_async(&targets, port).await {
-            Ok(targets) => targets,
-            Err(error) => {
-                errors.push(format!("port {port}: {error}"));
-                continue;
-            }
-        };
+    for (port, targets) in &discovery.pages_by_port {
         for target in targets {
             let Some(websocket_url) = target.web_socket_debugger_url.as_deref() else {
                 continue;
@@ -2106,13 +2319,15 @@ pub(crate) async fn inspect_codex_runtime_timezone() -> Result<CodexRuntimeTimez
             }
         }
     }
-    if detect_running_codex_main_process_async().await.is_some() {
-        Err("Codex is running without an injectable CDP port; fully quit it and relaunch it from CCSwitchMulti before verifying the runtime timezone".to_string())
-    } else if errors.is_empty() {
-        Err("Codex Desktop is not running".to_string())
-    } else {
-        Err("Codex Desktop is not running on a CCSwitchMulti-managed debug port".to_string())
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
     }
+    let running = detect_running_codex_desktop().await?.is_some();
+    Err(if running {
+        codex_renderer_injection_failure_message(&discovery).to_string()
+    } else {
+        "Codex Desktop is not running".to_string()
+    })
 }
 
 /// 轻量 CDP websocket 会话，只处理 request/response。
@@ -2304,21 +2519,7 @@ pub(crate) async fn summarize_and_restart_codex_session(
         patch_key = MODEL_PICKER_PATCH_KEY,
     );
     let mut diagnostics = Vec::new();
-    for port in candidate_debug_ports(DEFAULT_CODEX_DEBUG_PORT) {
-        let targets = match list_cdp_targets(port).await {
-            Ok(targets) => targets,
-            Err(error) => {
-                diagnostics.push(format!("port {port}: {error}"));
-                continue;
-            }
-        };
-        let targets = match pick_codex_page_targets_async(&targets, port).await {
-            Ok(targets) => targets,
-            Err(error) => {
-                diagnostics.push(format!("port {port}: {error}"));
-                continue;
-            }
-        };
+    for (port, targets) in discover_codex_page_targets().await.pages_by_port {
         for target in targets {
             let Some(websocket_url) = target.web_socket_debugger_url.as_deref() else {
                 continue;
@@ -2546,6 +2747,7 @@ pub(crate) struct NativeUsageLimitSnapshot {
     pub(crate) unready_turns: Vec<UnreadyUsageLimitTurn>,
     pub(crate) conflicting_thread_ids: Vec<String>,
     pub(crate) stale_proxy_turns: Vec<ProxyUsageLimitTurn>,
+    pub(crate) blocked_proxy_turns: Vec<ProxyUsageLimitTurn>,
     pub(crate) completed_proxy_turns: Vec<ProxyUsageLimitTurn>,
     pub(crate) unlisted_proxy_turns: Vec<ProxyUsageLimitTurn>,
     pub(crate) complete: bool,
@@ -2697,6 +2899,7 @@ fn native_usage_limit_candidates_from_evaluation(
         Some(_) => None,
     };
     let (stale_proxy_turns, stale_proxy_turns_valid) = read_proxy_turns("staleProxyTurns")?;
+    let (blocked_proxy_turns, blocked_proxy_turns_valid) = read_proxy_turns("blockedProxyTurns")?;
     let (completed_proxy_turns, completed_proxy_turns_valid) =
         read_proxy_turns("completedProxyTurns")?;
     let (unlisted_proxy_turns, unlisted_proxy_turns_valid) =
@@ -2704,6 +2907,7 @@ fn native_usage_limit_candidates_from_evaluation(
     let projection_valid = candidates.len() == values.len()
         && conflicts_valid
         && stale_proxy_turns_valid
+        && blocked_proxy_turns_valid
         && completed_proxy_turns_valid
         && unlisted_proxy_turns_valid
         && proxy_confirmations_valid
@@ -2718,9 +2922,28 @@ fn native_usage_limit_candidates_from_evaluation(
         unready_turns,
         conflicting_thread_ids,
         stale_proxy_turns,
+        blocked_proxy_turns,
         completed_proxy_turns,
         unlisted_proxy_turns,
     })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CodexRibbonEvidence {
+    NativeUsageLimit,
+    ProxyWithNativeModel,
+    ProxyWithRequestModel,
+}
+
+#[derive(Clone, Copy)]
+enum CodexContinuationIntent<'a> {
+    Aggressive {
+        expected_turn_id: Option<&'a str>,
+    },
+    UsageLimit {
+        expected_turn_id: &'a str,
+        evidence: CodexRibbonEvidence,
+    },
 }
 
 /// Submit a literal `continue` to the exact failed Codex thread through the
@@ -2732,6 +2955,7 @@ pub(crate) async fn submit_codex_continuation(
     recovery_id: &str,
     expected_model: &str,
     observed_at_ms: i64,
+    expected_turn_id: Option<&str>,
     authorize: impl Fn(bool) -> bool + Send + Sync,
 ) -> Result<CodexContinuationResult, String> {
     submit_codex_continuation_with_intent(
@@ -2739,7 +2963,7 @@ pub(crate) async fn submit_codex_continuation(
         recovery_id,
         Some(expected_model),
         observed_at_ms,
-        None,
+        CodexContinuationIntent::Aggressive { expected_turn_id },
         authorize,
     )
     .await
@@ -2751,7 +2975,7 @@ pub(crate) async fn submit_codex_usage_limit_continuation(
     expected_model: Option<&str>,
     observed_at_ms: i64,
     expected_turn_id: &str,
-    require_native_observation: bool,
+    evidence: CodexRibbonEvidence,
     authorize: impl Fn(bool) -> bool + Send + Sync,
 ) -> Result<CodexContinuationResult, String> {
     if expected_turn_id.trim().is_empty() {
@@ -2762,7 +2986,10 @@ pub(crate) async fn submit_codex_usage_limit_continuation(
         recovery_id,
         expected_model,
         observed_at_ms,
-        Some((expected_turn_id, require_native_observation)),
+        CodexContinuationIntent::UsageLimit {
+            expected_turn_id,
+            evidence,
+        },
         authorize,
     )
     .await
@@ -2773,14 +3000,21 @@ fn codex_continuation_start_script(
     recovery_id: &str,
     expected_model: Option<&str>,
     observed_at_ms: i64,
-    usage_limit_binding: Option<(&str, bool)>,
+    intent: CodexContinuationIntent<'_>,
 ) -> Result<(String, String), String> {
     if thread_id.trim().is_empty() || recovery_id.trim().is_empty() {
         return Err("An exact Codex thread and recovery id are required".to_string());
     }
+    let allows_missing_model = matches!(
+        intent,
+        CodexContinuationIntent::UsageLimit {
+            evidence: CodexRibbonEvidence::NativeUsageLimit,
+            ..
+        }
+    );
     let expected_model = match expected_model.map(str::trim) {
         Some(model) if !model.is_empty() && !model.eq_ignore_ascii_case("unknown") => Some(model),
-        None if matches!(usage_limit_binding, Some((_, true))) => None,
+        None if allows_missing_model => None,
         _ => return Err("The interrupted Codex model is required".to_string()),
     };
     if observed_at_ms <= 0 {
@@ -2794,15 +3028,46 @@ fn codex_continuation_start_script(
         serde_json::to_string(&expected_model).map_err(|error| error.to_string())?;
     let arguments =
         format!("{thread_id_json}, {recovery_id_json}, {expected_model_json}, {observed_at_ms}");
-    let start_script = match usage_limit_binding {
-        Some((turn_id, require_native_observation)) => {
-            let turn_id_json = serde_json::to_string(turn_id).map_err(|error| error.to_string())?;
+    let start_script = match intent {
+        CodexContinuationIntent::UsageLimit {
+            expected_turn_id,
+            evidence,
+        } => {
+            if !valid_continuation_identifier(expected_turn_id) {
+                return Err("An exact interrupted Codex turn id is required".to_string());
+            }
+            let (require_native_observation, allow_missing_proxy_model) = match evidence {
+                CodexRibbonEvidence::NativeUsageLimit => (true, false),
+                CodexRibbonEvidence::ProxyWithNativeModel => (false, false),
+                CodexRibbonEvidence::ProxyWithRequestModel => {
+                    if expected_model
+                        .and_then(proxy_recovery_request_model)
+                        .is_none()
+                    {
+                        return Err("The interrupted Codex request model is required".to_string());
+                    }
+                    (false, true)
+                }
+            };
+            let turn_id_json =
+                serde_json::to_string(expected_turn_id).map_err(|error| error.to_string())?;
             codex_continuation_bridge_script(
                 "startCodexUsageLimitContinuation",
-                &format!("{arguments}, {turn_id_json}, {require_native_observation}"),
+                &format!("{arguments}, {turn_id_json}, {require_native_observation}, {allow_missing_proxy_model}"),
             )
         }
-        None => codex_continuation_bridge_script("startCodexContinuation", &arguments),
+        CodexContinuationIntent::Aggressive { expected_turn_id } => {
+            let arguments = match expected_turn_id {
+                None => arguments,
+                Some(turn_id) if valid_continuation_identifier(turn_id) => {
+                    let turn_id_json =
+                        serde_json::to_string(turn_id).map_err(|error| error.to_string())?;
+                    format!("{arguments}, {turn_id_json}")
+                }
+                Some(_) => return Err("An exact interrupted Codex turn id is required".to_string()),
+            };
+            codex_continuation_bridge_script("startCodexContinuation", &arguments)
+        }
     };
     Ok((start_script, recovery_id_json))
 }
@@ -2812,7 +3077,7 @@ async fn submit_codex_continuation_with_intent(
     recovery_id: &str,
     expected_model: Option<&str>,
     observed_at_ms: i64,
-    usage_limit_binding: Option<(&str, bool)>,
+    intent: CodexContinuationIntent<'_>,
     authorize: impl Fn(bool) -> bool + Send + Sync,
 ) -> Result<CodexContinuationResult, String> {
     let (start_script, recovery_id_json) = codex_continuation_start_script(
@@ -2820,24 +3085,10 @@ async fn submit_codex_continuation_with_intent(
         recovery_id,
         expected_model,
         observed_at_ms,
-        usage_limit_binding,
+        intent,
     )?;
     let mut diagnostics = Vec::new();
-    for port in candidate_debug_ports(DEFAULT_CODEX_DEBUG_PORT) {
-        let targets = match list_cdp_targets(port).await {
-            Ok(value) => value,
-            Err(error) => {
-                diagnostics.push(format!("port {port}: failed to list CDP targets: {error}"));
-                continue;
-            }
-        };
-        let targets = match pick_codex_page_targets_async(&targets, port).await {
-            Ok(value) => value,
-            Err(error) => {
-                diagnostics.push(format!("port {port}: {error}"));
-                continue;
-            }
-        };
+    for (port, targets) in discover_codex_page_targets().await.pages_by_port {
         if let Some(result) = submit_codex_continuation_to_targets(
             targets,
             port,
@@ -3108,6 +3359,8 @@ async fn submit_codex_continuation_to_targets(
                     .cloned()
                     .unwrap_or(Value::Null);
                 let status = value.get("status").and_then(Value::as_str);
+                let is_ribbon_resume =
+                    value.get("intent").and_then(Value::as_str) == Some("UsageLimitResume");
                 let submitted = value.get("submitted").and_then(Value::as_bool) == Some(true);
                 let attempted =
                     value.get("mutationAttempted").and_then(Value::as_bool) == Some(true);
@@ -3159,14 +3412,13 @@ async fn submit_codex_continuation_to_targets(
                             .get("reason")
                             .and_then(Value::as_str)
                             .unwrap_or("Codex did not confirm the targeted continuation");
-                        let usage_limit_read_unavailable =
-                            value.get("intent").and_then(Value::as_str) == Some("UsageLimitResume")
-                                && value
-                                    .get("usageLimitReadUnavailable")
-                                    .and_then(Value::as_bool)
-                                    == Some(true)
-                                && value.get("usageLimitDeferred").and_then(Value::as_bool)
-                                    == Some(true);
+                        let usage_limit_read_unavailable = is_ribbon_resume
+                            && value
+                                .get("usageLimitReadUnavailable")
+                                .and_then(Value::as_bool)
+                                == Some(true)
+                            && value.get("usageLimitDeferred").and_then(Value::as_bool)
+                                == Some(true);
                         if !commit_requested
                             && value.get("submitted").and_then(Value::as_bool) == Some(false)
                             && value.get("mutationAttempted").and_then(Value::as_bool)
@@ -3341,10 +3593,20 @@ async fn submit_codex_continuation_to_targets(
                             return Err(diagnostic);
                         }
                         if started == Some(false) {
+                            // A positive no-mutation acknowledgement for a lost
+                            // preparation must not retire this still-failed turn.
+                            let missing_preparation = committed
+                                .pointer("/result/result/value/status")
+                                .and_then(Value::as_str)
+                                == Some("missingPreparation")
+                                && committed
+                                    .pointer("/result/result/value/mutationAttempted")
+                                    .and_then(Value::as_bool)
+                                    == Some(false);
                             return Ok(Some(CodexContinuationResult {
                                 submitted: false,
                                 mutation_attempted: false,
-                                usage_limit_deferred: false,
+                                usage_limit_deferred: is_ribbon_resume && missing_preparation,
                                 turn_id: None,
                                 debug_port: Some(port),
                                 target_id: Some(target.id),
@@ -3576,9 +3838,9 @@ pub(crate) fn launch_codex_with_debug_port(
     executable: &Path,
     debug_port: u16,
 ) -> Result<(), String> {
-    if let Some(running) = detect_running_codex_main_process() {
+    if let Some(running) = checked_running_codex_desktop()? {
         return Err(format!(
-            "Codex Desktop is already running at {}. Fully quit Codex, then launch it from CCSwitchMulti so the model picker patch can be installed.",
+            "Codex Desktop is already running at {}. Check its current connection again.",
             running.display()
         ));
     }
@@ -3666,12 +3928,19 @@ Get-CimInstance Win32_Process -Filter "Name = 'Codex.exe' OR Name = 'ChatGPT.exe
   Select-Object -First 1 -ExpandProperty ExecutablePath
 "#;
 
-/// 查找 Codex Desktop 主进程路径；已运行但未开放 CDP 时不能原地注入。
-pub(crate) async fn detect_running_codex_main_process_async() -> Option<PathBuf> {
-    detect_running_codex_main_process_for_guardian()
+pub(crate) async fn detect_running_codex_desktop() -> Result<Option<PathBuf>, String> {
+    run_codex_native_query(checked_running_codex_desktop)
         .await
-        .ok()
-        .flatten()
+        .ok_or_else(codex_process_query_failure)?
+}
+
+fn checked_running_codex_desktop() -> Result<Option<PathBuf>, String> {
+    probe_running_codex_main_process().map_err(|()| codex_process_query_failure())
+}
+
+fn codex_process_query_failure() -> String {
+    "CCSwitchMulti could not verify whether Codex Desktop is running. Check again to retry."
+        .to_owned()
 }
 
 pub(crate) async fn detect_running_codex_main_process_for_guardian() -> Result<Option<PathBuf>, ()>
@@ -3826,11 +4095,14 @@ pub(crate) fn stop_running_codex_desktop_for_managed_lifecycle() -> Result<u32, 
     terminate_running_codex_desktop_processes(&process_ids)
 }
 
-/// Relaunch the plain Desktop shell after takeover has been disabled.
-pub(crate) fn relaunch_codex_desktop_after_takeover() -> Result<(), String> {
+/// Relaunch after takeover has been disabled, preserving an authorized recovery connection.
+pub(crate) fn relaunch_codex_desktop_after_takeover(debug_port: Option<u16>) -> Result<(), String> {
     let executable = resolve_codex_executable()
         .ok_or_else(|| "Codex Desktop executable was not found".to_string())?;
-    if detect_running_codex_main_process().is_some() {
+    if let Some(debug_port) = debug_port {
+        return launch_codex_with_debug_port(&executable, debug_port);
+    }
+    if checked_running_codex_desktop()?.is_some() {
         return Err(
             "Codex Desktop started again before its routing transition completed".to_string(),
         );
@@ -5440,6 +5712,64 @@ mod tests {
     }
 
     #[test]
+    fn empty_marker_snapshot_resolves_managed_catalog_before_stale_fallbacks() {
+        let directory = tempfile::tempdir().expect("snapshot directory");
+        let config_text = "model_provider = \"custom\"\n# ccswitch-empty-model-catalog-revision: sha256-0000000000000000000000000000000000000000000000000000000000000000\n";
+        let config = config_text.parse::<toml::Value>().unwrap();
+        assert!(config.get("model_catalog_json").is_none());
+
+        let path = codex_catalog_path_from_live_snapshot(&config, config_text, directory.path())
+            .expect("standalone empty-catalog marker should be valid")
+            .expect("marker-only snapshots resolve the managed catalog path");
+        assert_eq!(
+            path,
+            directory
+                .path()
+                .join(crate::codex_config::CC_SWITCH_CODEX_MODEL_CATALOG_FILENAME)
+        );
+
+        let stale_cache = json!({
+            "etag": "cc-switch-model-catalog",
+            "ccSwitchModelProvider": "custom",
+            "models": [{"model": "stale-cache-model"}]
+        });
+        let inline = json!({"models": [{"model": "stale-inline-model"}]});
+        let projection = select_cc_switch_model_catalog_projection(
+            Some(&json!({"ccSwitchModelProvider": "custom", "ccSwitchModelCatalogRevision": "sha256-0000000000000000000000000000000000000000000000000000000000000000", "models": []})),
+            Some(&stale_cache),
+            Some(&inline),
+            None,
+            Some("custom".to_owned()),
+            Some("sha256-0000000000000000000000000000000000000000000000000000000000000000"),
+        )
+        .expect("the managed empty catalog remains authoritative");
+        assert!(projection.model_names.is_empty());
+        assert!(projection.catalog_available);
+    }
+    #[test]
+    fn empty_marker_with_external_pointer_keeps_external_config_but_uses_managed_catalog() {
+        let directory = tempfile::tempdir().expect("snapshot directory");
+        let config_text = "model_provider = \"custom\"\nmodel_catalog_json = \"user-owned-catalog.json\"\n# ccswitch-empty-model-catalog-revision: sha256-0000000000000000000000000000000000000000000000000000000000000000\n";
+        let config = config_text.parse::<toml::Value>().unwrap();
+
+        let path = codex_catalog_path_from_live_snapshot(&config, config_text, directory.path())
+            .expect("external pointers remain valid snapshots")
+            .expect("marker + external pointer should use managed canonical catalog");
+        assert_eq!(
+            path,
+            directory
+                .path()
+                .join(crate::codex_config::CC_SWITCH_CODEX_MODEL_CATALOG_FILENAME)
+        );
+        assert_eq!(
+            config
+                .get("model_catalog_json")
+                .and_then(toml::Value::as_str),
+            Some("user-owned-catalog.json")
+        );
+    }
+
+    #[test]
     fn released_model_picker_preserves_history_normalization_and_rejects_old_model_scopes() {
         let release_core = include_str!("resources/codex_desktop/model_picker_release.js");
         let scope_core = app_server_model_list_scope_core_script();
@@ -6119,6 +6449,7 @@ globalThis.__codexContinuationResult = JSON.stringify(cases.map((testCase) => {{
                 "model-binding-regression",
                 model,
                 1000,
+                None,
                 |_| panic!("invalid models must be rejected before authorization or CDP discovery"),
             )
             .await
@@ -6132,7 +6463,7 @@ globalThis.__codexContinuationResult = JSON.stringify(cases.map((testCase) => {{
         let result = run_codex_continuation_probe(
             r#"
 const calls = [];
-const failed = { id: "exact-thread", model: "request-model", turns: [{ id: "failed-turn", status: "failed", error: { message: "server overloaded" } }] };
+const failed = { id: "exact-thread", model: "request-model", status: { type: "idle" }, turns: [{ id: "failed-turn", status: "failed", error: { message: "server overloaded" } }] };
 state.appServerClients = [
   { sendRequest: async () => ({ thread: { ...failed, id: "wrong-thread" } }) },
   {
@@ -6435,28 +6766,77 @@ JSON.stringify({{missing, stale, staleCalls, current, replaced, replacedCalls, i
     }
 
     #[test]
+    fn codex_continuation_bridge_serializes_optional_exact_aggressive_turn() {
+        let script = |expected_turn_id| {
+            codex_continuation_start_script(
+                "exact-thread",
+                "exact-recovery",
+                Some("request-model"),
+                1000,
+                CodexContinuationIntent::Aggressive { expected_turn_id },
+            )
+        };
+
+        let (unbound, _) = script(None).unwrap();
+        assert!(unbound.contains(r#""startCodexContinuation""#));
+        assert!(unbound.contains(
+            r#"operation.call(state, "exact-thread", "exact-recovery", "request-model", 1000)"#
+        ));
+        let (bound, _) = script(Some(r#"failed"\turn"#)).unwrap();
+        assert!(bound.contains(r#""startCodexContinuation""#));
+        assert!(bound.contains(
+            r#"operation.call(state, "exact-thread", "exact-recovery", "request-model", 1000, "failed\"\\turn")"#
+        ));
+
+        let too_long = "x".repeat(257);
+        for turn_id in [
+            "",
+            " failed-turn",
+            "failed-turn ",
+            "failed\nturn",
+            too_long.as_str(),
+        ] {
+            assert_eq!(
+                script(Some(turn_id)).unwrap_err(),
+                "An exact interrupted Codex turn id is required"
+            );
+        }
+    }
+
+    #[test]
     fn codex_continuation_bridge_allows_null_model_only_for_native_usage_limits() {
         let (script, recovery_id) = codex_continuation_start_script(
             "exact-thread",
             "exact-recovery",
             None,
             1000,
-            Some(("failed-turn", true)),
+            CodexContinuationIntent::UsageLimit {
+                expected_turn_id: "failed-turn",
+                evidence: CodexRibbonEvidence::NativeUsageLimit,
+            },
         )
         .unwrap();
         assert_eq!(recovery_id, r#""exact-recovery""#);
         assert!(script.contains("\"startCodexUsageLimitContinuation\""));
         assert!(script.contains(
-            r#"operation.call(state, "exact-thread", "exact-recovery", null, 1000, "failed-turn", true)"#
+            r#"operation.call(state, "exact-thread", "exact-recovery", null, 1000, "failed-turn", true, false)"#
         ));
 
-        for binding in [None, Some(("failed-turn", false))] {
+        for intent in [
+            CodexContinuationIntent::Aggressive {
+                expected_turn_id: None,
+            },
+            CodexContinuationIntent::UsageLimit {
+                expected_turn_id: "failed-turn",
+                evidence: CodexRibbonEvidence::ProxyWithNativeModel,
+            },
+        ] {
             let missing_model = codex_continuation_start_script(
                 "exact-thread",
                 "exact-recovery",
                 None,
                 1000,
-                binding,
+                intent,
             );
             assert_eq!(
                 missing_model.unwrap_err(),
@@ -6467,10 +6847,39 @@ JSON.stringify({{missing, stale, staleCalls, current, replaced, replacedCalls, i
                 "exact-recovery",
                 Some(" request-model "),
                 1000,
-                binding,
+                intent,
             )
             .unwrap();
             assert!(script.contains(r#""exact-thread", "exact-recovery", "request-model", 1000"#));
+        }
+    }
+
+    #[test]
+    fn only_the_exact_proxy_request_model_enables_missing_native_model_on_the_bridge() {
+        let script = |expected_model, evidence| {
+            codex_continuation_start_script(
+                "exact-thread",
+                "exact-recovery",
+                expected_model,
+                1000,
+                CodexContinuationIntent::UsageLimit {
+                    expected_turn_id: "failed-turn",
+                    evidence,
+                },
+            )
+        };
+        for (evidence, flags) in [
+            (CodexRibbonEvidence::NativeUsageLimit, "true, false"),
+            (CodexRibbonEvidence::ProxyWithNativeModel, "false, false"),
+            (CodexRibbonEvidence::ProxyWithRequestModel, "false, true"),
+        ] {
+            let (script, _) = script(Some("router/gpt-test"), evidence).unwrap();
+            assert!(script.contains(&format!(
+                r#"operation.call(state, "exact-thread", "exact-recovery", "router/gpt-test", 1000, "failed-turn", {flags})"#
+            )));
+        }
+        for model in [None, Some("unknown"), Some("https://example.invalid")] {
+            assert!(script(model, CodexRibbonEvidence::ProxyWithRequestModel).is_err());
         }
     }
 
@@ -6759,6 +7168,35 @@ JSON.stringify({{missing, stale, staleCalls, current, replaced, replacedCalls, i
                 None
             );
         }
+    }
+
+    #[test]
+    fn native_usage_limit_collection_validates_exact_proxy_blocker_receipts() {
+        let blocked = ProxyUsageLimitTurn {
+            thread_id: "blocked-thread".into(),
+            turn_id: "blocked-turn".into(),
+            observed_at_ms: 1000,
+        };
+        let parse = |complete, receipts: Value| {
+            native_usage_limit_candidates_from_evaluation(&json!({"result": {"result": {"value": {
+                "complete": complete,
+                "candidates": [],
+                "blockedProxyTurns": receipts,
+            }}}}))
+        };
+        for complete in [true, false] {
+            let result = parse(complete, json!([&blocked])).unwrap();
+            assert_eq!(result.complete, complete);
+            assert_eq!(result.blocked_proxy_turns, vec![blocked.clone()]);
+            assert!(result.stale_proxy_turns.is_empty());
+        }
+
+        let invalid =
+            json!({"threadId": "blocked-thread", "turnId": "blocked-turn", "observedAtMs": 0});
+        let result = parse(true, json!([&blocked, &invalid])).unwrap();
+        assert!(!result.complete);
+        assert_eq!(result.blocked_proxy_turns, vec![blocked]);
+        assert_eq!(parse(true, invalid), None);
     }
 
     #[test]
@@ -7916,6 +8354,49 @@ JSON.stringify({{missing, stale, staleCalls, current, replaced, replacedCalls, i
         assert_eq!(expressions.lock().unwrap().len(), 5);
     }
 
+    #[tokio::test]
+    async fn codex_ribbon_commit_defers_only_a_definitively_missing_preparation() {
+        for (intent, status, mutation_attempted, expected_deferred) in [
+            ("UsageLimitResume", "missingPreparation", Some(false), true),
+            ("AutoRecovery", "missingPreparation", Some(false), false),
+            ("UsageLimitResume", "missingPreparation", None, false),
+            ("UsageLimitResume", "unavailable", None, false),
+            ("UsageLimitResume", "refused", Some(false), false),
+        ] {
+            let mut acknowledgement = json!({"started": false, "status": status});
+            if let Some(mutation_attempted) = mutation_attempted {
+                acknowledgement["mutationAttempted"] = json!(mutation_attempted);
+            }
+            let (targets, port, expressions, server) = codex_continuation_test_targets(vec![
+                json!({"started": true}),
+                json!({"status": "prepared", "intent": intent}),
+                json!({"started": true}),
+                json!({"status": "confirmed", "intent": intent}),
+                acknowledgement,
+            ])
+            .await;
+            let result = submit_codex_continuation_to_targets(
+                targets,
+                port,
+                "start-exact-continuation",
+                "\"isolated-recovery\"",
+                &|_| true,
+                &mut Vec::new(),
+            )
+            .await;
+            server.abort();
+            let refusal = result.unwrap().unwrap();
+            assert!(!refusal.submitted);
+            assert!(!refusal.mutation_attempted);
+            assert_eq!(
+                refusal.usage_limit_deferred, expected_deferred,
+                "{intent} {status}"
+            );
+            assert_eq!(refusal.target_id.as_deref(), Some("unready-renderer"));
+            assert_eq!(expressions.lock().unwrap().len(), 5);
+        }
+    }
+
     #[test]
     fn codex_continuation_ignores_retained_rpc_stubs_before_the_real_client() {
         let result = run_codex_continuation_probe(
@@ -7931,7 +8412,7 @@ state.clients = [proxy, verifiedProbeClient({
     if (method === "turn/start") { starts += 1; return { turn: { id: "continue-turn" } }; }
     if (method === "thread/read") {
       if (params.includeTurns !== false) throw new Error("Recovery must request metadata only");
-      return { thread: { id: "exact-thread", model: "request-model", turns: [] } };
+      return { thread: { id: "exact-thread", model: "request-model", status: { type: "idle" }, turns: [] } };
     }
     if (method === "thread/turns/list") return { data: [{ id: "failed-turn", model: "request-model", status: "failed", items: [], itemsView: "notLoaded" }], nextCursor: null };
     throw new Error("Unexpected recovery RPC");
@@ -7962,7 +8443,7 @@ state.appServerClients = [
     if (method === "turn/start") { starts += 1; return { turn: { id: "continue-turn" } }; }
     if (method === "thread/read") {
       if (params.includeTurns !== false) throw new Error("Recovery must request metadata only");
-      return { thread: { id: "exact-thread", model: "request-model", turns: [] } };
+      return { thread: { id: "exact-thread", model: "request-model", status: { type: "idle" }, turns: [] } };
     }
     if (method === "thread/turns/list") return { data: [{ id: "failed-turn", model: "request-model", status: "failed", items: [], itemsView: "notLoaded" }], nextCursor: null };
     throw new Error("Unexpected recovery RPC");
@@ -7992,7 +8473,7 @@ const request = async (method, params) => {{
   if (method === "thread/read") {{
     reads += 1;
     if (params.includeTurns !== false) throw new Error("Recovery must request metadata only");
-    return {{thread: {{id: "exact-thread", model: "request-model", turns: []}}}};
+    return {{thread: {{id: "exact-thread", model: "request-model", status: {{type: "idle"}}, turns: []}}}};
   }}
   if (method === "thread/turns/list") return {{data: [{{id: "failed-turn", status: "failed", items: [], itemsView: "notLoaded"}}], nextCursor: null}};
   throw new Error("Unexpected recovery RPC");
@@ -8066,7 +8547,7 @@ state.appServerClients = [{ sendRequest: async (method, params) => {
   if (method === "thread/read") {
     reads += 1;
     if (params.includeTurns !== false) throw new Error("Recovery must request metadata only");
-    return { thread: { id: "exact-thread", model: "request-model", turns: [] } };
+    return { thread: { id: "exact-thread", model: "request-model", status: { type: "idle" }, turns: [] } };
   }
   if (method === "thread/turns/list") return { data: [{ id: reads === 1 ? "failed-turn" : "new-user-turn", model: "request-model", status: reads === 1 ? "failed" : "inProgress", items: [], itemsView: "notLoaded" }], nextCursor: null };
   throw new Error("Unexpected recovery RPC");
@@ -8091,7 +8572,7 @@ void runCodexContinuation("exact-thread", "recovery-1", "request-model", Date.no
             r#"
 let starts = 0;
 let secondClientCalls = 0;
-const failed = { id: "exact-thread", model: "request-model", turns: [{ id: "failed-turn", model: "request-model", status: "failed" }] };
+const failed = { id: "exact-thread", model: "request-model", status: { type: "idle" }, turns: [{ id: "failed-turn", model: "request-model", status: "failed" }] };
 state.appServerClients = [
   { sendRequest: async (method, params) => {
     if (method === "thread/read") {
@@ -8191,7 +8672,7 @@ state.appServerClients = [{ sendRequest: async (method, params) => {
     reads += 1;
     if (params.includeTurns !== false) throw new Error("Recovery must request metadata only");
     if (reads === 2) rememberCodexUserTurnAction("turn/interrupt", { threadId: "exact-thread", turnId: "failed-turn" });
-    return { thread: { id: "exact-thread", model: "request-model", turns: [] } };
+    return { thread: { id: "exact-thread", model: "request-model", status: { type: "idle" }, turns: [] } };
   }
   if (method === "thread/turns/list") return { data: [{ id: "failed-turn", model: "request-model", status: "failed", items: [], itemsView: "notLoaded" }], nextCursor: null };
   throw new Error("Unexpected recovery RPC");
@@ -9546,7 +10027,7 @@ const request = async (method, params) => {{
   if (method === "thread/read") {{
     reads += 1;
     if (params.includeTurns !== false) throw new Error("Recovery must request metadata only");
-    return {{ thread: {{ id: "exact-thread", model: "worker", turns: [] }} }};
+    return {{ thread: {{ id: "exact-thread", model: "worker", status: {{ type: "idle" }}, turns: [] }} }};
   }}
   if (method === "thread/turns/list") return {{data: [{{id: "newer-failed-turn", status: "failed", error: {{message: "Our servers are currently overloaded"}}, items: [], itemsView: "notLoaded"}}], nextCursor: null}};
   throw new Error("Unexpected recovery RPC");
@@ -9557,9 +10038,20 @@ if (mode === "mutable_inherited") {{
   delete client.supportsPaginatedThreadHistory;
   Object.setPrototypeOf(client, {{sendRequest: request, getCompatibleThreadSortKey() {{}}, supportsPaginatedThreadHistory() {{}}}});
 }} else if (mode === "legacy_hook") {{
-  client.__ccSwitchOriginalSendRequest = request;
-  client.__ccSwitchModelRequestPatch = "verified-request-hook-test";
-  client.sendRequest = async () => {{legacyCalls += 1; throw new Error("An unverified legacy wrapper must not be stacked");}};
+  // Pre-metadata releases installed a named wrapper with this transport shape.
+  const original = request;
+  const rememberCodexUserTurnAction = () => {{legacyCalls += 1; throw new Error("The legacy wrapper must not be stacked");}};
+  const normalizeAppServerRequestParams = (_method, params) => params;
+  const appServerMethod = (method) => method;
+  const patchAppServerResult = (_method, result) => result;
+  client.__ccSwitchOriginalSendRequest = original;
+  client.__ccSwitchModelRequestPatch = "13";
+  client.sendRequest = async function ccSwitchPatchedSendRequest(method, params, options) {{
+    rememberCodexUserTurnAction(method, params);
+    const normalizedParams = normalizeAppServerRequestParams(method, params);
+    const result = await original(method, normalizedParams, options);
+    return patchAppServerResult(appServerMethod(method, params), result);
+  }};
 }} else {{
   client.sendRequest = request;
   if (mode === "frozen") Object.freeze(client);
@@ -11357,11 +11849,225 @@ JSON.stringify({{reloaded, current, changedMetadata, staleVersion, stopped}});
         vec![crate::commands::CodexAppServerProcessDiagnostics {
             pid: 41,
             name: Some("ChatGPT.exe".to_string()),
-            executable_path: None,
-            command_line: None,
-            started_at: None,
+            executable_path: Some(r"C:\WindowsApps\OpenAI.Codex_fixture\ChatGPT.exe".to_string()),
+            command_line: Some("ChatGPT.exe".to_string()),
+            started_at: Some("2026-08-01T12:00:00+08:00".to_string()),
             is_app_server: false,
         }]
+    }
+
+    #[test]
+    fn unix_cdp_listener_distinguishes_no_matches_from_native_query_errors() {
+        assert_eq!(parse_unix_cdp_listener_pids(Some(1), b"", b""), Ok(vec![]));
+        assert_eq!(
+            parse_unix_cdp_listener_pids(Some(0), b"p42\np41\np42\n", b""),
+            Ok(vec![41, 42])
+        );
+        assert!(parse_unix_cdp_listener_pids(Some(1), b"", b"permission denied").is_err());
+        assert!(parse_unix_cdp_listener_pids(Some(0), b"p41\ninvalid\n", b"").is_err());
+        assert!(parse_unix_cdp_listener_pids(None, b"", b"").is_err());
+    }
+
+    #[tokio::test]
+    async fn linux_cdp_fallback_confirms_only_ports_absent_from_both_tcp_tables() {
+        let port = 9222;
+        let header4 = "  sl  local_address rem_address   st tx_queue rx_queue\n";
+        let header6 = "  sl  local_address  remote_address  st tx_queue rx_queue\n";
+        let listener4 = "  0: 00000000:2406 00000000:0000 0A 00000000:00000000\n";
+        let listener6 = "  0: 00000000000000000000000000000000:2406 00000000000000000000000000000000:0000 0A 00000000:00000000\n";
+        let established4 = listener4.replace("0A", "01");
+        let other_port6 = listener6.replace("2406", "2407");
+
+        for (tcp4, tcp6, complete) in [
+            (header4.to_string(), header6.to_string(), true),
+            (
+                format!("{header4}{established4}"),
+                format!("{header6}{other_port6}"),
+                true,
+            ),
+            (format!("{header4}{listener4}"), header6.to_string(), false),
+            (header4.to_string(), format!("{header6}{listener6}"), false),
+            (header4.to_string(), String::new(), false),
+            (format!("{header4}invalid\n"), header6.to_string(), false),
+            (
+                format!("{header4}{}", established4.trim_end()),
+                header6.to_string(),
+                false,
+            ),
+        ] {
+            let discovery = discover_cdp_targets_on_unix_ports(
+                &[port],
+                |port| {
+                    futures::future::ready(confirm_linux_cdp_listener_absence(
+                        port,
+                        tcp4.as_bytes(),
+                        tcp6.as_bytes(),
+                        Instant::now() + Duration::from_secs(1),
+                    ))
+                },
+                |_, _| -> futures::future::Ready<Result<Vec<CdpTarget>, String>> {
+                    panic!("kernel tables cannot verify listener ownership")
+                },
+            )
+            .await;
+            assert_eq!(discovery.complete, complete);
+            assert!(discovery.pages_by_port.is_empty());
+            assert_eq!(discovery.pending_port, None);
+        }
+        assert!(confirm_linux_cdp_listener_absence(
+            port,
+            header4.as_bytes(),
+            header6.as_bytes(),
+            Instant::now()
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn unix_cdp_discovery_distinguishes_absent_unconfirmed_and_pending_listeners() {
+        let port = DEFAULT_CODEX_DEBUG_PORT;
+        for (listener, expected_complete) in [(Ok(None), true), (Err(()), false)] {
+            let discovery = discover_cdp_targets_on_unix_ports(
+                &[port],
+                |_| futures::future::ready(listener.clone()),
+                |_, _| -> futures::future::Ready<Result<Vec<CdpTarget>, String>> {
+                    panic!("HTTP requires verified listener ownership")
+                },
+            )
+            .await;
+            assert_eq!(discovery.complete, expected_complete);
+            assert_eq!(discovery.pending_port, None);
+            assert!(discovery.pages_by_port.is_empty());
+        }
+
+        for renderer_ready in [false, true] {
+            let mut queries = 0;
+            let discovery = discover_cdp_targets_on_unix_ports(
+                &[port],
+                |_| {
+                    queries += 1;
+                    futures::future::ready(Ok(Some(vec![41])))
+                },
+                |port, endpoint| {
+                    futures::future::ready(if renderer_ready {
+                        Ok(vec![cdp_endpoint_test_target_on_port(port, endpoint)])
+                    } else {
+                        Err("renderer unavailable".to_string())
+                    })
+                },
+            )
+            .await;
+            assert_eq!(discovery.complete, renderer_ready);
+            assert_eq!(discovery.pending_port, (!renderer_ready).then_some(port));
+            assert_eq!(discovery.page_port(), renderer_ready.then_some(port));
+            assert_eq!(queries, if renderer_ready { 2 } else { 1 });
+        }
+    }
+
+    #[tokio::test]
+    async fn unix_cdp_discovery_discards_targets_when_the_listener_changes() {
+        let port = DEFAULT_CODEX_DEBUG_PORT;
+        let mut snapshots = [41, 42].into_iter();
+        let discovery = discover_cdp_targets_on_unix_ports(
+            &[port],
+            |_| futures::future::ready(Ok(Some(vec![snapshots.next().unwrap()]))),
+            |port, endpoint| {
+                futures::future::ready(Ok(vec![cdp_endpoint_test_target_on_port(port, endpoint)]))
+            },
+        )
+        .await;
+        assert!(!discovery.complete);
+        assert_eq!(discovery.pending_port, None);
+        assert!(discovery.pages_by_port.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cdp_discovery_reconnects_to_an_owned_nonstandard_port_after_renderer_loads() {
+        let ipv6 = IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
+        let port = 41823;
+        let processes = cdp_endpoint_test_processes();
+        let rows = "41823|::1|41\n9229|127.0.0.1|90\n58436|fe80::1%11|41";
+        for renderer_loaded in [false, true] {
+            let mut snapshots = Vec::new();
+            let discovery = discover_cdp_targets_with_snapshots(
+                None,
+                |requested_ports| {
+                    let snapshot = WindowsCdpListenerSnapshot::parse(
+                        requested_ports.as_deref(),
+                        Some(if requested_ports.is_none() {
+                            rows
+                        } else {
+                            "41823|::1|41"
+                        }),
+                        Some(&processes),
+                    );
+                    snapshots.push(requested_ports);
+                    futures::future::ready(snapshot)
+                },
+                |candidate, endpoint| {
+                    assert_eq!((candidate, endpoint), (port, ipv6));
+                    let pages = renderer_loaded
+                        .then(|| cdp_endpoint_test_target_on_port(port, endpoint))
+                        .into_iter()
+                        .collect();
+                    futures::future::ready(Ok(pages))
+                },
+            )
+            .await;
+            assert_eq!(discovery.attempted_ports, [port]);
+            assert_eq!(discovery.page_port(), renderer_loaded.then_some(port));
+            assert_eq!(discovery.pending_port, (!renderer_loaded).then_some(port));
+            assert_eq!(discovery.complete, renderer_loaded);
+            assert_eq!(snapshots[0], None);
+            assert_eq!(snapshots.len(), if renderer_loaded { 2 } else { 1 });
+            if renderer_loaded {
+                assert_eq!(snapshots[1], Some(vec![port]));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cdp_discovery_does_not_authorize_a_reused_pid_or_ambiguous_listener() {
+        let port = 41823;
+        let old = cdp_endpoint_test_processes();
+        let mut replacement = old.clone();
+        replacement[0].started_at = Some("2026-08-01T12:00:02+08:00".to_string());
+        let discovery = discover_cdp_targets_with_snapshots(
+            None,
+            |ports| {
+                futures::future::ready(WindowsCdpListenerSnapshot::parse(
+                    ports.as_deref(),
+                    Some("41823|127.0.0.1|41"),
+                    Some(if ports.is_none() { &old } else { &replacement }),
+                ))
+            },
+            |port, endpoint| {
+                futures::future::ready(Ok(vec![cdp_endpoint_test_target_on_port(port, endpoint)]))
+            },
+        )
+        .await;
+        assert_eq!(discovery.attempted_ports, [port]);
+        assert!(discovery.pages_by_port.is_empty());
+        assert!(!discovery.complete);
+        assert_eq!(discovery.pending_port, None);
+
+        let discovery = discover_cdp_targets_with_snapshots(
+            None,
+            |_| {
+                futures::future::ready(WindowsCdpListenerSnapshot::parse(
+                    None,
+                    Some("41823|127.0.0.1|41\n41823|::|90"),
+                    Some(&old),
+                ))
+            },
+            |_, _| -> futures::future::Ready<Result<Vec<CdpTarget>, String>> {
+                panic!("an ambiguous listener cannot authorize even an HTTP request")
+            },
+        )
+        .await;
+        assert!(discovery.attempted_ports.is_empty());
+        assert!(discovery.pages_by_port.is_empty());
+        assert!(!discovery.complete);
     }
 
     #[tokio::test]
@@ -11375,8 +12081,8 @@ JSON.stringify({{reloaded, current, changedMetadata, staleVersion, stopped}});
         processes.push(other_shell);
         let mut snapshots = Vec::new();
         let requests = std::cell::RefCell::new(Vec::new());
-        let discovery = discover_guardian_cdp_targets_with_snapshots(
-            &ports,
+        let discovery = discover_cdp_targets_with_snapshots(
+            Some(&ports),
             |requested_ports| {
                 let rows = if snapshots.is_empty() {
                     "9229|127.0.0.1|41\n9230|::1|41\n9231|127.0.0.1|43\n9232|127.0.0.1|41"
@@ -11384,7 +12090,7 @@ JSON.stringify({{reloaded, current, changedMetadata, staleVersion, stopped}});
                     "9229|127.0.0.1|41\n9230|::1|42"
                 };
                 let snapshot = WindowsCdpListenerSnapshot::parse(
-                    &requested_ports,
+                    requested_ports.as_deref(),
                     Some(rows),
                     Some(&processes),
                 );
@@ -11402,7 +12108,7 @@ JSON.stringify({{reloaded, current, changedMetadata, staleVersion, stopped}});
         )
         .await;
 
-        assert_eq!(snapshots, [ports.to_vec(), vec![9229, 9230]]);
+        assert_eq!(snapshots, [Some(ports.to_vec()), Some(vec![9229, 9230])]);
         assert_eq!(
             requests.into_inner(),
             [(9229, ipv4), (9230, ipv6), (9232, ipv4)]
@@ -11429,8 +12135,8 @@ JSON.stringify({{reloaded, current, changedMetadata, staleVersion, stopped}});
             for fail_on_snapshot in [1, 2] {
                 let mut snapshots = 0;
                 let requests = std::cell::Cell::new(0);
-                let discovery = discover_guardian_cdp_targets_with_snapshots(
-                    &ports,
+                let discovery = discover_cdp_targets_with_snapshots(
+                    Some(&ports),
                     |requested_ports| {
                         snapshots += 1;
                         let (rows, shells) = if snapshots == fail_on_snapshot {
@@ -11439,7 +12145,7 @@ JSON.stringify({{reloaded, current, changedMetadata, staleVersion, stopped}});
                             (Some(valid.as_str()), Some(processes.as_slice()))
                         };
                         futures::future::ready(WindowsCdpListenerSnapshot::parse(
-                            &requested_ports,
+                            requested_ports.as_deref(),
                             rows,
                             shells,
                         ))
@@ -11466,12 +12172,12 @@ JSON.stringify({{reloaded, current, changedMetadata, staleVersion, stopped}});
         for (rows, complete) in [("", true), (listener.as_str(), false)] {
             let mut snapshots = 0;
             let requests = std::cell::Cell::new(0);
-            let discovery = discover_guardian_cdp_targets_with_snapshots(
-                &ports,
+            let discovery = discover_cdp_targets_with_snapshots(
+                Some(&ports),
                 |requested_ports| {
                     snapshots += 1;
                     futures::future::ready(WindowsCdpListenerSnapshot::parse(
-                        &requested_ports,
+                        requested_ports.as_deref(),
                         Some(rows),
                         Some(&processes),
                     ))
@@ -11777,7 +12483,7 @@ function Get-NetTCPConnection {{
     #[test]
     fn guardian_cdp_discovery_filters_ports_after_checking_native_query_errors() {
         use std::os::windows::process::CommandExt;
-        let query = codex_cdp_listener_snapshot_query_script(&[9229, 9230]);
+        let query = codex_cdp_listener_snapshot_query_script(Some(&[9229, 9230]));
         for (rows, error, expected) in [
             ("$matching; $outside", "", Some("9229|::1|41")),
             (
@@ -11847,12 +12553,33 @@ function Get-NetTCPConnection {{
 
     #[test]
     fn renderer_failure_message_distinguishes_detected_cdp_target_from_missing_port() {
-        let reachable = codex_renderer_injection_failure_message(true);
+        let reachable = codex_renderer_injection_failure_message(&CodexCdpDiscovery {
+            pages_by_port: vec![(
+                9229,
+                vec![cdp_endpoint_test_target(CDP_LOOPBACK_ENDPOINTS[0])],
+            )],
+            complete: true,
+            ..Default::default()
+        });
         assert!(reachable.contains("renderer target detected on a CDP port"));
-        assert!(!reachable.contains("reachable over CDP"));
-        assert!(reachable.contains("before restarting Codex"));
+        assert!(reachable.contains("Retry the renderer compatibility check"));
+        assert!(!reachable.contains("Fully quit Codex"));
 
-        let missing = codex_renderer_injection_failure_message(false);
+        let pending = codex_renderer_injection_failure_message(&CodexCdpDiscovery {
+            pending_port: Some(41823),
+            ..Default::default()
+        });
+        assert!(pending.contains("renderer is still connecting"));
+        assert!(!pending.contains("Fully quit Codex"));
+
+        let unknown = codex_renderer_injection_failure_message(&CodexCdpDiscovery::default());
+        assert!(unknown.contains("could not verify"));
+        assert!(!unknown.contains("Fully quit Codex"));
+
+        let missing = codex_renderer_injection_failure_message(&CodexCdpDiscovery {
+            complete: true,
+            ..Default::default()
+        });
         assert!(missing.contains("without an injectable CDP port"));
         assert!(missing.contains("Fully quit Codex"));
     }

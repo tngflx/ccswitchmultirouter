@@ -397,11 +397,16 @@ describe("RequestHealthPanel", () => {
           onSetEnabled={() => new Promise(() => {})}
         />,
       );
-      await user.click(
-        screen.getByRole("checkbox", {
-          name: "settings.requestHealth.enabled",
-        }),
-      );
+      const toggle = screen.getByRole("checkbox", {
+        name: "settings.requestHealth.enabled",
+      });
+      if (enabled) {
+        expect(toggle).toBeChecked();
+      } else {
+        expect(toggle).not.toBeChecked();
+      }
+
+      await user.click(toggle);
       if (enabled) {
         expect(
           screen.getByText("settings.requestHealth.timeline"),

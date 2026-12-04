@@ -4,13 +4,16 @@
 //! Supports HTTP CONNECT tunneling through upstream proxies.
 //! Falls back to hyper-util Client (title-case headers) when raw write is not feasible.
 
-use super::ProxyError;
+use super::{
+    sse::{SsePrefix, SsePrefixMatch},
+    ProxyError,
+};
 use bytes::Bytes;
 use futures::{stream::Stream, StreamExt};
 use http_body_util::BodyExt;
 use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
-use std::sync::OnceLock;
+use std::{sync::OnceLock, time::Duration};
 
 /// Our own header case map: maps lowercase header name → original wire-casing bytes.
 ///
@@ -95,6 +98,108 @@ pub enum ProxyResponse {
     },
 }
 
+fn response_media_type(headers: &http::HeaderMap) -> Option<&str> {
+    headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .map(str::trim)
+}
+
+pub(super) fn response_declares_event_stream(headers: &http::HeaderMap) -> bool {
+    response_media_type(headers).is_some_and(|mime| mime.eq_ignore_ascii_case("text/event-stream"))
+}
+
+pub(super) fn response_declares_json(headers: &http::HeaderMap) -> bool {
+    response_media_type(headers).is_some_and(|mime| {
+        mime.eq_ignore_ascii_case("application/json")
+            || mime
+                .len()
+                .checked_sub(b"+json".len())
+                .is_some_and(|start| mime.as_bytes()[start..].eq_ignore_ascii_case(b"+json"))
+    })
+}
+
+pub(super) fn response_has_identity_encoding(headers: &http::HeaderMap) -> bool {
+    headers
+        .get_all(http::header::CONTENT_ENCODING)
+        .iter()
+        .all(|value| {
+            value.to_str().is_ok_and(|value| {
+                value
+                    .split(',')
+                    .all(|coding| coding.trim().eq_ignore_ascii_case("identity"))
+            })
+        })
+}
+
+/// Inspect a small identity-encoded prefix and replay every retained chunk,
+/// including a terminal read error. Callers decide whether the identified
+/// framing changes how they process the body. An unrecognized 2xx is not
+/// proof that it produced a stream or that the request has finished.
+pub(super) async fn sniff_response_sse_prefix(
+    response: ProxyResponse,
+    first_byte_timeout: Duration,
+    prefix_timeout: Duration,
+) -> (ProxyResponse, SsePrefixMatch) {
+    use tokio::time::{timeout_at, Instant};
+
+    if !response_has_identity_encoding(response.headers()) {
+        return (response, SsePrefixMatch::Other);
+    }
+    let mut prefix = SsePrefix::default();
+    if let ProxyResponse::Buffered { body, .. } = &response {
+        let framing = prefix.push(body);
+        return (response, framing);
+    }
+
+    let status = response.status();
+    let headers = response.headers().clone();
+    let mut stream = Box::pin(response.bytes_stream());
+    let mut prefetched = Vec::new();
+    let deadline_after = |budget: Duration| (!budget.is_zero()).then(|| Instant::now() + budget);
+    let mut deadline = deadline_after(first_byte_timeout);
+    let mut empty_chunks = 0;
+    let (framing, tail) = loop {
+        let item = match deadline {
+            Some(deadline) => match timeout_at(deadline, stream.next()).await {
+                Ok(item) => item,
+                Err(_) => Some(Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "Timed out identifying upstream response framing",
+                ))),
+            },
+            None => stream.next().await,
+        };
+        match item {
+            Some(Ok(chunk)) if chunk.is_empty() => {
+                empty_chunks += 1;
+                if empty_chunks == 32 {
+                    break (SsePrefixMatch::Other, Some(stream));
+                }
+            }
+            Some(Ok(chunk)) => {
+                empty_chunks = 0;
+                if prefetched.is_empty() {
+                    deadline = deadline_after(prefix_timeout);
+                }
+                let framing = prefix.push(&chunk);
+                prefetched.push(Ok(chunk));
+                if framing != SsePrefixMatch::NeedMore {
+                    break (framing, Some(stream));
+                }
+            }
+            Some(Err(error)) => {
+                prefetched.push(Err(error));
+                break (SsePrefixMatch::NeedMore, None);
+            }
+            None => break (SsePrefixMatch::NeedMore, None),
+        }
+    };
+    let replay = futures::stream::iter(prefetched).chain(futures::stream::iter(tail).flatten());
+    (ProxyResponse::streamed(status, headers, replay), framing)
+}
+
 impl ProxyResponse {
     pub fn buffered(status: http::StatusCode, headers: http::HeaderMap, body: Bytes) -> Self {
         Self::Buffered {
@@ -132,33 +237,24 @@ impl ProxyResponse {
         }
     }
 
-    /// Shortcut: extract `content-type` header value as `&str`.
-    pub fn content_type(&self) -> Option<&str> {
-        self.headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
+    pub(super) fn set_sniffed_content_type(&mut self, value: &'static str) {
+        let headers = match self {
+            Self::Hyper(response) => response.headers_mut(),
+            Self::Reqwest(response) => response.headers_mut(),
+            Self::Buffered { headers, .. } | Self::Streamed { headers, .. } => headers,
+        };
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static(value),
+        );
     }
 
-    /// Check if the response is an SSE stream.
     pub fn is_sse(&self) -> bool {
-        self.content_type()
-            .map(|ct| ct.contains("text/event-stream"))
-            .unwrap_or(false)
+        response_declares_event_stream(self.headers())
     }
 
-    /// Check whether the response explicitly declares a JSON media type.
     pub fn is_json(&self) -> bool {
-        self.content_type()
-            .map(|content_type| {
-                let media_type = content_type
-                    .split(';')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_lowercase();
-                media_type == "application/json" || media_type.ends_with("+json")
-            })
-            .unwrap_or(false)
+        response_declares_json(self.headers())
     }
 
     /// Consume the response and collect the full body into `Bytes`, aborting the
@@ -826,6 +922,16 @@ mod tests {
         assert!(buffered_with_content_type(Some("application/problem+json")).is_json());
         assert!(!buffered_with_content_type(Some("text/event-stream")).is_json());
         assert!(!buffered_with_content_type(None).is_json());
+    }
+
+    #[test]
+    fn event_stream_content_type_matches_only_the_media_type() {
+        assert!(buffered_with_content_type(Some("Text/Event-Stream; charset=utf-8")).is_sse());
+        assert!(!buffered_with_content_type(Some("text/event-stream-other")).is_sse());
+        assert!(
+            !buffered_with_content_type(Some("text/plain; comment=text/event-stream")).is_sse()
+        );
+        assert!(!buffered_with_content_type(None).is_sse());
     }
 
     #[tokio::test]

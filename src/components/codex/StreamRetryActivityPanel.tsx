@@ -45,6 +45,15 @@ function stageLabel(stage: string, t: (key: string) => string): string {
   }
 }
 
+const connectionHelpKeys = {
+  closed: "streamRetry.usageLimitResume.errors.desktopNotRunning.description",
+  connecting:
+    "streamRetry.usageLimitResume.errors.desktopConnecting.description",
+  connected: "streamRetry.continuation.repairHelp",
+  unconfirmed: "streamRetry.continuation.checkHelp",
+  noListener: "streamRetry.continuation.launchHelp",
+} as const;
+
 export function StreamRetryActivityPanel() {
   const { t } = useTranslation();
   const activities = useStreamRetryActivity();
@@ -55,29 +64,42 @@ export function StreamRetryActivityPanel() {
     settings?.enableStreamRetry,
   );
   const [saving, setSaving] = useState(false);
-  const { data: guardian, isError: guardianError } = useQuery({
+  const {
+    data: guardian,
+    isError: guardianError,
+    isFetching: isCheckingGuardian,
+    refetch: checkGuardian,
+  } = useQuery({
     queryKey: ["codexGuardianStatus"],
     queryFn: () => proxyApi.getCodexGuardianStatus(),
     enabled: mode === "aggressive",
+    networkMode: "always",
+    retry: false,
     refetchInterval: 10_000,
   });
-  const continuationNotice =
+  const connectionState = guardianError
+    ? "unconfirmed"
+    : (guardian?.desktopConnectionState ??
+      (guardian?.codexRunning && guardian.cdpAvailable
+        ? "connected"
+        : "unconfirmed"));
+  const prerequisitesDetected =
+    mode === "aggressive" &&
+    connectionState === "connected" &&
+    guardian?.active &&
+    guardian.codexRunning &&
+    guardian.cdpAvailable &&
+    guardian.injected;
+  const continuationNoticeKey =
     mode !== "aggressive"
-      ? "disabled"
-      : guardianError || !guardian
-        ? "readinessUnknown"
-        : !guardian.active ||
-            !guardian.codexRunning ||
-            !guardian.cdpAvailable ||
-            !guardian.injected
-          ? "bridgeUnavailable"
-          : "prerequisitesDetected";
-  const continuationHelp =
-    guardianError || !guardian
-      ? "checkHelp"
-      : guardian.cdpAvailable
-        ? "repairHelp"
-        : "launchHelp";
+      ? "streamRetry.continuation.disabled"
+      : connectionState === "connecting"
+        ? "streamRetry.usageLimitResume.errors.desktopConnecting.status"
+        : connectionState === "unconfirmed"
+          ? "streamRetry.continuation.readinessUnknown"
+          : prerequisitesDetected
+            ? "streamRetry.continuation.prerequisitesDetected"
+            : "streamRetry.continuation.bridgeUnavailable";
   const enableContinuation = async () => {
     setSaving(true);
     try {
@@ -115,20 +137,28 @@ export function StreamRetryActivityPanel() {
       </div>
 
       <div
-        role={
-          continuationNotice === "prerequisitesDetected" ? "status" : "alert"
-        }
+        role={prerequisitesDetected ? "status" : "alert"}
         className="mt-4 space-y-2 rounded-md border border-amber-500/40 bg-background/70 p-3 text-sm"
       >
-        <p>{t(`streamRetry.continuation.${continuationNotice}`)}</p>
+        <p>{t(continuationNoticeKey)}</p>
         <p className="text-xs text-muted-foreground">
           {t("streamRetry.continuation.schedule")}
         </p>
+        {mode === "aggressive" && !prerequisitesDetected && (
+          <p className="text-xs">{t(connectionHelpKeys[connectionState])}</p>
+        )}
         {mode === "aggressive" &&
-          continuationNotice !== "prerequisitesDetected" && (
-            <p className="text-xs">
-              {t(`streamRetry.continuation.${continuationHelp}`)}
-            </p>
+          (connectionState === "connecting" ||
+            connectionState === "unconfirmed") && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={isCheckingGuardian}
+              onClick={() => void checkGuardian()}
+            >
+              {t("streamRetry.usageLimitResume.unavailable")}
+            </Button>
           )}
         {mode !== "aggressive" && (
           <Button

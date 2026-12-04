@@ -3,9 +3,9 @@
 //! reservation authorization and the caller's current authenticated session.
 
 use super::{
-    candidate_debug_ports, cdp_websocket_endpoint, codex_cdp_http_client,
-    codex_renderer_runtime_fingerprint, target_matches_codex_desktop, CdpTarget,
-    CDP_CONNECT_TIMEOUT, DEFAULT_CODEX_DEBUG_PORT, MODEL_PICKER_PATCH_KEY,
+    cdp_websocket_endpoint, codex_cdp_http_client, codex_renderer_runtime_fingerprint,
+    target_matches_codex_desktop, verified_codex_debug_listener_ports, CdpTarget,
+    CDP_CONNECT_TIMEOUT, MODEL_PICKER_PATCH_KEY,
 };
 use crate::process_identity::ProcessIdentity;
 use crate::proxy::codex_turn_recovery::{
@@ -377,7 +377,10 @@ async fn discover_owner_target(
     }
     let config = capture_owner_config_identity(db)?;
     let mut selected = None;
-    for port in candidate_debug_ports(DEFAULT_CODEX_DEBUG_PORT) {
+    let ports = verified_codex_debug_listener_ports()
+        .await
+        .ok_or(CodexOwnerRemoteError::Unavailable)?;
+    for port in ports {
         for endpoint in [
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             IpAddr::V6(Ipv6Addr::LOCALHOST),

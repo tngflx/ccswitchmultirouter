@@ -1,76 +1,78 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { proxyApi } from "@/lib/api/proxy";
 import type { RequestHealthConfig, RequestHealthSnapshot } from "@/types/proxy";
+
+const snapshotKey = ["request-health-diagnostics"] as const;
+const snapshotFilter = { queryKey: snapshotKey, exact: true } as const;
 
 interface UseRequestHealthDiagnosticsResult {
   snapshot?: RequestHealthSnapshot;
   isRefreshing: boolean;
   error: string | null;
   refresh: () => Promise<void>;
-  acceptSavedConfig: (config: RequestHealthConfig) => void;
+  acceptSavedConfig: (config: RequestHealthConfig) => Promise<void>;
 }
 
-/**
- * Owns the shared Request Health diagnostics lifecycle used by settings and
- * the Codex status view. Configuration remains in RequestHealthPanel; this
- * hook only handles the backend snapshot and refresh state.
- */
+/** Keep the Settings and Codex status views on the same backend snapshot. */
 export function useRequestHealthDiagnostics(
-  enabled: boolean,
+  active: boolean,
 ): UseRequestHealthDiagnosticsResult {
-  const [snapshot, setSnapshot] = useState<RequestHealthSnapshot>();
-  const [isRefreshing, setIsRefreshing] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const refreshSequence = useRef(0);
-  const mounted = useRef(false);
+  const client = useQueryClient();
+  const { data, isFetching, error, refetch } = useQuery({
+    queryKey: snapshotKey,
+    queryFn: ({ signal }) => {
+      // IPC can't abort after dispatch, but Query can discard its result.
+      signal.throwIfAborted();
+      return proxyApi.getRequestHealthDiagnostics();
+    },
+    enabled: active,
+    networkMode: "always",
+    retry: false,
+    staleTime: 0,
+    refetchOnMount: true,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    refetchInterval: false,
+  });
 
   useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-      refreshSequence.current += 1;
-    };
-  }, []);
+    if (!active && !client.getQueryCache().find(snapshotFilter)?.isActive()) {
+      void client.cancelQueries(snapshotFilter);
+    }
+  }, [active, client]);
 
   const refresh = useCallback(async () => {
-    if (!mounted.current) return;
-    const sequence = ++refreshSequence.current;
-    setIsRefreshing(true);
-    setError(null);
-    try {
-      const next = await proxyApi.getRequestHealthDiagnostics();
-      if (mounted.current && sequence === refreshSequence.current) {
-        setSnapshot(next);
-      }
-    } catch (error) {
-      if (mounted.current && sequence === refreshSequence.current) {
-        setError(error instanceof Error ? error.message : String(error));
-      }
-    } finally {
-      if (mounted.current && sequence === refreshSequence.current) {
-        setIsRefreshing(false);
-      }
+    // Refetch alone joins a pending first load instead of replacing it.
+    await client.cancelQueries(snapshotFilter);
+    if (client.getQueryCache().find(snapshotFilter)?.isActive()) {
+      await refetch({ cancelRefetch: false });
     }
-  }, []);
+  }, [client, refetch]);
 
-  const acceptSavedConfig = useCallback((config: RequestHealthConfig) => {
-    if (!mounted.current) return;
-    // A snapshot fetched before a save cannot replace its acknowledged config.
-    refreshSequence.current += 1;
-    setIsRefreshing(false);
-    setSnapshot((current) =>
-      current ? { ...current, config } : { config, diagnostics: [] },
-    );
-  }, []);
+  const acceptSavedConfig = useCallback(
+    async (config: RequestHealthConfig) => {
+      // Drain the pre-save read before publishing the acknowledged config.
+      await client.cancelQueries(snapshotFilter);
+      client.setQueryData<RequestHealthSnapshot>(snapshotKey, (current) => ({
+        ...current,
+        config,
+        diagnostics: config.enabled ? (current?.diagnostics ?? []) : [],
+      }));
+    },
+    [client],
+  );
 
-  useEffect(() => {
-    if (enabled) {
-      void refresh();
-    } else {
-      refreshSequence.current += 1;
-      setIsRefreshing(false);
-    }
-  }, [enabled, refresh]);
-
-  return { snapshot, isRefreshing, error, refresh, acceptSavedConfig };
+  return {
+    snapshot: data,
+    isRefreshing: active && isFetching,
+    error:
+      isFetching || error == null
+        ? null
+        : error instanceof Error
+          ? error.message
+          : String(error),
+    refresh,
+    acceptSavedConfig,
+  };
 }

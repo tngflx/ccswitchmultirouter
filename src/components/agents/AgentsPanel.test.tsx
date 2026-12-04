@@ -336,6 +336,56 @@ describe("AgentsPanel orchestration profile editor", () => {
     ).toHaveBeenCalledTimes(projectionReads);
   });
 
+  it.each([
+    { action: "refresh", accepted: null, status: "verified" },
+    { action: "cancel", accepted: true, status: "cancelled" },
+    { action: "cancel too late", accepted: false, status: "verified" },
+  ])(
+    "preserves the unsaved profile on run $action",
+    async ({ accepted, status }) => {
+      mockExistingProfiles();
+      const run = {
+        id: "run-1",
+        profileId: "primary",
+        appType: "codex",
+        sessionId: "session-1",
+        startedAt: 1,
+        events: [],
+      };
+      orchestrationMocks.listRuns
+        .mockResolvedValueOnce([{ ...run, status: "running" }])
+        .mockResolvedValueOnce([{ ...run, status, finishedAt: 2 }]);
+      orchestrationMocks.cancelRun.mockResolvedValue(accepted);
+
+      renderPanel();
+      fireEvent.click(await screen.findByRole("button", { name: /secondary/ }));
+      fireEvent.change(screen.getByLabelText("Worker guidance"), {
+        target: { value: "Unsaved guidance for the second profile" },
+      });
+      const providerReads = providerMocks.getAll.mock.calls.length;
+
+      fireEvent.click(
+        accepted === null
+          ? screen.getByTitle("Refresh runs")
+          : screen.getByRole("button", { name: "Cancel" }),
+      );
+
+      expect(await screen.findByText(status)).toBeInTheDocument();
+      expect(screen.getByLabelText("Worker guidance")).toHaveValue(
+        "Unsaved guidance for the second profile",
+      );
+      expect(orchestrationMocks.listRuns).toHaveBeenCalledTimes(2);
+      expect(providerMocks.getAll).toHaveBeenCalledTimes(providerReads);
+      expect(orchestrationMocks.saveSettings).not.toHaveBeenCalled();
+      if (accepted === null) {
+        expect(orchestrationMocks.cancelRun).not.toHaveBeenCalled();
+      } else {
+        expect(orchestrationMocks.cancelRun).toHaveBeenCalledTimes(1);
+        expect(orchestrationMocks.cancelRun).toHaveBeenCalledWith(run.id);
+      }
+    },
+  );
+
   it("does not activate a profile just by browsing it", async () => {
     mockExistingProfiles();
     renderPanel();

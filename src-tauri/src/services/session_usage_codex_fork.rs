@@ -1,11 +1,12 @@
-//! Positive content proof for copied Codex fork history.
+//! Positive proof for accounting in parented Codex rollouts.
 //!
 //! A fork recorder rewrites outer timestamps, and an owned settings event can
 //! also appear on a later resume. Neither timestamp coverage nor that event by
 //! itself proves which token records were inherited. Even a matching prefix
 //! can include genuine live work from an old fork before its first resume
 //! marker. This module requires an explicit, validated snapshot ordinal
-//! boundary and exact matching for any inherited token usage records.
+//! boundary and exact matching for any inherited token usage records. A
+//! paginated subagent's first page can also prove a child-owned start.
 
 use super::{
     explicit_parent_from_meta, leading_thread_id_from_filename, parse_timestamp,
@@ -27,6 +28,8 @@ pub(super) const MAX_REJECTED_PREFIX_BYTES: u64 = 1024 * 1024;
 pub(super) enum CopiedForkProof {
     Unavailable,
     Verified { first_live_line: i64 },
+    PaginatedSubagentRoot { first_live_line: i64 },
+    IncompletePaginatedSubagentRoot,
     Deferred(String),
     MissingParentPrefix(RejectedChildPrefix),
 }
@@ -214,9 +217,8 @@ fn path_still_names(path: &Path, expected: ParentFileStamp) -> bool {
 }
 
 enum ChildInspection {
-    Unavailable,
     Boundary(CandidateBoundary),
-    MissingParentPrefix(RejectedChildPrefix),
+    Finished(CopiedForkProof),
 }
 
 fn inspect_child(
@@ -224,6 +226,7 @@ fn inspect_child(
     complete_bytes: u64,
     child_id: uuid::Uuid,
     parent_id: uuid::Uuid,
+    single_uuid_root: bool,
     stamp: ParentFileStamp,
 ) -> Result<ChildInspection, &'static str> {
     let mut reader = BufReader::new(child.take(complete_bytes));
@@ -238,7 +241,7 @@ fn inspect_child(
         }
     };
     let Some(root) = read_record_with(&mut reader, &mut observe)? else {
-        return Ok(ChildInspection::Unavailable);
+        return Ok(ChildInspection::Finished(CopiedForkProof::Unavailable));
     };
     if meta_id(&root) != Some(child_id) {
         return Err("fork 复制验证的首条 child session_meta 身份不一致");
@@ -276,6 +279,20 @@ fn inspect_child(
         return Err("fork 复制历史的首条 ordinal 不是零");
     }
 
+    // A paginated spawn's first physical rollout uses the child's UUID and
+    // carries its parent relationship in the structured spawn source. With no
+    // explicit fork, history link or copied boundary, its own settings marker
+    // can establish a fresh start if the preceding records carry no usage.
+    let paginated_spawn_root = single_uuid_root
+        && payload.get("history_mode").and_then(Value::as_str) == Some("paginated")
+        && payload.get("forked_from_id").is_none_or(Value::is_null)
+        && payload
+            .get("parent_thread_id")
+            .is_none_or(|id| id.is_null() || uuid(Some(id)) == Some(parent_id))
+        && copied_ordinal_end.is_none()
+        && parent_ordinal_end.is_none();
+    let mut child_owned_start =
+        paginated_spawn_root && root.get("ordinal").and_then(Value::as_u64) == Some(0);
     let mut copied_records = 0u64;
     let mut starts_with_parent_meta = false;
     let mut saw_copied_meta = false;
@@ -290,6 +307,14 @@ fn inspect_child(
         };
         let Some(record) = record else { break };
         line = line.checked_add(1).ok_or("fork 复制历史行数溢出")?;
+        if child_owned_start {
+            child_owned_start = record.get("ordinal").and_then(Value::as_u64)
+                == Some((line - 1) as u64)
+                && record.get("type").and_then(Value::as_str) != Some("session_meta")
+                && !(record.get("type").and_then(Value::as_str) == Some("event_msg")
+                    && record.pointer("/payload/type").and_then(Value::as_str)
+                        == Some("token_count"));
+        }
         if copied_ordinal_end.is_some()
             && record.get("ordinal").and_then(Value::as_u64) != Some((line - 1) as u64)
         {
@@ -306,6 +331,12 @@ fn inspect_child(
             return Err("fork child own-settings 缺少有效的 thread_settings 对象");
         }
         if own_settings(&record, child_id) {
+            if child_owned_start {
+                let first_live_line = line.checked_add(1).ok_or("fork child live 边界行数溢出")?;
+                return Ok(ChildInspection::Finished(
+                    CopiedForkProof::PaginatedSubagentRoot { first_live_line },
+                ));
+            }
             if copied_records == 0 || !starts_with_parent_meta {
                 if bytes > MAX_REJECTED_PREFIX_BYTES {
                     return Err(MISSING_PARENT_PREFIX);
@@ -316,7 +347,9 @@ fn inspect_child(
                     digest.finalize().into(),
                 )
                 .ok_or(MISSING_PARENT_PREFIX)?;
-                return Ok(ChildInspection::MissingParentPrefix(prefix));
+                return Ok(ChildInspection::Finished(
+                    CopiedForkProof::MissingParentPrefix(prefix),
+                ));
             }
             if copied_ordinal_end.is_some_and(|ordinal| ordinal != (line - 1) as u64) {
                 return Err("fork own-settings 与声明的 own-start ordinal 不一致");
@@ -351,10 +384,15 @@ fn inspect_child(
             .checked_add(1)
             .ok_or("fork 复制历史记录数溢出")?;
     }
+    if paginated_spawn_root && !saw_copied_meta {
+        return Ok(ChildInspection::Finished(
+            CopiedForkProof::IncompletePaginatedSubagentRoot,
+        ));
+    }
     if saw_copied_meta || copied_ordinal_end.is_some() || parent_ordinal_end.is_some() {
         return Err("fork 已发布复制历史，但 child 初始化边界尚未完成；下轮重试");
     }
-    Ok(ChildInspection::Unavailable)
+    Ok(ChildInspection::Finished(CopiedForkProof::Unavailable))
 }
 
 fn compare_parent(
@@ -484,8 +522,8 @@ fn compare_parent(
     Ok(())
 }
 
-/// Return a positive copied-history boundary without relying on wall-clock
-/// coverage. `first_live_line` is the line immediately AFTER the owned marker.
+/// Prove a paginated subagent root or copied-history boundary without relying on
+/// wall-clock coverage. `first_live_line` follows the owned marker.
 /// Missing markers keep the conservative legacy path available only when no
 /// copied metadata/explicit ordinal boundary has appeared. Copied history
 /// requires an explicit, validated ordinal snapshot boundary; an owned marker
@@ -530,20 +568,19 @@ pub(super) fn certify_copied_rollout(
         complete_bytes,
         child_id,
         parent_id,
+        leading_thread_id_from_filename(child_path).is_none()
+            && thread_id_from_filename(child_path).is_some_and(|id| id == child_id.to_string()),
         child_before,
     ) {
         Ok(ChildInspection::Boundary(boundary)) => boundary,
-        Ok(inspection) => {
+        Ok(ChildInspection::Finished(proof)) => {
             if !ParentFileStamp::from_file(&child)
                 .is_some_and(|current| stamp_unchanged_or_grew(current, child_before))
                 || !path_still_names(child_path, child_before)
             {
                 return Ok(deferred("fork child 在复制前缀验证期间变化；下轮重试"));
             }
-            if let ChildInspection::MissingParentPrefix(prefix) = inspection {
-                return Ok(CopiedForkProof::MissingParentPrefix(prefix));
-            }
-            return Ok(CopiedForkProof::Unavailable);
+            return Ok(proof);
         }
         Err(reason) => return Ok(deferred(reason)),
     };

@@ -81,6 +81,111 @@ export function devRestartDecision({
   return { restart: true, reason: "unexpected-exit" };
 }
 
+/**
+ * Decide recovery from a caller-verified outcome and the previous decision's
+ * state (null until a build gets a retry or pauses). A state with no pause
+ * reason has already used its one retry. The caller supplies the global
+ * restart history and clock and must process owned exits in order, once each.
+ *
+ * Only pass an exit fingerprint when the failed compile or launched artifact
+ * can be tied to those build inputs. For inputs-observed, pass the current
+ * content fingerprint. That observation can offer a manual launch while
+ * retaining the failed build's state.
+ */
+export function devBuildCircuitBreakerDecision({
+  outcome,
+  state = null,
+  watchdogEnabled,
+  nowMs,
+  restartTimesMs,
+}) {
+  if (!Number.isSafeInteger(nowMs)) {
+    throw new TypeError("Development build recovery requires an integer nowMs");
+  }
+
+  const { kind, verifiedBuildFingerprint, nativeStatus } = outcome;
+  const buildFingerprint =
+    typeof verifiedBuildFingerprint === "string" &&
+    verifiedBuildFingerprint.trim() !== ""
+      ? verifiedBuildFingerprint
+      : null;
+  const sameBuild =
+    buildFingerprint !== null && buildFingerprint === state?.buildFingerprint;
+  const bounded = devRestartDecision({
+    intentionalExitReason:
+      kind === "intentional"
+        ? outcome.intentionalExitReason || "intentional-exit"
+        : undefined,
+    cleanExit: kind === "clean",
+    watchdogEnabled,
+    nowMs,
+    restartTimesMs,
+  });
+  const result = (
+    restart,
+    reason,
+    nextState = state,
+    manualRetryAvailable = false,
+  ) => ({
+    restart,
+    reason,
+    state: nextState,
+    manualRetryAvailable,
+  });
+
+  if (kind === "intentional" || kind === "clean" || !watchdogEnabled) {
+    return result(false, bounded.reason);
+  }
+  if (kind === "inputs-observed") {
+    if (!state || buildFingerprint === null || sameBuild) {
+      return result(false, "no-new-build-inputs");
+    }
+    return bounded.restart
+      ? result(false, "new-build-inputs", state, true)
+      : result(false, bounded.reason);
+  }
+  if (outcome.ownershipVerified !== true) {
+    return result(false, "ownership-unverified");
+  }
+  if (kind === "compile-failure") {
+    // This classification requires direct build-stage evidence from the caller.
+    if (buildFingerprint === null) return result(false, "compile-failure");
+    return result(false, "compile-failure", {
+      buildFingerprint,
+      pauseReason: "compile-failure",
+      lastNativeStatus: null,
+    });
+  }
+  if (state?.pauseReason && (sameBuild || buildFingerprint === null)) {
+    return result(false, state.pauseReason);
+  }
+
+  if (
+    kind !== "native-crash" ||
+    buildFingerprint === null ||
+    !Number.isInteger(nativeStatus) ||
+    nativeStatus === 0 ||
+    nativeStatus < -0x8000_0000 ||
+    nativeStatus > 0xffff_ffff
+  ) {
+    return result(bounded.restart, bounded.reason);
+  }
+  const lastNativeStatus = nativeStatus >>> 0;
+  if (sameBuild) {
+    return result(false, "repeated-native-crash", {
+      buildFingerprint,
+      pauseReason: "repeated-native-crash",
+      lastNativeStatus,
+    });
+  }
+  if (!bounded.restart) return result(false, bounded.reason);
+  return result(true, "native-crash-retry", {
+    buildFingerprint,
+    pauseReason: null,
+    lastNativeStatus,
+  });
+}
+
 const PREFIX = "[ccsm-dev-watchdog] ";
 const RECONNECT_WINDOW_MS = 120_000;
 const RECONNECT_MIN_DURATION_MS = 60_000;

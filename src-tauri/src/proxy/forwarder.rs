@@ -2,7 +2,7 @@
 //!
 //! 负责将请求转发到上游Provider，支持故障转移
 
-use super::hyper_client::{ProxyResponse, MAX_RESPONSE_BODY_BYTES};
+use super::hyper_client::{sniff_response_sse_prefix, ProxyResponse, MAX_RESPONSE_BODY_BYTES};
 use super::providers::{
     hosted_tools::bridge::{
         append_tool_outputs_to_chat_request, execute_hosted_tool_calls, scan_hosted_tool_calls,
@@ -17,7 +17,7 @@ use super::providers::{
     transform_codex_chat::CodexToolContext,
 };
 use super::{
-    body_filter::filter_private_params_with_whitelist,
+    body_filter::{apply_local_proxy_body_overrides, filter_private_params_with_whitelist},
     content_encoding::{decompress_body_with_limit, get_content_encoding, CodexInboundEncoding},
     error::*,
     failover_switch::FailoverSwitchManager,
@@ -26,13 +26,19 @@ use super::{
     provider_router::ProviderRouter,
     providers::{
         codex_chat_history::CodexChatHistoryStore,
+        codex_terminal::{
+            explicit_retry_decision, terminal_continuation_exclusion, terminal_error_payload,
+            TerminalContinuationExclusion,
+        },
         gemini_shadow::GeminiShadowStore,
         get_adapter,
         streaming_retry::{
-            create_resilient_chat_sse_stream_with_context, StreamLogContext, StreamReconnector,
+            create_resilient_chat_sse_stream_with_context, observe_codex_responses_retry_events,
+            StreamLogContext, StreamReconnector,
         },
         AuthInfo, AuthStrategy, ProviderAdapter, ProviderType,
     },
+    sse::SsePrefixMatch,
     thinking_budget_rectifier::{rectify_thinking_budget, should_rectify_thinking_budget},
     thinking_rectifier::{
         normalize_thinking_type, rectify_anthropic_request, should_rectify_thinking_signature,
@@ -527,6 +533,7 @@ pub struct RequestForwarder {
     non_streaming_timeout: std::time::Duration,
     /// 流式请求响应头等待超时（秒）
     streaming_first_byte_timeout: std::time::Duration,
+    streaming_idle_timeout: Duration,
     /// Codex 容量/过载错误同 Provider 自动续跑开关；与多 Provider 故障转移独立。
     capacity_retry_enabled: bool,
     /// 单个客户端请求最多尝试的 provider 数。
@@ -615,6 +622,7 @@ fn provider_codex_pool_account(provider: &Provider) -> Option<(&str, u64)> {
 
 fn classify_codex_pool_attempt(error: &ProxyError) -> CodexPoolAttemptOutcome {
     match error {
+        error if is_terminal_outcome_forward_error(error) => CodexPoolAttemptOutcome::Neutral,
         ProxyError::AuthError(_) => CodexPoolAttemptOutcome::Credential { status: None },
         ProxyError::UpstreamError { status, .. } if matches!(*status, 401 | 403) => {
             CodexPoolAttemptOutcome::Credential {
@@ -1178,7 +1186,7 @@ impl RequestForwarder {
         preserve_codex_client_originator: bool,
         codex_desktop_reasoning: bool,
         streaming_first_byte_timeout: u64,
-        _streaming_idle_timeout: u64,
+        streaming_idle_timeout: u64,
         rectifier_config: RectifierConfig,
         optimizer_config: OptimizerConfig,
         copilot_optimizer_config: CopilotOptimizerConfig,
@@ -1212,6 +1220,7 @@ impl RequestForwarder {
             streaming_first_byte_timeout: std::time::Duration::from_secs(
                 streaming_first_byte_timeout,
             ),
+            streaming_idle_timeout: Duration::from_secs(streaming_idle_timeout),
             capacity_retry_enabled,
             max_attempts,
         }
@@ -1315,6 +1324,7 @@ impl RequestForwarder {
         // Provider 错误：本家上游/网络确实出问题，下一家 provider 可能可用 → 继续故障转移。
         // 客户端错误：整流后请求仍违法，下一家也修不好 → 直接返回。
         let is_provider_error = match &retry_err {
+            error if is_terminal_outcome_forward_error(error) => false,
             ProxyError::Timeout(_) | ProxyError::ForwardFailed(_) => true,
             ProxyError::UpstreamError { status, .. } => *status >= 500,
             _ => false,
@@ -1631,7 +1641,9 @@ impl RequestForwarder {
                     });
                 }
                 Err(error) => {
-                    crate::codex_egress_timezone::notify_proxy_failure(app_type_str, &error);
+                    if !is_terminal_outcome_forward_error(&error) {
+                        crate::codex_egress_timezone::notify_proxy_failure(app_type_str, &error);
+                    }
                     self.record_codex_pool_attempt(provider, classify_codex_pool_attempt(&error))
                         .await;
                     let category = self.categorize_proxy_error(&error, provider);
@@ -1939,7 +1951,10 @@ impl RequestForwarder {
                     });
                 }
                 Err(e) => {
-                    crate::codex_egress_timezone::notify_proxy_failure(app_type_str, &e);
+                    let retry_forbidden = is_terminal_outcome_forward_error(&e);
+                    if !retry_forbidden {
+                        crate::codex_egress_timezone::notify_proxy_failure(app_type_str, &e);
+                    }
                     self.record_codex_pool_attempt(provider, classify_codex_pool_attempt(&e))
                         .await;
                     // 检测是否需要触发整流器（仅 Claude/ClaudeAuth 供应商）
@@ -1950,12 +1965,14 @@ impl RequestForwarder {
                     );
                     let mut signature_rectifier_non_retryable_client_error = false;
 
-                    if self.media_retry_should_trigger(
-                        adapter.name(),
-                        media_rectifier_retried,
-                        &provider_body,
-                        &e,
-                    ) {
+                    if !retry_forbidden
+                        && self.media_retry_should_trigger(
+                            adapter.name(),
+                            media_rectifier_retried,
+                            &provider_body,
+                            &e,
+                        )
+                    {
                         let mut media_body = provider_body.as_ref().clone();
                         let replaced_images =
                             super::media_sanitizer::replace_image_blocks_with_marker(
@@ -2078,7 +2095,7 @@ impl RequestForwarder {
                         }
                     }
 
-                    if is_anthropic_provider {
+                    if !retry_forbidden && is_anthropic_provider {
                         let error_message = extract_error_message(&e);
                         if should_rectify_thinking_signature(
                             error_message.as_deref(),
@@ -2241,7 +2258,7 @@ impl RequestForwarder {
                     }
 
                     // 检测是否需要触发 budget 整流器（仅 Claude/ClaudeAuth 供应商）
-                    if is_anthropic_provider {
+                    if !retry_forbidden && is_anthropic_provider {
                         let error_message = extract_error_message(&e);
                         if should_rectify_thinking_budget(
                             error_message.as_deref(),
@@ -3547,7 +3564,13 @@ impl RequestForwarder {
                     .as_ref()
                     .and_then(|meta| meta.local_proxy_request_overrides.as_ref())
                 {
-                    if apply_local_proxy_body_overrides(&mut filtered_body, overrides) {
+                    let protect_model = matches!(app_type, AppType::Codex)
+                        && super::providers::codex_route_owns_request_model(provider);
+                    if apply_local_proxy_body_overrides(
+                        &mut filtered_body,
+                        overrides,
+                        protect_model,
+                    ) {
                         filtered_body = prepare_upstream_request_body(filtered_body);
                     }
                 }
@@ -3585,13 +3608,19 @@ impl RequestForwarder {
             .and_then(|value| value.as_bool())
             .unwrap_or(false);
         // 出站 body 定稿后刷新真值（覆盖 Codex chat 上游模型覆写、转换层模型改写）
-        if let Some(m) = filtered_body
+        let finalized_body_model = filtered_body
             .get("model")
-            .and_then(|m| m.as_str())
-            .filter(|m| !m.is_empty())
-        {
-            outbound_model = Some(m.to_string());
+            .and_then(Value::as_str)
+            .filter(|model| !model.is_empty());
+        if let Some(model) = finalized_body_model {
+            outbound_model = Some(model.to_string());
         }
+        let diagnostic_models = CodexRouterLogModels {
+            client: &request_model_for_log,
+            // Usage may fall back to a model encoded in the URL. Do not report
+            // that fallback as a model in the body.
+            outbound: finalized_body_model.and(outbound_model.as_deref()),
+        };
         log_prompt_cache_trace(
             app_type,
             provider,
@@ -3618,7 +3647,6 @@ impl RequestForwarder {
                 ("session", self.session_id.clone()),
                 ("endpoint", endpoint.to_string()),
                 ("effective_endpoint", effective_endpoint.clone()),
-                ("model", request_model_for_log.clone()),
                 (
                     "codex_request_kind",
                     codex_request_metadata.request_kind.clone(),
@@ -3641,6 +3669,7 @@ impl RequestForwarder {
                     request_prepare_started_at.elapsed().as_millis().to_string(),
                 ),
             ];
+            diagnostic_models.append_fields(&mut fields);
             if let Some(trigger) = codex_request_metadata.compaction_trigger.as_ref() {
                 fields.push(("compaction_trigger", trigger.clone()));
             }
@@ -3862,12 +3891,11 @@ impl RequestForwarder {
         };
 
         if let Some(trace_id) = codex_trace_id.as_deref() {
-            super::codex_router_log::append_event(
+            diagnostic_models.append_event(
                 "auth_prepared",
-                &[
+                [
                     ("trace", trace_id.to_string()),
                     ("session", self.session_id.clone()),
-                    ("model", request_model_for_log.clone()),
                     ("provider", provider.id.clone()),
                     ("auth_strategy", auth_strategy_for_log.clone()),
                     ("auth_header_count", auth_headers.len().to_string()),
@@ -4749,91 +4777,92 @@ impl RequestForwarder {
                 } else {
                     self.streaming_first_byte_timeout
                 };
-                let connect: super::providers::streaming_retry::ConnectFn =
-                    if is_socks_proxy || !preserve_exact_header_case {
+                let connect: super::providers::streaming_retry::ConnectFn = if is_socks_proxy
+                    || !preserve_exact_header_case
+                {
+                    let url = url.clone();
+                    let method = method.clone();
+                    let replay_auth = managed_replay_auth.clone();
+                    Box::new(move |retry_attempt| {
                         let url = url.clone();
                         let method = method.clone();
-                        let replay_auth = managed_replay_auth.clone();
-                        Box::new(move || {
-                            let url = url.clone();
-                            let method = method.clone();
-                            let headers = replay_headers.clone();
-                            let body = replay_payload.replay_body();
-                            let replay_auth = replay_auth.clone();
-                            Box::pin(async move {
-                                let headers = prepare_stream_replay_headers(
-                                    headers,
-                                    replay_auth.as_ref(),
-                                    || {
-                                        crate::settings::get_settings().stream_retry_budget(
-                                            super::providers::streaming_retry::STREAM_MAX_RETRIES,
-                                        )
-                                    },
-                                )
-                                .await?;
-                                let client = super::http_client::get();
-                                let mut request = client
-                                    .request(method, &url)
-                                    .timeout(std::time::Duration::from_secs(24 * 60 * 60));
-                                for (key, value) in &headers {
-                                    request = request.header(key, value);
-                                }
-                                let response = request
-                                    .body(body)
-                                    .send()
-                                    .await
-                                    .map_err(map_reqwest_send_error)?;
-                                Ok(ProxyResponse::Reqwest(response))
-                            })
+                        let headers = replay_headers.clone();
+                        let body = replay_payload.replay_body();
+                        let replay_auth = replay_auth.clone();
+                        Box::pin(async move {
+                            let headers = prepare_stream_replay_headers(
+                                headers,
+                                replay_auth.as_ref(),
+                                || {
+                                    crate::settings::get_settings().stream_retry_budget(
+                                        super::providers::streaming_retry::STREAM_MAX_RETRIES,
+                                    )
+                                },
+                            )
+                            .await?;
+                            let client = super::http_client::get();
+                            let mut request = client
+                                .request(method, &url)
+                                .timeout(std::time::Duration::from_secs(24 * 60 * 60));
+                            for (key, value) in &headers {
+                                request = request.header(key, value);
+                            }
+                            let request = request.body(body);
+                            retry_attempt.begin_dispatch("reqwest")?;
+                            let response = request.send().await.map_err(map_reqwest_send_error)?;
+                            Ok(ProxyResponse::Reqwest(response))
                         })
-                    } else {
+                    })
+                } else {
+                    let url = url.clone();
+                    let target_for_log = target_for_log.clone();
+                    let method = method.clone();
+                    let extensions = extensions.clone();
+                    let upstream_proxy_url = upstream_proxy_url.clone();
+                    let replay_auth = managed_replay_auth.clone();
+                    Box::new(move |retry_attempt| {
                         let url = url.clone();
                         let target_for_log = target_for_log.clone();
                         let method = method.clone();
+                        let headers = replay_headers.clone();
                         let extensions = extensions.clone();
+                        let body = replay_payload.replay_body();
                         let upstream_proxy_url = upstream_proxy_url.clone();
-                        let replay_auth = managed_replay_auth.clone();
-                        Box::new(move || {
-                            let url = url.clone();
-                            let target_for_log = target_for_log.clone();
-                            let method = method.clone();
-                            let headers = replay_headers.clone();
-                            let extensions = extensions.clone();
-                            let body = replay_payload.replay_body();
-                            let upstream_proxy_url = upstream_proxy_url.clone();
-                            let replay_auth = replay_auth.clone();
-                            Box::pin(async move {
-                                let uri: http::Uri = url.parse().map_err(|e| {
-                                    ProxyError::ForwardFailed(format!(
-                                        "Invalid upstream URL ({target_for_log}): {e}"
-                                    ))
-                                })?;
-                                let headers = prepare_stream_replay_headers(
-                                    headers,
-                                    replay_auth.as_ref(),
-                                    || {
-                                        crate::settings::get_settings().stream_retry_budget(
-                                            super::providers::streaming_retry::STREAM_MAX_RETRIES,
-                                        )
-                                    },
-                                )
-                                .await?;
-                                super::hyper_client::send_request(
-                                    uri,
-                                    &target_for_log,
-                                    method,
-                                    headers,
-                                    extensions,
-                                    body,
-                                    timeout,
-                                    upstream_proxy_url.as_deref(),
-                                )
-                                .await
-                            })
+                        let replay_auth = replay_auth.clone();
+                        Box::pin(async move {
+                            let uri: http::Uri = url.parse().map_err(|e| {
+                                ProxyError::ForwardFailed(format!(
+                                    "Invalid upstream URL ({target_for_log}): {e}"
+                                ))
+                            })?;
+                            let headers = prepare_stream_replay_headers(
+                                headers,
+                                replay_auth.as_ref(),
+                                || {
+                                    crate::settings::get_settings().stream_retry_budget(
+                                        super::providers::streaming_retry::STREAM_MAX_RETRIES,
+                                    )
+                                },
+                            )
+                            .await?;
+                            retry_attempt.begin_dispatch("hyper")?;
+                            super::hyper_client::send_request(
+                                uri,
+                                &target_for_log,
+                                method,
+                                headers,
+                                extensions,
+                                body,
+                                timeout,
+                                upstream_proxy_url.as_deref(),
+                            )
+                            .await
+                            .map_err(Into::into)
                         })
-                    };
+                    })
+                };
                 Some(
-                    StreamReconnector::new(connect, first_byte_timeout)
+                    StreamReconnector::new_with_retry_attempt(connect, first_byte_timeout)
                         .with_max_retries(stream_retry_budget)
                         .with_capacity_retry(self.capacity_retry_enabled)
                         .with_unlimited_reconnects(unlimited_reconnects),
@@ -4843,12 +4872,11 @@ impl RequestForwarder {
 
         let upstream_started_at = std::time::Instant::now();
         if let Some(trace_id) = codex_trace_id.as_deref() {
-            super::codex_router_log::append_event(
+            diagnostic_models.append_event(
                 "upstream_send",
-                &[
+                [
                     ("trace", trace_id.to_string()),
                     ("session", self.session_id.clone()),
-                    ("model", request_model_for_log.clone()),
                     ("provider", provider.id.clone()),
                     ("transport", transport_for_log.to_string()),
                     ("request_bytes", request_bytes_len.to_string()),
@@ -4919,12 +4947,11 @@ impl RequestForwarder {
                 } else {
                     "hyper"
                 };
-                super::codex_router_log::append_event(
+                diagnostic_models.append_event(
                     "upstream_send_error",
-                    &[
+                    [
                         ("trace", trace_id.to_string()),
                         ("session", self.session_id.clone()),
-                        ("model", request_model_for_log.clone()),
                         ("provider", provider.id.clone()),
                         ("transport", transport.to_string()),
                         (
@@ -4941,12 +4968,11 @@ impl RequestForwarder {
         let mut status = response.status();
         let upstream_elapsed_ms = upstream_started_at.elapsed().as_millis().to_string();
         if let Some(trace_id) = codex_trace_id.as_deref() {
-            super::codex_router_log::append_event(
+            diagnostic_models.append_event(
                 "upstream_status",
-                &[
+                [
                     ("trace", trace_id.to_string()),
                     ("session", self.session_id.clone()),
-                    ("model", request_model_for_log.clone()),
                     ("provider", provider.id.clone()),
                     ("status", status.as_u16().to_string()),
                     ("streaming", request_is_streaming.to_string()),
@@ -4962,12 +4988,17 @@ impl RequestForwarder {
                 append_upstream_error_event(
                     trace_id,
                     &self.session_id,
-                    &request_model_for_log,
+                    diagnostic_models,
                     &provider.id,
                     status_code,
                     body_text.as_deref(),
                     codex_chat_request_shape.as_deref(),
                 );
+            }
+
+            if let Some(error) = codex_http_terminal_outcome(app_type, status, body_text.as_deref())
+            {
+                return Err(error);
             }
 
             if should_retry_without_codex_responses_lite_header(
@@ -4986,12 +5017,11 @@ impl RequestForwarder {
                     "[{tag}] 上游拒绝 Codex Responses-Lite，剥离内部协商头后重试一次 (model={request_model})"
                 );
                 if let Some(trace_id) = codex_trace_id.as_deref() {
-                    super::codex_router_log::append_event(
+                    diagnostic_models.append_event(
                         "upstream_retry_without_responses_lite",
-                        &[
+                        [
                             ("trace", trace_id.to_string()),
                             ("session", self.session_id.clone()),
-                            ("model", request_model_for_log.clone()),
                             ("provider", provider.id.clone()),
                             ("status", status_code.to_string()),
                             (
@@ -5074,12 +5104,11 @@ impl RequestForwarder {
                         } else {
                             "hyper"
                         };
-                        super::codex_router_log::append_event(
+                        diagnostic_models.append_event(
                             "upstream_send_error",
-                            &[
+                            [
                                 ("trace", trace_id.to_string()),
                                 ("session", self.session_id.clone()),
-                                ("model", request_model_for_log.clone()),
                                 ("provider", provider.id.clone()),
                                 ("transport", transport.to_string()),
                                 (
@@ -5095,12 +5124,11 @@ impl RequestForwarder {
                     build_stream_reconnect(retry_headers.clone(), retry_payload.clone());
                 status = response.status();
                 if let Some(trace_id) = codex_trace_id.as_deref() {
-                    super::codex_router_log::append_event(
+                    diagnostic_models.append_event(
                         "upstream_status",
-                        &[
+                        [
                             ("trace", trace_id.to_string()),
                             ("session", self.session_id.clone()),
-                            ("model", request_model_for_log.clone()),
                             ("provider", provider.id.clone()),
                             ("status", status.as_u16().to_string()),
                             ("streaming", request_is_streaming.to_string()),
@@ -5126,16 +5154,22 @@ impl RequestForwarder {
                 .prepare_success_response_for_failover(
                     response,
                     request_is_streaming,
-                    matches!(app_type, AppType::Codex)
-                        && !needs_transform
-                        && !codex_responses_to_chat
-                        && !codex_responses_to_messages
-                        && !codex_responses_to_anthropic,
+                    if !matches!(app_type, AppType::Codex) {
+                        StreamPrimingPolicy::Failover
+                    } else if needs_transform
+                        || codex_responses_to_chat
+                        || codex_responses_to_messages
+                        || codex_responses_to_anthropic
+                    {
+                        StreamPrimingPolicy::CodexAdapted
+                    } else {
+                        StreamPrimingPolicy::Preserve
+                    },
                 )
                 .await?;
-            if codex_responses_to_anthropic && (!request_is_streaming || response.is_json()) {
+            if codex_responses_to_anthropic {
                 response = self
-                    .validate_codex_anthropic_success_response(response)
+                    .prepare_codex_anthropic_success_response(response, request_is_streaming)
                     .await?;
             } else if matches!(
                 resolved_claude_api_format.as_deref(),
@@ -5158,6 +5192,7 @@ impl RequestForwarder {
                     let original_stream_options = filtered_body.get("stream_options").cloned();
                     let callback_trace_id = codex_trace_id.clone();
                     let callback_model = request_model_for_log.clone();
+                    let callback_outbound_model = diagnostic_models.outbound.map(str::to_owned);
                     let callback_provider_id = provider.id.clone();
                     let callback_method = method.to_owned();
                     let callback_extensions = (*extensions).clone();
@@ -5185,6 +5220,7 @@ impl RequestForwarder {
                         let preserve_exact_header_case = preserve_exact_header_case;
                         let session_id = callback_session_id.clone();
                         let model = callback_model.clone();
+                        let outbound_model = callback_outbound_model.clone();
                         let provider_id = callback_provider_id.clone();
                         hosted_rounds += 1;
                         let round = hosted_rounds;
@@ -5238,12 +5274,15 @@ impl RequestForwarder {
                                 serde_json::to_vec(&*body).map_err(|error| error.to_string())?
                             };
                             if let Some(trace_id) = trace_id.as_deref() {
-                                super::codex_router_log::append_event(
+                                CodexRouterLogModels {
+                                    client: &model,
+                                    outbound: outbound_model.as_deref(),
+                                }
+                                .append_event(
                                     "hosted_tool_stream_continuation",
-                                    &[
+                                    [
                                         ("trace", trace_id.to_string()),
                                         ("session", session_id),
-                                        ("model", model),
                                         ("provider", provider_id),
                                         ("round", round.to_string()),
                                     ],
@@ -5284,21 +5323,22 @@ impl RequestForwarder {
                     );
                     response_headers.remove(http::header::CONTENT_LENGTH);
                     response_headers.remove(http::header::CONTENT_ENCODING);
-                    let initial_stream: ChatSseStream =
-                        if let Some(reconnector) = stream_reconnect.take() {
-                            Box::pin(create_resilient_chat_sse_stream_with_context(
-                                Box::pin(response.bytes_stream()),
-                                Some(reconnector),
-                                Some(StreamLogContext {
-                                    request_trace: self.request_health_trace.clone(),
-                                    session_id: self.session_id.clone(),
-                                    model: request_model_for_log.clone(),
-                                    provider_id: provider.id.clone(),
-                                }),
-                            ))
-                        } else {
-                            Box::pin(response.bytes_stream())
-                        };
+                    let (reconnector, retry_window) =
+                        StreamReconnector::for_codex_chat_responses(stream_reconnect.take());
+                    let initial_stream: ChatSseStream = if let Some(reconnector) = reconnector {
+                        Box::pin(create_resilient_chat_sse_stream_with_context(
+                            Box::pin(response.bytes_stream()),
+                            Some(reconnector),
+                            Some(StreamLogContext {
+                                request_trace: self.request_health_trace.clone(),
+                                session_id: self.session_id.clone(),
+                                model: request_model_for_log.clone(),
+                                provider_id: provider.id.clone(),
+                            }),
+                        ))
+                    } else {
+                        Box::pin(response.bytes_stream())
+                    };
                     let hosted_tool_diagnostic_context =
                         super::providers::streaming_codex_chat::HostedToolDiagnosticContext {
                             trace_id: codex_trace_id.clone(),
@@ -5324,6 +5364,7 @@ impl RequestForwarder {
                         Some(hosted_tool_diagnostic_context),
                         callback,
                     );
+                    let stream = observe_codex_responses_retry_events(stream, retry_window);
                     ProxyResponse::streamed(StatusCode::OK, response_headers, stream)
                 } else {
                     let hosted_tool_choice = hosted_tool_choice_name(&filtered_body);
@@ -5341,19 +5382,17 @@ impl RequestForwarder {
                             });
                             let trace_id = codex_trace_id.clone();
                             let session_id = self.session_id.clone();
-                            let model = request_model_for_log.clone();
                             let provider_id = provider.id.clone();
                             async move {
                                 let body_bytes = body_bytes?;
                                 let body_len = body_bytes.len();
                                 if let Some(trace_id) = trace_id.as_deref() {
-                                    super::codex_router_log::append_event(
+                                    diagnostic_models.append_event(
                                         "hosted_tool_loop_upstream_send",
-                                        &[
+                                        [
                                             ("trace", trace_id.to_string()),
-                                            ("session", session_id.clone()),
-                                            ("model", model.clone()),
-                                            ("provider", provider_id.clone()),
+                                            ("session", session_id),
+                                            ("provider", provider_id),
                                             ("request_bytes", body_len.to_string()),
                                         ],
                                     );
@@ -5376,12 +5415,11 @@ impl RequestForwarder {
                 response
             };
             if let Some(trace_id) = codex_trace_id.as_deref() {
-                super::codex_router_log::append_event(
+                diagnostic_models.append_event(
                     "response_ready",
-                    &[
+                    [
                         ("trace", trace_id.to_string()),
                         ("session", self.session_id.clone()),
-                        ("model", request_model_for_log.clone()),
                         ("provider", provider.id.clone()),
                         ("status", status.as_u16().to_string()),
                         ("streaming", request_is_streaming.to_string()),
@@ -5410,7 +5448,7 @@ impl RequestForwarder {
                 append_upstream_error_event(
                     trace_id,
                     &self.session_id,
-                    &request_model_for_log,
+                    diagnostic_models,
                     &provider.id,
                     status_code,
                     body_text.as_deref(),
@@ -5418,10 +5456,14 @@ impl RequestForwarder {
                 );
             }
 
-            Err(ProxyError::UpstreamError {
-                status: status_code,
-                body: body_text,
-            })
+            Err(
+                codex_http_terminal_outcome(app_type, status, body_text.as_deref()).unwrap_or(
+                    ProxyError::UpstreamError {
+                        status: status_code,
+                        body: body_text,
+                    },
+                ),
+            )
         }
     }
 
@@ -5913,24 +5955,35 @@ impl RequestForwarder {
                 append_upstream_error_event(
                     trace_id,
                     &self.session_id,
-                    &request_model_for_log,
+                    CodexRouterLogModels {
+                        client: &request_model_for_log,
+                        outbound: None,
+                    },
                     &provider.id,
                     status_code,
                     body_text.as_deref(),
                     None,
                 );
             }
-            return Err(ProxyError::UpstreamError {
-                status: status_code,
-                body: body_text,
-            });
+            return Err(
+                codex_http_terminal_outcome(app_type, status, body_text.as_deref()).unwrap_or(
+                    ProxyError::UpstreamError {
+                        status: status_code,
+                        body: body_text,
+                    },
+                ),
+            );
         }
 
         let response = self
             .prepare_success_response_for_failover(
                 response,
                 request_is_streaming,
-                matches!(app_type, AppType::Codex),
+                if matches!(app_type, AppType::Codex) {
+                    StreamPrimingPolicy::Preserve
+                } else {
+                    StreamPrimingPolicy::Failover
+                },
             )
             .await?;
         if let Some(trace_id) = codex_trace_id.as_deref() {
@@ -6252,12 +6305,10 @@ impl RequestForwarder {
         &self,
         response: ProxyResponse,
         request_is_streaming: bool,
-        preserve_sse_errors: bool,
+        policy: StreamPrimingPolicy,
     ) -> Result<ProxyResponse, ProxyError> {
         if request_is_streaming {
-            return self
-                .prime_streaming_response(response, preserve_sse_errors)
-                .await;
+            return self.prime_streaming_response(response, policy).await;
         }
 
         if self.non_streaming_timeout.is_zero() {
@@ -6283,6 +6334,36 @@ impl RequestForwarder {
         Ok(ProxyResponse::buffered(status, headers, body))
     }
 
+    async fn prepare_codex_anthropic_success_response(
+        &self,
+        response: ProxyResponse,
+        request_is_streaming: bool,
+    ) -> Result<ProxyResponse, ProxyError> {
+        if !request_is_streaming {
+            return self
+                .validate_codex_anthropic_success_response(response)
+                .await;
+        }
+        if !response.is_json() {
+            return Ok(response);
+        }
+
+        // A gateway can label live Messages SSE as JSON. Collecting that body
+        // to EOF here would bypass Stream Retry and lose interrupted turns.
+        let (mut response, framing) = sniff_response_sse_prefix(
+            response,
+            self.streaming_first_byte_timeout,
+            self.streaming_idle_timeout,
+        )
+        .await;
+        if framing == SsePrefixMatch::EventStream {
+            response.set_sniffed_content_type("text/event-stream");
+            return Ok(response);
+        }
+        self.validate_codex_anthropic_success_response(response)
+            .await
+    }
+
     /// Some Anthropic-compatible gateways return an Anthropic error envelope with
     /// HTTP 2xx. Validate it inside the retry loop so the request can fail over to
     /// the next provider; the response transformer runs too late for that.
@@ -6304,10 +6385,16 @@ impl RequestForwarder {
             None => raw.to_vec(),
         };
 
-        if let Some(message) = codex_anthropic_error_envelope_message(&decoded) {
-            return Err(ProxyError::TransformError(format!(
-                "Anthropic upstream returned a 2xx error envelope: {message}"
-            )));
+        if let Ok(value) = serde_json::from_slice::<Value>(&decoded) {
+            if let Some(message) = codex_anthropic_error_envelope_value_message(&value) {
+                return Err(
+                    terminal_outcome_forward_error("error", &value).unwrap_or_else(|| {
+                        ProxyError::TransformError(format!(
+                            "Anthropic upstream returned a 2xx error envelope: {message}"
+                        ))
+                    }),
+                );
+            }
         }
 
         Ok(ProxyResponse::buffered(status, headers, raw))
@@ -6331,10 +6418,16 @@ impl RequestForwarder {
             None => raw.to_vec(),
         };
 
-        if let Some(message) = responses_error_envelope_message(&decoded) {
-            return Err(ProxyError::TransformError(format!(
-                "Responses upstream returned a 2xx failure: {message}"
-            )));
+        if let Ok(value) = serde_json::from_slice::<Value>(&decoded) {
+            if let Some(message) = responses_error_envelope_value_message(&value) {
+                return Err(
+                    terminal_outcome_forward_error("error", &value).unwrap_or_else(|| {
+                        ProxyError::TransformError(format!(
+                            "Responses upstream returned a 2xx failure: {message}"
+                        ))
+                    }),
+                );
+            }
         }
 
         Ok(ProxyResponse::buffered(status, headers, raw))
@@ -6418,7 +6511,7 @@ impl RequestForwarder {
     async fn prime_streaming_response(
         &self,
         response: ProxyResponse,
-        preserve_sse_errors: bool,
+        policy: StreamPrimingPolicy,
     ) -> Result<ProxyResponse, ProxyError> {
         if self.streaming_first_byte_timeout.is_zero() {
             return Ok(response);
@@ -6463,8 +6556,8 @@ impl RequestForwarder {
         // Native Codex errors belong to the existing Responses SSE handler:
         // it preserves error fields and applies capacity-only retries. Turning
         // HTTP 200 + response.failed into HTTP 503 loses the cause and status.
-        if !preserve_sse_errors {
-            if let Some(error) = retryable_error_from_primed_sse_chunk(&first) {
+        if policy != StreamPrimingPolicy::Preserve {
+            if let Some(error) = retryable_error_from_primed_sse_chunk(&first, policy) {
                 if !(self.capacity_retry_enabled && error.is_capacity) {
                     return Err(ProxyError::UpstreamError {
                         status: 503,
@@ -6584,6 +6677,9 @@ impl RequestForwarder {
     }
 
     fn categorize_proxy_error(&self, error: &ProxyError, provider: &Provider) -> ErrorCategory {
+        if is_terminal_outcome_forward_error(error) {
+            return ErrorCategory::NonRetryable;
+        }
         if provider_codex_pool_account(provider).is_some()
             && matches!(
                 classify_codex_pool_attempt(error),
@@ -6768,6 +6864,13 @@ fn summarize_proxy_error(error: &ProxyError) -> String {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamPrimingPolicy {
+    Failover,
+    Preserve,
+    CodexAdapted,
+}
+
 /// 从已经预读到的首个 SSE 分块里识别“上游还没真正开始生成就失败”的错误。
 ///
 /// 这类错误常见于 ChatGPT/Codex OAuth 在高负载时返回 HTTP 200 + `event: error`
@@ -6779,51 +6882,83 @@ struct PrimedSseError {
     is_capacity: bool,
 }
 
-fn retryable_error_from_primed_sse_chunk(first: &Bytes) -> Option<PrimedSseError> {
+fn retryable_error_from_primed_sse_chunk(
+    first: &Bytes,
+    policy: StreamPrimingPolicy,
+) -> Option<PrimedSseError> {
     let text = std::str::from_utf8(first).ok()?;
-    for block in text.split("\n\n") {
-        let mut event_name: Option<&str> = None;
-        let mut data_lines = Vec::new();
-
-        for line in block.lines() {
-            if let Some(value) = line.strip_prefix("event:") {
-                event_name = Some(value.trim());
-            } else if let Some(value) = line.strip_prefix("data:") {
-                data_lines.push(value.trim());
+    // The adapted Codex stream owns fragmented frames. Its terminal policy
+    // must see the whole event before priming can turn it into a generic 503.
+    if policy == StreamPrimingPolicy::CodexAdapted {
+        for block in super::sse::SseBlocks::new(text) {
+            if let Some(error) = classify_primed_sse_block(block, true) {
+                return error;
             }
         }
+        return None;
+    }
+    text.split("\n\n")
+        .find_map(|block| classify_primed_sse_block(block, false))
+        .flatten()
+}
 
-        if data_lines.is_empty() {
-            continue;
+// The outer Option indicates a terminal frame; an inner None hands a
+// recognized no-replay outcome to the Codex adapter without altering bytes.
+fn classify_primed_sse_block(block: &str, codex_adapted: bool) -> Option<Option<PrimedSseError>> {
+    let mut event_name: Option<&str> = None;
+    let mut data_lines = Vec::new();
+
+    for line in block.lines() {
+        if let Some(value) = line.strip_prefix("event:") {
+            event_name = Some(value.trim());
+        } else if let Some(value) = line.strip_prefix("data:") {
+            data_lines.push(value.trim());
         }
+    }
 
-        let data = data_lines.join("\n");
-        let parsed = serde_json::from_str::<Value>(&data).ok();
-        let event_is_error = matches!(
-            event_name,
-            Some("error" | "response.failed" | "response.error")
-        );
-        let payload_is_error = parsed.as_ref().is_some_and(|value| {
-            value.get("error").is_some()
-                || value
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .is_some_and(|kind| matches!(kind, "error" | "response.failed"))
-                || value
-                    .pointer("/response/status")
-                    .and_then(Value::as_str)
-                    .is_some_and(|status| status == "failed")
+    if data_lines.is_empty() {
+        return None;
+    }
+
+    let data = data_lines.join("\n");
+    let parsed = serde_json::from_str::<Value>(&data).ok();
+    if codex_adapted {
+        let fallback;
+        let payload = match parsed.as_ref() {
+            Some(payload) => payload,
+            None => {
+                fallback = Value::String(data.clone());
+                &fallback
+            }
+        };
+        if terminal_outcome_envelope(event_name.unwrap_or("error"), payload).is_some() {
+            return Some(None);
+        }
+    }
+    let event_is_error = matches!(
+        event_name,
+        Some("error" | "response.failed" | "response.error")
+    );
+    let payload_is_error = parsed.as_ref().is_some_and(|value| {
+        value.get("error").is_some()
+            || value
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| matches!(kind, "error" | "response.failed"))
+            || value
+                .pointer("/response/status")
+                .and_then(Value::as_str)
+                .is_some_and(|status| status == "failed")
+    });
+
+    if event_is_error || payload_is_error {
+        let is_capacity = parsed.as_ref().is_some_and(|payload| {
+            super::providers::streaming_retry::is_capacity_error_payload(payload, None)
         });
-
-        if event_is_error || payload_is_error {
-            let is_capacity = parsed.as_ref().is_some_and(|payload| {
-                super::providers::streaming_retry::is_capacity_error_payload(payload, None)
-            });
-            return Some(PrimedSseError {
-                message: extract_sse_error_message(parsed.as_ref()).unwrap_or(data),
-                is_capacity,
-            });
-        }
+        return Some(Some(PrimedSseError {
+            message: extract_sse_error_message(parsed.as_ref()).unwrap_or(data),
+            is_capacity,
+        }));
     }
 
     None
@@ -7005,12 +7140,87 @@ fn is_codex_client_fingerprint_header(key_str: &str) -> bool {
         || key_str.starts_with("x-codex-")
 }
 
+const PENDING_UPSTREAM_ENVELOPE: &str = r#"{"error":{"type":"response_pending","code":"response_pending","message":"The upstream response outcome is still unknown.","retryable":false}}"#;
+const CANCELLED_UPSTREAM_ENVELOPE: &str = r#"{"error":{"type":"cancelled","code":"cancelled","message":"The upstream response was cancelled.","retryable":false}}"#;
+const RETRY_DENIED_UPSTREAM_ENVELOPE: &str = r#"{"error":{"type":"upstream_error","code":"ccswitch_upstream_retry_denied","message":"The upstream provider declined automatic retry.","retryable":false}}"#;
+
+/// Preserve terminal outcomes that must not trigger automatic replay or failover.
+/// Pending and cancellation take precedence over an explicit retry denial, which
+/// can still allow a manually confirmed continuation. Never expose provider data
+/// in the synthesized errors.
+pub(super) fn terminal_outcome_forward_error(event: &str, value: &Value) -> Option<ProxyError> {
+    terminal_outcome_forward_error_with_status(event, value, None)
+}
+
+fn terminal_outcome_forward_error_with_status(
+    event: &str,
+    value: &Value,
+    status: Option<StatusCode>,
+) -> Option<ProxyError> {
+    let envelope = terminal_outcome_envelope(event, value)?;
+    if status.is_none() && envelope == PENDING_UPSTREAM_ENVELOPE {
+        return Some(ProxyError::ResponsePending(
+            "The upstream response outcome is still unknown".to_string(),
+        ));
+    }
+    Some(ProxyError::UpstreamError {
+        status: status.unwrap_or(StatusCode::BAD_REQUEST).as_u16(),
+        body: Some(envelope.to_owned()),
+    })
+}
+
+fn terminal_outcome_envelope(event: &str, value: &Value) -> Option<&'static str> {
+    match terminal_continuation_exclusion(event, value) {
+        Some(TerminalContinuationExclusion::Pending) => Some(PENDING_UPSTREAM_ENVELOPE),
+        Some(TerminalContinuationExclusion::Cancelled) => Some(CANCELLED_UPSTREAM_ENVELOPE),
+        None if explicit_retry_decision(value) == Some(false) => {
+            Some(RETRY_DENIED_UPSTREAM_ENVELOPE)
+        }
+        None => None,
+    }
+}
+
+fn codex_http_terminal_outcome(
+    app_type: &AppType,
+    status: StatusCode,
+    body: Option<&str>,
+) -> Option<ProxyError> {
+    if !matches!(app_type, AppType::Codex) {
+        return None;
+    }
+    terminal_outcome_forward_error_with_status(
+        "error",
+        &terminal_error_payload(body?),
+        Some(status),
+    )
+}
+
+fn is_terminal_outcome_forward_error(error: &ProxyError) -> bool {
+    match error {
+        ProxyError::ResponsePending(_) => true,
+        ProxyError::UpstreamError {
+            body: Some(body), ..
+        } => matches!(
+            body.as_str(),
+            PENDING_UPSTREAM_ENVELOPE
+                | CANCELLED_UPSTREAM_ENVELOPE
+                | RETRY_DENIED_UPSTREAM_ENVELOPE
+        ),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
 fn codex_anthropic_error_envelope_message(body: &[u8]) -> Option<String> {
     let value: Value = serde_json::from_slice(body).ok()?;
+    codex_anthropic_error_envelope_value_message(&value)
+}
+
+fn codex_anthropic_error_envelope_value_message(value: &Value) -> Option<String> {
     if value.get("type").and_then(Value::as_str) != Some("error") && value.get("error").is_none() {
         return None;
     }
-    let error = value.get("error").unwrap_or(&value);
+    let error = value.get("error").unwrap_or(value);
     let error_type = error.get("type").and_then(Value::as_str).unwrap_or("error");
     let message = error
         .get("message")
@@ -7021,6 +7231,7 @@ fn codex_anthropic_error_envelope_message(body: &[u8]) -> Option<String> {
     Some(format!("{error_type}: {message}"))
 }
 
+#[cfg(test)]
 fn responses_error_envelope_message(body: &[u8]) -> Option<String> {
     let value: Value = serde_json::from_slice(body).ok()?;
     responses_error_envelope_value_message(&value)
@@ -7029,7 +7240,11 @@ fn responses_error_envelope_message(body: &[u8]) -> Option<String> {
 fn responses_error_envelope_value_message(value: &Value) -> Option<String> {
     let status = value.get("status").and_then(Value::as_str);
     let has_error = value.get("error").is_some_and(|error| !error.is_null());
-    if !matches!(status, Some("failed" | "cancelled")) && !has_error {
+    if !matches!(
+        status,
+        Some("failed" | "cancelled" | "canceled" | "aborted")
+    ) && !has_error
+    {
         return None;
     }
 
@@ -7102,7 +7317,7 @@ struct ResponsesStreamStartInspection {
     protocol: ResponsesPrimingProtocol,
     pending: Vec<u8>,
     leading_utf8: Vec<u8>,
-    tail: u32,
+    delimiter: super::sse::SseDelimiter,
     json_depth: usize,
     json_string: bool,
     json_escape: bool,
@@ -7206,7 +7421,7 @@ impl ResponsesStreamStartInspection {
             {
                 self.peak_pending_bytes = self.peak_pending_bytes.max(self.pending.len());
             }
-            self.tail = (self.tail << 8) | u32::from(byte);
+            let end_of_frame = self.delimiter.push(byte).is_some();
             if matches!(self.protocol, ResponsesPrimingProtocol::Unknown) {
                 self.select_protocol(byte);
             }
@@ -7237,12 +7452,12 @@ impl ResponsesStreamStartInspection {
                     }
                 }
                 ResponsesPrimingProtocol::Sse => {
-                    if self.tail & 0xffff == 0x0a0a || self.tail == 0x0d0a0d0a {
+                    if end_of_frame {
                         let outcome = self.inspect_pending(false, false);
                         // Clear only the completed frame: never drain/shift the
                         // remainder of a large chunk for every lifecycle event.
                         self.pending.clear();
-                        self.tail = 0;
+                        self.delimiter = super::sse::SseDelimiter::default();
                         if outcome.is_some() {
                             return outcome;
                         }
@@ -7287,6 +7502,9 @@ fn inspect_responses_json_document(buffer: &str) -> Option<Result<(), ProxyError
     });
     let value: Value = serde_json::from_str(trimmed).ok()?;
     if let Some(message) = responses_error_envelope_value_message(&value) {
+        if let Some(error) = terminal_outcome_forward_error("error", &value) {
+            return Some(Err(error));
+        }
         return Some(Err(ProxyError::TransformError(format!(
             "Responses upstream returned a 2xx failure: {message}"
         ))));
@@ -7330,9 +7548,12 @@ fn inspect_responses_start_event(block: &str) -> Option<Result<(), ProxyError>> 
     let response = value.get("response").unwrap_or(&value);
     if matches!(
         response.get("status").and_then(Value::as_str),
-        Some("failed" | "cancelled")
+        Some("failed" | "cancelled" | "canceled" | "aborted")
     ) || response.get("error").is_some_and(|error| !error.is_null())
     {
+        if let Some(error) = terminal_outcome_forward_error(event, &value) {
+            return Some(Err(error));
+        }
         let error = response.get("error").unwrap_or(response);
         let message = error
             .get("message")
@@ -7351,7 +7572,11 @@ fn inspect_responses_start_event(block: &str) -> Option<Result<(), ProxyError>> 
     }
 
     match event {
-        "response.failed" | "error" => {
+        "response.failed" | "error" | "response.cancelled" | "response.canceled"
+        | "response.aborted" => {
+            if let Some(error) = terminal_outcome_forward_error(event, &value) {
+                return Some(Err(error));
+            }
             let error = response.get("error").unwrap_or(response);
             let message = error
                 .get("message")
@@ -8439,15 +8664,23 @@ where
 
         let mut response_headers = response.headers().clone();
         let retry_after = parse_retry_after_delay(&response_headers);
-        let body_text = read_decoded_error_body(response).await?;
+        let body = read_upstream_error_bytes(response).await?;
+        let body_text = body.text();
+        let terminal_payload = body_text.map(terminal_error_payload);
+        if let Some(error) = terminal_payload.as_ref().and_then(|payload| {
+            terminal_outcome_forward_error_with_status("error", payload, Some(status))
+        }) {
+            return Err(error);
+        }
         let retry_policy = capacity_retry_policy();
         let temporary_usage_limit = retry_policy.enabled
             && body_text
-                .as_deref()
                 .is_some_and(super::providers::streaming_retry::is_retryable_usage_limit_body);
-        if let Some(terminal_code) = body_text
-            .as_deref()
-            .and_then(super::providers::codex_terminal::terminal_error_code_from_body)
+        if let Some(terminal_code) = terminal_payload
+            .as_ref()
+            .and_then(|payload| {
+                super::providers::codex_terminal::terminal_error_code("response.failed", payload)
+            })
             .filter(|_| !temporary_usage_limit)
         {
             // Permanent failures take precedence over admission/capacity status
@@ -8455,7 +8688,7 @@ where
             return Ok(rebuild_codex_error_response(
                 status,
                 &mut response_headers,
-                body_text,
+                body,
                 terminal_code == "insufficient_quota",
             ));
         }
@@ -8463,7 +8696,7 @@ where
         if status == http::StatusCode::SERVICE_UNAVAILABLE
             && traffic_policy.rejection_retry_mode
                 == crate::provider::CodexRejectionRetryMode::OpencodeEndpointUnavailable
-            && is_retryable_opencode_admission_503(body_text.as_deref())
+            && is_retryable_opencode_admission_503(body_text)
         {
             if admission_retry_count < traffic_policy.rejection_max_retries {
                 let delay = retry_after
@@ -8482,18 +8715,16 @@ where
             return Ok(rebuild_consumed_error_response(
                 status,
                 &mut response_headers,
-                body_text,
+                body,
             ));
         }
-        let capacity = super::providers::streaming_retry::is_capacity_error_response(
-            status,
-            body_text.as_deref(),
-        );
+        let capacity =
+            super::providers::streaming_retry::is_capacity_error_response(status, body_text);
 
         if capacity {
             capacity_long_wait_mode |=
                 super::providers::streaming_retry::capacity_error_body_requires_long_wait(
-                    body_text.as_deref(),
+                    body_text,
                 );
             let bounded_retry_limit =
                 super::providers::streaming_retry::STREAM_MAX_RETRIES as usize;
@@ -8503,7 +8734,7 @@ where
                 return Ok(rebuild_consumed_error_response(
                     status,
                     &mut response_headers,
-                    body_text,
+                    body,
                 ));
             }
             let capacity_delay = super::providers::streaming_retry::capacity_retry_delay(
@@ -8526,7 +8757,7 @@ where
                 return Ok(rebuild_consumed_error_response(
                     status,
                     &mut response_headers,
-                    body_text,
+                    body,
                 ));
             }
             let delay = requested_delay.min(if capacity_long_wait_mode {
@@ -8560,7 +8791,7 @@ where
                 return Ok(rebuild_consumed_error_response(
                     status,
                     &mut response_headers,
-                    body_text,
+                    body,
                 ));
             }
             retry_count = next_retry_count;
@@ -8572,7 +8803,7 @@ where
             return Ok(rebuild_consumed_error_response(
                 status,
                 &mut response_headers,
-                body_text,
+                body,
             ));
         }
 
@@ -8580,7 +8811,7 @@ where
             return Ok(rebuild_consumed_error_response(
                 http::StatusCode::TOO_MANY_REQUESTS,
                 &mut response_headers,
-                body_text,
+                body,
             ));
         }
 
@@ -8590,7 +8821,7 @@ where
             return Ok(rebuild_consumed_error_response(
                 http::StatusCode::TOO_MANY_REQUESTS,
                 &mut response_headers,
-                body_text,
+                body,
             ));
         }
         let delay = requested_delay
@@ -8643,15 +8874,14 @@ fn codex_rate_limit_backoff(retry_count: usize) -> Duration {
 fn rebuild_consumed_error_response(
     status: http::StatusCode,
     headers: &mut http::HeaderMap,
-    body: Option<String>,
+    body: UpstreamErrorBytes,
 ) -> ProxyResponse {
-    headers.remove(http::header::CONTENT_ENCODING);
     headers.remove(http::header::CONTENT_LENGTH);
-    ProxyResponse::buffered(
-        status,
-        headers.clone(),
-        Bytes::from(body.unwrap_or_default()),
-    )
+    if !body.opaque_encoding {
+        headers.remove(http::header::CONTENT_ENCODING);
+    }
+    // Do not replace unreadable evidence with a successful zero-byte read.
+    ProxyResponse::buffered(status, headers.clone(), body.bytes)
 }
 
 /// Adapt provider-specific terminal quota errors to the error envelope that the
@@ -8663,7 +8893,7 @@ fn rebuild_consumed_error_response(
 fn rebuild_codex_error_response(
     status: http::StatusCode,
     headers: &mut http::HeaderMap,
-    body: Option<String>,
+    body: UpstreamErrorBytes,
     terminal_quota: bool,
 ) -> ProxyResponse {
     if terminal_quota {
@@ -8671,10 +8901,14 @@ fn rebuild_codex_error_response(
             http::header::CONTENT_TYPE,
             http::HeaderValue::from_static("application/json"),
         );
+        let normalized = normalize_codex_terminal_quota_body(body.text());
         return rebuild_consumed_error_response(
             status,
             headers,
-            Some(normalize_codex_terminal_quota_body(body.as_deref())),
+            UpstreamErrorBytes {
+                bytes: Bytes::from(normalized),
+                opaque_encoding: false,
+            },
         );
     }
 
@@ -8771,27 +9005,84 @@ fn upstream_transport_retry_backoff(attempt: usize) -> Duration {
     }
 }
 
-/// 读取并解压上游错误响应体，保留可读错误摘要给日志、fallback 判断和客户端。
-async fn read_decoded_error_body(response: ProxyResponse) -> Result<Option<String>, ProxyError> {
+/// Preserve the bounded original bytes when an error cannot be decoded. A
+/// failed or unsupported Content-Encoding is not a known-empty response and
+/// its raw bytes are not valid terminal-recovery evidence, even if ASCII.
+struct UpstreamErrorBytes {
+    bytes: Bytes,
+    opaque_encoding: bool,
+}
+
+impl UpstreamErrorBytes {
+    fn text(&self) -> Option<&str> {
+        if self.opaque_encoding {
+            return None;
+        }
+        std::str::from_utf8(&self.bytes).ok()
+    }
+}
+
+async fn read_upstream_error_bytes(
+    response: ProxyResponse,
+) -> Result<UpstreamErrorBytes, ProxyError> {
     let encoding = get_content_encoding(response.headers());
     let raw = response.bytes_with_limit(MAX_RESPONSE_BODY_BYTES).await?;
-    let decoded = match encoding {
-        Some(encoding) => {
-            match decompress_body_with_limit(&encoding, &raw, MAX_RESPONSE_BODY_BYTES) {
-                Ok(Some(decompressed)) => decompressed,
-                _ => raw.to_vec(),
-            }
+    if let Some(encoding) = encoding.filter(|_| !raw.is_empty()) {
+        if let Ok(Some(decoded)) =
+            decompress_body_with_limit(&encoding, &raw, MAX_RESPONSE_BODY_BYTES)
+        {
+            return Ok(UpstreamErrorBytes {
+                bytes: Bytes::from(decoded),
+                opaque_encoding: false,
+            });
         }
-        None => raw.to_vec(),
-    };
-    Ok(String::from_utf8(decoded).ok())
+        return Ok(UpstreamErrorBytes {
+            bytes: raw,
+            opaque_encoding: true,
+        });
+    }
+    Ok(UpstreamErrorBytes {
+        bytes: raw,
+        opaque_encoding: false,
+    })
+}
+
+/// `Some("")` is an observed empty body; `None` is unreadable evidence.
+async fn read_decoded_error_body(response: ProxyResponse) -> Result<Option<String>, ProxyError> {
+    Ok(read_upstream_error_bytes(response)
+        .await?
+        .text()
+        .map(str::to_owned))
+}
+
+#[derive(Clone, Copy)]
+struct CodexRouterLogModels<'a> {
+    client: &'a str,
+    outbound: Option<&'a str>,
+}
+
+impl CodexRouterLogModels<'_> {
+    fn append_fields(self, fields: &mut Vec<(&str, String)>) {
+        // Keep the client-facing model for route attribution, even if it is an alias.
+        fields.push(("model", self.client.to_string()));
+        if let Some(model) = self.outbound {
+            fields.push(("outbound_model", model.to_string()));
+        }
+    }
+
+    fn append_event<const N: usize>(self, event: &str, fields: [(&str, String); N]) {
+        let mut event_fields = Vec::with_capacity(N + 1 + usize::from(self.outbound.is_some()));
+        event_fields.extend(fields);
+        self.append_fields(&mut event_fields);
+        super::codex_router_log::append_event(event, &event_fields);
+    }
 }
 
 /// 记录上游错误响应。body 只进入摘要，避免把完整 prompt 或大响应写入日志。
 fn append_upstream_error_event(
     trace_id: &str,
     session_id: &str,
-    request_model: &str,
+    models: CodexRouterLogModels<'_>,
     provider_id: &str,
     status: u16,
     body_text: Option<&str>,
@@ -8800,7 +9091,6 @@ fn append_upstream_error_event(
     let mut fields = vec![
         ("trace", trace_id.to_string()),
         ("session", session_id.to_string()),
-        ("model", request_model.to_string()),
         ("provider", provider_id.to_string()),
         ("status", status.to_string()),
         (
@@ -8813,6 +9103,7 @@ fn append_upstream_error_event(
     if let Some(shape) = request_shape {
         fields.push(("request_shape", shape.to_string()));
     }
+    models.append_fields(&mut fields);
     super::codex_router_log::append_event("upstream_error", &fields);
 }
 
@@ -9061,60 +9352,6 @@ fn summarize_text_for_log(text: &str, max_chars: usize) -> String {
     let truncated: String = trimmed.chars().take(max_chars).collect();
     let truncated = truncated.trim_end();
     format!("{truncated}...")
-}
-
-fn apply_local_proxy_body_overrides(
-    body: &mut Value,
-    overrides: &LocalProxyRequestOverrides,
-) -> bool {
-    let Some(override_body) = overrides.body.as_ref() else {
-        return false;
-    };
-
-    if !override_body.is_object() {
-        log::warn!("[LocalProxyOverrides] Ignoring body override because it is not an object");
-        return false;
-    }
-
-    merge_json_override(body, override_body)
-}
-
-fn merge_json_override(target: &mut Value, patch: &Value) -> bool {
-    merge_json_override_inner(target, patch, true)
-}
-
-fn merge_json_override_inner(target: &mut Value, patch: &Value, is_top_level: bool) -> bool {
-    match (target, patch) {
-        (Value::Object(target_map), Value::Object(patch_map)) => {
-            let mut changed = false;
-            for (key, patch_value) in patch_map {
-                if is_top_level && key == "stream" {
-                    log::warn!(
-                        "[LocalProxyOverrides] Ignoring body override for protected field: stream"
-                    );
-                    continue;
-                }
-                match target_map.get_mut(key) {
-                    Some(target_value) => {
-                        changed |= merge_json_override_inner(target_value, patch_value, false);
-                    }
-                    None => {
-                        target_map.insert(key.clone(), patch_value.clone());
-                        changed = true;
-                    }
-                }
-            }
-            changed
-        }
-        (target_value, patch_value) => {
-            if target_value == patch_value {
-                false
-            } else {
-                *target_value = patch_value.clone();
-                true
-            }
-        }
-    }
 }
 
 fn apply_local_proxy_header_overrides(
@@ -10207,7 +10444,10 @@ mod tests {
         provider.id = "qwen-provider".to_string();
         provider.settings_config = json!({
             "auth": {"OPENAI_API_KEY": "probe-secret"},
-            "config": "model = \"qwen-mapped\"\nbase_url = \"https://qwen.example/v1\"\nwire_api = \"chat\"\n",
+            "config": "model = \"qwen-mapped\"
+base_url = \"https://qwen.example/v1\"
+wire_api = \"chat\"
+",
             "base_url": "https://qwen.example/v1"
         });
         let target = compile_provider_probe_candidate_for_model(
@@ -10301,7 +10541,13 @@ mod tests {
         let provider = verified_qwen_hosted_profile(&db);
         let initial: ChatSseStream = Box::pin(futures::stream::iter(vec![Ok::<_, std::io::Error>(
             Bytes::from_static(
-                b"data: {\"id\":\"chatcmpl_hosted_projection\",\"model\":\"qwen-mapped\",\"choices\":[{\"delta\":{\"reasoning_content\":\"Need search.\"}}]}\n\ndata: {\"id\":\"chatcmpl_hosted_projection\",\"model\":\"qwen-mapped\",\"choices\":[{\"delta\":{\"content\":\"Visible answer.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                b"data: {\"id\":\"chatcmpl_hosted_projection\",\"model\":\"qwen-mapped\",\"choices\":[{\"delta\":{\"reasoning_content\":\"Need search.\"}}]}
+
+data: {\"id\":\"chatcmpl_hosted_projection\",\"model\":\"qwen-mapped\",\"choices\":[{\"delta\":{\"content\":\"Visible answer.\"},\"finish_reason\":\"stop\"}]}
+
+data: [DONE]
+
+",
             ),
         )]));
 
@@ -10333,7 +10579,13 @@ mod tests {
         let provider = verified_qwen_hosted_profile(&db);
         let initial: ChatSseStream = Box::pin(futures::stream::iter(vec![Ok::<_, std::io::Error>(
             Bytes::from_static(
-                b"data: {\"id\":\"chatcmpl_hosted_desktop\",\"model\":\"qwen-mapped\",\"choices\":[{\"delta\":{\"reasoning_content\":\"Need search.\"}}]}\n\ndata: {\"id\":\"chatcmpl_hosted_desktop\",\"model\":\"qwen-mapped\",\"choices\":[{\"delta\":{\"content\":\"Visible answer.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                b"data: {\"id\":\"chatcmpl_hosted_desktop\",\"model\":\"qwen-mapped\",\"choices\":[{\"delta\":{\"reasoning_content\":\"Need search.\"}}]}
+
+data: {\"id\":\"chatcmpl_hosted_desktop\",\"model\":\"qwen-mapped\",\"choices\":[{\"delta\":{\"content\":\"Visible answer.\"},\"finish_reason\":\"stop\"}]}
+
+data: [DONE]
+
+",
             ),
         )]));
 
@@ -10937,6 +11189,7 @@ mod tests {
             codex_responses_lite_fallbacks: Arc::new(RwLock::new(HashMap::new())),
             non_streaming_timeout: Duration::ZERO,
             streaming_first_byte_timeout: Duration::ZERO,
+            streaming_idle_timeout: Duration::ZERO,
             capacity_retry_enabled: true,
             max_attempts: 1,
         };
@@ -11261,6 +11514,7 @@ mod tests {
             codex_responses_lite_fallbacks: Arc::new(RwLock::new(HashMap::new())),
             non_streaming_timeout,
             streaming_first_byte_timeout,
+            streaming_idle_timeout: Duration::ZERO,
             capacity_retry_enabled: true,
             max_attempts: 1,
         }
@@ -11269,12 +11523,27 @@ mod tests {
     async fn capture_single_http_request(listener: tokio::net::TcpListener) -> (String, Vec<u8>) {
         capture_single_http_request_with_response(
             listener,
-            Bytes::from_static(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}"),
-        ).await
+            Bytes::from_static(
+                b"HTTP/1.1 200 OK\r
+content-type: application/json\r
+content-length: 2\r
+connection: close\r
+\r
+{}",
+            ),
+        )
+        .await
     }
 
     async fn capture_single_http_request_with_response(
         listener: tokio::net::TcpListener,
+        response: Bytes,
+    ) -> (String, Vec<u8>) {
+        capture_http_request_with_response(&listener, response).await
+    }
+
+    async fn capture_http_request_with_response(
+        listener: &tokio::net::TcpListener,
         response: Bytes,
     ) -> (String, Vec<u8>) {
         let (mut stream, _) = listener.accept().await.expect("accept HTTP request");
@@ -11286,8 +11555,12 @@ mod tests {
                 break;
             }
             received.extend_from_slice(&chunk[..count]);
-            let Some(header_end) = received.windows(4).position(|window| window == b"\r\n\r\n")
-            else {
+            let Some(header_end) = received.windows(4).position(|window| {
+                window
+                    == b"\r
+\r
+"
+            }) else {
                 continue;
             };
             let header_text = String::from_utf8_lossy(&received[..header_end]);
@@ -11903,6 +12176,198 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
+    async fn codex_v2_collision_alias_cannot_override_the_routed_http_model() {
+        let _test_home = crate::config::TestHomeGuard::new();
+        const LITE_HEADER: &str = "x-openai-internal-codex-responses-lite";
+        for (api_format, endpoint, upstream_endpoint, exercise_reconnect) in [
+            ("openai_responses", "/v1/responses", "/v1/responses", false),
+            ("openai_responses", "/v1/responses", "/v1/responses", true),
+            (
+                "openai_chat",
+                "/v1/responses",
+                "/v1/chat/completions",
+                false,
+            ),
+            (
+                "openai_chat",
+                "/v1/chat/completions",
+                "/v1/chat/completions",
+                false,
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock Codex upstream");
+            let upstream = format!("http://{}", listener.local_addr().unwrap());
+            let capture = tokio::spawn(async move {
+                if !exercise_reconnect {
+                    return vec![capture_single_http_request(listener).await];
+                }
+                let response = |status, content_type, body: &str| {
+                    Bytes::from(format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    ))
+                };
+                let mut requests = Vec::new();
+                for response in [
+                    response(
+                        "400 Bad Request",
+                        "application/json",
+                        r#"{"error":{"message":"This model is not supported when using X-OpenAI-Internal-Codex-Responses-Lite"}}"#,
+                    ),
+                    response(
+                        "200 OK",
+                        "text/event-stream",
+                        "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_test\"}}\n\n",
+                    ),
+                    response(
+                        "200 OK",
+                        "text/event-stream",
+                        concat!(
+                            "event: response.completed\ndata: ",
+                            r#"{"type":"response.completed","response":{"id":"resp_test","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}}"#,
+                            "\n\n",
+                        ),
+                    ),
+                ] {
+                    requests.push(capture_http_request_with_response(&listener, response).await);
+                }
+                requests
+            });
+            let forwarder = test_forwarder(Duration::from_secs(5), Duration::ZERO);
+            let db = forwarder.router.database();
+            for (id, name) in [("sublyx", "Sublyx"), ("other-relay", "Other Relay")] {
+                let mut target = Provider::with_id(
+                    id.to_string(),
+                    name.to_string(),
+                    json!({
+                        "base_url": upstream.as_str(),
+                        "api_key": "REDACTED_TEST_KEY",
+                        "modelCatalog": {"models": [{"model": "gpt-6.2-sol"}]}
+                    }),
+                    None,
+                );
+                target.meta = Some(ProviderMeta {
+                    api_format: Some(api_format.to_string()),
+                    local_proxy_request_overrides: (id == "sublyx").then(|| {
+                        LocalProxyRequestOverrides {
+                            body: Some(json!({
+                                "model": "gpt-6.2-sol-sublyx",
+                                "temperature": 0.25,
+                                "_private": "filtered"
+                            })),
+                            ..Default::default()
+                        }
+                    }),
+                    codex_protocol_mode: Some(crate::provider::CodexProtocolMode::Manual),
+                    ..Default::default()
+                });
+                db.save_provider("codex", &target)
+                    .expect("save route target");
+            }
+
+            let router = Provider::with_id(
+                "router".to_string(),
+                "Router".to_string(),
+                json!({
+                    "modelCatalog": {"models": [{
+                        "model": "gpt-6.2-sol-sublyx",
+                        "upstreamModel": "stale-router-snapshot"
+                    }]},
+                    "codexRouting": {
+                        "schemaVersion": 2,
+                        "enabled": true,
+                        "defaultRouteId": "other-relay",
+                        "routes": [
+                            {
+                                "id": "sublyx",
+                                "enabled": true,
+                                "targetProviderId": "sublyx",
+                                "modelSelection": {"mode": "all"}
+                            },
+                            {
+                                "id": "other-relay",
+                                "enabled": true,
+                                "targetProviderId": "other-relay",
+                                "modelSelection": {"mode": "all"}
+                            }
+                        ]
+                    }
+                }),
+                None,
+            );
+            let mut body = if endpoint == "/v1/chat/completions" {
+                json!({"messages": [{"role": "user", "content": "test"}]})
+            } else {
+                json!({"input": "test"})
+            };
+            body["model"] = json!("gpt-6.2-sol-sublyx");
+            body["stream"] = json!(exercise_reconnect);
+            let mut headers = HeaderMap::new();
+            if exercise_reconnect {
+                headers.insert(LITE_HEADER, HeaderValue::from_static("true"));
+            }
+            let result = forwarder
+                .forward_with_retry(
+                    &AppType::Codex,
+                    http::Method::POST,
+                    endpoint,
+                    body,
+                    headers,
+                    Extensions::new(),
+                    vec![router],
+                )
+                .await
+                .unwrap_or_else(|error| panic!("forward collision alias: {}", error.error));
+
+            assert_eq!(result.provider.id, "router::route::sublyx");
+            assert_eq!(result.outbound_model.as_deref(), Some("gpt-6.2-sol"));
+            if exercise_reconnect {
+                let stream = super::super::providers::streaming_retry::create_resilient_responses_sse_stream_with_context(
+                    Box::pin(result.response.bytes_stream()),
+                    Some(result.stream_reconnect.expect("Responses-Lite fallback reconnect factory")),
+                    None,
+                    false,
+                );
+                let chunks =
+                    tokio::time::timeout(Duration::from_secs(10), stream.collect::<Vec<_>>())
+                        .await
+                        .expect("reconnect completes on loopback");
+                assert!(chunks.into_iter().any(|chunk| {
+                    String::from_utf8_lossy(&chunk.expect("successful SSE read"))
+                        .contains("event: response.completed")
+                }));
+            }
+
+            let requests = capture.await.expect("capture Codex requests");
+            if exercise_reconnect {
+                assert_eq!(requests.len(), 3);
+                assert_eq!(requests[1].1, requests[2].1, "replay the fallback payload");
+            }
+            let request_line = format!("POST {upstream_endpoint} HTTP/1.1");
+            for (index, (headers, bytes)) in requests.into_iter().enumerate() {
+                assert_eq!(headers.lines().next(), Some(request_line.as_str()));
+                assert_eq!(
+                    headers.lines().any(|line| line
+                        .split_once(':')
+                        .is_some_and(|(name, _)| name.eq_ignore_ascii_case(LITE_HEADER))),
+                    exercise_reconnect && index == 0,
+                    "only the first send negotiates Responses-Lite"
+                );
+                let sent: Value = serde_json::from_slice(&bytes).expect("outgoing JSON");
+                assert_eq!(
+                    sent["model"], "gpt-6.2-sol",
+                    "{endpoint} -> {api_format}, send {index}"
+                );
+                assert_eq!(sent["temperature"], 0.25);
+                assert!(sent.get("_private").is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn subagent_reasoning_effort_native_responses_follows_saved_policy_with_max_parent() {
         for incoming_effort in ["max", "ultra"] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -12050,7 +12515,12 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn search_history_forwarder_repairs_native_gpt_compaction_on_standard_and_lite() {
+        let _test_home = crate::config::TestHomeGuard::new();
+        let request_health_config = crate::settings::set_request_health_enabled(true)
+            .expect("enable diagnostics for the isolated test");
+
         for (lite, cached_fallback) in [(false, false), (true, false), (true, true)] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
@@ -12115,13 +12585,11 @@ mod tests {
                 .expect("forward native search history");
             let (captured_headers, bytes) = capture.await.expect("captured request");
             let sent: Value = serde_json::from_slice(&bytes).expect("outgoing JSON");
-            let diagnostic = super::super::request_health::snapshot(
-                crate::settings::RequestHealthConfig::default(),
-            )
-            .diagnostics
-            .into_iter()
-            .find(|diagnostic| diagnostic.session_id == forwarder.session_id)
-            .expect("final outgoing request diagnostic");
+            let diagnostic = super::super::request_health::snapshot(request_health_config.clone())
+                .diagnostics
+                .into_iter()
+                .find(|diagnostic| diagnostic.session_id == forwarder.session_id)
+                .expect("final outgoing request diagnostic");
             assert_eq!(diagnostic.optimized_bytes, bytes.len());
             assert!(!diagnostic
                 .findings
@@ -12477,7 +12945,12 @@ mod tests {
 
     #[test]
     fn summarize_text_for_log_collapses_whitespace_and_truncates() {
-        let summary = summarize_text_for_log("line1\n\n line2   line3", 12);
+        let summary = summarize_text_for_log(
+            "line1
+
+ line2   line3",
+            12,
+        );
 
         assert_eq!(summary, "line1 line2...");
     }
@@ -12669,6 +13142,7 @@ mod tests {
             codex_responses_lite_fallbacks: Arc::new(RwLock::new(HashMap::new())),
             non_streaming_timeout: Duration::ZERO,
             streaming_first_byte_timeout: Duration::ZERO,
+            streaming_idle_timeout: Duration::ZERO,
             capacity_retry_enabled: true,
             max_attempts: 1,
         };
@@ -12736,6 +13210,7 @@ mod tests {
             codex_responses_lite_fallbacks: Arc::new(RwLock::new(HashMap::new())),
             non_streaming_timeout: Duration::ZERO,
             streaming_first_byte_timeout: Duration::ZERO,
+            streaming_idle_timeout: Duration::ZERO,
             capacity_retry_enabled: true,
             max_attempts: 1,
         };
@@ -13099,7 +13574,10 @@ mod tests {
             json!({
                 "auth": {"OPENAI_API_KEY": "probe-secret"},
                 "base_url": "https://mixed.example/v1",
-                "config": "model = \"chat-upstream\"\nbase_url = \"https://mixed.example/v1\"\nwire_api = \"responses\"\n",
+                "config": "model = \"chat-upstream\"
+base_url = \"https://mixed.example/v1\"
+wire_api = \"responses\"
+",
                 "apiFormat": "openai_responses",
                 "modelCatalog": {"models": [
                     {"model": "chat-visible", "upstreamModel": "chat-upstream", "apiFormat": "openai_chat"},
@@ -13147,6 +13625,7 @@ mod tests {
             codex_responses_lite_fallbacks: Arc::new(RwLock::new(HashMap::new())),
             non_streaming_timeout: Duration::ZERO,
             streaming_first_byte_timeout: Duration::ZERO,
+            streaming_idle_timeout: Duration::ZERO,
             capacity_retry_enabled: true,
             max_attempts: 1,
         };
@@ -13241,6 +13720,7 @@ mod tests {
             codex_responses_lite_fallbacks: Arc::new(RwLock::new(HashMap::new())),
             non_streaming_timeout: Duration::ZERO,
             streaming_first_byte_timeout: Duration::ZERO,
+            streaming_idle_timeout: Duration::ZERO,
             capacity_retry_enabled: true,
             max_attempts: 1,
         };
@@ -13358,7 +13838,11 @@ mod tests {
 
     #[test]
     fn managed_agents_schema_plaintext_reaches_third_party_child_and_official_stays_native() {
-        let task = "Message Type: NEW_TASK\nTask name: /root/qwen\nSender: /root\nPayload:\nREAD_PACKAGE_JSON_7F3";
+        let task = "Message Type: NEW_TASK
+Task name: /root/qwen
+Sender: /root
+Payload:
+READ_PACKAGE_JSON_7F3";
         let mut parent_request = json!({
             "tools": [{
                 "type": "namespace",
@@ -13586,6 +14070,32 @@ mod tests {
             short_value_hash(Some(&left)),
             short_value_hash(Some(&right))
         );
+    }
+
+    #[test]
+    fn codex_router_log_fields_separate_route_alias_from_outbound_model() {
+        let client = "gpt-6.2-sol-sublyx";
+        let mut fields = Vec::new();
+        CodexRouterLogModels {
+            client,
+            outbound: Some("gpt-6.2-sol"),
+        }
+        .append_fields(&mut fields);
+        assert_eq!(
+            fields,
+            [
+                ("model", client.to_owned()),
+                ("outbound_model", "gpt-6.2-sol".to_owned()),
+            ],
+        );
+
+        fields.clear();
+        CodexRouterLogModels {
+            client,
+            outbound: None,
+        }
+        .append_fields(&mut fields);
+        assert_eq!(fields, [("model", client.to_owned())]);
     }
 
     #[test]
@@ -13869,6 +14379,10 @@ mod tests {
             prepare_request_json, RequestHealthContext, DIAGNOSTIC_MEASUREMENT_BYTES,
             REQUEST_JSON_BYTES, REQUEST_JSON_SERIALIZATIONS,
         };
+        let config = crate::settings::RequestHealthConfig {
+            enabled: true,
+            ..Default::default()
+        };
         for method in [http::Method::GET, http::Method::HEAD] {
             let original = json!({"input": [{"type": "message", "content": "x".repeat(1024 * 1024),
                 "internal_chat_message_metadata_passthrough": {"fixture": true}
@@ -13880,7 +14394,7 @@ mod tests {
             let (diagnostic, bytes) = prepare_request_json(
                 &method,
                 &mut body,
-                &crate::settings::RequestHealthConfig::default(),
+                &config,
                 RequestHealthContext {
                     trace_id: Some("bodyless-serialization-work"),
                     session_id: "bodyless-serialization-work",
@@ -14062,7 +14576,11 @@ mod tests {
         for (token, workspace) in [
             ("<redacted>", Some("workspace-b")),
             ("", Some("workspace-a")),
-            ("<redacted>\r\ninvalid", Some("workspace-a")),
+            (
+                "<redacted>\r
+invalid",
+                Some("workspace-a"),
+            ),
         ] {
             let auth =
                 managed_replay_auth_for_account("account-a".to_string(), move |_| async move {
@@ -14543,7 +15061,9 @@ mod tests {
             })),
         };
 
-        assert!(apply_local_proxy_body_overrides(&mut body, &overrides));
+        assert!(apply_local_proxy_body_overrides(
+            &mut body, &overrides, false
+        ));
 
         assert_eq!(body["model"], "after");
         assert_eq!(body["stream"], false);
@@ -14551,6 +15071,23 @@ mod tests {
         assert_eq!(body["metadata"]["temperature"], 0.2);
         assert_eq!(body["metadata"]["top_p"], 0.9);
         assert_eq!(body["messages"], json!([]));
+    }
+
+    #[test]
+    fn local_proxy_route_model_only_override_does_not_trigger_refiltering() {
+        let overrides = LocalProxyRequestOverrides {
+            headers: HashMap::new(),
+            body: Some(json!({"model": "client-route-alias"})),
+        };
+        for size in [8, 256 * 1024] {
+            let undoctored = json!({"model": "wire-model", "input": "x".repeat(size)});
+            let mut body = undoctored.clone();
+            // Both finalizers run a second whole-body filter only when the patch changes it.
+            assert!(!apply_local_proxy_body_overrides(
+                &mut body, &overrides, true
+            ));
+            assert_eq!(body, undoctored);
+        }
     }
 
     #[test]
@@ -14575,7 +15112,12 @@ mod tests {
                 ("X-Test".to_string(), "ok".to_string()),
                 ("Authorization".to_string(), "Bearer bad".to_string()),
                 ("Content-Type".to_string(), "text/plain".to_string()),
-                ("X-Bad".to_string(), "bad\nvalue".to_string()),
+                (
+                    "X-Bad".to_string(),
+                    "bad
+value"
+                        .to_string(),
+                ),
             ]),
             body: None,
         };
@@ -14642,7 +15184,7 @@ mod tests {
         );
 
         let prepared = forwarder
-            .prepare_success_response_for_failover(response, false, false)
+            .prepare_success_response_for_failover(response, false, StreamPrimingPolicy::Failover)
             .await
             .expect("response should be buffered");
 
@@ -14667,7 +15209,7 @@ mod tests {
         );
 
         let err = match forwarder
-            .prepare_success_response_for_failover(response, false, false)
+            .prepare_success_response_for_failover(response, false, StreamPrimingPolicy::Failover)
             .await
         {
             Ok(_) => panic!("body read errors should fail the attempt"),
@@ -14690,7 +15232,7 @@ mod tests {
         );
 
         let prepared = forwarder
-            .prepare_success_response_for_failover(response, true, false)
+            .prepare_success_response_for_failover(response, true, StreamPrimingPolicy::Failover)
             .await
             .expect("stream should be primed");
 
@@ -14715,7 +15257,7 @@ mod tests {
         );
 
         let err = match forwarder
-            .prepare_success_response_for_failover(response, true, false)
+            .prepare_success_response_for_failover(response, true, StreamPrimingPolicy::Failover)
             .await
         {
             Ok(_) => panic!("first chunk errors should fail the attempt"),
@@ -14734,13 +15276,16 @@ mod tests {
             HeaderMap::new(),
             futures::stream::once(async {
                 Ok::<Bytes, std::io::Error>(Bytes::from_static(
-                    b"event: error\ndata: {\"error\":{\"message\":\"We're currently experiencing high demand\",\"type\":\"server_error\"}}\n\n",
+                    b"event: error
+data: {\"error\":{\"message\":\"We're currently experiencing high demand\",\"type\":\"server_error\"}}
+
+",
                 ))
             }),
         );
 
         let err = match forwarder
-            .prepare_success_response_for_failover(response, true, false)
+            .prepare_success_response_for_failover(response, true, StreamPrimingPolicy::Failover)
             .await
         {
             Ok(_) => panic!("first SSE error event should fail the attempt before streaming"),
@@ -14760,7 +15305,13 @@ mod tests {
     async fn streaming_first_capacity_failure_is_replayed_to_capacity_retry_when_enabled() {
         let forwarder = test_forwarder(Duration::from_secs(1), Duration::from_secs(1));
         let first = Bytes::from_static(
-            b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-capacity\"}}\n\nevent: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp-capacity\",\"status\":\"failed\",\"error\":{\"type\":\"server_is_overloaded\",\"message\":\"Please try again later\"}}}\n\n",
+            b"event: response.created
+data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-capacity\"}}
+
+event: response.failed
+data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp-capacity\",\"status\":\"failed\",\"error\":{\"type\":\"server_is_overloaded\",\"message\":\"Please try again later\"}}}
+
+",
         );
         let response = ProxyResponse::streamed(
             StatusCode::OK,
@@ -14772,7 +15323,7 @@ mod tests {
         );
 
         let prepared = forwarder
-            .prepare_success_response_for_failover(response, true, false)
+            .prepare_success_response_for_failover(response, true, StreamPrimingPolicy::Failover)
             .await
             .expect("capacity retry must receive the original SSE terminal event");
 
@@ -14793,16 +15344,22 @@ mod tests {
             HeaderMap::new(),
             futures::stream::iter(vec![
                 Ok::<Bytes, std::io::Error>(Bytes::from_static(
-                    b"event: response.created\ndata: {\"type\":\"response.created\"}\n\n",
+                    b"event: response.created
+data: {\"type\":\"response.created\"}
+
+",
                 )),
                 Ok::<Bytes, std::io::Error>(Bytes::from_static(
-                    b"event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n",
+                    b"event: response.completed
+data: {\"type\":\"response.completed\"}
+
+",
                 )),
             ]),
         );
 
         let prepared = forwarder
-            .prepare_success_response_for_failover(response, true, false)
+            .prepare_success_response_for_failover(response, true, StreamPrimingPolicy::Failover)
             .await
             .expect("normal first SSE event should be replayed");
 
@@ -14831,7 +15388,12 @@ mod tests {
                     } else {
                         json!({"type":event,"error":error})
                     };
-                    let bytes = Bytes::from(format!("event: {event}\r\ndata: {payload}\r\n\r\n"));
+                    let bytes = Bytes::from(format!(
+                        "event: {event}\r
+data: {payload}\r
+\r
+"
+                    ));
                     let chunks = if split {
                         vec![bytes.slice(..11), bytes.slice(11..)]
                     } else {
@@ -14848,7 +15410,11 @@ mod tests {
                         futures::stream::iter(chunks.into_iter().map(Ok::<_, std::io::Error>)),
                     );
                     let prepared = forwarder
-                        .prepare_success_response_for_failover(response, true, true)
+                        .prepare_success_response_for_failover(
+                            response,
+                            true,
+                            StreamPrimingPolicy::Preserve,
+                        )
                         .await
                         .expect("preserve native stream failure instead of synthesizing 503");
                     assert_eq!(prepared.status(), StatusCode::OK);
@@ -14881,9 +15447,18 @@ mod tests {
     async fn codex_forwarder_preserves_early_native_sse_failure_on_wire() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream = format!("http://{}", listener.local_addr().unwrap());
-        let failure = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"invalid_prompt\",\"message\":\"response protection is unavailable for this request\",\"param\":\"tools\"}}}\n\n";
+        let failure = "event: response.failed
+data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"invalid_prompt\",\"message\":\"response protection is unavailable for this request\",\"param\":\"tools\"}}}
+
+";
         let response = Bytes::from(format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{failure}", failure.len()
+            "HTTP/1.1 200 OK\r
+content-type: text/event-stream\r
+content-length: {}\r
+connection: close\r
+\r
+{failure}",
+            failure.len()
         ));
         let capture = tokio::spawn(capture_single_http_request_with_response(
             listener, response,
@@ -16009,6 +16584,361 @@ mod tests {
         .is_none());
     }
 
+    #[tokio::test]
+    async fn codex_anthropic_streaming_adaptation_replays_fragmented_sse_with_json_mime() {
+        let mut forwarder = test_forwarder(Duration::ZERO, Duration::from_secs(1));
+        forwarder.streaming_idle_timeout = Duration::from_secs(1);
+        let prefix = b"event:";
+        let tail = Bytes::from_static(b" message_start\ndata: {}\n\n");
+        for chunk_size in [1, 2, prefix.len()] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                http::header::CONTENT_TYPE,
+                http::HeaderValue::from_static("Application/JSON; charset=utf-8"),
+            );
+            headers.insert("x-request-id", http::HeaderValue::from_static("fixture"));
+            let (release_tail, receive_tail) = tokio::sync::oneshot::channel();
+            let chunks = prefix
+                .chunks(chunk_size)
+                .map(|chunk| Ok::<_, std::io::Error>(Bytes::copy_from_slice(chunk)));
+            let response = ProxyResponse::streamed(
+                StatusCode::OK,
+                headers,
+                futures::stream::iter(chunks).chain(futures::stream::once(async move {
+                    Ok(receive_tail.await.expect("test releases the body tail"))
+                })),
+            );
+            let response = forwarder
+                .prepare_success_response_for_failover(
+                    response,
+                    true,
+                    StreamPrimingPolicy::CodexAdapted,
+                )
+                .await
+                .expect("first chunk is ready");
+            let prepared = forwarder.prepare_codex_anthropic_success_response(response, true);
+            tokio::pin!(prepared);
+            let std::task::Poll::Ready(prepared) = futures::poll!(prepared.as_mut()) else {
+                panic!("SSE recognition must not wait for the body tail (chunk size {chunk_size})");
+            };
+            let prepared = prepared.expect("SSE mislabeled as JSON must remain a stream");
+            assert_eq!(prepared.status(), StatusCode::OK);
+            assert_eq!(
+                prepared.headers()[http::header::CONTENT_TYPE],
+                "text/event-stream",
+            );
+            assert_eq!(prepared.headers()["x-request-id"], "fixture");
+            release_tail.send(tail.clone()).unwrap();
+            let mut body = prepared.bytes_stream().boxed();
+            let mut expected = prefix.to_vec();
+            expected.extend_from_slice(&tail);
+            let mut actual = Vec::new();
+            while let Some(item) = body.next().await {
+                actual.extend_from_slice(&item.unwrap());
+            }
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_anthropic_streaming_adaptation_preserves_plain_and_gzip_json() {
+        use std::io::Write;
+
+        let forwarder = test_forwarder(Duration::ZERO, Duration::ZERO);
+        for gzip in [false, true] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                http::header::CONTENT_TYPE,
+                http::HeaderValue::from_static("application/json"),
+            );
+            let mut body = br#"{"type":"message","content":[]}"#.to_vec();
+            if gzip {
+                let mut encoder =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                encoder.write_all(&body).unwrap();
+                body = encoder.finish().unwrap();
+                headers.insert("content-encoding", http::HeaderValue::from_static("gzip"));
+            }
+            let chunks = body
+                .chunks(2)
+                .map(|chunk| Ok::<_, std::io::Error>(Bytes::copy_from_slice(chunk)))
+                .collect::<Vec<_>>();
+            let response = ProxyResponse::streamed(
+                StatusCode::OK,
+                headers.clone(),
+                futures::stream::iter(chunks),
+            );
+            let prepared = forwarder
+                .prepare_codex_anthropic_success_response(response, true)
+                .await
+                .expect("a gateway may return genuine 2xx JSON despite stream:true");
+            assert_eq!(prepared.status(), StatusCode::OK);
+            assert_eq!(prepared.headers(), &headers);
+            assert_eq!(
+                prepared.bytes_with_limit(1024).await.unwrap().as_ref(),
+                body.as_slice(),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn adapted_2xx_terminal_exclusions_survive_decoding_without_failover() {
+        use std::io::Write;
+
+        let forwarder = test_forwarder(Duration::ZERO, Duration::ZERO);
+        let provider = test_provider_with_type(None);
+        for anthropic in [false, true] {
+            for (code, pending, retryable) in [
+                ("cancelled", false, false),
+                ("ccswitch_response_result_unknown", true, false),
+                ("overloaded_error", false, true),
+            ] {
+                let mut envelope = if anthropic {
+                    json!({"type":"error"})
+                } else {
+                    json!({"status":"failed"})
+                };
+                // The adapter's message extraction alone keeps this auth-like
+                // type and loses the actual cancellation/unknown code.
+                envelope["error"] = json!({
+                    "type": if retryable { "overloaded_error" } else { "authentication_error" },
+                    "code": code,
+                    "message": "provider rejected the request",
+                });
+                for gzip in [false, true] {
+                    let mut headers = http::HeaderMap::new();
+                    headers.insert(
+                        http::header::CONTENT_TYPE,
+                        http::HeaderValue::from_static("application/json"),
+                    );
+                    let mut bytes = serde_json::to_vec(&envelope).unwrap();
+                    if gzip {
+                        let mut encoder =
+                            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                        encoder.write_all(&bytes).unwrap();
+                        bytes = encoder.finish().unwrap();
+                        headers.insert("content-encoding", http::HeaderValue::from_static("gzip"));
+                    }
+                    let response =
+                        ProxyResponse::buffered(StatusCode::OK, headers, Bytes::from(bytes));
+                    let error = match if anthropic {
+                        forwarder
+                            .prepare_codex_anthropic_success_response(response, true)
+                            .await
+                    } else {
+                        forwarder
+                            .validate_responses_success_response(response)
+                            .await
+                    } {
+                        Ok(_) => panic!("expected an explicit terminal error"),
+                        Err(error) => error,
+                    };
+                    assert_eq!(
+                        forwarder.categorize_proxy_error(&error, &provider),
+                        if retryable {
+                            ErrorCategory::Retryable
+                        } else {
+                            ErrorCategory::NonRetryable
+                        },
+                        "{code}; anthropic={anthropic}; gzip={gzip}",
+                    );
+                    if pending {
+                        assert!(matches!(error, ProxyError::ResponsePending(_)));
+                    } else if retryable {
+                        assert!(matches!(error, ProxyError::TransformError(_)));
+                    } else {
+                        let ProxyError::UpstreamError {
+                            body: Some(body), ..
+                        } = error
+                        else {
+                            panic!("expected a typed cancellation");
+                        };
+                        let payload: Value = serde_json::from_str(&body).unwrap();
+                        assert_eq!(payload["error"]["code"], "cancelled");
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn adapted_2xx_explicit_retry_denial_is_non_retryable_for_both_protocols() {
+        let forwarder = test_forwarder(Duration::ZERO, Duration::ZERO);
+        for anthropic in [false, true] {
+            let envelope = if anthropic {
+                json!({
+                    "type": "error",
+                    "error": {
+                        "type": "server_error",
+                        "code": "overloaded_error",
+                        "message": "do not replay",
+                        "retryable": false
+                    }
+                })
+            } else {
+                json!({
+                    "status": "failed",
+                    "error": {
+                        "type": "server_error",
+                        "code": "overloaded_error",
+                        "message": "do not replay",
+                        "retryable": false
+                    }
+                })
+            };
+            let response = ProxyResponse::buffered(
+                StatusCode::OK,
+                http::HeaderMap::new(),
+                Bytes::from(serde_json::to_vec(&envelope).unwrap()),
+            );
+            let error = match if anthropic {
+                forwarder
+                    .validate_codex_anthropic_success_response(response)
+                    .await
+            } else {
+                forwarder
+                    .validate_responses_success_response(response)
+                    .await
+            } {
+                Err(error) => error,
+                Ok(_) => panic!("explicit retry denial must fail before adapter conversion"),
+            };
+            assert!(matches!(
+                error,
+                ProxyError::UpstreamError { status: 400, .. }
+            ));
+            let ProxyError::UpstreamError {
+                body: Some(body), ..
+            } = &error
+            else {
+                unreachable!();
+            };
+            let body: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(body["error"]["retryable"], false);
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_adapted_priming_passes_through_complete_and_fragmented_terminal_sse() {
+        let terminal = concat!(
+            "event: response.failed\n",
+            "data: {\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"ccswitch_response_result_unknown\"}}}\n\n"
+        );
+        let retryable = concat!(
+            "event: response.failed\n",
+            "data: {\"response\":{\"status\":\"failed\",\"error\":{\"type\":\"server_error\",\"message\":\"busy\",\"retryable\":true}}}\n\n"
+        );
+        let forwarder = test_forwarder(Duration::from_secs(1), Duration::from_secs(1));
+
+        for chunks in [
+            vec![Bytes::from_static(terminal.as_bytes())],
+            terminal
+                .as_bytes()
+                .chunks(7)
+                .map(Bytes::copy_from_slice)
+                .collect::<Vec<_>>(),
+        ] {
+            let response = ProxyResponse::streamed(
+                StatusCode::OK,
+                HeaderMap::new(),
+                futures::stream::iter(chunks.into_iter().map(Ok::<_, std::io::Error>)),
+            );
+            let prepared = forwarder
+                .prepare_success_response_for_failover(
+                    response,
+                    true,
+                    StreamPrimingPolicy::CodexAdapted,
+                )
+                .await
+                .expect("canonical no-replay terminal must reach the adapter");
+            assert_eq!(
+                prepared
+                    .bytes_with_limit(MAX_RESPONSE_BODY_BYTES)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                terminal.as_bytes(),
+            );
+        }
+
+        let response = ProxyResponse::streamed(
+            StatusCode::OK,
+            HeaderMap::new(),
+            futures::stream::iter(vec![Ok::<_, std::io::Error>(Bytes::from_static(
+                retryable.as_bytes(),
+            ))]),
+        );
+        assert!(matches!(
+            forwarder
+                .prepare_success_response_for_failover(
+                    response,
+                    true,
+                    StreamPrimingPolicy::CodexAdapted,
+                )
+                .await,
+            Err(ProxyError::UpstreamError { status: 503, .. })
+        ));
+    }
+    #[test]
+    fn responses_stream_priming_does_not_merge_mixed_line_endings() {
+        let created = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\"}\n\r\n",
+        );
+        let failed = concat!(
+            "event: response.failed\r\n",
+            "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"type\":\"server_error\",\"message\":\"fixture\"}}}\r\n\n",
+        );
+        let delta = concat!(
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ignored\"}\n\n",
+        );
+        let wire = format!("{created}{failed}{delta}");
+        let failure_end = created.len() + failed.len();
+        for chunk_size in [1, 7, wire.len()] {
+            let mut inspector = ResponsesStreamStartInspection::default();
+            let outcome = wire
+                .as_bytes()
+                .chunks(chunk_size)
+                .find_map(|chunk| inspector.push(chunk));
+            assert!(matches!(outcome, Some(Err(_))));
+            assert_eq!(inspector.scanned_bytes, failure_end);
+            assert_eq!(inspector.frame_bytes, failure_end);
+            assert!(inspector.peak_pending_bytes <= created.len().max(failed.len()));
+        }
+    }
+
+    #[test]
+    fn responses_stream_priming_explicit_retry_denial_is_non_retryable() {
+        let failed = concat!(
+            "event: response.failed\n",
+            "data: {\"response\":{\"status\":\"failed\",\"error\":{\"type\":\"server_error\",\"retryable\":false}}}"
+        );
+        assert!(matches!(
+            inspect_responses_start_event(failed),
+            Some(Err(ProxyError::UpstreamError { status: 400, .. }))
+        ));
+    }
+
+    #[test]
+    fn responses_stream_priming_preserves_pending_and_cancelled_terminals() {
+        let mixed = concat!(
+            "event: response.cancelled
+",
+            "data: {\"response\":{\"status\":\"cancelled\",\"error\":{\"code\":\"ccswitch_response_result_unknown\"}}}"
+        );
+        assert!(matches!(
+            inspect_responses_start_event(mixed),
+            Some(Err(ProxyError::ResponsePending(_)))
+        ));
+        let cancelled = "event: response.cancelled
+data: {}";
+        assert!(matches!(
+            inspect_responses_start_event(cancelled),
+            Some(Err(ProxyError::UpstreamError { status: 400, .. }))
+        ));
+    }
+
     #[test]
     fn responses_stream_priming_fragmented_work_is_linear() {
         for size in [32, 64 * 1024] {
@@ -16017,7 +16947,10 @@ mod tests {
                 "x".repeat(size)
             );
             let sse = format!(
-                "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"delta\":\"{}\"}}\n\n",
+                "event: response.output_text.delta
+data: {{\"type\":\"response.output_text.delta\",\"delta\":\"{}\"}}
+
+",
                 "x".repeat(size),
             );
             for wire in [&json, &sse] {
@@ -16067,9 +17000,19 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn responses_stream_priming_wrapper_work_is_linear() {
         let created_data = r#"{"type":"response.created"}"#;
-        let created = format!("event: response.created\r\ndata: {created_data}\r\n\r\n");
+        let created = format!(
+            "event: response.created\r
+data: {created_data}\r
+\r
+"
+        );
         let delta_data = r#"{"type":"response.output_text.delta","delta":"hi"}"#;
-        let delta = format!("event: response.output_text.delta\ndata: {delta_data}\n\n");
+        let delta = format!(
+            "event: response.output_text.delta
+data: {delta_data}
+
+"
+        );
         for size in [32, 64 * 1024] {
             let json = format!(
                 r#"{{"status":"completed","output":["{}"]}}"#,
@@ -16143,8 +17086,14 @@ mod tests {
 
     #[test]
     fn responses_stream_priming_many_lifecycle_frames_are_inspected_once() {
-        let created = "event: response.created\r\ndata: {\"type\":\"response.created\"}\r\n\r\n";
-        let delta = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n";
+        let created = concat!(
+            "event: response.created\r\n",
+            "data: {\"type\":\"response.created\"}\n\r\n",
+        );
+        let delta = concat!(
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\r\n\n",
+        );
         for count in [1, 1024] {
             let wire = format!("{}{delta}", created.repeat(count));
             for chunk_size in [1, 97, wire.len()] {
@@ -16172,16 +17121,32 @@ mod tests {
             "status": "completed",
             "output": [{"text": "brace } [ quote \" slash \\ Unicode café 🦀"}],
         });
-        let pretty_json = serde_json::to_string_pretty(&json)
-            .unwrap()
-            .replace("]\n", "]\n\n");
+        let pretty_json = serde_json::to_string_pretty(&json).unwrap().replace(
+            "]
+", "]
+
+",
+        );
         let delta = format!(
-            "event: response.output_text.delta\r\ndata: {}\r\n\r\n",
+            "event: response.output_text.delta\r
+data: {}\r
+\r
+",
             json!({"type": "response.output_text.delta", "delta": "café 🦀"}),
         );
-        let lifecycle = "event: response.created\ndata: {\"type\":\"response.created\"}\n\n";
-        let later_failure = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"after output\"}}}\n\n";
-        let sse = format!("{lifecycle}: heartbeat\n\n{delta}{later_failure}");
+        let lifecycle = "event: response.created
+data: {\"type\":\"response.created\"}
+
+";
+        let later_failure = "event: response.failed
+data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"after output\"}}}
+
+";
+        let sse = format!(
+            "{lifecycle}: heartbeat
+
+{delta}{later_failure}"
+        );
         let unterminated = delta.trim_end().to_string();
         for wire in [pretty_json, sse, unterminated, format!("\u{2003}{}", json)] {
             for chunk_size in [1, 7, wire.len()] {
@@ -16215,8 +17180,17 @@ mod tests {
     #[tokio::test]
     async fn responses_stream_priming_semantic_failure_allows_a_fresh_attempt() {
         let failures = [
-            "{\n\"status\":\"failed\",\n\n\"error\":{\"message\":\"fixture busy\"}}",
-            "event: response.created\ndata: {\"type\":\"response.created\"}\n\nevent: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"fixture busy\"}}}\n\n",
+            "{
+\"status\":\"failed\",
+
+\"error\":{\"message\":\"fixture busy\"}}",
+            "event: response.created
+data: {\"type\":\"response.created\"}
+
+event: response.failed
+data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"fixture busy\"}}}
+
+",
         ];
         for wire in failures {
             for chunk_size in [1, 97] {
@@ -16265,7 +17239,10 @@ mod tests {
             "{\"status\":\"completed\",\"output\":[",
             "{\"status\":\"completed\"} trailing junk",
             "{\"output\":]}",
-            "event: response.created\ndata: {\"type\":\"response.created\"}\n\n",
+            "event: response.created
+data: {\"type\":\"response.created\"}
+
+",
         ] {
             // Keep JSON trailing junk in the same transport chunk: as before,
             // bytes arriving only after a committed document cannot undo it.
@@ -16287,7 +17264,12 @@ mod tests {
 
     #[tokio::test]
     async fn responses_stream_priming_byte_cap_preserves_buffered_and_remaining_bytes() {
-        let wire = format!(":{}\n\ntrailing raw bytes", "x".repeat(256 * 1024));
+        let wire = format!(
+            ":{}
+
+trailing raw bytes",
+            "x".repeat(256 * 1024)
+        );
         let response = ProxyResponse::streamed(
             StatusCode::OK,
             HeaderMap::new(),
@@ -16315,13 +17297,15 @@ mod tests {
     #[test]
     fn responses_stream_start_semantic_failure_is_retryable() {
         let created = concat!(
-            "event: response.created\n",
+            "event: response.created
+",
             "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}"
         );
         assert!(inspect_responses_start_event(created).is_none());
 
         let failed = concat!(
-            "event: response.failed\n",
+            "event: response.failed
+",
             "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"type\":\"server_error\",\"message\":\"boom\"}}}"
         );
         assert!(matches!(
@@ -16330,7 +17314,8 @@ mod tests {
         ));
 
         let delta = concat!(
-            "event: response.output_text.delta\n",
+            "event: response.output_text.delta
+",
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}"
         );
         assert!(matches!(inspect_responses_start_event(delta), Some(Ok(()))));
@@ -17195,20 +18180,34 @@ mod tests {
     fn codex_realtime_multipart_parses_sdp_and_session() {
         let boundary = "codex-realtime-call-boundary";
         let body = format!(
-            "--{boundary}\r\n\
-             Content-Disposition: form-data; name=\"sdp\"\r\n\
-             Content-Type: application/sdp\r\n\
-             \r\n\
-             v=offer\r\n\
-             o=- 1 1 IN IP4 127.0.0.1\r\n\
-             s=codex\r\n\
-             \r\n\
-             --{boundary}\r\n\
-             Content-Disposition: form-data; name=\"session\"\r\n\
-             Content-Type: application/json\r\n\
-             \r\n\
-             {{\"model\":\"gpt-live-1-codex\",\"delegation\":{{\"type\":\"client\"}}}}\r\n\
-             --{boundary}--\r\n"
+            "--{boundary}\r
+\
+             Content-Disposition: form-data; name=\"sdp\"\r
+\
+             Content-Type: application/sdp\r
+\
+             \r
+\
+             v=offer\r
+\
+             o=- 1 1 IN IP4 127.0.0.1\r
+\
+             s=codex\r
+\
+             \r
+\
+             --{boundary}\r
+\
+             Content-Disposition: form-data; name=\"session\"\r
+\
+             Content-Type: application/json\r
+\
+             \r
+\
+             {{\"model\":\"gpt-live-1-codex\",\"delegation\":{{\"type\":\"client\"}}}}\r
+\
+             --{boundary}--\r
+"
         );
         let (sdp, session) = codex_realtime_multipart_payload(
             body.as_bytes(),
@@ -17318,6 +18317,7 @@ mod tests {
             codex_responses_lite_fallbacks: Arc::new(RwLock::new(HashMap::new())),
             non_streaming_timeout: Duration::ZERO,
             streaming_first_byte_timeout: Duration::ZERO,
+            streaming_idle_timeout: Duration::ZERO,
             capacity_retry_enabled: true,
             max_attempts: 1,
         };
@@ -17860,6 +18860,90 @@ mod tests {
         br#"{"error":{"type":"overloaded_error","message":"Servers are currently overloaded"}}"#;
 
     #[tokio::test(start_paused = true)]
+    async fn codex_terminal_http_outcomes_precede_capacity_and_rate_limit_retries() {
+        let cases = [
+            (
+                br#"{"error":{"type":"overloaded_error","code":"response_pending","message":"provider still working","retryable":false}}"#.as_slice(),
+                "response_pending",
+            ),
+            (
+                br#"{"error":{"type":"overloaded_error","code":"cancelled","message":"user stopped","retryable":false}}"#.as_slice(),
+                "cancelled",
+            ),
+            (
+                br#"{"error":{"type":"overloaded_error","message":"provider declined retry","retryable":false}}"#.as_slice(),
+                "ccswitch_upstream_retry_denied",
+            ),
+        ];
+
+        for (body, expected_code) in cases {
+            let mut sends = 0;
+            let result = send_codex_request_with_capacity_retry_policy(
+                "terminal-precedence",
+                safe_test_codex_traffic_policy(),
+                || CodexCapacityRetryPolicy {
+                    enabled: true,
+                    unlimited: true,
+                },
+                || {
+                    sends += 1;
+                    std::future::ready(Ok(retry_policy_fixture_response(
+                        http::StatusCode::SERVICE_UNAVAILABLE,
+                        Some("0"),
+                        body,
+                    )))
+                },
+            )
+            .await;
+
+            let error = match result {
+                Ok(_) => panic!("terminal outcome must not be replayed"),
+                Err(error) => error,
+            };
+            assert_eq!(sends, 1, "terminal outcome must stop before capacity retry");
+            assert!(is_terminal_outcome_forward_error(&error));
+            assert_eq!(
+                classify_codex_pool_attempt(&error),
+                CodexPoolAttemptOutcome::Neutral
+            );
+            assert!(!matches!(
+                test_forwarder(Duration::ZERO, Duration::ZERO)
+                    .categorize_proxy_error(&error, &test_provider_with_type(None)),
+                ErrorCategory::Retryable
+            ));
+            match error {
+                ProxyError::UpstreamError { status, body } => {
+                    assert_eq!(status, http::StatusCode::SERVICE_UNAVAILABLE.as_u16());
+                    let body = body.expect("sanitized terminal envelope");
+                    assert!(body.contains(expected_code));
+                    assert!(!body.contains("provider still working"));
+                    assert!(!body.contains("user stopped"));
+                    assert!(body.contains("\"retryable\":false"));
+                }
+                other => panic!("expected preserved HTTP terminal error, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn codex_http_terminal_outcome_preserves_status_outside_retry_loop() {
+        let error = codex_http_terminal_outcome(
+            &AppType::Codex,
+            http::StatusCode::BAD_REQUEST,
+            Some(r#"{"status":"cancelled","error":{"message":"secret provider detail"}}"#),
+        )
+        .expect("cancelled Codex body should be terminal");
+        assert!(matches!(
+            error,
+            ProxyError::UpstreamError { status: 400, body: Some(ref body) }
+                if body.contains("cancelled") && !body.contains("secret provider detail")
+        ));
+        assert_eq!(
+            classify_codex_pool_attempt(&error),
+            CodexPoolAttemptOutcome::Neutral
+        );
+    }
+    #[tokio::test(start_paused = true)]
     async fn codex_unlimited_initial_capacity_retries_beyond_bounded_count_and_delay() {
         let started = tokio::time::Instant::now();
         let mut sends = 0;
@@ -18234,7 +19318,12 @@ mod tests {
                     request.extend_from_slice(&chunk[..count]);
                     if request
                         .windows(4)
-                        .position(|bytes| bytes == b"\r\n\r\n")
+                        .position(|bytes| {
+                            bytes
+                                == b"\r
+\r
+"
+                        })
                         .is_some_and(|header_end| request.len() >= header_end + 6)
                     {
                         // Consume the fixture's two-byte JSON body as well, so
@@ -18249,7 +19338,12 @@ mod tests {
                     (http::StatusCode::OK, "{\"ok\":true}")
                 };
                 let response = format!(
-                    "HTTP/1.1 {} {}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "HTTP/1.1 {} {}\r
+Content-Type: text/plain\r
+Content-Length: {}\r
+Connection: close\r
+\r
+{}",
                     response_status.as_u16(),
                     response_status.canonical_reason().unwrap_or("Fixture"),
                     body.len(),
@@ -18620,6 +19714,97 @@ mod tests {
 
         assert_eq!(result.status(), http::StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn codex_final_retry_preserves_unreadable_vs_empty_error_body_evidence() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        const STATUS: http::StatusCode = http::StatusCode::SERVICE_UNAVAILABLE;
+        const FIRST_RESPONSE: &[u8] = b"upstream request failed: endpoint is unavailable";
+        const TEXT_BODY: &[u8] = br#"{"error":{"message":"upstream test failure"}}"#;
+        let gzip = |body: &[u8]| {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            encoder.write_all(body).unwrap();
+            Bytes::from(encoder.finish().unwrap())
+        };
+        for (wire, encoding, retained_encoding, expected_text) in [
+            (Bytes::new(), None, None, Some("")),
+            (gzip(b""), Some("gzip"), None, Some("")),
+            (Bytes::from_static(&[0xFF]), None, None, None),
+            (gzip(&vec![0xFF; 32 * 1024]), Some("gzip"), None, None),
+            (
+                Bytes::from_static(TEXT_BODY),
+                Some("gzip"),
+                Some("gzip"),
+                None,
+            ),
+            (
+                Bytes::from_static(TEXT_BODY),
+                Some("unsupported"),
+                Some("unsupported"),
+                None,
+            ),
+            (
+                gzip(TEXT_BODY),
+                Some("gzip"),
+                None,
+                Some(std::str::from_utf8(TEXT_BODY).unwrap()),
+            ),
+        ] {
+            let attempts = AtomicUsize::new(0);
+            let read_bytes = Arc::new(AtomicUsize::new(0));
+            let mut policy = safe_test_codex_traffic_policy();
+            policy.rejection_retry_mode =
+                crate::provider::CodexRejectionRetryMode::OpencodeEndpointUnavailable;
+            policy.rejection_max_retries = 1;
+            let response = send_codex_request_with_rate_limit_retry("test", false, policy, || {
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                let wire = wire.clone();
+                let read_bytes = read_bytes.clone();
+                async move {
+                    if attempt == 0 {
+                        return Ok(retry_policy_fixture_response(
+                            STATUS,
+                            Some("0"),
+                            FIRST_RESPONSE,
+                        ));
+                    }
+                    let mut headers = http::HeaderMap::new();
+                    if let Some(encoding) = encoding {
+                        headers.insert(
+                            http::header::CONTENT_ENCODING,
+                            http::HeaderValue::from_static(encoding),
+                        );
+                    }
+                    Ok(ProxyResponse::streamed(
+                        STATUS,
+                        headers,
+                        futures::stream::once(async move {
+                            read_bytes.fetch_add(wire.len(), Ordering::SeqCst);
+                            Ok(wire)
+                        }),
+                    ))
+                }
+            })
+            .await
+            .unwrap();
+
+            assert_eq!(response.status(), STATUS);
+            assert_eq!(
+                get_content_encoding(response.headers()).as_deref(),
+                retained_encoding
+            );
+            assert_eq!(
+                read_decoded_error_body(response).await.unwrap().as_deref(),
+                expected_text
+            );
+            assert_eq!(attempts.load(Ordering::SeqCst), 2);
+            assert_eq!(read_bytes.load(Ordering::SeqCst), wire.len());
+        }
     }
 
     #[tokio::test(start_paused = true)]

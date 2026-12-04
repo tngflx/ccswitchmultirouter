@@ -48,6 +48,7 @@ import {
   readDevRestartTimesMs,
   readDevRunMarkerPresent,
   readDevWatchdogEnabled,
+  recordUnexpectedTauriExit,
   reportDevSupervisorDecision,
   resolveDevRunMarkerPath,
   resolveDevSettingsPath,
@@ -75,6 +76,30 @@ import {
   windowsProcessObservationCrashed,
   windowsProcessStartedAtUtc,
 } from "./dev-tauri-delayed.mjs";
+
+test("unexpected Tauri exits record the Windows stack overflow status", () => {
+  for (const code of [3221225725, -1073741571]) {
+    const events = [];
+    recordUnexpectedTauriExit(
+      { code, signal: null, uncleanExit: true, appPid: 11, workerPid: 22 },
+      { platform: "win32", writeEvent: (...event) => events.push(event) },
+    );
+    assert.deepEqual(events, [
+      [
+        "dev-tauri-unexpected-exit",
+        {
+          workerPid: 22,
+          appPid: 11,
+          exitCode: code,
+          signal: null,
+          crashMarkerPresent: true,
+          windowsStatus: "0xc00000fd",
+          windowsStatusName: "STATUS_STACK_OVERFLOW",
+        },
+      ],
+    ]);
+  }
+});
 
 test("failed watchdog marker publication retires the newly launched independent watchdog", () => {
   const identity = { ProcessId: 4242 };

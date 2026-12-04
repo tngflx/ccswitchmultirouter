@@ -131,8 +131,8 @@ vi.mock("@/components/settings/AboutSection", () => ({
 
 const renderDialog = (
   props?: Partial<React.ComponentProps<typeof SettingsPage>>,
+  client = new QueryClient(),
 ) => {
-  const client = new QueryClient();
   const view = render(
     <QueryClientProvider client={client}>
       <Suspense fallback={<div data-testid="loading">loading</div>}>
@@ -155,6 +155,87 @@ afterEach(() => {
 });
 
 describe("SettingsPage integration", () => {
+  it.each(["general", "advanced"])(
+    "shows a recoverable initial settings load failure in %s without writing defaults",
+    async (defaultTab) => {
+      setSettings({ language: "ja" });
+      const storedSettings = getSettings();
+      const errorDetail = "internal diagnostic text";
+      let attempts = 0;
+      let finishLoad!: () => void;
+      const pendingLoad = new Promise<void>((resolve) => {
+        finishLoad = resolve;
+      });
+      const saveSettings = vi.fn();
+      server.use(
+        http.post("http://tauri.local/get_settings", async () => {
+          attempts += 1;
+          if (attempts === 1) {
+            return new HttpResponse(errorDetail, { status: 503 });
+          }
+          await pendingLoad;
+          return HttpResponse.json(storedSettings);
+        }),
+        http.post("http://tauri.local/save_settings", () => {
+          saveSettings();
+          return HttpResponse.json(true);
+        }),
+      );
+      const client = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      renderDialog({ defaultTab }, client);
+
+      try {
+        const alert = await screen.findByRole("alert");
+        expect(alert).toHaveTextContent("settings.loadFailed");
+        expect(screen.queryByText(errorDetail)).not.toBeInTheDocument();
+        expect(
+          screen.queryByRole("button", { name: "common.save" }),
+        ).not.toBeInTheDocument();
+        expect(attempts).toBe(1);
+        const retry = screen.getByRole("button", { name: "settings.retry" });
+        expect(retry).toBeEnabled();
+        fireEvent.click(retry);
+        await waitFor(() => {
+          expect(attempts).toBe(2);
+          expect(
+            screen.getByRole("button", { name: "settings.retry" }),
+          ).toBeDisabled();
+        });
+      } finally {
+        finishLoad();
+      }
+
+      if (defaultTab === "advanced") {
+        await screen.findByText("settings.advanced.configDir.title");
+        fireEvent.click(screen.getByText("settings.tabGeneral"));
+      }
+      expect(await screen.findByText("language:ja")).toBeInTheDocument();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(saveSettings).not.toHaveBeenCalled();
+      expect(getSettings()).toEqual(storedSettings);
+    },
+  );
+
+  it("keeps loaded form content when a background settings refresh fails", async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    renderDialog({ defaultTab: "general" }, client);
+    await screen.findByText("language:zh");
+
+    server.use(
+      http.post("http://tauri.local/get_settings", () => {
+        return new HttpResponse("offline", { status: 503 });
+      }),
+    );
+    await client.refetchQueries({ queryKey: ["settings"], exact: true });
+    expect(client.getQueryState(["settings"])?.status).toBe("error");
+    expect(screen.getByText("language:zh")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
   it("loads default settings from MSW", async () => {
     renderDialog();
 
@@ -242,13 +323,18 @@ describe("SettingsPage integration", () => {
       expect(syncCurrentProvidersLive).not.toHaveBeenCalled();
       expect(getSettings().language).toBe("en");
       expect(client.getQueryData<Settings>(["settings"])?.language).toBe("en");
-      for (const [index, { fetchView, unsubscribe }] of observedViews.entries()) {
+      for (const [
+        index,
+        { fetchView, unsubscribe },
+      ] of observedViews.entries()) {
         unsubscribe();
         expect(fetchView).toHaveBeenCalledOnce();
         expect(client.getQueryData(activeKeys[index])).toBe("restored");
       }
       expect(fetchInactiveProviders).toHaveBeenCalledOnce();
-      expect(client.getQueryState(inactiveProviderKey)?.isInvalidated).toBe(true);
+      expect(client.getQueryState(inactiveProviderKey)?.isInvalidated).toBe(
+        true,
+      );
       if (warning) {
         expect(screen.getByText(warning)).toBeInTheDocument();
         expect(toastWarningMock).toHaveBeenCalledOnce();

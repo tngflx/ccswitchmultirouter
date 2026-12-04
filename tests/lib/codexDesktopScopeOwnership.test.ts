@@ -10,9 +10,11 @@ const resource = (name: string) =>
   );
 const discoveryCore = resource("client_discovery.js");
 const modelCore = resource("model_picker_core.js");
+const requestNormalization = resource("app_server_request_normalization.js");
+const modelListScope = resource("app_server_model_list_scope.js");
 const renderer = resource("renderer_runtime.js");
 const heartbeatStart = renderer.indexOf(
-  "  const installAppServerPatch = async () => {",
+  "  let rebindRetainedRequestClients = true;",
 );
 const heartbeatEnd = renderer.indexOf(
   "  const patchMcpModelResponseData = ",
@@ -21,6 +23,16 @@ const heartbeatEnd = renderer.indexOf(
 if (heartbeatStart < 0 || heartbeatEnd < 0)
   throw new Error("The production picker heartbeat could not be located");
 const heartbeat = renderer.slice(heartbeatStart, heartbeatEnd);
+const requestPatchStart = renderer.indexOf(
+  "  const currentAppServerOriginalRequest = ",
+);
+const requestPatchEnd = renderer.indexOf(
+  "  const reactRootValue = ",
+  requestPatchStart,
+);
+if (requestPatchStart < 0 || requestPatchEnd < 0)
+  throw new Error("The production request patch could not be located");
+const requestPatch = renderer.slice(requestPatchStart, requestPatchEnd);
 const initialScanDeclaration = renderer.match(
   /^  let initialUsageLimitScanPending\s*=[\s\S]*?;\r?$/m,
 )?.[0];
@@ -153,7 +165,7 @@ const createHarness = (
       return true;
     },
   );
-  const patchRequest = vi.fn(() => true);
+  const patchRequest = vi.fn();
   const recordFailure = vi.fn();
   const api = new Function(
     "state",
@@ -164,7 +176,8 @@ const createHarness = (
     "document",
     "patchCodexModelReasoningQueryCache",
     "patchCodexModelReasoningQueryObserverPrototype",
-    "patchRequestClient",
+    "observeRequestPatch",
+    "captureCodexNativeUsageLimitTurnStart",
     "recordFailure",
     "monotonicNow",
     "yieldReactDiscovery",
@@ -176,8 +189,25 @@ const createHarness = (
     "initialReactNodes",
     "drainPendingReactNodes",
     "scheduleHistoryLineageHydration",
-    "appServerRequestPatchVersion",
-    `${discoveryCore}\n${initialUsageLimitScan}\n${heartbeat}\nreturn { patchCodexScopedAppServerClients, installAppServerPatch, scanInitialUsageLimitIfReady };`,
+    "rendererRuntimeFingerprint",
+    `${requestNormalization}
+${modelListScope}
+${discoveryCore}
+const {
+  patchRequestClient: applyRequestPatch,
+  currentAppServerOriginalRequest,
+  updateAppServerPatchReadiness,
+} = (() => {
+${requestPatch}
+  return { patchRequestClient, currentAppServerOriginalRequest, updateAppServerPatchReadiness };
+})();
+const patchRequestClient = (client) => {
+  observeRequestPatch(client);
+  return applyRequestPatch(client);
+};
+${initialUsageLimitScan}
+${heartbeat}
+return { patchCodexScopedAppServerClients, installAppServerPatch, scanInitialUsageLimitIfReady };`,
   )(
     state,
     false,
@@ -190,6 +220,7 @@ const createHarness = (
       ? projection.patchCodexModelReasoningQueryObserverPrototype
       : () => true,
     patchRequest,
+    () => {},
     recordFailure,
     () => 0,
     options.yieldDiscovery ?? (async () => {}),

@@ -51,6 +51,7 @@ type ContinuationState = {
     recovery: string,
     model: string,
     observedAt: number,
+    turn?: string,
   ) => unknown;
   startCodexUsageLimitContinuation: (
     thread: string,
@@ -59,6 +60,7 @@ type ContinuationState = {
     observedAt: number,
     turn: string,
     requireNativeObservation?: boolean,
+    allowMissingProxyModel?: boolean,
   ) => unknown;
   getCodexNativeUsageLimitCandidate?: (
     thread: string,
@@ -145,6 +147,7 @@ const createHarness = (
     id: "exact-thread",
     source: "appServer",
     model: "request-model",
+    status: { type: "idle" },
     turns: [
       {
         id: "failed-turn",
@@ -366,6 +369,134 @@ const createHarness = (
 };
 
 describe("Codex Desktop continuation authorization", () => {
+  const expectNoAutomaticSend = (harness: ReturnType<typeof createHarness>) => {
+    expect(harness.job()).toMatchObject({
+      status: "completed",
+      submitted: false,
+      mutationAttempted: false,
+    });
+    expect(harness.state.commitCodexContinuation("recovery-id")).toMatchObject({
+      started: false,
+    });
+    expect(harness.startTurn).not.toHaveBeenCalled();
+    expect(harness.api.readCodexContinuationMarkers()).toEqual({});
+  };
+
+  it.each([
+    { source: { subAgent: "review" } },
+    { parentThreadId: "parent" },
+    { attachedToThreadId: "parent" },
+    { archived: true },
+    { ephemeral: true },
+    { status: { type: "notLoaded" } },
+    { status: { type: "unknown" } },
+    { status: undefined },
+    { status: { type: "idle", activeFlags: ["waitingOnApproval"] } },
+    { pendingOperations: ["pending-op"] },
+  ])(
+    "blocks automatic recovery without a quiescent main chat: %j",
+    async (metadata) => {
+      const harness = createHarness();
+      Object.assign(harness.failedThread, metadata);
+      harness.start();
+      await flushJobs();
+      expectNoAutomaticSend(harness);
+    },
+  );
+
+  it.each([
+    ["confirmCodexContinuation", { threadSource: "subagent" }],
+    ["confirmCodexContinuation", { pendingRequests: ["request"] }],
+    ["commitCodexContinuation", { threadSource: "subagent" }],
+    ["commitCodexContinuation", { pendingRequests: ["request"] }],
+  ] as const)(
+    "blocks automatic recovery after changes on %s: %j",
+    async (dispatch, metadata) => {
+      const harness = createHarness(false, undefined, "failed", {
+        pauseCommitRead: true,
+      });
+      harness.start();
+      await flushJobs();
+      expect(harness.job().status).toBe("prepared");
+      harness.state[dispatch]("recovery-id");
+      await flushJobs();
+      expect(harness.readCount()).toBe(3);
+      Object.assign(harness.failedThread, metadata);
+      harness.releaseCommitRead();
+      await flushJobs();
+      expectNoAutomaticSend(harness);
+    },
+  );
+
+  it.each([
+    {},
+    { source: "cli", status: { type: "systemError" } },
+    { threadSource: "user", forkedFromId: "original-main" },
+  ])(
+    "automatically continues the exact eligible main chat: %j",
+    async (metadata) => {
+      const harness = createHarness();
+      Object.assign(harness.failedThread, metadata);
+      expect(
+        harness.state.startCodexContinuation(
+          "exact-thread",
+          "recovery-id",
+          "request-model",
+          Date.now() - 1000,
+          "failed-turn",
+        ),
+      ).toMatchObject({ started: true });
+      await flushJobs();
+      expect(harness.job().status).toBe("prepared");
+      harness.state.confirmCodexContinuation("recovery-id");
+      await flushJobs();
+      expect(harness.job().status).toBe("confirmed");
+      harness.state.commitCodexContinuation("recovery-id");
+      await flushJobs();
+      expect(harness.startTurn).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("validates the supplied automatic base turn and refuses a stale or rebound job", async () => {
+    const harness = createHarness();
+    const start = (turn?: string) =>
+      harness.state.startCodexContinuation(
+        "exact-thread",
+        "recovery-id",
+        "request-model",
+        1,
+        turn,
+      );
+    expect(start(" ")).toMatchObject({ started: false });
+    expect(harness.readCount()).toBe(0);
+    expect(start("old-turn")).toMatchObject({ started: true });
+    await flushJobs();
+    expectNoAutomaticSend(harness);
+    expect(start("failed-turn")).toMatchObject({ started: false });
+    expect(start()).toMatchObject({ started: false });
+  });
+
+  it("cannot move a four-argument automatic job to a different turn on a later attempt", async () => {
+    const harness = createHarness(true);
+    const start = () =>
+      harness.state.startCodexContinuation(
+        "exact-thread",
+        "recovery-id",
+        "request-model",
+        1,
+      );
+    expect(start()).toMatchObject({ started: true });
+    await flushJobs();
+    expect(harness.readCount()).toBe(2);
+    harness.changeFailedTurn("new-head");
+    harness.releaseRead();
+    await flushJobs();
+    expectNoAutomaticSend(harness);
+    start();
+    await flushJobs();
+    expectNoAutomaticSend(harness);
+  });
+
   it.each([
     {
       threadModel: undefined,
@@ -820,6 +951,34 @@ describe("Codex Desktop continuation authorization", () => {
       }
     },
   );
+
+  it("requires the retry window and the usage limit to share an error envelope", () => {
+    const harness = createHarness();
+    const limit = {
+      code: "USAGE_LIMIT_EXCEEDED",
+      message: "Usage limit reached.",
+    };
+    const overload = {
+      code: "overloaded_error",
+      message: "Model is at capacity. Please try again later.",
+      retryable: true,
+    };
+    const terminalCode = (payload: unknown) =>
+      harness.api.codexContinuationTerminalErrorCode(
+        "response.failed",
+        payload,
+      );
+
+    expect(terminalCode({ ...limit, error: overload })).toBe(
+      "insufficient_quota",
+    );
+    expect(terminalCode({ ...overload, response: { error: limit } })).toBe(
+      "insufficient_quota",
+    );
+    expect(
+      terminalCode({ error: { ...limit, message: "Please retry later." } }),
+    ).toBeNull();
+  });
 
   it.each([
     { retryable: false, code: "server_error" },
@@ -2488,6 +2647,25 @@ describe("Codex usage-limit continuation", () => {
   const dailyUsageMessage =
     "Daily usage limit exceeded. The upstream provider's daily Codex allowance is exhausted.";
 
+  it("reports a missing preparation when a confirmed ribbon job disappears", async () => {
+    const harness = createHarness(false, usageError);
+    prepareUsageLimit(harness);
+    await flushJobs();
+    expect(harness.job().status).toBe("prepared");
+    harness.state.confirmCodexContinuation("recovery-id");
+    await flushJobs();
+    expect(harness.job().status).toBe("confirmed");
+
+    delete harness.state.codexContinuationJobs["recovery-id"];
+    expect(harness.state.commitCodexContinuation("recovery-id")).toMatchObject({
+      started: false,
+      status: "missingPreparation",
+      mutationAttempted: false,
+    });
+    expect(harness.startTurn).not.toHaveBeenCalled();
+    expect(harness.api.readCodexContinuationMarkers()).toEqual({});
+  });
+
   it.each([
     { source: { subAgent: "review" } },
     { source: { sub_agent: "review" }, threadSource: "user" },
@@ -2665,6 +2843,7 @@ describe("Codex usage-limit continuation", () => {
     requireNativeObservation = false,
     model: string | null = "request-model",
     observedAtMs = Date.now() - 1_000,
+    allowMissingProxyModel = false,
   ) =>
     harness.state.startCodexUsageLimitContinuation(
       "exact-thread",
@@ -2673,6 +2852,7 @@ describe("Codex usage-limit continuation", () => {
       observedAtMs,
       "failed-turn",
       requireNativeObservation,
+      allowMissingProxyModel,
     );
   const nativeObservation = (model: string | null = "request-model") => ({
     model,
@@ -2810,6 +2990,57 @@ describe("Codex usage-limit continuation", () => {
     expect(harness.startTurn).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["failed", { message: "Upstream returned a service unavailable error." }],
+    [
+      "failed",
+      {
+        code: "policy_violation",
+        message: "The selected model does not support cancellation.",
+        additionalDetails: "Select a model with the cancel endpoint enabled.",
+      },
+    ],
+    [
+      "failed",
+      {
+        code: "context_length_exceeded",
+        message: "Context limit exceeded.",
+        codexErrorInfo: "other",
+      },
+    ],
+    ["failed", { message: "Recursion limit reached." }],
+    ["failed", null],
+    ["interrupted", { message: "The upstream connection timed out." }],
+    [
+      "interrupted",
+      { message: "The gateway aborted the upstream request after a timeout." },
+    ],
+  ] as const)(
+    "continues a settled proxy-confirmed main chat: %s %j",
+    async (status, error) => {
+      const harness = createHarness(false, undefined, status);
+      Reflect.deleteProperty(harness.failedThread, "source");
+      Object.assign(harness.failedThread, {
+        status: { type: "systemError" },
+        threadSource: "",
+      });
+      harness.failedThread.turns[0].error = error;
+      prepareUsageLimit(harness);
+      await flushJobs();
+      expect(harness.job().status).toBe("prepared");
+      harness.state.confirmCodexContinuation("recovery-id");
+      await flushJobs();
+      expect(harness.job().status).toBe("confirmed");
+      harness.state.commitCodexContinuation("recovery-id");
+      await flushJobs();
+      expect(harness.startTurn).toHaveBeenCalledOnce();
+      expect(harness.startTurn).toHaveBeenCalledWith({
+        threadId: "exact-thread",
+        input: [{ type: "text", text: "continue" }],
+      });
+    },
+  );
+
   it("continues an exact proxy-confirmed failed turn with a generic Desktop error", async () => {
     const harness = createHarness(false, genericDesktopError);
     harness.failedThread.status = { type: "systemError" };
@@ -2830,7 +3061,15 @@ describe("Codex usage-limit continuation", () => {
 
   it.each([
     { turnStatus: "interrupted", error: genericDesktopError },
-    { turnStatus: "failed", error: null },
+    { turnStatus: "interrupted", error: null },
+    {
+      turnStatus: "interrupted",
+      error: { code: "AbortError", message: "This operation was aborted" },
+    },
+    {
+      turnStatus: "interrupted",
+      error: { message: "This operation was aborted" },
+    },
     { turnStatus: "failed", error: { message: "" } },
     {
       turnStatus: "failed",
@@ -2864,7 +3103,7 @@ describe("Codex usage-limit continuation", () => {
     },
   );
 
-  it("requires a current native usage-limit error for a native-only continuation", async () => {
+  it("requires exact proxy evidence for an unclassified Desktop placeholder", async () => {
     const harness = createHarness(false, genericDesktopError);
     const observation = nativeObservation();
     Object.assign(harness.failedThread, {
@@ -2878,6 +3117,26 @@ describe("Codex usage-limit continuation", () => {
       observation.model,
       observation.observedAtMs,
     );
+    await flushJobs();
+    expect(harness.job()).toMatchObject({
+      status: "completed",
+      mutationAttempted: false,
+    });
+    expect(harness.startTurn).not.toHaveBeenCalled();
+  });
+
+  it("does not treat a permission error as quota even if the endpoint URL contains period wording", async () => {
+    const harness = createHarness(false, dailyUsageError);
+    harness.failedThread.status = { type: "systemError" };
+    prepareUsageLimit(harness);
+    await flushJobs();
+    expect(harness.job().status).toBe("prepared");
+    harness.failedThread.turns[0].error = {
+      ...dailyUsageNativeWrapper,
+      message:
+        "unexpected status 403 Forbidden: Access denied, url: http://localhost/daily_usage_limit",
+    };
+    harness.state.confirmCodexContinuation("recovery-id");
     await flushJobs();
     expect(harness.job()).toMatchObject({
       status: "completed",
@@ -2938,8 +3197,31 @@ describe("Codex usage-limit continuation", () => {
     ["a different turn", { id: "newer-turn" }],
     ["a completed turn", { status: "completed" }],
     [
-      "an unrelated error",
-      { error: { message: "Our servers are overloaded" } },
+      "an unknown upstream operation outcome",
+      {
+        error: {
+          code: "cc_switch_response_pending",
+          message: "The upstream operation may still be running",
+        },
+      },
+    ],
+    [
+      "a cancelled turn whose outer error looks recoverable",
+      {
+        error: {
+          message: "The response failed.",
+          error: { code: "user_cancelled" },
+        },
+      },
+    ],
+    [
+      "an unknown upstream outcome written with dashed separators",
+      {
+        error: {
+          message: "The response failed.",
+          response: { error: { code: "CC-Switch-Response-Result-Unknown" } },
+        },
+      },
     ],
     [
       "a hard limit",
@@ -2995,16 +3277,6 @@ describe("Codex usage-limit continuation", () => {
     [
       "a period limit with a billing failure",
       { error: { ...dailyUsageError, additionalDetails: "Billing failed." } },
-    ],
-    [
-      "an ordinary 403 denial with period wording in the endpoint URL",
-      {
-        error: {
-          ...dailyUsageNativeWrapper,
-          message:
-            "unexpected status 403 Forbidden: Access denied, url: http://localhost/daily_usage_limit",
-        },
-      },
     ],
     [
       "a wrapped period limit with explicit retry denial",
@@ -3264,6 +3536,69 @@ describe("Codex usage-limit continuation", () => {
   });
 
   it.each([
+    ["trusted exact ticket", true, true],
+    ["untrusted model", false, false],
+    ["different provider", true, false],
+    ["different model", true, false],
+    ["different latest turn", true, false],
+    ["pending work", true, false],
+    ["worker", true, false],
+    ["user interruption", true, false],
+    ["no loaded peer", true, false],
+  ] as const)(
+    "only falls through a matching unloaded main-chat peer: %s",
+    async (scenario, trusted, submitted) => {
+      const harness = createHarness(false, genericDesktopError);
+      const peer = createHarness(false, genericDesktopError);
+      harness.failedThread.status = { type: "notLoaded" };
+      harness.failedThread.modelProvider = "request-provider";
+      peer.failedThread.modelProvider = "request-provider";
+      Reflect.deleteProperty(harness.failedThread, "model");
+      Reflect.deleteProperty(peer.failedThread, "model");
+      if (scenario === "different provider")
+        harness.failedThread.modelProvider = "other-provider";
+      if (scenario === "different model")
+        harness.failedThread.turns[0].model = "other-model";
+      if (scenario === "different latest turn")
+        harness.failedThread.turns[0].id = "replacement-turn";
+      if (scenario === "pending work")
+        harness.failedThread.pendingApproval = true;
+      if (scenario === "worker")
+        Object.assign(harness.failedThread, { agentRole: "worker" });
+      if (scenario === "user interruption")
+        Object.assign(harness.failedThread.turns[0], {
+          status: "interrupted",
+          error: { message: "Stopped by user" },
+        });
+      if (scenario !== "no loaded peer")
+        harness.state.appServerClients.push(...peer.state.appServerClients);
+
+      expect(
+        prepareUsageLimit(harness, false, "request-model", undefined, trusted),
+      ).toMatchObject({ started: true });
+      await flushJobs();
+      expect(harness.job().status).toBe(submitted ? "prepared" : "completed");
+      harness.state.confirmCodexContinuation("recovery-id");
+      await flushJobs();
+      harness.state.commitCodexContinuation("recovery-id");
+      await flushJobs();
+
+      expect(harness.job()).toMatchObject({
+        status: "completed",
+        submitted,
+        mutationAttempted: submitted,
+      });
+      expect(harness.startTurn).not.toHaveBeenCalled();
+      expect(peer.startTurn).toHaveBeenCalledTimes(submitted ? 1 : 0);
+      if (submitted)
+        expect(peer.startTurn).toHaveBeenCalledWith({
+          threadId: "exact-thread",
+          input: [{ type: "text", text: "continue" }],
+        });
+    },
+  );
+
+  it.each([
     usageError,
     dailyUsageError,
     dailyUsageNativeWrapper,
@@ -3418,6 +3753,94 @@ describe("Codex usage-limit continuation", () => {
           threadId: "exact-thread",
           input: [{ type: "text", text: "continue" }],
         });
+    },
+  );
+
+  it.each([true, false])(
+    "requires a trusted exact request model when Desktop omits both models (trusted: %s)",
+    async (trusted) => {
+      const harness = createHarness(false, usageError);
+      Reflect.deleteProperty(harness.failedThread, "model");
+      harness.failedThread.modelProvider = "request-provider";
+      expect(
+        prepareUsageLimit(harness, false, "request-model", undefined, trusted),
+      ).toMatchObject({ started: true });
+      await flushJobs();
+      expect(harness.job().status).toBe(trusted ? "prepared" : "completed");
+      harness.state.confirmCodexContinuation("recovery-id");
+      await flushJobs();
+      harness.state.commitCodexContinuation("recovery-id");
+      await flushJobs();
+      expect(harness.job()).toMatchObject({
+        status: "completed",
+        submitted: trusted,
+        mutationAttempted: trusted,
+      });
+      expect(harness.startTurn).toHaveBeenCalledTimes(trusted ? 1 : 0);
+    },
+  );
+
+  it.each([
+    null,
+    "unknown",
+    " request-model ",
+    "remote model",
+    "https://host/model",
+  ])("does not authorize an omitted Desktop model with %j", (model) => {
+    const harness = createHarness(false, usageError);
+    Reflect.deleteProperty(harness.failedThread, "model");
+    harness.failedThread.modelProvider = "request-provider";
+    expect(
+      prepareUsageLimit(harness, false, model, undefined, true),
+    ).toMatchObject({
+      started: false,
+    });
+    expect(harness.readCount()).toBe(0);
+    expect(harness.startTurn).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    "thread model",
+    "turn model",
+    "missing provider",
+    "changed provider",
+    "pending work",
+  ])(
+    "refuses manual proxy continuation when the final read shows %s",
+    async (change) => {
+      const harness = createHarness(false, usageError);
+      Reflect.deleteProperty(harness.failedThread, "model");
+      harness.failedThread.modelProvider = "request-provider";
+      expect(
+        prepareUsageLimit(harness, false, "request-model", undefined, true),
+      ).toMatchObject({
+        started: true,
+      });
+      await flushJobs();
+      expect(harness.job().status).toBe("prepared");
+      if (change === "thread model") harness.failedThread.model = "other-model";
+      if (change === "turn model")
+        harness.failedThread.turns[0].model = "other-model";
+      if (change === "missing provider")
+        delete harness.failedThread.modelProvider;
+      if (change === "changed provider")
+        harness.failedThread.modelProvider = "other-provider";
+      if (change === "pending work")
+        harness.failedThread.pendingApprovals = ["approval"];
+      harness.state.confirmCodexContinuation("recovery-id");
+      await flushJobs();
+      expect(harness.job()).toMatchObject({
+        status: "completed",
+        submitted: false,
+        mutationAttempted: false,
+      });
+      expect(
+        harness.state.commitCodexContinuation("recovery-id"),
+      ).toMatchObject({
+        started: false,
+      });
+      expect(harness.startTurn).not.toHaveBeenCalled();
+      expect(harness.api.readCodexContinuationMarkers()).toEqual({});
     },
   );
 

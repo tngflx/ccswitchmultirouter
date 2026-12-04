@@ -840,7 +840,53 @@ async fn codex_profile_reapplies_same_multirouter_after_takeover_cleanup() {
         .expect("switch to router and enable initial takeover");
     let profile = ProfileService::create(&state, "Router Project", ProfileScope::Codex)
         .expect("create router profile");
+    assert!(state.db.get_proxy_flags_sync("codex").0);
 
+    // Clear Codex takeover through the public lifecycle so restoration and listener shutdown run.
+    state
+        .proxy_service
+        .set_takeover_for_app("codex", false)
+        .await
+        .expect("clean up initial Codex takeover");
+    assert!(!state.db.get_proxy_flags_sync("codex").0);
+    assert!(!state.proxy_service.is_running().await);
+    assert!(state
+        .db
+        .get_live_backup("codex")
+        .await
+        .expect("check cleared Codex backup")
+        .is_none());
+    let cleaned_live =
+        fs::read_to_string(get_codex_config_path()).expect("read restored Codex config");
+    assert!(
+        !cleaned_live.contains("http://127.0.0.1:") && !cleaned_live.contains("PROXY_MANAGED"),
+        "cleanup must remove the local router endpoint and bearer placeholder"
+    );
+    assert_eq!(
+        state
+            .db
+            .get_current_provider("codex")
+            .expect("read current Codex provider after cleanup")
+            .as_deref(),
+        Some("router"),
+        "cleanup must leave the same router selected"
+    );
+
+    // Starting takeover persists the allocated port. Request a fresh ephemeral port for recovery.
+    let mut proxy_config = state.db.get_proxy_config().await.expect("get proxy config");
+    proxy_config.listen_port = 0;
+    state
+        .db
+        .update_proxy_config(proxy_config)
+        .await
+        .expect("set ephemeral recovery port");
+
+    assert_eq!(
+        ProviderService::current(&state, AppType::Codex)
+            .expect("read effective Codex provider after cleanup"),
+        "router",
+        "the profile must reapply the currently selected router"
+    );
     let warnings = ProfileService::apply(&state, &profile.id, ProfileScope::Codex)
         .expect("reapply router profile");
     assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
@@ -850,10 +896,16 @@ async fn codex_profile_reapplies_same_multirouter_after_takeover_cleanup() {
         takeover_enabled,
         "same-provider profile apply must restore required Codex takeover"
     );
+    let proxy_status = state
+        .proxy_service
+        .get_status()
+        .await
+        .expect("read proxy status");
+    let expected_base_url = format!("base_url = \"http://127.0.0.1:{}/v1\"", proxy_status.port);
     let live = fs::read_to_string(get_codex_config_path()).expect("read Codex live config");
     assert!(
-        live.contains("http://127.0.0.1:"),
-        "Codex live config should point back to the local router: {live}"
+        proxy_status.running && live.contains(&expected_base_url),
+        "Codex live config should point back to the running local router"
     );
 
     state.proxy_service.stop().await.expect("stop proxy");

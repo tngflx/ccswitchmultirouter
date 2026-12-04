@@ -1314,19 +1314,6 @@ async fn update_provider_command_internal(
 }
 
 #[cfg(test)]
-async fn add_provider_internal(
-    state: &AppState,
-    app_type: AppType,
-    provider: Provider,
-    add_to_live: bool,
-) -> Result<bool, AppError> {
-    add_provider_internal_with_probe(state, app_type, provider, add_to_live, |provider| {
-        crate::commands::protocol_compatibility::automatic_codex_provider_preflight(state, provider)
-    })
-    .await
-}
-
-#[cfg(test)]
 async fn update_provider_internal(
     state: &AppState,
     app_type: AppType,
@@ -1376,44 +1363,6 @@ async fn update_provider_internal_if_unchanged(
     } else {
         update_provider_internal_with_probe(state, app_type, original_id, provider, probe).await
     }
-}
-
-#[cfg(test)]
-async fn add_provider_internal_with_probe<F, Fut>(
-    state: &AppState,
-    app_type: AppType,
-    provider: Provider,
-    add_to_live: bool,
-    probe: F,
-) -> Result<bool, AppError>
-where
-    F: FnOnce(Provider) -> Fut,
-    Fut: Future<
-        Output = Result<
-            (
-                Provider,
-                Vec<crate::protocol_compatibility::ProtocolCompatibilityRecord>,
-                Vec<crate::protocol_compatibility::ProtocolCompatibilityRecord>,
-            ),
-            String,
-        >,
-    >,
-{
-    if app_type != AppType::Codex {
-        return ProviderService::add(state, app_type, provider, add_to_live);
-    }
-
-    let provider = ProviderService::prepare_provider_for_mutation(state, &app_type, provider)?;
-    let (provider, records, observations) =
-        resolve_automatic_probe_outcome(provider, probe).await?;
-    ProviderService::add_with_protocol_state(
-        state,
-        app_type,
-        provider,
-        add_to_live,
-        &records,
-        &observations,
-    )
 }
 
 #[cfg(test)]
@@ -1796,9 +1745,17 @@ pub async fn switch_provider(
     .map_err(|e| format!("供应商切换任务执行失败: {e}"))?
 }
 
+fn codex_recovery_port_for_restart(
+    previous_debug_port: Option<u16>,
+    launch_with_ccswitch: bool,
+) -> Option<u16> {
+    previous_debug_port
+        .or(launch_with_ccswitch.then_some(crate::codex_desktop::DEFAULT_CODEX_DEBUG_PORT))
+}
+
 /// Explicitly stop Codex Desktop, switch the provider, and relaunch it using
-/// the takeover state produced by the switch. The frontend must obtain user
-/// confirmation before invoking this command because it terminates Desktop.
+/// the resulting takeover state and the Desktop recovery preference. The
+/// frontend must obtain user confirmation because this terminates Desktop.
 #[tauri::command]
 #[allow(non_snake_case)]
 pub async fn switch_codex_provider_with_desktop_restart(
@@ -1830,6 +1787,7 @@ pub async fn switch_codex_provider_with_desktop_restart(
     // provider switches while Desktop is stopped.
     let _switch_guard = state.proxy_service.lock_switch_for_app("codex").await;
     let previous_takeover = state.proxy_service.get_takeover_status().await?.codex;
+    let previous_debug_port = crate::codex_desktop::verified_codex_desktop_debug_port().await;
     let stopped = tauri::async_runtime::spawn_blocking(
         crate::codex_desktop::stop_running_codex_desktop_for_managed_lifecycle,
     )
@@ -1843,7 +1801,7 @@ pub async fn switch_codex_provider_with_desktop_restart(
             let state = app_handle
                 .try_state::<AppState>()
                 .ok_or_else(|| "应用状态不可用".to_string())?;
-            ProviderService::switch_locked(state.inner(), AppType::Codex, &provider_id)
+            ProviderService::switch_for_codex_desktop_restart_locked(state.inner(), &provider_id)
                 .map_err(|error| error.to_string())
         }
     })
@@ -1865,7 +1823,18 @@ pub async fn switch_codex_provider_with_desktop_restart(
         )),
     };
     let relaunch_result = if stopped > 0 {
-        super::proxy::relaunch_codex_desktop_for_takeover_state(takeover_enabled).await
+        let recovery_debug_port = codex_recovery_port_for_restart(
+            previous_debug_port,
+            crate::settings::get_settings().launch_codex_desktop_with_ccswitch,
+        );
+        if recovery_debug_port.is_some() {
+            state.proxy_service.retain_codex_recovery_observer().await;
+        }
+        super::proxy::relaunch_codex_desktop_for_takeover_state(
+            takeover_enabled,
+            recovery_debug_port,
+        )
+        .await
     } else {
         Ok(())
     };
@@ -3453,6 +3422,24 @@ pub async fn get_opencode_live_provider_ids() -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod provider_read_dispatch_tests {
     use super::*;
+
+    #[test]
+    fn codex_provider_restart_preserves_recovery_independently_of_takeover() {
+        let linked_port = 45123;
+        assert_eq!(
+            codex_recovery_port_for_restart(Some(linked_port), false),
+            Some(linked_port)
+        );
+        assert_eq!(
+            codex_recovery_port_for_restart(Some(linked_port), true),
+            Some(linked_port)
+        );
+        assert_eq!(
+            codex_recovery_port_for_restart(None, true),
+            Some(crate::codex_desktop::DEFAULT_CODEX_DEBUG_PORT)
+        );
+        assert_eq!(codex_recovery_port_for_restart(None, false), None);
+    }
 
     #[test]
     fn provider_commands_use_async_dispatch() {
@@ -6578,11 +6565,12 @@ mod universal_codex_protocol_preflight_tests {
         .expect("activate existing Universal Codex child");
         db.set_config_snippet(
             AppType::Codex.as_str(),
-            Some("approval_policy = \"on-request\"\n".to_string()),
+            Some("approval_policy = \"on-request\"\nmodel_verbosity = \"low\"\n".to_string()),
         )
         .expect("seed Common Config");
         crate::codex_config::write_codex_live_config_atomic(Some(
             r#"approval_policy = "never"
+model_verbosity = "high"
 model_provider = "codex_model_router_v2"
 
 [model_providers.codex_model_router_v2]
@@ -6638,6 +6626,7 @@ user_preference = true
                     .parse()
                     .expect("parse effective config");
                 assert_eq!(config["approval_policy"].as_str(), Some("on-request"));
+                assert_eq!(config["model_verbosity"].as_str(), Some("low"));
                 Err("simulated projection publish failure".to_string())
             },
         )
@@ -6706,6 +6695,7 @@ user_preference = true
             .parse::<toml::Value>()
             .expect("parse live config before retry");
         assert_eq!(live_before["approval_policy"].as_str(), Some("never"));
+        assert_eq!(live_before["model_verbosity"].as_str(), Some("high"));
         let provider_revision = db.provider_revision().expect("read revision after commit");
         let _switch_guard = ProviderService::lock_codex_provider_switch(&state);
         let projection = ProviderService::retry_codex_router_projection_after_switch_lock(
@@ -6721,7 +6711,9 @@ user_preference = true
             .expect("read live config after retry")
             .parse::<toml::Value>()
             .expect("parse live config after retry");
-        assert_eq!(live_after["approval_policy"].as_str(), Some("on-request"));
+        // Reproject the saved model setting and preserve the native approval policy.
+        assert_eq!(live_after["model_verbosity"].as_str(), Some("low"));
+        assert_eq!(live_after["approval_policy"].as_str(), Some("never"));
         assert_eq!(
             live_after["features"]["user_preference"].as_bool(),
             Some(true)

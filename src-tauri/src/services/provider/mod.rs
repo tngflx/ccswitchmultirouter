@@ -26,6 +26,7 @@ use crate::protocol_compatibility::ProtocolCompatibilityRecord;
 use crate::provider::{Provider, UsageResult};
 use crate::services::mcp::McpService;
 use crate::services::profile::{ProfileScope, ProfileService};
+use crate::services::proxy::CodexDesktopRepair;
 use crate::settings::CustomEndpoint;
 use crate::store::AppState;
 
@@ -44,10 +45,12 @@ pub(crate) use live::sanitize_claude_settings_for_live;
 pub(crate) use live::{
     build_effective_settings_with_common_config, codex_common_reasoning_effort,
     normalize_provider_common_config_for_storage, prepare_codex_live_config_for_provider,
-    provider_exists_in_live_config, strip_common_config_from_live_settings,
+    provider_exists_in_live_config, sanitize_codex_common_config_snippet,
+    strip_codex_common_config_provider_fields, strip_common_config_from_live_settings,
     sync_codex_router_provider, sync_current_provider_for_app_to_live,
     sync_live_for_provider_respecting_takeover, write_codex_config_only_with_common_config,
-    write_live_with_common_config, LiveSyncOutcome, PreparedCodexProviderConfig,
+    write_live_with_common_config, CodexCommonConfigEdit, LiveSyncOutcome,
+    PreparedCodexProviderConfig,
 };
 // Internal re-exports
 use live::{
@@ -4417,8 +4420,7 @@ GEMINI_TIMEOUT_MS=30000
     #[test]
     fn extract_codex_common_config_strips_provider_fields_and_injected_artifacts() {
         // 顶层 experimental_bearer_token 模拟无活跃路由时的 fallback 注入；
-        // web_search = "disabled" 是 cc-switch 对黑名单网关注入的哨兵；
-        // 顶层 wire_api 模拟无 model_provider 时的 fallback 写法；
+        // `web_search = "disabled"` 是 cc-switch 对黑名单网关注入的哨兵；
         // [mcp.servers] 是历史错误格式，sync_all_enabled 清不掉它。
         let config_toml = r#"model_provider = "azure"
 model = "gpt-4"
@@ -4426,6 +4428,11 @@ wire_api = "chat"
 disable_response_storage = true
 experimental_bearer_token = "sk-live-secret"
 model_catalog_json = "cc-switch-model-catalog.json"
+profile = "work"
+chatgpt_base_url = "https://chatgpt.example"
+oss_provider = "local"
+[profiles.work]
+model = "stale"
 web_search = "disabled"
 
 [model_providers.azure]
@@ -4489,6 +4496,10 @@ command = "legacy-cmd"
             !extracted.contains("web_search"),
             "should strip the cc-switch web_search disabled sentinel, got: {extracted}"
         );
+        assert!(!extracted.contains("profile ="));
+        assert!(!extracted.contains("[profiles"));
+        assert!(!extracted.contains("chatgpt_base_url"));
+        assert!(!extracted.contains("oss_provider"));
         // 真正可共享的键保留
         assert!(
             extracted.contains("disable_response_storage = true"),
@@ -4506,6 +4517,241 @@ command = "legacy-cmd"
             extracted.contains("web_search = \"enabled\""),
             "a user-set web_search value is a shareable preference, got: {extracted}"
         );
+    }
+
+    #[test]
+    fn codex_common_config_live_sync_keeps_the_saved_retired_setting() {
+        let db = Arc::new(Database::memory().expect("init db"));
+        let state = AppState::new(db.clone());
+        let mut provider = Provider::with_id("fixture".into(), "Fixture".into(), json!({}), None);
+        provider.meta = Some(ProviderMeta {
+            common_config_enabled: Some(true),
+            ..Default::default()
+        });
+        let saved = "disable_response_storage = false\n[tui]\nnotifications = true\nalternate_screen = \"never\"\n";
+        db.set_config_snippet("codex", Some(saved.to_string()))
+            .expect("save Common Config");
+
+        // Both a clean managed publication and a stale pre-update file must
+        // sync supported edits without becoming owners of this retired key.
+        for live in [
+            "[tui]\nnotifications = false\n",
+            "disable_response_storage = true\n[tui]\nnotifications = false\n",
+        ] {
+            let mut result = SwitchResult::default();
+            ProviderService::sync_common_config_snippet_from_live(
+                &state,
+                &AppType::Codex,
+                &provider,
+                &json!({"config": live}),
+                &mut result,
+            );
+            assert!(result.warnings.is_empty());
+            let saved: toml::Value = db
+                .get_config_snippet("codex")
+                .unwrap()
+                .expect("Common Config still present")
+                .parse()
+                .expect("valid Common Config");
+            assert_eq!(saved["disable_response_storage"].as_bool(), Some(false));
+            assert_eq!(saved["tui"]["notifications"].as_bool(), Some(false));
+            assert!(saved["tui"].get("alternate_screen").is_none());
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn switch_codex_omits_retired_root_key_from_live_without_erasing_legacy_provider_data() {
+        use crate::app_config::MultiAppConfig;
+        use crate::codex_config::{get_codex_auth_path, get_codex_config_path};
+
+        with_test_home(|state, _| {
+            let live_path = get_codex_config_path();
+            std::fs::create_dir_all(live_path.parent().expect("Codex config directory"))
+                .expect("create test Codex directory");
+            std::fs::write(
+                &live_path,
+                r#"model_provider = "aprov"
+disable_response_storage = true
+
+[history]
+persistence = "none"
+max_bytes = 4096
+
+[model_providers.aprov]
+name = "A Prov"
+base_url = "https://a.example.invalid/v1"
+wire_api = "responses"
+"#,
+            )
+            .expect("seed raw legacy live config");
+            std::fs::write(
+                get_codex_auth_path(),
+                r#"{"OPENAI_API_KEY":"test-only-placeholder"}"#,
+            )
+            .expect("seed test auth fixture");
+
+            let mut config = MultiAppConfig::default();
+            let manager = config
+                .get_manager_mut(&AppType::Codex)
+                .expect("codex manager");
+            manager.current = "a".to_string();
+            let mut provider_a = Provider::with_id(
+                "a".to_string(),
+                "A".to_string(),
+                json!({
+                    "auth": {"OPENAI_API_KEY": "test-only-placeholder"},
+                    "config": r#"model_provider = "aprov"
+
+[model_providers.aprov]
+name = "A Prov"
+base_url = "https://a.example.invalid/v1"
+wire_api = "responses"
+"#,
+                }),
+                None,
+            );
+            provider_a.meta = Some(ProviderMeta {
+                common_config_enabled: Some(false),
+                ..Default::default()
+            });
+            manager.providers.insert("a".to_string(), provider_a);
+            let mut provider_b = Provider::with_id(
+                "b".to_string(),
+                "B".to_string(),
+                json!({
+                    "auth": {"OPENAI_API_KEY": "test-only-placeholder"},
+                    "config": r#"model_provider = "bprov"
+model = "fixture-model"
+disable_response_storage = false
+
+[model_providers.bprov]
+name = "B Prov"
+base_url = "https://b.example.invalid/v1"
+wire_api = "responses"
+http_headers = { disable_response_storage = "fixture-header" }
+"#,
+                    "modelCatalog": {"models": [{"model": "fixture-model"}]},
+                }),
+                None,
+            );
+            provider_b.meta = Some(ProviderMeta {
+                common_config_enabled: Some(true),
+                ..Default::default()
+            });
+            manager.providers.insert("b".to_string(), provider_b);
+
+            state
+                .db
+                .migrate_from_json(&config)
+                .expect("migrate test config");
+            let app = AppType::Codex.as_str();
+            let legacy_snippet = "disable_response_storage = true\n\n[tui]\nnotifications = true\n";
+            state
+                .db
+                .set_config_snippet(app, Some(legacy_snippet.to_string()))
+                .expect("seed raw legacy common config");
+            let stored_before = state
+                .db
+                .get_provider_by_id("b", app)
+                .expect("read saved provider")
+                .expect("provider B exists");
+
+            ProviderService::switch(state, AppType::Codex, "b").expect("switch to legacy provider");
+
+            let live = std::fs::read_to_string(&live_path).expect("read published config");
+            let live: toml::Value = toml::from_str(&live).expect("parse published config");
+            assert!(live.get("disable_response_storage").is_none());
+            assert_eq!(live["history"]["persistence"].as_str(), Some("none"));
+            assert_eq!(live["history"]["max_bytes"].as_integer(), Some(4096));
+            assert_eq!(live["tui"]["notifications"].as_bool(), Some(true));
+            assert_eq!(live["model_provider"].as_str(), Some("bprov"));
+            assert_eq!(live["model"].as_str(), Some("fixture-model"));
+            let route = &live["model_providers"]["bprov"];
+            assert_eq!(
+                route["base_url"].as_str(),
+                Some("https://b.example.invalid/v1")
+            );
+            assert_eq!(route["wire_api"].as_str(), Some("responses"));
+            assert_eq!(
+                route["http_headers"]["disable_response_storage"].as_str(),
+                Some("fixture-header"),
+                "a nested field with the same name is not the retired root setting"
+            );
+            let catalog_path = live["model_catalog_json"].as_str().expect("catalog path");
+            let catalog: serde_json::Value = read_json_file(std::path::Path::new(catalog_path))
+                .expect("read published model catalog");
+            assert_eq!(catalog["models"][0]["slug"], "fixture-model");
+
+            let stored_after = state
+                .db
+                .get_provider_by_id("b", app)
+                .expect("read provider after publication")
+                .expect("provider B exists");
+            assert_eq!(stored_after.settings_config, stored_before.settings_config);
+            assert_eq!(
+                state
+                    .db
+                    .get_config_snippet(app)
+                    .expect("read common config")
+                    .as_deref(),
+                Some(legacy_snippet),
+                "publication must not rewrite the persisted Common Config snippet"
+            );
+
+            // A supported live edit still needs to sync back into Common Config, even
+            // though the retired key is absent from this native projection.
+            let mut edited_live = std::fs::read_to_string(&live_path)
+                .expect("read native config to edit")
+                .parse::<toml_edit::DocumentMut>()
+                .expect("parse native config to edit");
+            edited_live["tui"]["notifications"] = toml_edit::value(false);
+            std::fs::write(&live_path, edited_live.to_string())
+                .expect("simulate a supported live edit");
+
+            ProviderService::switch(state, AppType::Codex, "a")
+                .expect("switch away from legacy provider");
+
+            let synced_snippet = state
+                .db
+                .get_config_snippet(app)
+                .expect("read synced Common Config")
+                .expect("Common Config still exists");
+            let synced_snippet: toml::Value =
+                toml::from_str(&synced_snippet).expect("parse synced Common Config");
+            assert_eq!(
+                synced_snippet["disable_response_storage"].as_bool(),
+                Some(true),
+                "sync must not interpret omission from native config as deleting saved Common Config"
+            );
+            assert_eq!(
+                synced_snippet["tui"]["notifications"].as_bool(),
+                Some(false),
+                "supported live edits must still sync into Common Config"
+            );
+
+            let backfilled = state
+                .db
+                .get_provider_by_id("b", app)
+                .expect("read backfilled provider")
+                .expect("provider B exists");
+            let backfilled_config: toml::Value = toml::from_str(
+                backfilled.settings_config["config"]
+                    .as_str()
+                    .expect("backfilled TOML config"),
+            )
+            .expect("parse backfilled TOML config");
+            assert_eq!(
+                backfilled_config["disable_response_storage"].as_bool(),
+                Some(false),
+                "backfill must not treat omission from the published config as deletion"
+            );
+            let live =
+                std::fs::read_to_string(&live_path).expect("read config after switching away");
+            let live: toml::Value =
+                toml::from_str(&live).expect("parse config after switching away");
+            assert!(live.get("disable_response_storage").is_none());
+        });
     }
 
     #[tokio::test]
@@ -5255,8 +5501,8 @@ openai_base_url = "http://127.0.0.1:15721/v1"
         assert_projection_ready();
 
         let seed_stale_three_model_picker = || {
-            // 模拟用户现场：DB/current provider 已经有完整 MultiRouter 目录，
-            // 但 Codex live catalog/cache 仍停在旧的三个 OpenAI 模型。
+            // The current provider has the full catalog, but the live files still
+            // hold three old models and no matching legacy Desktop declaration.
             let stale_live_config = r#"model_provider = "codex_model_router_v2"
 model = "gpt-5.4-mini"
 model_catalog_json = "cc-switch-model-catalog.json"
@@ -5268,6 +5514,11 @@ wire_api = "responses"
 requires_openai_auth = true
 supports_websockets = false
 experimental_bearer_token = "PROXY_MANAGED"
+models = [
+    { model = "gpt-5.5" },
+    { model = "gpt-5.4" },
+    { model = "gpt-5.4-mini" },
+]
 "#;
             crate::codex_config::write_codex_live_atomic(
                 &json!({ "OPENAI_API_KEY": "PROXY_MANAGED" }),
@@ -5356,16 +5607,10 @@ experimental_bearer_token = "PROXY_MANAGED"
                 Some("PROXY_MANAGED"),
                 "{label}: CCSM-managed routes must use the local placeholder"
             );
-            let provider_models = live_toml
-                .get("model_providers")
-                .and_then(|providers| providers.get("codex_model_router_v2"))
-                .and_then(|provider| provider.get("models"))
-                .and_then(|models| models.as_array())
-                .expect("router provider should expose inline models for Desktop custom picker");
-            let provider_model_ids: Vec<&str> = provider_models
-                .iter()
-                .filter_map(|model| model.get("model").and_then(|value| value.as_str()))
-                .collect();
+            assert!(
+                router_facade.get("models").is_none(),
+                "{label}: without a legacy Desktop declaration, refresh must remove stale private provider models"
+            );
 
             let catalog_text =
                 std::fs::read_to_string(crate::codex_config::get_codex_model_catalog_path())
@@ -5430,10 +5675,6 @@ experimental_bearer_token = "PROXY_MANAGED"
                 assert!(
                     cache_model_fields.contains(&expected),
                     "{label}: cache should include model field {expected}, got: {cache_model_fields:?}"
-                );
-                assert!(
-                    provider_model_ids.contains(&expected),
-                    "{label}: provider inline models should include {expected}, got: {provider_model_ids:?}"
                 );
             }
         };
@@ -6038,15 +6279,23 @@ requires_openai_auth = true
         let live_config = fs::read_to_string(crate::codex_config::get_codex_config_path())
             .expect("read Codex config.toml after emptying catalog");
         let live_document: toml::Value = toml::from_str(&live_config).expect("parse live config");
-        let managed_pointer = live_document
-            .get("model_catalog_json")
-            .and_then(toml::Value::as_str)
-            .expect("an explicit empty catalog must keep its managed pointer");
-        assert_eq!(std::path::Path::new(managed_pointer), catalog_path);
+        assert!(
+            live_document.get("model_catalog_json").is_none(),
+            "takeover must omit the native pointer to an empty catalog"
+        );
+        let revision = crate::codex_config::codex_empty_catalog_revision_from_config(&live_config)
+            .expect("an explicit empty catalog must keep its managed revision marker");
         let catalog: Value = read_json_file(&catalog_path).expect("read empty managed catalog");
         let cache: Value = read_json_file(&cache_path).expect("read empty managed cache");
         assert_eq!(catalog["models"], json!([]));
         assert_eq!(cache["models"], json!([]));
+        for output in [&catalog, &cache] {
+            assert_eq!(
+                output["ccSwitchModelCatalogRevision"].as_str(),
+                Some(revision.as_str()),
+                "the empty projection must match the live revision"
+            );
+        }
         assert_eq!(
             cache["ccSwitchModelProvider"].as_str(),
             live_document
@@ -6071,6 +6320,10 @@ requires_openai_auth = true
         assert!(
             live_document.get("model_catalog_json").is_none(),
             "an absent catalog declaration must release the managed pointer"
+        );
+        assert!(
+            crate::codex_config::codex_empty_catalog_revision_from_config(&live_config).is_none(),
+            "an absent catalog declaration must release the empty revision marker"
         );
         let restored_cache: Value =
             read_json_file(&cache_path).expect("read restored official cache");
@@ -11332,7 +11585,14 @@ impl ProviderService {
     ///    d. Write target provider config to live files
     ///    e. Sync MCP configuration
     pub fn switch(state: &AppState, app_type: AppType, id: &str) -> Result<SwitchResult, AppError> {
-        Self::switch_impl(state, app_type, id, true, None)
+        Self::switch_impl(
+            state,
+            app_type,
+            id,
+            true,
+            None,
+            CodexDesktopRepair::LaunchIfClosed,
+        )
     }
 
     /// Switch a provider while the caller already owns the app switch lock.
@@ -11341,7 +11601,29 @@ impl ProviderService {
         app_type: AppType,
         id: &str,
     ) -> Result<SwitchResult, AppError> {
-        Self::switch_impl(state, app_type, id, false, None)
+        Self::switch_impl(
+            state,
+            app_type,
+            id,
+            false,
+            None,
+            CodexDesktopRepair::LaunchIfClosed,
+        )
+    }
+
+    /// The caller owns both the switch lock and the Desktop restart.
+    pub(crate) fn switch_for_codex_desktop_restart_locked(
+        state: &AppState,
+        id: &str,
+    ) -> Result<SwitchResult, AppError> {
+        Self::switch_impl(
+            state,
+            AppType::Codex,
+            id,
+            false,
+            None,
+            CodexDesktopRepair::ConnectExisting,
+        )
     }
 
     /// Switch inside a Codex profile apply that already owns the app switch lock.
@@ -11350,7 +11632,14 @@ impl ProviderService {
         id: &str,
         deferred_mcp: Option<&mut bool>,
     ) -> Result<SwitchResult, AppError> {
-        Self::switch_impl(state, AppType::Codex, id, false, deferred_mcp)
+        Self::switch_impl(
+            state,
+            AppType::Codex,
+            id,
+            false,
+            deferred_mcp,
+            CodexDesktopRepair::LaunchIfClosed,
+        )
     }
 
     fn switch_impl(
@@ -11359,6 +11648,7 @@ impl ProviderService {
         id: &str,
         acquire_switch_lock: bool,
         deferred_mcp: Option<&mut bool>,
+        desktop_repair: CodexDesktopRepair,
     ) -> Result<SwitchResult, AppError> {
         if app_type == AppType::Pi {
             pi::enable(state, id)?;
@@ -11375,6 +11665,7 @@ impl ProviderService {
             id,
             acquire_switch_lock,
             deferred_mcp,
+            desktop_repair,
         )?;
         Self::sync_switched_profile_snapshot(state, &app_type, id, &mut result);
         Self::check_switch_projection(state, id, projection, &mut result)?;
@@ -11430,6 +11721,7 @@ impl ProviderService {
         id: &str,
         acquire_switch_lock: bool,
         deferred_mcp: Option<&mut bool>,
+        desktop_repair: CodexDesktopRepair,
     ) -> Result<(SwitchResult, SwitchProjection), AppError> {
         // Switches, takeover toggles, and Universal deletion share these locks.
         // Load the target after acquiring the lock so a queued switch cannot
@@ -11541,7 +11833,11 @@ impl ProviderService {
             let written_projection = block_on_tauri_runtime(
                 state
                     .proxy_service
-                    .takeover_app_and_switch_provider_after_switch_lock(&app_type, id),
+                    .takeover_app_and_switch_provider_after_switch_lock(
+                        &app_type,
+                        id,
+                        desktop_repair,
+                    ),
             )
             .map_err(|e| AppError::Message(format!("启用 Codex 本地代理接管失败: {e}")))?;
 
@@ -11703,12 +11999,18 @@ impl ProviderService {
         }
 
         let switch = original_live.record_role_changes(|| {
-            Self::switch_inner(state, AppType::Codex, provider_id, false, None).and_then(
-                |(mut result, projection)| {
-                    Self::check_switch_projection(state, provider_id, projection, &mut result)?;
-                    Ok(result)
-                },
+            Self::switch_inner(
+                state,
+                AppType::Codex,
+                provider_id,
+                false,
+                None,
+                CodexDesktopRepair::LaunchIfClosed,
             )
+            .and_then(|(mut result, projection)| {
+                Self::check_switch_projection(state, provider_id, projection, &mut result)?;
+                Ok(result)
+            })
         });
         let mut switch_result = match switch {
             Ok(result) => result,
@@ -11964,19 +12266,32 @@ impl ProviderService {
         state: &AppState,
         app_type: AppType,
     ) -> Result<(), AppError> {
-        Self::sync_current_provider_for_app_with_switch_scope(state, app_type, false)
+        Self::sync_current_provider_for_app_with_switch_scope(state, app_type, false, None)
     }
 
     pub(crate) fn sync_current_codex_provider_after_switch_lock(
         state: &AppState,
     ) -> Result<(), AppError> {
-        Self::sync_current_provider_for_app_with_switch_scope(state, AppType::Codex, true)
+        Self::sync_current_provider_for_app_with_switch_scope(state, AppType::Codex, true, None)
+    }
+
+    pub(crate) fn sync_current_codex_provider_after_common_config_edit(
+        state: &AppState,
+        edit: &CodexCommonConfigEdit,
+    ) -> Result<(), AppError> {
+        Self::sync_current_provider_for_app_with_switch_scope(
+            state,
+            AppType::Codex,
+            true,
+            Some(edit),
+        )
     }
 
     fn sync_current_provider_for_app_with_switch_scope(
         state: &AppState,
         app_type: AppType,
         switch_locked: bool,
+        edit: Option<&CodexCommonConfigEdit>,
     ) -> Result<(), AppError> {
         if app_type.is_additive_mode() {
             return sync_current_provider_for_app_to_live(state, &app_type);
@@ -11993,19 +12308,21 @@ impl ProviderService {
         };
 
         Self::sync_active_profile_provider_snapshot(state, &app_type, &provider.id)?;
+        let edit = edit.filter(|edit| edit.applies_to(provider));
 
         if Self::is_codex_schema_v2_router(&app_type, provider) {
             if switch_locked {
-                let config = live::effective_codex_router_config_for_live_sync_after_switch_lock(
-                    state, provider,
-                )?;
-                return live::publish_codex_router_provider(state, provider, config.as_deref());
+                return live::sync_codex_router_provider_with_edit_after_switch_lock(
+                    state, provider, edit,
+                );
             }
             return sync_codex_router_provider(state, provider);
         }
 
         let outcome = if switch_locked {
-            live::sync_live_for_provider_after_switch_lock(state, &app_type, provider)
+            live::sync_live_for_provider_with_edit_after_switch_lock(
+                state, &app_type, provider, edit,
+            )
         } else {
             sync_live_for_provider_respecting_takeover(state, &app_type, provider)
         }?;
@@ -12100,13 +12417,15 @@ impl ProviderService {
     ///
     /// 之所以"整体替换"是安全的：每次写 live 都会把当前片段合并进去，所以切走时
     /// 读到的 live 一定是"片段 + 本地改动"的超集，重提取只会丢掉用户真正删掉的键，
-    /// 不会误删其它供应商共享的内容。
+    /// 不会误删其它供应商共享的内容。Codex 仅发布原生支持的字段；没有写入 live
+    /// 的旧字段从当前已保存片段保留，而不是当作用户从 live 删除。
     ///
     /// **作用域**：Claude + Codex。Codex 提取器（`extract_codex_common_config`）
     /// 已剥离全部供应商专属与 cc-switch 注入内容：`model` / `model_provider` /
     /// 顶层 `base_url` / 整张 `model_providers` 表（含端点与统一会话桶）、
-    /// `mcp_servers`（SSOT 在 DB 表）、顶层 `experimental_bearer_token`
-    /// fallback、`model_catalog_json`、`web_search = "disabled"` 哨兵——密钥与
+    /// `mcp_servers`（SSOT 在 DB 表）、顶层 `experimental_bearer_token` fallback、
+    /// `model_catalog_json`、`profile` / `profiles` / `chatgpt_base_url` / `oss_provider`
+    /// 等原生路由状态，以及 `web_search = "disabled"` 哨兵与密钥，不会进入共享片段。
     /// 注入产物不会进共享片段。Gemini 暂未纳入，如需支持应单独验证后再加。
     ///
     /// 仅对**显式勾选"写入通用配置"**（`meta.common_config_enabled == Some(true)`）的
@@ -12160,12 +12479,44 @@ impl ProviderService {
             }
         };
 
+        let current = match state.db.get_config_snippet(app_type.as_str()) {
+            Ok(snippet) => snippet,
+            Err(err) => {
+                log::warn!(
+                    "Failed to read saved common config for {}: {err}",
+                    app_type.as_str()
+                );
+                return;
+            }
+        };
+        let new_snippet = if matches!(app_type, AppType::Codex) {
+            // A native publication cannot represent retired fields. Do not
+            // import them from stale live files or interpret their absence as a
+            // deletion from the shared snippet. The editor still owns them.
+            let merged = crate::codex_config::filter_retired_codex_live_settings(new_snippet)
+                .and_then(|observed| {
+                    let restored =
+                        crate::codex_config::restore_retired_codex_settings_for_backfill(
+                            &observed,
+                            current.as_deref().unwrap_or_default(),
+                        )?;
+                    Ok(restored.unwrap_or(observed))
+                });
+            match merged {
+                Ok(snippet) => snippet,
+                Err(err) => {
+                    log::warn!("Failed to reconcile saved Codex Common Config: {err}");
+                    result
+                        .warnings
+                        .push(format!("common_config_sync_failed:{}", provider.id));
+                    return;
+                }
+            }
+        } else {
+            new_snippet
+        };
+
         // 未变化则跳过，避免无谓写库（不切 live 配置时这是常态路径）。
-        let current = state
-            .db
-            .get_config_snippet(app_type.as_str())
-            .ok()
-            .flatten();
         if current.as_deref() == Some(new_snippet.as_str()) {
             return;
         }
@@ -12398,6 +12749,8 @@ impl ProviderService {
         let mut doc = config_toml
             .parse::<toml_edit::DocumentMut>()
             .map_err(|e| AppError::Message(format!("TOML parse error: {e}")))?;
+        // Keep extraction aligned with live common-config merge/sanitization.
+        strip_codex_common_config_provider_fields(&mut doc);
 
         // Remove provider-specific fields.
         let root = doc.as_table_mut();
@@ -14333,6 +14686,7 @@ impl ProviderService {
             state,
             app_type.clone(),
             switch_locked,
+            None,
         ) {
             log::warn!(
                 "统一供应商同步后重写 {} live 配置失败: {err}",

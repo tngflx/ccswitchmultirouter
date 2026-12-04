@@ -292,6 +292,8 @@ export interface CodexGuardianStatus {
   active: boolean;
   codexRunning: boolean;
   cdpAvailable: boolean;
+  desktopConnectionState?:
+    "closed" | "connecting" | "connected" | "unconfirmed" | "noListener";
   injectedTargetCount: number;
   injected: boolean;
   // A running older native build may only report installation currentness.

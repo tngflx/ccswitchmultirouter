@@ -1020,10 +1020,13 @@ mod tests {
 
     #[tokio::test]
     async fn session_sync_mutex_serializes_callers() {
-        let first = session_sync_mutex().lock().await;
-        assert!(session_sync_mutex().try_lock().is_err());
+        let mutex = session_sync_mutex();
+        let first = mutex.lock().await;
+        let waiter = mutex.lock();
+        tokio::pin!(waiter);
+        assert!(futures::poll!(waiter.as_mut()).is_pending());
         drop(first);
-        assert!(session_sync_mutex().try_lock().is_ok());
+        let _second = waiter.await;
     }
 
     #[test]

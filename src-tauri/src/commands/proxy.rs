@@ -2,6 +2,7 @@
 //!
 //! 提供前端调用的 API 接口
 
+use crate::codex_guardian::CodexDesktopConnectionState;
 use crate::error::AppError;
 use crate::provider::Provider;
 use crate::proxy::external_openai_api::{
@@ -337,7 +338,8 @@ pub async fn diagnose_codex_multirouter(
 
     let route_plan = codex_route_plan_diagnostics(&state, provider_id.as_deref())?;
     let router_log = codex_router_log_diagnostics(route_plan.provider_id.as_deref());
-    let desktop_runtime = codex_desktop_runtime_diagnostics(&live_config);
+    let (desktop_runtime, desktop_connection) =
+        codex_desktop_runtime_diagnostics(&live_config).await;
 
     let mut checks = Vec::new();
     checks.push(codex_check(
@@ -523,40 +525,10 @@ pub async fn diagnose_codex_multirouter(
             ),
         ],
     ));
-    checks.push(codex_check(
-        "codex_model_picker_whitelist",
-        "Codex Desktop 模型菜单白名单",
-        if desktop_runtime.remote_debugging_enabled {
-            CodexDiagnosticStatus::Pass
-        } else if desktop_runtime.running {
-            CodexDiagnosticStatus::Warn
-        } else {
-            CodexDiagnosticStatus::Info
-        },
-        if desktop_runtime.remote_debugging_enabled {
-            "Codex Desktop 已带 CDP 端口启动，CCSwitchMulti 可以向 renderer 注入 Statsig 107580212 模型白名单补丁。".to_string()
-        } else if desktop_runtime.running && live_config.model_catalog_model_count.unwrap_or(0) > 0 {
-            format!(
-                "已生成 {} 个 catalog 模型，但 Codex Desktop 正在以普通方式运行且没有 CDP 端口；renderer 仍可能把模型菜单压回“自定义”或少数官方模型。请完全退出 Codex 后用“解锁模型菜单”启动，让 CCSwitchMulti 注入模型白名单补丁。",
-                live_config.model_catalog_model_count.unwrap_or(0)
-            )
-        } else if desktop_runtime.running {
-            "Codex Desktop 正在以普通方式运行；即使 config/catalog/cache 有完整模型，renderer 仍可能被 Statsig 107580212 的 available_models 白名单压回 3 个官方模型。请完全退出 Codex 后用“解锁模型菜单”启动。".to_string()
-        } else {
-            "Codex Desktop 未运行；点击“解锁模型菜单”会用 remote debugging 参数启动 Codex 并注入模型候选补丁。".to_string()
-        },
-        vec![
-            format!(
-                "remote_debugging_enabled={}",
-                desktop_runtime.remote_debugging_enabled
-            ),
-            format!("remote_debugging_port={:?}", desktop_runtime.remote_debugging_port),
-            format!(
-                "model_catalog_models={:?}",
-                live_config.model_catalog_model_count
-            ),
-            "renderer_filter=Statsig 107580212 available_models/use_hidden_models".to_string(),
-        ],
+    checks.push(codex_model_picker_whitelist_check(
+        desktop_connection,
+        desktop_runtime.remote_debugging_port,
+        live_config.model_catalog_model_count,
     ));
     checks.push(codex_check(
         "codex_spawn_agent_model_overrides",
@@ -584,6 +556,7 @@ pub async fn diagnose_codex_multirouter(
     checks.push(codex_continuation_bridge_check(
         &crate::settings::get_settings(),
         &desktop_runtime,
+        desktop_connection,
     ));
     checks.push(codex_network_proxy_diagnostic_check());
     checks.push(codex_check(
@@ -693,18 +666,21 @@ pub async fn unlock_codex_model_picker(
     state: tauri::State<'_, crate::AppState>,
 ) -> Result<CodexModelPickerUnlockResult, String> {
     let result = crate::codex_desktop::unlock_codex_model_picker().await?;
-    if result.injected {
+    if result.debug_port.is_some() {
         state.proxy_service.retain_codex_recovery_observer().await;
     }
     Ok(result)
 }
 
-/// Relaunch Codex after an explicit provider switch using the takeover state
-/// left by the switch. Enabled takeover must complete the existing renderer
-/// injection; disabled takeover launches the plain Desktop shell.
-pub(crate) async fn relaunch_codex_desktop_for_takeover_state(enabled: bool) -> Result<(), String> {
-    if enabled {
-        let result = crate::codex_desktop::unlock_codex_model_picker().await?;
+/// Relaunch Codex after an explicit provider switch. Takeover requires a
+/// patched picker. The recovery connection can also be enabled on its own.
+pub(crate) async fn relaunch_codex_desktop_for_takeover_state(
+    takeover_enabled: bool,
+    recovery_debug_port: Option<u16>,
+) -> Result<(), String> {
+    if takeover_enabled {
+        let port = recovery_debug_port.unwrap_or(crate::codex_desktop::DEFAULT_CODEX_DEBUG_PORT);
+        let result = crate::codex_desktop::unlock_codex_model_picker_with_launch_port(port).await?;
         if result.injected {
             Ok(())
         } else {
@@ -714,7 +690,7 @@ pub(crate) async fn relaunch_codex_desktop_for_takeover_state(enabled: bool) -> 
             ))
         }
     } else {
-        crate::codex_desktop::relaunch_codex_desktop_after_takeover()
+        crate::codex_desktop::relaunch_codex_desktop_after_takeover(recovery_debug_port)
     }
 }
 
@@ -780,11 +756,52 @@ fn codex_check(
     }
 }
 
+fn codex_model_picker_whitelist_check(
+    connection: CodexDesktopConnectionState,
+    debug_port: Option<u16>,
+    catalog_model_count: Option<usize>,
+) -> CodexDiagnosticCheck {
+    let (status, detail) = match connection {
+        CodexDesktopConnectionState::Connected => (
+            CodexDiagnosticStatus::Pass,
+            "已核验 Codex Desktop 渲染器的 CDP 连接，CCSwitchMulti 可以连接并更新模型菜单。",
+        ),
+        CodexDesktopConnectionState::Connecting => (
+            CodexDiagnosticStatus::Info,
+            "已核验 Codex Desktop 调试端口，正在等待渲染器就绪。请稍后重新检查。",
+        ),
+        CodexDesktopConnectionState::Unconfirmed => (
+            CodexDiagnosticStatus::Warn,
+            "暂时无法核验 Codex Desktop 的调试连接。请重新检查。",
+        ),
+        CodexDesktopConnectionState::NoListener => (
+            CodexDiagnosticStatus::Warn,
+            "Codex Desktop 正在运行，但没有可连接的调试端口。请完全退出 Codex 后用“解锁模型菜单”启动。",
+        ),
+        CodexDesktopConnectionState::Closed => (
+            CodexDiagnosticStatus::Info,
+            "Codex Desktop 未运行。点击“解锁模型菜单”会用 remote debugging 参数启动 Codex 并注入模型候选补丁。",
+        ),
+    };
+    codex_check(
+        "codex_model_picker_whitelist",
+        "Codex Desktop 模型菜单白名单",
+        status,
+        detail,
+        vec![
+            format!("remote_debugging_enabled={}", debug_port.is_some()),
+            format!("remote_debugging_port={debug_port:?}"),
+            format!("model_catalog_models={catalog_model_count:?}"),
+            "renderer_filter=Statsig 107580212 available_models/use_hidden_models".to_string(),
+        ],
+    )
+}
+
 /// Report the automatic-continuation prerequisite separately from routing.
-/// Process flags establish launch configuration, never delivery confirmation.
 fn codex_continuation_bridge_check(
     settings: &crate::settings::AppSettings,
     runtime: &CodexDesktopRuntimeDiagnostics,
+    connection: CodexDesktopConnectionState,
 ) -> CodexDiagnosticCheck {
     let enabled = settings.stream_recovery_budget() > 0;
     let (status, detail) = if !enabled {
@@ -792,26 +809,29 @@ fn codex_continuation_bridge_check(
             CodexDiagnosticStatus::Info,
             "Automatic continue is disabled by the current stream recovery policy.",
         )
-    } else if runtime.detection_error.is_some() {
-        (
-            CodexDiagnosticStatus::Warn,
-            "Automatic continue readiness is unknown because Codex Desktop process detection failed. Retry this diagnostic before relying on automatic continuation.",
-        )
-    } else if !runtime.running {
-        (
-            CodexDiagnosticStatus::Warn,
-            "Automatic continue is blocked: Codex Desktop is not running. Use Unlock model menu to launch Codex from CCSwitchMulti with the required connection. Delivery is confirmed only after Codex accepts a new continue turn.",
-        )
-    } else if !runtime.remote_debugging_enabled {
-        (
-            CodexDiagnosticStatus::Warn,
-            "Automatic continue is blocked: this Codex Desktop launch has no recovery connection. Fully quit Codex, then use Unlock model menu to launch it from CCSwitchMulti. The launch-with-CCSwitchMulti setting applies to future launches. A scheduled recovery is not a delivered continue.",
-        )
     } else {
-        (
-            CodexDiagnosticStatus::Info,
-            "Codex Desktop has the required debugging launch configuration. The renderer connection and exact interrupted thread are checked when recovery runs; delivery is confirmed only after Codex accepts a new continue turn.",
-        )
+        match connection {
+            CodexDesktopConnectionState::Connected => (
+                CodexDiagnosticStatus::Info,
+                "CCSwitchMulti can reach the Codex Desktop renderer. Recovery verifies the exact interrupted thread. Delivery is confirmed only after Codex accepts a new continue turn.",
+            ),
+            CodexDesktopConnectionState::Connecting => (
+                CodexDiagnosticStatus::Info,
+                "CCSwitchMulti found the Codex Desktop debugging listener and is waiting for the renderer. Check again shortly.",
+            ),
+            CodexDesktopConnectionState::Unconfirmed => (
+                CodexDiagnosticStatus::Warn,
+                "Automatic continue readiness is unknown because the Codex Desktop connection could not be verified. Retry this diagnostic before relying on automatic continuation.",
+            ),
+            CodexDesktopConnectionState::NoListener => (
+                CodexDiagnosticStatus::Warn,
+                "Automatic continue is blocked: this Codex Desktop launch has no recovery connection. Fully quit Codex, then use Unlock model menu to launch it from CCSwitchMulti. The launch-with-CCSwitchMulti setting applies to future launches. A scheduled recovery is not a delivered continue.",
+            ),
+            CodexDesktopConnectionState::Closed => (
+                CodexDiagnosticStatus::Warn,
+                "Automatic continue is blocked: Codex Desktop is not running. Use Unlock model menu to launch Codex from CCSwitchMulti with the required connection. Delivery is confirmed only after Codex accepts a new continue turn.",
+            ),
+        }
     };
     codex_check(
         "codex_continuation_bridge",
@@ -825,6 +845,7 @@ fn codex_continuation_bridge_check(
                 "remote_debugging_enabled={}",
                 runtime.remote_debugging_enabled
             ),
+            format!("remote_debugging_port={:?}", runtime.remote_debugging_port),
             format!(
                 "launch_with_ccswitch={}",
                 settings.launch_codex_desktop_with_ccswitch
@@ -1192,20 +1213,50 @@ fn missing_spawn_agent_priority_models(models: Option<&[String]>) -> Vec<String>
 }
 
 /// 查询 Codex Desktop/app-server 运行态，并与 catalog 写入时间做保守对比。
-fn codex_desktop_runtime_diagnostics(
+async fn codex_desktop_runtime_diagnostics(
     live_config: &CodexLiveConfigDiagnostics,
-) -> CodexDesktopRuntimeDiagnostics {
-    let (processes, detection_error) = query_codex_processes();
+) -> (CodexDesktopRuntimeDiagnostics, CodexDesktopConnectionState) {
+    #[cfg(target_os = "windows")]
+    let (detected_running, processes, detection_error) = {
+        let (processes, detection_error) =
+            tauri::async_runtime::spawn_blocking(query_codex_processes)
+                .await
+                .unwrap_or_else(|_| {
+                    (
+                        Vec::new(),
+                        Some("Codex Desktop process query failed".into()),
+                    )
+                });
+        let detected_running = detection_error.is_none().then_some(!processes.is_empty());
+        (detected_running, processes, detection_error)
+    };
+    #[cfg(not(target_os = "windows"))]
+    let (detected_running, processes, detection_error) = {
+        let detected = crate::codex_desktop::detect_running_codex_main_process_for_guardian().await;
+        let detection_error = detected
+            .is_err()
+            .then(|| "Codex Desktop process query failed".to_string());
+        (
+            detected.ok().map(|process| process.is_some()),
+            Vec::new(),
+            detection_error,
+        )
+    };
+    let discovery = if detected_running == Some(false) {
+        Default::default()
+    } else {
+        crate::codex_desktop::discover_codex_page_targets().await
+    };
+    let (connection, remote_debugging_port) = codex_diagnostic_connection(
+        detected_running,
+        discovery.pages_by_port.first().map(|(port, _)| *port),
+        discovery.pending_port,
+        discovery.complete,
+    );
     let app_server_count = processes
         .iter()
         .filter(|process| process.is_app_server)
         .count();
-    let remote_debugging_port = processes
-        .iter()
-        .filter_map(|process| {
-            remote_debugging_port_from_command_line(process.command_line.as_deref()?)
-        })
-        .next();
     let remote_debugging_enabled = remote_debugging_port.is_some();
     let newest_app_server_started_at = processes
         .iter()
@@ -1237,28 +1288,47 @@ fn codex_desktop_runtime_diagnostics(
         None
     };
 
-    CodexDesktopRuntimeDiagnostics {
-        running: !processes.is_empty(),
-        app_server_running: app_server_count > 0,
-        remote_debugging_enabled,
-        remote_debugging_port,
-        model_picker_patchable: processes.is_empty() || remote_debugging_enabled,
-        process_count: processes.len(),
-        app_server_count,
-        processes,
-        newest_app_server_started_at,
-        may_have_stale_model_catalog,
-        stale_reason,
-        detection_error,
-    }
+    (
+        CodexDesktopRuntimeDiagnostics {
+            running: detected_running == Some(true) || remote_debugging_enabled,
+            app_server_running: app_server_count > 0,
+            remote_debugging_enabled,
+            remote_debugging_port,
+            model_picker_patchable: matches!(
+                connection,
+                CodexDesktopConnectionState::Closed | CodexDesktopConnectionState::Connected
+            ),
+            process_count: processes.len(),
+            app_server_count,
+            processes,
+            newest_app_server_started_at,
+            may_have_stale_model_catalog,
+            stale_reason,
+            detection_error,
+        },
+        connection,
+    )
 }
 
-/// 从 Codex/Electron 命令行中提取 CDP 端口，用于判断 renderer 白名单能否被注入。
-fn remote_debugging_port_from_command_line(command_line: &str) -> Option<u16> {
-    command_line
-        .split_whitespace()
-        .find_map(|part| part.strip_prefix("--remote-debugging-port="))
-        .and_then(|value| value.parse::<u16>().ok())
+fn codex_diagnostic_connection(
+    detected_running: Option<bool>,
+    page_port: Option<u16>,
+    pending_port: Option<u16>,
+    discovery_complete: bool,
+) -> (CodexDesktopConnectionState, Option<u16>) {
+    let verified_port = page_port.or(pending_port);
+    let state = if verified_port.is_some() || detected_running == Some(true) {
+        CodexDesktopConnectionState::from_discovery(
+            page_port.is_some(),
+            pending_port,
+            discovery_complete,
+        )
+    } else if detected_running == Some(false) {
+        CodexDesktopConnectionState::Closed
+    } else {
+        CodexDesktopConnectionState::Unconfirmed
+    };
+    (state, verified_port)
 }
 
 /// 解析诊断时间戳，用于判断 app-server 是否早于配置或 catalog 写入。
@@ -2086,7 +2156,11 @@ mod codex_router_log_diagnostics_tests {
             ..Default::default()
         };
         let mut runtime = continuation_runtime_fixture();
-        let check = codex_continuation_bridge_check(&settings, &runtime);
+        let check = codex_continuation_bridge_check(
+            &settings,
+            &runtime,
+            CodexDesktopConnectionState::NoListener,
+        );
         assert_eq!(check.status, CodexDiagnosticStatus::Warn);
         assert!(check.detail.contains("Automatic continue is blocked"));
         assert!(check.detail.contains("Fully quit Codex"));
@@ -2108,20 +2182,28 @@ mod codex_router_log_diagnostics_tests {
         );
 
         runtime.running = false;
-        let check = codex_continuation_bridge_check(&settings, &runtime);
+        let check = codex_continuation_bridge_check(
+            &settings,
+            &runtime,
+            CodexDesktopConnectionState::Closed,
+        );
         assert_eq!(check.status, CodexDiagnosticStatus::Warn);
         assert!(check.detail.contains("not running"));
     }
 
     #[test]
-    fn codex_continuation_bridge_uses_effective_policy_and_never_claims_delivery_from_flags() {
+    fn codex_continuation_bridge_uses_effective_policy_and_requires_delivery_confirmation() {
         let mut settings = crate::settings::AppSettings {
             enable_stream_retry: false,
             stream_retry_mode: crate::settings::StreamRetryMode::Safe,
             ..Default::default()
         };
         let mut runtime = continuation_runtime_fixture();
-        let check = codex_continuation_bridge_check(&settings, &runtime);
+        let check = codex_continuation_bridge_check(
+            &settings,
+            &runtime,
+            CodexDesktopConnectionState::NoListener,
+        );
         assert_eq!(check.status, CodexDiagnosticStatus::Info);
         assert!(check.detail.contains("disabled"));
         assert!(check
@@ -2131,11 +2213,18 @@ mod codex_router_log_diagnostics_tests {
         settings.enable_stream_retry = true;
         settings.stream_retry_mode = crate::settings::StreamRetryMode::Aggressive;
         runtime.remote_debugging_enabled = true;
-        runtime.remote_debugging_port = Some(9229);
-        let check = codex_continuation_bridge_check(&settings, &runtime);
+        runtime.remote_debugging_port = Some(45123);
+        let check = codex_continuation_bridge_check(
+            &settings,
+            &runtime,
+            CodexDesktopConnectionState::Connected,
+        );
         assert_eq!(check.status, CodexDiagnosticStatus::Info);
-        assert!(check.detail.contains("launch configuration"));
+        assert!(check.detail.contains("reach the Codex Desktop renderer"));
         assert!(check.detail.contains("only after Codex accepts"));
+        assert!(check
+            .evidence
+            .contains(&"remote_debugging_port=Some(45123)".to_string()));
     }
 
     #[test]
@@ -2146,10 +2235,81 @@ mod codex_router_log_diagnostics_tests {
         };
         let mut runtime = continuation_runtime_fixture();
         runtime.detection_error = Some("[redacted process error]".to_string());
-        let check = codex_continuation_bridge_check(&settings, &runtime);
+        let check = codex_continuation_bridge_check(
+            &settings,
+            &runtime,
+            CodexDesktopConnectionState::Unconfirmed,
+        );
         assert_eq!(check.status, CodexDiagnosticStatus::Warn);
         assert!(check.detail.contains("readiness is unknown"));
         assert!(!format!("{check:?}").contains("redacted process error"));
+    }
+
+    #[test]
+    fn codex_diagnostics_only_offer_relaunch_for_confirmed_missing_listener() {
+        let settings = crate::settings::AppSettings {
+            stream_retry_mode: crate::settings::StreamRetryMode::Aggressive,
+            ..Default::default()
+        };
+        let runtime = continuation_runtime_fixture();
+        for (running, page_port, pending_port, complete, expected, detail) in [
+            (
+                Some(true),
+                None,
+                None,
+                true,
+                CodexDesktopConnectionState::NoListener,
+                "Fully quit Codex",
+            ),
+            (
+                Some(true),
+                None,
+                Some(45123),
+                true,
+                CodexDesktopConnectionState::Connecting,
+                "waiting for the renderer",
+            ),
+            (
+                Some(true),
+                None,
+                None,
+                false,
+                CodexDesktopConnectionState::Unconfirmed,
+                "readiness is unknown",
+            ),
+            (
+                None,
+                None,
+                None,
+                true,
+                CodexDesktopConnectionState::Unconfirmed,
+                "readiness is unknown",
+            ),
+            (
+                None,
+                Some(45123),
+                None,
+                false,
+                CodexDesktopConnectionState::Connected,
+                "reach the Codex Desktop renderer",
+            ),
+        ] {
+            let (state, port) =
+                codex_diagnostic_connection(running, page_port, pending_port, complete);
+            assert_eq!(state, expected);
+            assert_eq!(port, page_port.or(pending_port));
+            let bridge = codex_continuation_bridge_check(&settings, &runtime, state);
+            assert!(bridge.detail.contains(detail));
+            assert_eq!(
+                bridge.detail.contains("Fully quit Codex"),
+                state == CodexDesktopConnectionState::NoListener
+            );
+            let picker = codex_model_picker_whitelist_check(state, port, Some(14));
+            assert_eq!(
+                picker.detail.contains("请完全退出 Codex"),
+                state == CodexDesktopConnectionState::NoListener
+            );
+        }
     }
 
     #[test]

@@ -77,20 +77,17 @@ const codexUsageLimitThreadOwnership = (thread) => {
     return "excluded";
   if (
     unreadable ||
-    (source != null && typeof source !== "string") ||
-    source === "unknown" ||
+    (source != null && !["", "appServer", "cli", "vscode"].includes(source)) ||
     exclusionFlags.some((flag) => flag != null && typeof flag !== "boolean") ||
-    classifications.some((kind) => kind != null && kind !== "user")
+    classifications.some(
+      (kind) => kind != null && kind !== "" && kind !== "user",
+    )
   )
     return "unknown";
-  if (
-    classifications.includes("user") ||
-    source === "appServer" ||
-    source === "cli" ||
-    source === "vscode"
-  )
-    return "main";
-  return "unknown";
+  // This classifier runs on exact reads from a verified local client. An
+  // omitted classification is normal for ordinary main chats, unlike an
+  // explicit unknown, attached, or worker source.
+  return "main";
 };
 const codexContinuationPageCursor = (response, allowMissingCursor = false) => {
   if (!response || typeof response !== "object") return undefined;
@@ -157,7 +154,7 @@ if (
     (category) =>
       category.code === continuationTemporaryUsageLimitPolicy.categoryCode,
   ) ||
-  !continuationTemporaryUsageLimitPolicy.retryMessagePaths?.length
+  !continuationTemporaryUsageLimitPolicy.retryErrorPaths?.length
 )
   throw new Error("Invalid embedded temporary usage-limit policy");
 const continuationTemporaryUsageLimitMarkers = {};
@@ -187,6 +184,7 @@ const codexContinuationTerminalErrorClassification = (
     ignoreCodexPlanCreditSuggestion = false,
     allowPeriodLimit = false,
     transportError = null,
+    inspectQuotaSignal = false,
   } = {},
 ) => {
   if (continuationTerminalErrorPolicy.cancelledEvents.includes(eventName))
@@ -213,11 +211,31 @@ const codexContinuationTerminalErrorClassification = (
   const errorDetails = [...summary, ...serialized];
   const matchesMarker = (values, markers) =>
     values.some((value) => markers.some((marker) => value.includes(marker)));
-  const retryMessages = readFields(
-    continuationTemporaryUsageLimitPolicy.retryMessagePaths,
-  )
-    .filter((value) => typeof value === "string")
-    .map(normalizeContinuationTerminalError);
+  // A retry hint about an overload must not make a separate quota error
+  // eligible for automatic continuation.
+  const hasUsageLimitRetryWindow = () =>
+    readFields(continuationTemporaryUsageLimitPolicy.retryErrorPaths).some(
+      (error) => {
+        const message = typeof error === "string" ? error : error?.message;
+        if (typeof message !== "string") return false;
+        const normalizedMessage = normalizeContinuationTerminalError(message);
+        return (
+          matchesMarker(
+            [normalizedMessage],
+            continuationTemporaryUsageLimitMarkers.retryMarkers,
+          ) &&
+          matchesMarker(
+            [
+              normalizedMessage,
+              ...[error?.code, error?.type]
+                .filter((value) => typeof value === "string")
+                .map(normalizeContinuationTerminalError),
+            ],
+            continuationTemporaryUsageLimitMarkers.usageMarkers,
+          )
+        );
+      },
+    );
   // Read the shared known error paths only. Request/debug metadata and string
   // "false" are not an explicit provider decision about this failed turn.
   const explicitRetryDenial =
@@ -244,14 +262,7 @@ const codexContinuationTerminalErrorClassification = (
     );
   const temporaryUsageLimit =
     !retryDenied &&
-    matchesMarker(
-      summary,
-      continuationTemporaryUsageLimitMarkers.usageMarkers,
-    ) &&
-    matchesMarker(
-      retryMessages,
-      continuationTemporaryUsageLimitMarkers.retryMarkers,
-    ) &&
+    hasUsageLimitRetryWindow() &&
     !matchesMarker(
       ignoreCodexPlanCreditSuggestion
         ? errorDetails.map((value) =>
@@ -273,6 +284,14 @@ const codexContinuationTerminalErrorClassification = (
     (explicitRetryDenial
       ? continuationTerminalErrorPolicy.nonRetryable.categoryCode
       : null);
+  const quotaSignal =
+    inspectQuotaSignal &&
+    continuationTerminalErrorCategories.some(
+      (category) =>
+        category.code === continuationTemporaryUsageLimitPolicy.categoryCode &&
+        (matchesMarker(summary, category.markers) ||
+          matchesMarker(serialized, category.serializedMarkers)),
+    );
   const usageLimitBlocked =
     retryDenied ||
     matchesMarker(
@@ -288,6 +307,7 @@ const codexContinuationTerminalErrorClassification = (
     temporaryUsageLimit,
     periodUsageLimit,
     usageLimitBlocked,
+    quotaSignal,
   };
 };
 const codexContinuationTerminalErrorCode = (eventName, payload) =>
@@ -313,7 +333,7 @@ const codexUsageLimitExactCodeError = (error) =>
 // message. Remove the exact status and URL envelope before classifying it.
 const codexRetryLimitTransportPattern =
   /^exceeded retry limit, last status: (?:403 Forbidden|429 Too Many Requests)\s*$/i;
-const readCodexUsageLimitHttpError = (message) => {
+const readCodexUsageLimitHttpError = (message, wrappedHttpError) => {
   if (typeof message !== "string") return null;
   const retryLimit = codexRetryLimitTransportPattern.exec(message.trim());
   if (retryLimit)
@@ -322,18 +342,19 @@ const readCodexUsageLimitHttpError = (message) => {
         message: `usage limit reached; ${retryLimit[0]}`,
       },
     };
-  const prefix =
-    /^unexpected status (?:403 Forbidden|429 Too Many Requests):\s*/i.exec(
-      message,
-    );
-  if (!prefix) return null;
-  const body = message
-    .slice(prefix[0].length)
+  return /^unexpected status (?:403 Forbidden|429 Too Many Requests):/i.test(
+    message,
+  )
+    ? wrappedHttpError
+    : null;
+};
+const readCodexContinuationHttpErrorBody = (body) => {
+  const text = body
     .replace(/, url: https?:\/\/[^\s,]+(?:, request id: [^\s,]+)?\s*$/, "")
     .trim();
-  if (!body.startsWith("{")) return { error: { message: body } };
+  if (!text.startsWith("{")) return { error: { message: text } };
   try {
-    const payload = JSON.parse(body);
+    const payload = JSON.parse(text);
     const error = codexContinuationOwnData(payload, "error");
     return typeof error === "string"
       ? { ...payload, error: { message: error } }
@@ -342,13 +363,63 @@ const readCodexUsageLimitHttpError = (message) => {
     return null;
   }
 };
-const codexContinuationIsUsageLimitInterruption = (
+const readCodexContinuationWrappedHttpError = (message) => {
+  if (typeof message !== "string") return null;
+  const prefix = /^unexpected status [1-5]\d{2} [^:\r\n]{1,64}:\s*/i.exec(
+    message,
+  );
+  return prefix
+    ? readCodexContinuationHttpErrorBody(message.slice(prefix[0].length))
+    : null;
+};
+// A replacement could race a provider operation whose outcome is unknown.
+// Check canonical error fields before quota/transport evidence can mask an
+// explicit cancellation or an unconfirmed result in a mixed failure.
+const codexContinuationHasUnsafeRecoveryCode = (error, wrappedHttpError) => {
+  const hasCode = (value) => {
+    const direct = codexContinuationOwnData(value, "error");
+    const response = codexContinuationOwnData(value, "response");
+    const nested = codexContinuationOwnData(response, "error");
+    return [value, direct, response, nested].some((node) =>
+      ["code", "type", "status", "codexErrorInfo"].some((key) => {
+        const field = codexContinuationOwnData(node, key);
+        if (typeof field !== "string") return false;
+        const normalized = normalizeContinuationTerminalError(field.trim());
+        return (
+          normalized === continuationTerminalErrorPolicy.cancelledCode ||
+          continuationTerminalErrorPolicy.cancelledEvents.includes(field) ||
+          /^(?:err(?:cancel(?:led|ed)|aborted)|(?:cancel(?:led|ed|lation)|abort)error|operationcancel(?:led|ed)exception)$/.test(
+            normalized,
+          ) ||
+          /^(?:ccswitchresponse(?:pending|resultunknown)|responsepending|(?:user|turn|response|request|operation)?(?:cancel(?:led|ed|lation)?|abort(?:ed)?)|(?:user|turn)(?:stop(?:ped)?|interrupt(?:ed)?)|cancel(?:led|ed)by(?:the)?user)$/.test(
+            normalized,
+          )
+        );
+      }),
+    );
+  };
+  if (hasCode(error)) return true;
+  if (wrappedHttpError !== undefined) return hasCode(wrappedHttpError);
+  const message = codexContinuationOwnData(error, "message");
+  if (typeof message !== "string") return false;
+  const unknownPrefix = /^unexpected status 424 Failed Dependency:\s*/i.exec(
+    message,
+  );
+  return unknownPrefix
+    ? hasCode(
+        readCodexContinuationHttpErrorBody(
+          message.slice(unknownPrefix[0].length),
+        ),
+      )
+    : false;
+};
+const classifyCodexContinuationUsageLimitError = (
   error,
-  { hasProxyObservation = false } = {},
+  { hasProxyObservation, wrappedHttpError },
 ) => {
   const info = codexContinuationOwnData(error, "codexErrorInfo");
   const message = codexContinuationOwnData(error, "message");
-  const wrapped = readCodexUsageLimitHttpError(message);
+  const wrapped = readCodexUsageLimitHttpError(message, wrappedHttpError);
   const retryLimitTransport =
     typeof message === "string" &&
     codexRetryLimitTransportPattern.test(message.trim());
@@ -360,12 +431,20 @@ const codexContinuationIsUsageLimitInterruption = (
       ));
   // Terminal stream errors can lose the provider code and HTTP status. An
   // exact proxy observation can corroborate a plain limit-exhaustion message.
-  const plainLimitMessage =
+  // Bare context, tool, or recursion limits do not establish quota exhaustion.
+  const plainLimit =
     (info === "other" || info === undefined) &&
     typeof message === "string" &&
-    /^(?:(?:the upstream provider's|the|your) )?\w+ (?:usage )?limit (?:was |has been )?(?:exceeded|reached)[.!]?$/i.test(
+    /^(?:(?:the upstream provider's|the|your) )?(\w+) (usage )?limit (?:was |has been )?(?:exceeded|reached)[.!]?$/i.exec(
       message.trim(),
     );
+  const plainLimitMessage =
+    plainLimit &&
+    (plainLimit[2] ||
+      plainLimit[1].toLowerCase() === "rate" ||
+      continuationTemporaryUsageLimitMarkers.hardLimitMarkers.includes(
+        plainLimit[1].toLowerCase(),
+      ));
   const hasProxyEvidence =
     hasProxyObservation &&
     (wrapped ||
@@ -410,10 +489,16 @@ const codexContinuationIsUsageLimitInterruption = (
     temporaryUsageLimit,
     periodUsageLimit,
     usageLimitBlocked,
+    quotaSignal,
   } = codexContinuationTerminalErrorClassification(
     "",
     transportError ? wrapped : { error },
-    { ignoreCodexPlanCreditSuggestion, allowPeriodLimit, transportError },
+    {
+      ignoreCodexPlanCreditSuggestion,
+      allowPeriodLimit,
+      transportError,
+      inspectQuotaSignal: true,
+    },
   );
   const exactTypedLimit =
     [
@@ -423,13 +508,21 @@ const codexContinuationIsUsageLimitInterruption = (
     (terminalCode === null ||
       terminalCode === continuationTemporaryUsageLimitPolicy.categoryCode) &&
     !usageLimitBlocked;
-  return (
+  const recoverable =
     (!terminalCode &&
       (periodUsageLimit ||
         (!wrapped && temporaryUsageLimit) ||
         (hasProxyEvidence && retryLimitTransport && temporaryUsageLimit))) ||
-    exactTypedLimit
-  );
+    exactTypedLimit;
+  // Ambiguous limits must not be upgraded to generic failures merely because
+  // the transport stripped the provider type or an explicit retry denial.
+  const quota =
+    recoverable ||
+    hasTypedLimit ||
+    plainLimitMessage ||
+    retryLimitTransport ||
+    quotaSignal;
+  return { recoverable, quota, terminalCode };
 };
 // One canonical persisted action document. Explicit installation upgrades legacy
 // records before owner references can exist; reads and action writes never try
@@ -468,6 +561,15 @@ const codexContinuationActionThreadIdIsValid = (value) =>
   value.length <= 256 &&
   value === value.trim() &&
   !/[\u0000-\u0020\u007f]/.test(value);
+// Only bounded model identities may cross the proxy-ticket bridge.
+const codexContinuationProxyRequestModel = (value) =>
+  codexContinuationActionThreadIdIsValid(value) &&
+  /^~?[A-Za-z0-9][A-Za-z0-9._/:@+-]*$/.test(value) &&
+  !value.includes("://") &&
+  !/^~?(?:sk|rk|pk)[-_]/i.test(value) &&
+  value.toLowerCase() !== "unknown"
+    ? value
+    : null;
 const codexContinuationActionOwnFields = (value) => {
   if (!value || typeof value !== "object" || Array.isArray(value))
     throw new Error("Codex action evidence has an invalid object");
@@ -902,12 +1004,7 @@ const codexOwnerUserActionEvidenceIsCurrent = (threadId, evidence) => {
 };
 const continuationStatus = (value) =>
   String(value?.type || value || "").toLowerCase();
-const classifyCodexContinuationThread = (
-  thread,
-  threadId,
-  expectedModel,
-  { temporaryUsageLimitVerified = false, latestTurn } = {},
-) => {
+const classifyCodexContinuationThread = (thread, threadId, expectedModel) => {
   const requestedModel = String(expectedModel || "").trim();
   if (!requestedModel || requestedModel.toLowerCase() === "unknown") {
     return { ready: false, reason: "The interrupted Codex model is required" };
@@ -927,10 +1024,9 @@ const classifyCodexContinuationThread = (
   }
   const turns = codexContinuationOwnData(thread, "turns");
   const turn =
-    latestTurn ??
-    (Array.isArray(turns) && turns.length
+    Array.isArray(turns) && turns.length
       ? codexContinuationOwnData(turns, String(turns.length - 1))
-      : null);
+      : null;
   const turnId = String(codexContinuationOwnData(turn, "id") || "").trim();
   if (!turnId)
     return {
@@ -954,7 +1050,7 @@ const classifyCodexContinuationThread = (
     return { ready: false, reason: "The latest Codex turn was cancelled" };
   }
   if (
-    !temporaryUsageLimitVerified &&
+    codexContinuationHasUnsafeRecoveryCode(turnError) ||
     codexContinuationTerminalErrorCode("", { error: turnError })
   ) {
     return {
@@ -976,6 +1072,17 @@ const classifyCodexContinuationThread = (
       reason:
         "The latest Codex turn was interrupted without a recoverable error",
     };
+  }
+  return classifyCodexContinuationModel(thread, turn, requestedModel, turnId);
+};
+const classifyCodexContinuationModel = (
+  thread,
+  turn,
+  requestedModel,
+  turnId,
+) => {
+  if (!requestedModel || requestedModel.toLowerCase() === "unknown") {
+    return { ready: false, reason: "The interrupted Codex model is required" };
   }
   const threadModel = String(
     codexContinuationOwnData(thread, "model") || "",
@@ -1036,6 +1143,14 @@ const codexOwnerContinuationPendingState = (thread) => {
 };
 const codexOwnerContinuationPendingStateIsClear = (thread) =>
   codexOwnerContinuationPendingState(thread) === "clear";
+const codexContinuationThreadIsQuiescent = (thread) => {
+  const status = codexContinuationOwnData(thread, "status");
+  const type = codexContinuationOwnData(status, "type");
+  return (
+    (type === "idle" || type === "systemError") &&
+    codexOwnerContinuationPendingStateIsClear(thread)
+  );
+};
 const codexContinuationIsGenericDesktopFailure = (error) => {
   if (!error || typeof error !== "object") return false;
   const prototype = Object.getPrototypeOf(error);
@@ -1056,6 +1171,102 @@ const codexContinuationIsGenericDesktopFailure = (error) => {
     );
   });
 };
+const codexContinuationReportsCancellation = (value) => {
+  if (typeof value !== "string") return false;
+  const message = value.trim();
+  return (
+    /\buser (?:has )?(?:cancel(?:led|ed)|aborted|interrupted|stopped)\b/i.test(
+      message,
+    ) ||
+    /\b(?:cancel(?:led|ed)|aborted|interrupted|stopped) by (?:the )?user\b/i.test(
+      message,
+    ) ||
+    /^(?:(?:the|this) )?(?:(?:upstream|provider) )?(?:turn|request|response|operation) (?:(?:was|has been) )?cancel(?:led|ed)\b/i.test(
+      message,
+    ) ||
+    /^cancel(?:led|ed)(?:$|[.!:,]|\s+(?:\(|(?:by|after|because|due to)\b))/i.test(
+      message,
+    ) ||
+    /^(?:cancel|(?:user[ -]|user[ -]requested[ -])?cancellation(?: requested)?)[.!]?$/i.test(
+      message,
+    )
+  );
+};
+// Shared by native scan, settled proxy corroboration, and manual Continue.
+// A failed status may lack error enrichment. An interrupted status alone is
+// not evidence of failure (it is also the ordinary user-stop state).
+const classifyCodexBlockingTurn = (turn, hasProxyObservation = false) => {
+  const status = codexContinuationOwnData(turn, "status");
+  if (status !== "failed" && status !== "interrupted") return null;
+  const descriptor = Object.getOwnPropertyDescriptor(turn, "error");
+  if (descriptor && !Object.hasOwn(descriptor, "value")) return null;
+  const error = descriptor?.value;
+  if (error == null) return status === "failed" ? "missing" : null;
+  if (typeof error !== "object" || Array.isArray(error)) return null;
+  if (
+    Reflect.ownKeys(error).some(
+      (key) =>
+        !Object.hasOwn(Object.getOwnPropertyDescriptor(error, key), "value"),
+    )
+  )
+    return null;
+  const message = codexContinuationOwnData(error, "message");
+  const code = codexContinuationOwnData(error, "code");
+  const type = codexContinuationOwnData(error, "type");
+  const wrappedHttpError = readCodexContinuationWrappedHttpError(message);
+  if (
+    codexContinuationHasUnsafeRecoveryCode(error, wrappedHttpError) ||
+    codexContinuationReportsCancellation(message) ||
+    codexContinuationReportsCancellation(
+      codexContinuationOwnData(error, "additionalDetails"),
+    ) ||
+    (wrappedHttpError &&
+      continuationTerminalErrorPolicy.summaryPaths.some((pointer) =>
+        codexContinuationReportsCancellation(
+          continuationTerminalErrorAtPath(wrappedHttpError, pointer),
+        ),
+      ))
+  )
+    return null;
+  if (
+    typeof message === "string" &&
+    (/^(?:(?:the )?turn )?(?:stop(?:ped)?|interrupt(?:ed)?|abort(?:ed)?|paused)(?: by (?:the )?user)?[.!]?$/i.test(
+      message.trim(),
+    ) ||
+      /^(?:this|the) (?:operation|turn) was aborted(?: by (?:the )?user)?[.!]?$/i.test(
+        message.trim(),
+      ))
+  )
+    return null;
+  const { recoverable, quota, terminalCode } =
+    classifyCodexContinuationUsageLimitError(error, {
+      hasProxyObservation,
+      wrappedHttpError,
+    });
+  // A response whose outcome is still unknown may have upstream side effects.
+  // Never queue a replacement turn on the basis of that failure notice.
+  if (
+    terminalCode === "response_pending" ||
+    terminalCode === continuationTerminalErrorPolicy.cancelledCode
+  )
+    return null;
+  if (recoverable) return "usageLimit";
+  if (quota) return null;
+  if (
+    typeof message === "string" &&
+    /^(?:an error occurred|something went wrong)[.!]?$/i.test(message.trim())
+  ) {
+    return status === "failed" &&
+      hasProxyObservation &&
+      codexContinuationIsGenericDesktopFailure(error)
+      ? "generic"
+      : null;
+  }
+  const validText = (value) =>
+    typeof value === "string" && value.trim().length > 0;
+  if (![message, code, type].some(validText)) return null;
+  return "failure";
+};
 const classifyCodexUsageLimitContinuationThread = (
   thread,
   turn,
@@ -1064,6 +1275,7 @@ const classifyCodexUsageLimitContinuationThread = (
   expectedTurnId,
   nativeObservation,
   isMainChat,
+  allowMissingProxyModel = false,
 ) => {
   if (codexContinuationOwnData(thread, "archived") === true)
     return { ready: false, reason: "The Codex thread was archived" };
@@ -1075,46 +1287,36 @@ const classifyCodexUsageLimitContinuationThread = (
   )
     return {
       ready: false,
-      reason: "The latest Codex turn does not match the usage-limited turn",
+      reason: "The latest Codex turn does not match the recovery candidate",
     };
   const status = codexContinuationOwnData(thread, "status");
   const statusType = codexContinuationOwnData(status, "type");
   const turnStatus = codexContinuationOwnData(turn, "status");
   if (turnStatus === "completed")
-    return { ready: false, reason: "The usage-limited Codex turn completed" };
+    return { ready: false, reason: "The Codex turn already completed" };
   if (statusType === "active" && turnStatus === "inProgress")
     return {
       ready: false,
       usageLimitDeferred: true,
-      reason: "The usage-limited Codex turn is still active",
+      reason: "The Codex turn is still active",
     };
-  const error = codexContinuationOwnData(turn, "error");
-  // Desktop can replace a provider failure with a generic error. Only the
-  // proxy evidence for this exact failed turn can supply the missing reason.
-  const proxyCorroboratesGenericFailure =
+  const failureKind = classifyCodexBlockingTurn(turn, !nativeObservation);
+  if (!failureKind)
+    return {
+      ready: false,
+      reason: "The latest Codex turn is no longer a verified blocking failure",
+    };
+  const quiescent = codexContinuationThreadIsQuiescent(thread);
+  const unloadedProxyPeer =
     !nativeObservation &&
-    turnStatus === "failed" &&
-    codexContinuationIsGenericDesktopFailure(error);
-  if (
-    !["failed", "interrupted"].includes(turnStatus) ||
-    (!proxyCorroboratesGenericFailure &&
-      !codexContinuationIsUsageLimitInterruption(error, {
-        hasProxyObservation: !nativeObservation,
-      }))
-  )
-    return {
-      ready: false,
-      reason: "The latest Codex turn is no longer a usage-limit failure",
-    };
-  if (
-    (statusType !== "idle" && statusType !== "systemError") ||
-    !codexOwnerContinuationPendingStateIsClear(thread)
-  )
-    return {
-      ready: false,
-      usageLimitDeferred: true,
-      reason: "The usage-limited Codex thread is not ready for continuation",
-    };
+    statusType === "notLoaded" &&
+    codexOwnerContinuationPendingStateIsClear(thread);
+  const unready = {
+    ready: false,
+    usageLimitDeferred: true,
+    reason: "The Codex thread is not ready for continuation",
+  };
+  if (!quiescent && !unloadedProxyPeer) return unready;
   if (nativeObservation) {
     const threadModel = Object.getOwnPropertyDescriptor(thread, "model");
     const turnModel = codexContinuationOwnData(turn, "model");
@@ -1128,16 +1330,60 @@ const classifyCodexUsageLimitContinuationThread = (
     )
       return {
         ready: false,
-        reason: "The usage-limited Codex thread changed provider or model",
+        reason: "The Codex thread changed provider or model",
       };
     // Native thread and turn reads can omit the model. The exact observed
     // turn, verified local client, and current provider bind this continuation.
-    return { ready: true, turnId: expectedTurnId };
+    return { ready: true, turnId: expectedTurnId, failureKind };
   }
-  return classifyCodexContinuationThread(thread, threadId, expectedModel, {
-    temporaryUsageLimitVerified: true,
-    latestTurn: turn,
-  });
+  const providerField = codexContinuationOwnData(thread, "modelProvider");
+  const provider = codexContinuationActionThreadIdIsValid(providerField)
+    ? providerField
+    : undefined;
+  let modelBinding;
+  if (allowMissingProxyModel) {
+    const descriptors = [thread, turn].map((value) =>
+      Object.getOwnPropertyDescriptor(value, "model"),
+    );
+    if (
+      !codexContinuationProxyRequestModel(expectedModel) ||
+      provider === undefined ||
+      descriptors.some(
+        (field) =>
+          field &&
+          (!Object.hasOwn(field, "value") ||
+            (field.value != null && field.value !== expectedModel)),
+      )
+    )
+      return {
+        ready: false,
+        reason: "The Codex thread changed provider or model",
+      };
+    // A trusted exact proxy ticket supplies the model when Desktop omits it.
+    // The caller compares this verified provider across every bounded read.
+    modelBinding = { ready: true, turnId: expectedTurnId };
+  } else {
+    modelBinding = classifyCodexContinuationModel(
+      thread,
+      turn,
+      expectedModel,
+      expectedTurnId,
+    );
+  }
+  if (unloadedProxyPeer) {
+    // A cold client can confirm this exact failed head, but only a loaded
+    // client can authorize continuation. Keep the same binding checks for both.
+    return modelBinding.ready
+      ? {
+          ...unready,
+          exactUnloadedPeer: true,
+          turnId: expectedTurnId,
+          failureKind,
+          provider,
+        }
+      : unready;
+  }
+  return { ...modelBinding, failureKind, provider };
 };
 const classifyCodexOwnerContinuationThread = (thread, binding) => {
   const unavailable = (reason, blocker = "thread_binding_unavailable") => ({
@@ -1577,7 +1823,9 @@ const prepareCodexContinuation = async (
   ownerViewReference = null,
   expectedTurnId = null,
   requireNativeObservation = false,
+  allowMissingProxyModel = false,
   pendingNativeObservation,
+  automaticHead,
 ) => {
   if (!Object.values(codexContinuationIntents).includes(intent))
     return {
@@ -1657,8 +1905,41 @@ const prepareCodexContinuation = async (
         expectedTurnId,
         nativeObservation,
         isMainChat,
+        allowMissingProxyModel,
       );
-    return classifyCodexContinuationThread(thread, threadId, expectedModel);
+    if (!isMainChat)
+      return { ready: false, reason: "The Codex thread is not a main chat" };
+    const turn = codexContinuationOwnData(thread.turns, "0");
+    const turnId = codexContinuationOwnData(turn, "id");
+    if (!codexContinuationActionThreadIdIsValid(turnId))
+      return {
+        ready: false,
+        reason: "Codex did not identify the interrupted turn",
+      };
+    // Four-argument clients pin the first verified head. An old recovery id
+    // cannot acquire a different head, even if retried after a refusal.
+    automaticHead.turnId ??= turnId;
+    if (!codexContinuationThreadIsQuiescent(thread)) {
+      const status = codexContinuationOwnData(thread, "status");
+      return {
+        ready: false,
+        reason:
+          codexContinuationOwnData(status, "type") === "active"
+            ? "The interrupted Codex thread is still active"
+            : "The Codex thread is not ready for continuation",
+      };
+    }
+    const result = classifyCodexContinuationThread(
+      thread,
+      threadId,
+      expectedModel,
+    );
+    if (result.ready && automaticHead.turnId !== turnId)
+      return {
+        ready: false,
+        reason: "The latest Codex turn does not match the recovery candidate",
+      };
+    return result;
   };
   const readThread = (client) =>
     isOwner
@@ -1756,6 +2037,7 @@ const prepareCodexContinuation = async (
   if (requireNativeObservation)
     clients = clients.filter(nativeObservationIsCurrent);
   let allInitialReadsUnavailable = clients.length > 0;
+  let unloadedProvider;
   for (const client of clients) {
     let binding;
     try {
@@ -1777,36 +2059,20 @@ const prepareCodexContinuation = async (
         reason: "The owner Codex view is no longer current",
       };
     const before = classifyThread(binding, client);
+    if (
+      unloadedProvider !== undefined &&
+      before.provider !== undefined &&
+      unloadedProvider !== before.provider
+    )
+      return {
+        submitted: false,
+        reason: "The Codex thread changed provider or model",
+      };
     if (!before.ready) {
-      // A renderer can acknowledge the exact proxy failure while exposing the
-      // thread as notLoaded. Let another verified renderer try the same main
-      // chat, provided the bounded turn/model/error proof remains current.
-      // This fallback is limited to the initial usage-limit read. The exact
-      // confirmation read below remains authoritative for the selected client.
-      const threadStatus = continuationStatus(
-        codexContinuationOwnData(binding.thread, "status"),
-      );
-      const latestTurn = codexContinuationOwnData(
-        codexContinuationOwnData(binding.thread, "turns"),
-        "0",
-      );
-      const proxyBoundNotLoaded =
-        isUsageLimitResume &&
-        !nativeObservation &&
-        binding.isMainChat === true &&
-        threadStatus === "notloaded" &&
-        before.usageLimitDeferred === true &&
-        codexOwnerContinuationPendingStateIsClear(binding.thread) &&
-        classifyCodexContinuationThread(
-          binding.thread,
-          threadId,
-          expectedModel,
-          {
-            temporaryUsageLimitVerified: true,
-            latestTurn,
-          },
-        ).ready;
-      if (proxyBoundNotLoaded) continue;
+      if (before.exactUnloadedPeer) {
+        unloadedProvider ??= before.provider;
+        continue;
+      }
       return {
         submitted: false,
         reason: before.reason,
@@ -1835,7 +2101,13 @@ const prepareCodexContinuation = async (
         reason: "The owner Codex view is no longer current",
       };
     const ready = classifyThread(current, client);
-    if (!ready.ready || ready.turnId !== before.turnId) {
+    if (
+      (allowMissingProxyModel && current.request !== binding.request) ||
+      !ready.ready ||
+      ready.turnId !== before.turnId ||
+      ready.failureKind !== before.failureKind ||
+      ready.provider !== before.provider
+    ) {
       return {
         submitted: false,
         usageLimitDeferred: ready.usageLimitDeferred === true,
@@ -1950,7 +2222,12 @@ const prepareCodexContinuation = async (
       if (requireNativeObservation && !nativeObservationIsCurrent(client))
         return deferUnverifiedCodexNativeUsageLimit();
       const latestReady = classifyThread(latest, client);
-      if (!latestReady.ready || latestReady.turnId !== failedTurnId)
+      if (
+        !latestReady.ready ||
+        latestReady.turnId !== failedTurnId ||
+        latestReady.failureKind !== ready.failureKind ||
+        latestReady.provider !== ready.provider
+      )
         return {
           submitted: false,
           mutationAttempted: false,
@@ -1971,7 +2248,9 @@ const prepareCodexContinuation = async (
           if (
             latest.request !== preparedRequest ||
             !currentReady.ready ||
-            currentReady.turnId !== failedTurnId
+            currentReady.turnId !== failedTurnId ||
+            currentReady.failureKind !== ready.failureKind ||
+            currentReady.provider !== ready.provider
           )
             return {
               submitted: false,
@@ -2025,10 +2304,11 @@ const prepareCodexContinuation = async (
             };
           }
           try {
-            // Bulk resume calls the verified original sender directly. Capture
-            // its activity before sending so a fast failure can be observed.
+            // Automatic recovery and bulk resume bypass the activity wrapper.
+            // Capture their exact starts so failures between scans are visible.
             const observeStart =
-              isUsageLimitResume &&
+              (isUsageLimitResume ||
+                intent === codexContinuationIntents.AutoRecovery) &&
               typeof captureCodexNativeUsageLimitAcknowledgement === "function"
                 ? captureCodexNativeUsageLimitAcknowledgement(
                     client,
@@ -2131,11 +2411,15 @@ const startCodexContinuationJob = (
   ownerViewReference = null,
   expectedTurnId = null,
   requireNativeObservation = false,
+  allowMissingProxyModel = false,
 ) => {
   const id = String(threadId || "").trim();
   const token = String(recoveryId || "").trim();
+  const isAutomatic = intent === codexContinuationIntents.AutoRecovery;
   const isUsageLimitResume =
     intent === codexContinuationIntents.UsageLimitResume;
+  const isTrustedProxyModel =
+    isUsageLimitResume && !requireNativeObservation && allowMissingProxyModel;
   const model =
     isUsageLimitResume && requireNativeObservation && expectedModel === null
       ? null
@@ -2145,7 +2429,11 @@ const startCodexContinuationJob = (
       started: false,
       reason: "An exact Codex thread and recovery id are required",
     };
-  if (model === "" || model?.toLowerCase() === "unknown")
+  if (
+    model === "" ||
+    model?.toLowerCase() === "unknown" ||
+    (isTrustedProxyModel && !codexContinuationProxyRequestModel(expectedModel))
+  )
     return {
       started: false,
       reason: "The interrupted Codex model is required",
@@ -2157,6 +2445,15 @@ const startCodexContinuationJob = (
     return {
       started: false,
       reason: "The usage-limited Codex turn is required",
+    };
+  if (
+    isAutomatic &&
+    expectedTurnId !== null &&
+    !codexContinuationActionThreadIdIsValid(expectedTurnId)
+  )
+    return {
+      started: false,
+      reason: "An exact interrupted Codex turn is required",
     };
   if (!Number.isFinite(observedAtMs) || observedAtMs <= 0)
     return {
@@ -2197,9 +2494,13 @@ const startCodexContinuationJob = (
     (existing.expectedModel !== model ||
       existing.observedAtMs !== observedAtMs ||
       (existing.intent || codexContinuationIntents.AutoRecovery) !== intent ||
+      (isAutomatic &&
+        (existing.expectedBaseTurnId ?? null) !== expectedTurnId) ||
       (isUsageLimitResume &&
         (existing.expectedBaseTurnId !== expectedTurnId ||
-          existing.requireNativeObservation !== requireNativeObservation)) ||
+          existing.requireNativeObservation !== requireNativeObservation ||
+          (existing.allowMissingProxyModel === true) !==
+            isTrustedProxyModel)) ||
       (intent === codexContinuationIntents.OwnerContinue &&
         existing.ownerViewReference !== ownerViewReference))
   )
@@ -2225,7 +2526,19 @@ const startCodexContinuationJob = (
       ? { ownerViewReference, expectedBaseTurnId: ownerTarget.latestTurnId }
       : {}),
     ...(isUsageLimitResume
-      ? { expectedBaseTurnId: expectedTurnId, requireNativeObservation }
+      ? {
+          expectedBaseTurnId: expectedTurnId,
+          requireNativeObservation,
+          allowMissingProxyModel: isTrustedProxyModel,
+        }
+      : {}),
+    ...(isAutomatic
+      ? {
+          expectedBaseTurnId: expectedTurnId,
+          automaticHead: {
+            turnId: expectedTurnId ?? existing?.automaticHead?.turnId ?? null,
+          },
+        }
       : {}),
   };
   const job = {
@@ -2245,7 +2558,9 @@ const startCodexContinuationJob = (
     ownerViewReference,
     expectedTurnId,
     requireNativeObservation,
+    isTrustedProxyModel,
     pendingNativeObservation,
+    job.automaticHead,
   ).then(
     (result) => {
       if (
@@ -2298,14 +2613,25 @@ const startCodexContinuationJob = (
   );
   return { started: true, jobId: token };
 };
-// Preserve the native automatic API and its existing policy unchanged.
+// Four-argument automatic callers remain supported; native can bind the
+// candidate's exact terminal turn when it is known.
 state.startCodexContinuation = (
   threadId,
   recoveryId,
   expectedModel,
   observedAtMs,
+  expectedTurnId,
 ) =>
-  startCodexContinuationJob(threadId, recoveryId, expectedModel, observedAtMs);
+  startCodexContinuationJob(
+    threadId,
+    recoveryId,
+    expectedModel,
+    observedAtMs,
+    codexContinuationIntents.AutoRecovery,
+    null,
+    null,
+    expectedTurnId,
+  );
 state.startCodexUsageLimitContinuation = (
   threadId,
   recoveryId,
@@ -2313,6 +2639,7 @@ state.startCodexUsageLimitContinuation = (
   observedAtMs,
   expectedTurnId,
   requireNativeObservation,
+  allowMissingProxyModel,
 ) =>
   startCodexContinuationJob(
     threadId,
@@ -2324,6 +2651,7 @@ state.startCodexUsageLimitContinuation = (
     null,
     expectedTurnId,
     requireNativeObservation === true,
+    allowMissingProxyModel === true,
   );
 // This prepares only. A future native owner dispatcher must authenticate and
 // reauthorize its canonical transaction before using the shared commit bridge.
@@ -2476,6 +2804,11 @@ state.commitCodexContinuation = (jobId) => {
   if (!isReady || typeof commit !== "function")
     return {
       started: false,
+      // A vanished job never reached its sender in this commit. Keep this
+      // distinct from a refusal by a job that still has a semantic outcome.
+      ...(job
+        ? {}
+        : { status: "missingPreparation", mutationAttempted: false }),
       reason: "Continuation is not prepared and confirmed",
     };
   delete job.confirm;

@@ -3267,16 +3267,22 @@ pub fn chat_error_to_response_error(body: Option<&Value>) -> Value {
         .cloned()
         .unwrap_or(serde_json::Value::Null);
 
-    json!({
+    let mut normalized = json!({
         "error": {
             "message": message,
             "type": error_type,
             "code": code,
             "param": param,
         }
-    })
+    });
+    // Preserve an explicit upstream retry denial through the Responses-shaped
+    // adapter. Recovery policy consumes this bit after normalization; dropping
+    // it would turn a definitive refusal into an automatic prompt replay.
+    if let Some(retryable) = super::codex_terminal::explicit_retry_decision(value) {
+        normalized["error"]["retryable"] = Value::Bool(retryable);
+    }
+    normalized
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8199,6 +8205,22 @@ mod tests {
         assert_eq!(result["error"]["type"], "invalid_request_error");
         assert_eq!(result["error"]["code"], "invalid_api_key");
         assert_eq!(result["error"]["param"], "api_key");
+    }
+
+    #[test]
+    fn chat_error_to_response_error_preserves_explicit_retry_denial() {
+        let input = json!({
+            "error": {
+                "message": "request rejected",
+                "type": "server_error",
+                "code": "overloaded_error",
+                "retryable": false
+            }
+        });
+
+        let result = chat_error_to_response_error(Some(&input));
+
+        assert_eq!(result["error"]["retryable"], false);
     }
 
     #[test]

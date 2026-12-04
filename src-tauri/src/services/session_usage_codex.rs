@@ -333,13 +333,14 @@ struct ContinuationInfo {
     history_base: Option<ContinuationLink>,
 }
 
-/// Durable authority for parent replay; only ordinal- and content-proven forks may
-/// append without resolving their parent again. Old checkpoints deserialize to
-/// None and are re-certified before their next append.
+/// Durable authority for parented rollouts. Only a proven copied fork or
+/// paginated subagent root can append without resolving replay again.
+/// Old checkpoints without this field are re-certified before appending.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum CodexReplayVerification {
     Legacy { prefix: usize },
     Copied { first_live_line: i64 },
+    PaginatedSubagentRoot,
 }
 
 /// Persisted semantic parser state for append-only Codex JSONL files.  This is
@@ -435,7 +436,10 @@ impl CodexParserState {
                 || (matches!(self.parent, ParentResolution::Parent(_))
                     && matches!(
                         self.replay_verification,
-                        Some(CodexReplayVerification::Copied { .. })
+                        Some(
+                            CodexReplayVerification::Copied { .. }
+                                | CodexReplayVerification::PaginatedSubagentRoot
+                        )
                     )))
     }
 }
@@ -452,6 +456,12 @@ struct ParsedCodexFile {
     token_events: Vec<ParsedTokenEvent>,
     line_offset: i64,
     has_billable_tokens: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CachedCopiedInspection {
+    Unavailable,
+    IncompletePaginatedSubagentRoot,
 }
 
 #[derive(Debug)]
@@ -471,8 +481,8 @@ struct CodexParseSnapshot {
     file_stamp: Option<ParentFileStamp>,
     verified_revision: Option<FileRevision>,
     // A child-local classification, reusable only after exact byte validation.
-    // This is not a parent proof or a cached deferred decision.
-    copied_inspection_unavailable: bool,
+    // Any parent-dependent decision is still resolved on each retry.
+    copied_inspection: Option<CachedCopiedInspection>,
 }
 
 impl CodexParseSnapshot {
@@ -579,7 +589,7 @@ pub(crate) fn read_verified_codex_rollout_usage(
         &parsed,
         rollout_index,
         snapshot.file_stamp,
-        &mut false,
+        &mut None,
     ) else {
         return Ok(None);
     };
@@ -870,6 +880,8 @@ impl CodexReplayCaches {
 
     fn retain_discovered_replay_derivatives(&mut self, files: &[PathBuf]) {
         let discovered: HashSet<&Path> = files.iter().map(PathBuf::as_path).collect();
+        self.pending
+            .retain(|path, _| discovered.contains(path.as_path()));
         self.retryable_snapshots
             .retain(|entry| discovered.contains(entry.path.as_path()));
         let previous = self.parent_timelines.len();
@@ -2586,7 +2598,7 @@ fn parse_codex_snapshot_with_baseline(
         continuation_error,
         file_stamp: fingerprint_stamp.or(file_stamp),
         verified_revision: None,
-        copied_inspection_unavailable: false,
+        copied_inspection: None,
     })
 }
 
@@ -3143,7 +3155,7 @@ fn matching_replay_prefix(child: &[ParsedTokenEvent], parent: &[TokenUsageSignat
     matched
 }
 
-/// Resolve inherited usage from an explicit fork boundary plus exact content.
+/// Resolve inherited usage from the rollout layout and its replay authority.
 /// Copied layouts without authoritative ordinals stay deferred, even if a
 /// later resume marker and token payloads match. Truly legacy layouts without
 /// copied metadata retain timestamp/signature checks, never append authority.
@@ -3153,7 +3165,7 @@ fn resolve_codex_replay(
     parsed: &ParsedCodexFile,
     rollout_index: &RolloutIndex,
     expected_stamp: Option<ParentFileStamp>,
-    copied_inspection_unavailable: &mut bool,
+    copied_inspection: &mut Option<CachedCopiedInspection>,
 ) -> Result<(usize, Option<CodexReplayVerification>), PendingReason> {
     let parent_id = match &parsed.parent {
         ParentResolution::None => return Ok((0, None)),
@@ -3179,10 +3191,9 @@ fn resolve_codex_replay(
             PendingReason::MissingParent(parent_id.clone())
         }
     };
-    let proof = if *copied_inspection_unavailable {
+    let proof = if let Some(cached) = *copied_inspection {
         // The exact-content-validated snapshot already established this
-        // child-local fact. Preserve the certifier's later path/identity guard;
-        // parent discovery/readiness below is never memoized by this flag.
+        // child-local fact. Preserve the certifier's later path/identity guard.
         let current = fs::File::open(file_path)
             .ok()
             .and_then(|file| ParentFileStamp::from_file(&file));
@@ -3194,7 +3205,12 @@ fn resolve_codex_replay(
                 "无法验证 copied rollout 的稳定内容边界；下轮重试".to_string(),
             ));
         }
-        CopiedForkProof::Unavailable
+        match cached {
+            CachedCopiedInspection::Unavailable => CopiedForkProof::Unavailable,
+            CachedCopiedInspection::IncompletePaginatedSubagentRoot => {
+                CopiedForkProof::IncompletePaginatedSubagentRoot
+            }
+        }
     } else {
         #[cfg(test)]
         CODEX_COPIED_CHILD_INSPECTION_CALLS.with(|count| count.set(count.get() + 1));
@@ -3209,7 +3225,13 @@ fn resolve_codex_replay(
         .map_err(|_| {
             PendingReason::Retryable("无法验证 copied rollout 的稳定内容边界；下轮重试".to_string())
         })?;
-        *copied_inspection_unavailable = matches!(proof, CopiedForkProof::Unavailable);
+        *copied_inspection = match proof {
+            CopiedForkProof::Unavailable => Some(CachedCopiedInspection::Unavailable),
+            CopiedForkProof::IncompletePaginatedSubagentRoot => {
+                Some(CachedCopiedInspection::IncompletePaginatedSubagentRoot)
+            }
+            _ => None,
+        };
         proof
     };
     match proof {
@@ -3224,6 +3246,20 @@ fn resolve_codex_replay(
                 Some(CodexReplayVerification::Copied { first_live_line }),
             ))
         }
+        CopiedForkProof::PaginatedSubagentRoot { first_live_line }
+            if parsed
+                .token_events
+                .first()
+                .is_none_or(|event| event.line_offset >= first_live_line) =>
+        {
+            Ok((0, Some(CodexReplayVerification::PaginatedSubagentRoot)))
+        }
+        CopiedForkProof::PaginatedSubagentRoot { .. } => Err(PendingReason::Retryable(
+            "首个 paginated subagent rollout 的用量边界发生变化；下轮重试".to_string(),
+        )),
+        CopiedForkProof::IncompletePaginatedSubagentRoot => Err(PendingReason::Retryable(
+            "首个 paginated subagent rollout 尚未发布 child own-settings；下轮重试".to_string(),
+        )),
         CopiedForkProof::Deferred(reason) => Err(classify_error(reason)),
         CopiedForkProof::MissingParentPrefix(prefix) => {
             Err(PendingReason::MissingParentPrefix(prefix))
@@ -3954,7 +3990,7 @@ fn sync_single_codex_file(
         &snapshot.parsed,
         rollout_index,
         snapshot.file_stamp,
-        &mut snapshot.copied_inspection_unavailable,
+        &mut snapshot.copied_inspection,
     ) {
         Ok(resolution) => resolution,
         Err(reason) => {
@@ -4783,9 +4819,10 @@ mod tests {
             .find(|entry| entry.path == child)
             .expect("retryable child snapshot retained")
             .snapshot;
-        assert!(
-            snapshot.copied_inspection_unavailable,
-            "only an actual child-local Unavailable proof may avoid reinspection"
+        assert_eq!(
+            snapshot.copied_inspection,
+            Some(CachedCopiedInspection::Unavailable),
+            "the fixture must prove the absence of a copied child prefix"
         );
     }
 
@@ -5243,6 +5280,45 @@ mod tests {
     }
 
     #[test]
+    fn discovery_prunes_deferrals_for_removed_archived_rollouts() -> Result<(), AppError> {
+        let dir = tempdir().unwrap();
+        let archive = dir.path().join("archived_sessions");
+        fs::create_dir(&archive).unwrap();
+        let removed = rollout_path(&archive, CHILD_A_ID);
+        let kept = rollout_path(&archive, CHILD_B_ID);
+        for path in [&removed, &kept] {
+            fs::write(path, b"{}\n").unwrap();
+        }
+
+        let mut discovery =
+            discovery::CodexDiscoveryState::new(vec![discovery::CodexDiscoveryRoot {
+                kind: discovery::CodexDiscoveryRootKind::ArchivedSessions,
+                path: archive,
+            }]);
+        let initial = discovery.discover_at(1_700_000_000)?;
+        let mut caches = CodexReplayCaches::default();
+        for path in initial.paths {
+            caches.pending.insert(
+                path,
+                PendingEntry {
+                    modified: 0,
+                    size: 3,
+                    reason: PendingReason::MissingParent(PARENT_ID.to_string()),
+                },
+            );
+        }
+        assert_eq!(caches.pending.len(), 2);
+
+        fs::remove_file(removed).unwrap();
+        let tick = discovery.discover_at(1_700_000_060)?;
+        assert!(!tick.full_scan);
+        caches.retain_discovered_replay_derivatives(&tick.paths);
+        let kept = fs::canonicalize(kept).unwrap();
+        assert_eq!(caches.pending.keys().collect::<Vec<_>>(), [&kept]);
+        Ok(())
+    }
+
+    #[test]
     #[serial_test::serial]
     fn retryable_parent_defer_warns_once_through_real_sync_and_clears_after_recovery(
     ) -> Result<(), AppError> {
@@ -5514,8 +5590,9 @@ mod tests {
                 .unwrap_or_else(|| "unknown".to_string())
         );
         let before = state.event_index;
-        let partial = b"{\"type\":\"event_msg\",\"payload\":\"\xF0\x9F";
-        assert!(std::str::from_utf8(partial).is_err());
+        let record = r#"{"type":"event_msg","payload":"😀"}"#;
+        let partial = &record.as_bytes()[..record.find('😀').unwrap() + 2];
+        assert_eq!(std::str::from_utf8(partial).unwrap_err().error_len(), None);
         // The byte reader never calls the state machine for this un-terminated tail.
         assert_eq!(state.event_index, before);
         Ok(())

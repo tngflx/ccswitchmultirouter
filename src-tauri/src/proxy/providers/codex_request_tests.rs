@@ -579,6 +579,97 @@ fn responses_request_policy_maps_effort_model_and_provider_overrides() {
 }
 
 #[test]
+fn unprobed_sublyx_requests_use_medium_when_the_client_omits_effort() {
+    for (api_format, transport) in [
+        ("openai_responses", CodexRequestTransport::Responses),
+        ("openai_chat", CodexRequestTransport::ChatCompletions),
+    ] {
+        let mut provider = third_party_provider(api_format);
+        provider.settings_config["modelCatalog"]["models"] = json!([
+            {"model": "visible-model", "aliases": ["known-alias"], "upstreamModel": "gpt-6.2-astra"},
+            {"model": "new-import", "aliases": ["new-alias"], "upstreamModel": "gpt-new-import"}
+        ]);
+        provider.settings_config["base_url"] = json!("https://api.sublyx.org/v1");
+        let policy = CodexThirdPartyRequestPolicy::compile(&provider).unwrap();
+        let options = CodexRequestOptions::default();
+        for (alias, upstream, effort, expected) in [
+            ("known-alias", "gpt-6.2-astra", None, "medium"),
+            ("known-alias", "gpt-6.2-astra", Some("medium"), "medium"),
+            ("known-alias", "gpt-6.2-astra", Some("max"), "max"),
+            ("known-alias", "gpt-6.2-astra", Some("ultra"), "max"),
+            ("new-alias", "gpt-new-import", None, "medium"),
+        ] {
+            let mut logical = logical_request();
+            logical["model"] = json!(alias);
+            logical["reasoning"] = json!({"summary": "auto", "exclude": true});
+            if let Some(effort) = effort {
+                logical["reasoning"]["effort"] = json!(effort);
+            }
+            let prepared = policy.prepare_body(transport, logical, &options).unwrap();
+            assert_eq!(prepared["model"], upstream);
+            assert_eq!(
+                prepared["reasoning"]["effort"], expected,
+                "{api_format}: {alias} with {effort:?}"
+            );
+            assert!(prepared.get("reasoning_effort").is_none());
+            if transport == CodexRequestTransport::Responses {
+                assert_eq!(prepared["reasoning"]["summary"], "auto");
+                assert_eq!(prepared["reasoning"]["exclude"], true);
+            }
+        }
+
+        provider.settings_config["base_url"] = json!("https://gateway.example/custom/v1");
+        let policy = CodexThirdPartyRequestPolicy::compile(&provider).unwrap();
+        let mut logical = logical_request();
+        logical["model"] = json!("new-alias");
+        logical.as_object_mut().unwrap().remove("reasoning");
+        let prepared = policy.prepare_body(transport, logical, &options).unwrap();
+        assert!(prepared.get("reasoning").is_none());
+        assert!(prepared.get("reasoning_effort").is_none());
+    }
+}
+
+#[test]
+fn final_body_policy_preserves_matched_route_model_over_provider_override() {
+    for (api_format, transport) in [
+        ("openai_responses", CodexRequestTransport::Responses),
+        ("openai_chat", CodexRequestTransport::ChatCompletions),
+    ] {
+        let mut provider = third_party_provider(api_format);
+        provider
+            .meta
+            .as_mut()
+            .unwrap()
+            .local_proxy_request_overrides
+            .as_mut()
+            .unwrap()
+            .body = Some(json!({"model": "override-model", "temperature": 0.25}));
+        let options = CodexRequestOptions::default();
+        let prepare = |provider: &Provider, mapped_model: &str| {
+            let policy = CodexThirdPartyRequestPolicy::compile(provider).unwrap();
+            let mapped = policy
+                .prepare_protocol_body(transport, logical_request(), &options)
+                .unwrap();
+            assert_eq!(mapped["model"], mapped_model, "{transport:?}");
+            policy.finalize_body(transport, mapped, &options).unwrap()
+        };
+
+        let standalone = prepare(&provider, "upstream/model-v2");
+        assert_eq!(standalone["model"], "override-model", "{transport:?}");
+        assert_eq!(standalone["temperature"], 0.25, "{transport:?}");
+
+        provider.settings_config["codexResolvedRouteId"] = json!("relay");
+        provider.settings_config["codexResolvedRouteMatched"] = json!(true);
+        provider.settings_config["codexResolvedCanonicalModel"] = json!("visible-model");
+        provider.settings_config["codexResolvedUpstreamModelOverride"] =
+            json!("upstream/routed-model");
+        let routed = prepare(&provider, "upstream/routed-model");
+        assert_eq!(routed["model"], "upstream/routed-model", "{transport:?}");
+        assert_eq!(routed["temperature"], 0.25, "{transport:?}");
+    }
+}
+
+#[test]
 fn final_body_policy_rejects_ultra_and_competing_effort_alias_overrides() {
     for (api_format, transport, patch, mapped_path) in [
         (

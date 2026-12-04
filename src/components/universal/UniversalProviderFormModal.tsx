@@ -168,7 +168,6 @@ export function UniversalProviderFormModal({
     const configToml = `model_provider = "custom"
 model = "${model}"
 model_reasoning_effort = "${reasoningEffort}"
-disable_response_storage = true
 
 [model_providers.custom]
 name = "NewAPI"
@@ -176,11 +175,11 @@ base_url = "${codexBaseUrl}"
 wire_api = "responses"`;
     return {
       auth: {
-        OPENAI_API_KEY: apiKey,
+        OPENAI_API_KEY: "",
       },
       config: configToml,
     };
-  }, [codexEnabled, baseUrl, apiKey, models.codex]);
+  }, [codexEnabled, baseUrl, models.codex]);
 
   // 计算 Gemini 配置 JSON 预览
   const geminiConfigJson = useMemo(() => {

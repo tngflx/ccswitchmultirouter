@@ -13137,34 +13137,38 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
       message: "已注入模型菜单白名单",
     });
 
+    const i18n = await createLocalizedTestI18n();
     renderWorkspace(
-      React.createElement(CodexRouterWorkspacePage, {
-        providers: [source, plan],
-        isProxyRunning: true,
-        isCodexTakeoverActive: true,
-        activeProviderId: plan.id,
-        initialProviderId: plan.id,
-        initialTab: "status",
-        onEditProvider: vi.fn(),
-        onDeletePlan: vi.fn(),
-        onCreateProvider: vi.fn(),
-      }),
+      React.createElement(
+        I18nextProvider,
+        { i18n },
+        React.createElement(CodexRouterWorkspacePage, {
+          providers: [source, plan],
+          isProxyRunning: true,
+          isCodexTakeoverActive: true,
+          activeProviderId: plan.id,
+          initialProviderId: plan.id,
+          initialTab: "status",
+          onEditProvider: vi.fn(),
+          onDeletePlan: vi.fn(),
+          onCreateProvider: vi.fn(),
+        }),
+      ),
     );
 
-    expect(
-      screen.getByText(
-        /After enabling or confirming Codex takeover, CCSwitchMulti tries once automatically.*Unlock model menu.*CLI\/app-server catalog repair/i,
-      ),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByText(
-        /CLI\/app-server catalog repair uses live config, model_catalog_json, and local \/v1\/models; lowercase codex\.exe does not need to be treated as a Desktop launch\./i,
-      ),
-    ).toBeInTheDocument();
+    const unlockHint =
+      /Use Unlock model picker to check the running Codex Desktop first\. CCSwitchMulti also checks automatically when Codex takeover is enabled or confirmed\./i;
+    const unlockButton = screen.getByRole("button", {
+      name: "Unlock model picker",
+    });
+    expect(screen.getByText(unlockHint)).toBeInTheDocument();
+    expect(unlockButton.closest("[title]")).toHaveAttribute(
+      "title",
+      "Checks the Codex Desktop connection and repairs its model picker. If Desktop is closed, CCSwitchMulti can start it with the required connection.",
+    );
+    expect(screen.queryByText(/fully (exit|quit) Codex Desktop/i)).toBeNull();
 
-    await userEvent
-      .setup()
-      .click(screen.getByRole("button", { name: "Unlock model picker" }));
+    await userEvent.setup().click(unlockButton);
 
     await waitFor(() =>
       expect(proxyApi.unlockCodexModelPicker).toHaveBeenCalledTimes(1),
@@ -13173,11 +13177,7 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
     expect(
       screen.getByText("Model picker allowlist injected"),
     ).toBeInTheDocument();
-    expect(
-      screen.queryByText(
-        /After enabling or confirming Codex takeover, CCSwitchMulti tries once automatically.*Unlock model menu.*CLI\/app-server catalog repair/i,
-      ),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByText(unlockHint)).not.toBeInTheDocument();
   });
 
   // Desktop 主程序发现属于后端自动探测；前端只展示诊断路径，不记忆也不回传 exe。
@@ -13195,34 +13195,64 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
     const plan = createDraftRoutingPlan([source], [source]);
     const codexExecutable =
       "C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.623.141536.0_x64__2p2nqsd0c76g0\\app\\Codex.exe";
-    vi.mocked(proxyApi.unlockCodexModelPicker)
-      .mockResolvedValueOnce({
-        attemptedPorts: [9229],
+    const connectionResults = [
+      {
         debugPort: null,
+        launched: false,
+        message:
+          "Codex Desktop is running without a debugging port. Fully quit Codex Desktop, then use Unlock model picker to relaunch it.",
+        needsExit: true,
+      },
+      {
+        debugPort: 45129,
+        launched: false,
+        message:
+          "Codex Desktop is still connecting. Try Unlock model picker again.",
+        needsExit: false,
+      },
+      {
+        debugPort: null,
+        launched: false,
+        message:
+          "Could not verify the Codex Desktop connection. Try checking again.",
+        needsExit: false,
+      },
+      {
+        debugPort: 9229,
+        launched: true,
+        message: "Codex Desktop was launched. Its renderer is still starting.",
+        needsExit: false,
+      },
+    ];
+    const unlock = vi.mocked(proxyApi.unlockCodexModelPicker);
+    for (const { debugPort, launched, message } of connectionResults) {
+      unlock.mockResolvedValueOnce({
+        attemptedPorts: [debugPort ?? 9229],
+        debugPort,
         targetId: null,
         targetTitle: null,
         targetUrl: null,
         modelCount: 1,
         modelNames: ["desktop-model"],
         injected: false,
-        launched: false,
+        launched,
         codexExecutable,
-        message:
-          "Codex Desktop is already running without an injectable CDP port.",
-      })
-      .mockResolvedValueOnce({
-        attemptedPorts: [9229],
-        debugPort: 9229,
-        targetId: "desktop-target",
-        targetTitle: "Codex",
-        targetUrl: "app://codex",
-        modelCount: 1,
-        modelNames: ["desktop-model"],
-        injected: true,
-        launched: true,
-        codexExecutable,
-        message: "Codex Desktop model picker whitelist patch was injected.",
+        message,
       });
+    }
+    unlock.mockResolvedValueOnce({
+      attemptedPorts: [9229],
+      debugPort: 9229,
+      targetId: "desktop-target",
+      targetTitle: "Codex",
+      targetUrl: "app://codex",
+      modelCount: 1,
+      modelNames: ["desktop-model"],
+      injected: true,
+      launched: true,
+      codexExecutable,
+      message: "Codex Desktop model picker whitelist patch was injected.",
+    });
 
     renderWorkspace(
       React.createElement(CodexRouterWorkspacePage, {
@@ -13239,42 +13269,126 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
     );
 
     const user = userEvent.setup();
-    await user.click(
-      screen.getByRole("button", { name: "Unlock model picker" }),
-    );
+    const unlockButton = screen.getByRole("button", {
+      name: "Unlock model picker",
+    });
+    const exitAdvice = /fully (?:quit|exit) Codex Desktop/i;
+    expect(screen.queryByText(exitAdvice)).not.toBeInTheDocument();
 
-    await waitFor(() =>
+    for (const { message, needsExit } of connectionResults) {
+      await user.click(unlockButton);
+      expect(await screen.findByText(message)).toBeInTheDocument();
       expect(
         screen.getByText("Model picker allowlist not injected"),
-      ).toBeInTheDocument(),
-    );
-    expect(screen.getByText(/Codex Desktop main process/)).toBeInTheDocument();
-    expect(
-      screen.getByText(/The Desktop path was captured.*Unlock model picker/),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByText(
-        /switching third-party API keys does not require unlocking again/i,
-      ),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByText(
-        /CLI\/app-server continues using live config, model_catalog_json, and the local \/v1\/models path\./i,
-      ),
-    ).toBeInTheDocument();
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText(/Codex Desktop main process/),
+      ).toBeInTheDocument();
+      expect(screen.queryAllByText(exitAdvice)).toHaveLength(needsExit ? 1 : 0);
+    }
 
-    await user.click(
-      screen.getByRole("button", { name: "Unlock model picker" }),
-    );
+    await user.click(unlockButton);
 
     await waitFor(() =>
-      expect(proxyApi.unlockCodexModelPicker).toHaveBeenCalledTimes(2),
+      expect(unlock).toHaveBeenCalledTimes(connectionResults.length + 1),
     );
-    expect(proxyApi.unlockCodexModelPicker).toHaveBeenNthCalledWith(1);
-    expect(proxyApi.unlockCodexModelPicker).toHaveBeenNthCalledWith(2);
+    expect(unlock.mock.calls).toEqual(
+      Array.from({ length: connectionResults.length + 1 }, () => []),
+    );
     expect(
       screen.getByText("Model picker allowlist injected"),
     ).toBeInTheDocument();
+  });
+
+  it("supersedes unlock and guardian restart advice with the current Desktop connection", async () => {
+    const user = userEvent.setup();
+    const plan = createDraftRoutingPlan([], []);
+    const i18n = await createLocalizedTestI18n();
+    const exitDescription = i18n.t(
+      "streamRetry.usageLimitResume.errors.desktopNotLinked.description",
+    );
+    const unconfirmedStatus = i18n.t(
+      "streamRetry.usageLimitResume.errors.observerUnavailable.status",
+    );
+    const noListener = {
+      active: true,
+      codexRunning: true,
+      cdpAvailable: false,
+      desktopConnectionState: "noListener",
+      injectedTargetCount: 0,
+      injected: false,
+      lastEvent: "",
+      message: "Missing Desktop listener",
+    } as const;
+    const readGuardian = vi.mocked(proxyApi.getCodexGuardianStatus);
+    readGuardian.mockResolvedValue(noListener);
+    const oldAdvice = "Fully quit Codex Desktop and repeat the unlock.";
+    vi.mocked(proxyApi.unlockCodexModelPicker)
+      .mockResolvedValueOnce({
+        attemptedPorts: [9229],
+        debugPort: null,
+        targetId: null,
+        targetTitle: null,
+        targetUrl: null,
+        modelCount: 0,
+        modelNames: [],
+        injected: false,
+        launched: false,
+        codexExecutable: null,
+        message: oldAdvice,
+      })
+      .mockRejectedValueOnce(new Error("Desktop check failed"));
+    const { queryClient } = renderWorkspace(
+      React.createElement(
+        I18nextProvider,
+        { i18n },
+        React.createElement(CodexRouterWorkspacePage, {
+          providers: [plan],
+          isProxyRunning: true,
+          isCodexTakeoverActive: true,
+          activeProviderId: plan.id,
+          initialProviderId: plan.id,
+          initialTab: "status",
+          onEditProvider: vi.fn(),
+          onDeletePlan: vi.fn(),
+          onCreateProvider: vi.fn(),
+        }),
+      ),
+    );
+    const refreshGuardian = () =>
+      act(() =>
+        queryClient.invalidateQueries({ queryKey: ["codexGuardianStatus"] }),
+      );
+    const unlockButton = screen.getByRole("button", {
+      name: "Unlock model picker",
+    });
+    expect(await screen.findByText(exitDescription)).toBeVisible();
+    await user.click(unlockButton);
+    expect(await screen.findByText(oldAdvice)).toBeVisible();
+
+    readGuardian.mockRejectedValueOnce(
+      new Error("Guardian status unavailable"),
+    );
+    await refreshGuardian();
+    expect(await screen.findByText(unconfirmedStatus)).toBeVisible();
+    expect(screen.queryByText(exitDescription)).toBeNull();
+    expect(screen.queryByText(oldAdvice)).toBeNull();
+
+    readGuardian.mockResolvedValue({
+      ...noListener,
+      cdpAvailable: true,
+      desktopConnectionState: "connected",
+      message: "Desktop renderer verified",
+    });
+    await refreshGuardian();
+    expect(await screen.findByText("Desktop renderer verified")).toBeVisible();
+    expect(screen.queryByText(oldAdvice)).toBeNull();
+
+    await user.click(unlockButton);
+    expect(await screen.findByText(/Model picker unlock failed/)).toBeVisible();
+    expect(
+      screen.queryByText("Model picker allowlist not injected"),
+    ).toBeNull();
   });
 
   // 找不到 Desktop 时只展示失败原因，避免把 CCSwitchMulti portable 误解成 Codex Desktop portable。

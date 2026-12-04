@@ -42,6 +42,24 @@
     "expectedCode": "insufficient_quota"
   },
   {
+    "name": "an explicit permission denial takes precedence over a period usage limit",
+    "event": "response.failed",
+    "error": {
+      "type": "usage_limit_reached",
+      "message": "Daily usage limit reached. Permission denied; retry later."
+    },
+    "expectedCode": "permission_denied"
+  },
+  {
+    "name": "token expiration takes precedence over a period usage limit",
+    "event": "response.failed",
+    "error": {
+      "type": "usage_limit_reached",
+      "message": "Daily usage limit reached. Token expired; retry later."
+    },
+    "expectedCode": "authentication_error"
+  },
+  {
     "name": "denied request with dotted code",
     "event": "response.failed",
     "error": {

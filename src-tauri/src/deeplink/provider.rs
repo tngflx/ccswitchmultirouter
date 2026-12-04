@@ -427,7 +427,6 @@ fn build_codex_settings(request: &DeepLinkImportRequest) -> serde_json::Value {
         r#"model_provider = "custom"
 model = {model_name}
 model_reasoning_effort = "high"
-disable_response_storage = true
 
 [model_providers.custom]
 name = {provider_display_name}
@@ -1148,6 +1147,7 @@ mod tests {
             .expect("config text");
         let parsed: toml::Value = toml::from_str(config_text).expect("valid Codex config");
 
+        assert!(parsed.get("disable_response_storage").is_none());
         assert_eq!(
             parsed
                 .get("model_provider")

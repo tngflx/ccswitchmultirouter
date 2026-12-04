@@ -11,7 +11,7 @@ const renderer = readFileSync(
 );
 const start = renderer.indexOf("  const installReactRootObserver = () => {");
 const end = renderer.indexOf(
-  "  const installAppServerPatch = async () => {",
+  "  let rebindRetainedRequestClients = true;",
   start,
 );
 if (start < 0 || end < start)

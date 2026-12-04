@@ -367,6 +367,10 @@ pub fn run() {
     panic_hook::setup_panic_hook();
 
     let mut builder = tauri::Builder::default();
+    let runtime_ready = Arc::new(tokio::sync::Notify::new());
+    let codex_startup_runtime_ready = Arc::clone(&runtime_ready);
+    #[cfg(target_os = "windows")]
+    let main_page_ready = Arc::new(tokio::sync::Notify::new());
 
     #[cfg(target_os = "windows")]
     {
@@ -417,15 +421,18 @@ pub fn run() {
     #[cfg(target_os = "windows")]
     {
         let startup_page_handled = AtomicBool::new(false);
+        let main_page_ready = Arc::clone(&main_page_ready);
         builder = builder.on_page_load(move |webview, payload| {
             if webview.label() == "main"
                 && payload.event() == tauri::webview::PageLoadEvent::Finished
                 && payload.url().scheme() != "about"
                 && !startup_page_handled.swap(true, Ordering::Relaxed)
-                && !crate::settings::get_settings().silent_startup
             {
-                let _ = webview.window().show();
-                log::info!("主页面加载完成，主窗口已显示");
+                if !crate::settings::get_settings().silent_startup {
+                    let _ = webview.window().show();
+                    log::info!("主页面加载完成，主窗口已显示");
+                }
+                main_page_ready.notify_one();
             }
         });
     }
@@ -476,7 +483,7 @@ pub fn run() {
                 .with_state_flags(window_state_flags())
                 .build(),
         )
-        .setup(|app| {
+        .setup(move |app| {
             let _ = rustls::crypto::ring::default_provider().install_default();
 
             // 初始化推理能力库资源目录（随应用打包的 reasoning-capabilities.json）。
@@ -1423,8 +1430,8 @@ pub fn run() {
                 );
 
                 if startup_recovery_classification.allows_proxy_startup() {
-                    // Codex must finish before the optional Desktop launch. Other
-                    // CLIs run in the background once that launch is reconciled.
+                    // Finish the Codex CLI update before publishing reconciled
+                    // config and scheduling the optional Desktop launch.
                     if let Err(error) =
                         crate::commands::auto_update_tool_if_needed(&app_handle, "codex").await
                     {
@@ -1443,23 +1450,37 @@ pub fn run() {
                 // the optional Desktop launch performs its readiness inspection.
                 crate::codex_egress_timezone::refresh_automatic_timezone_before_codex_launch()
                     .await;
-                match crate::codex_startup::launch_after_startup_reconciliation(
-                    &state,
-                    codex_takeover_restore_ready,
-                )
-                .await
-                {
-                    Ok(crate::codex_startup::CodexStartupLaunchOutcome::Launched) => {
-                        log::info!("Codex 配置与接管状态验证通过，已启动 Codex Desktop")
+                // Waiting for a window must not hold up recovery, backups, or CLI updates.
+                let launch_handle = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let state = launch_handle.state::<AppState>();
+                    let app_ready = async {
+                        codex_startup_runtime_ready.notified().await;
+                        // On Windows the regular startup window first appears after page load.
+                        #[cfg(target_os = "windows")]
+                        if !crate::settings::get_settings().silent_startup {
+                            main_page_ready.notified().await;
+                        }
+                    };
+                    match crate::codex_startup::launch_after_startup_reconciliation(
+                        &state,
+                        codex_takeover_restore_ready,
+                        app_ready,
+                    )
+                    .await
+                    {
+                        Ok(crate::codex_startup::CodexStartupLaunchOutcome::Launched) => {
+                            log::info!("Codex 配置与接管状态验证通过，已启动 Codex Desktop")
+                        }
+                        Ok(crate::codex_startup::CodexStartupLaunchOutcome::AlreadyRunning) => {
+                            log::info!("Codex Desktop 已在运行，跳过配置门禁启动事务")
+                        }
+                        Ok(crate::codex_startup::CodexStartupLaunchOutcome::Disabled) => {}
+                        Err(error) => log::error!(
+                            "Codex 启动门禁未通过，已阻止随 CCSwitchMulti 启动 Codex Desktop: {error}"
+                        ),
                     }
-                    Ok(crate::codex_startup::CodexStartupLaunchOutcome::AlreadyRunning) => {
-                        log::info!("Codex Desktop 已在运行，跳过配置门禁启动事务")
-                    }
-                    Ok(crate::codex_startup::CodexStartupLaunchOutcome::Disabled) => {}
-                    Err(error) => log::error!(
-                        "Codex 启动门禁未通过，已阻止随 CCSwitchMulti 启动 Codex Desktop: {error}"
-                    ),
-                }
+                });
 
                 if startup_recovery_classification.allows_proxy_startup() {
                     let update_handle = app_handle.clone();
@@ -2047,7 +2068,10 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while running tauri application");
 
-    app.run(|app_handle, event| {
+    app.run(move |app_handle, event| {
+        if let RunEvent::Ready = &event {
+            runtime_ready.notify_one();
+        }
         // 处理退出请求（所有平台）
         if let RunEvent::ExitRequested { api, code, .. } = &event {
             match classify_exit_request(*code) {

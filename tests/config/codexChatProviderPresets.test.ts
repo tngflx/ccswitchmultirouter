@@ -1,3 +1,4 @@
+import { parse as parseToml } from "smol-toml";
 import { describe, expect, it } from "vitest";
 import {
   codexProviderPresets,
@@ -300,6 +301,29 @@ describe("Codex Chat provider presets", () => {
     }
   });
 
+  it("keeps unsupported context overrides out of the E-FlowCode preset", () => {
+    const preset = codexProviderPresets.find(
+      (item) => item.name === "E-FlowCode",
+    );
+    const config = parseToml(preset?.config ?? "");
+
+    expect(config).toMatchObject({
+      model_provider: "custom",
+      model: "gpt-5.6-sol",
+      model_reasoning_effort: "high",
+      personality: "pragmatic",
+    });
+    expect(config.model_providers).toEqual({
+      custom: {
+        name: "E-FlowCode",
+        base_url: "https://e-flowcode.cc/v1",
+        wire_api: "responses",
+      },
+    });
+    expect(config).not.toHaveProperty("model_context_window");
+    expect(config).not.toHaveProperty("model_auto_compact_token_limit");
+  });
+
   it("aligns Xiaomi MiMo native Responses presets with official Codex guidance", () => {
     const expectedMiMoPresets = new Map([
       ["Xiaomi MiMo", "https://api.xiaomimimo.com/v1"],
@@ -319,11 +343,13 @@ describe("Codex Chat provider presets", () => {
       expect(
         extractCodexTopLevelInt(preset?.config, "model_context_window"),
       ).toBe(1048576);
-      expect(preset?.config).toContain(
-        "model_supports_reasoning_summaries = true",
-      );
-      expect(preset?.config).toContain('model_reasoning_summary = "none"');
-      expect(preset?.config).toContain('web_search = "disabled"');
+      const config = parseToml(preset?.config ?? "");
+      expect(config).not.toHaveProperty("model_supports_reasoning_summaries");
+      expect(config).toMatchObject({
+        model_reasoning_effort: "high",
+        model_reasoning_summary: "none",
+        web_search: "disabled",
+      });
       expect(preset?.apiFormat).toBe("openai_responses");
       expect(preset?.modelCatalog ?? []).toEqual(
         expect.arrayContaining([

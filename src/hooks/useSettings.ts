@@ -28,6 +28,9 @@ interface SaveResult {
 export interface UseSettingsResult {
   settings: SettingsFormState | null;
   isLoading: boolean;
+  hasSettingsLoadError: boolean;
+  isRetryingSettings: boolean;
+  retrySettings: () => void;
   isSaving: boolean;
   isPortable: boolean;
   appConfigDir?: string;
@@ -114,7 +117,10 @@ const buildSettingsPayload = (source: Settings): Settings => {
  */
 export function useSettings(): UseSettingsResult {
   const { t } = useTranslation();
-  const { data } = useSettingsQuery();
+  const { data, fetchStatus, isFetched, refetch } = useSettingsQuery();
+  const retrySettings = useCallback(() => {
+    void refetch();
+  }, [refetch]);
   const saveMutation = useSaveSettingsMutation();
   const queryClient = useQueryClient();
   const saveQueue = useRef<Promise<unknown>>(Promise.resolve());
@@ -634,6 +640,10 @@ export function useSettings(): UseSettingsResult {
   return {
     settings,
     isLoading,
+    // Fetch status becomes pending again when retrying without cached data.
+    hasSettingsLoadError: data === undefined && isFetched,
+    isRetryingSettings: fetchStatus !== "idle",
+    retrySettings,
     isSaving: saveMutation.isPending,
     isPortable,
     appConfigDir,

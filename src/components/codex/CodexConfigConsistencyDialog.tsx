@@ -297,7 +297,8 @@ export function CodexConfigConsistencyDialog({
     const confirming = refreshPhase === "confirm";
     const refreshing = refreshPhase === "refreshing";
     const completed = refreshPhase === "completed";
-    const failed = refreshPhase === "failed";
+    const failed =
+      refreshPhase === "failed" || refreshPhase === "status_failed";
     const completedWithWarnings =
       completed && refresh.result?.outcome === "completed_with_warnings";
     const canDismissRefresh = !refreshing;

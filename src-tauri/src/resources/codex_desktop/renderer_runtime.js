@@ -717,14 +717,66 @@
       patchModelListResponse(result, scope, client, params);
     return result;
   };
+  const currentAppServerOriginalRequest = (client) =>
+    codexVerifiedAppServerOriginalRequest(
+      client,
+      appServerRequestPatchVersion,
+      captureCodexNativeUsageLimitTurnStart,
+    );
+  const isLocalRequestClient = (client) => {
+    try {
+      return isLocalAppServerTarget(client, null);
+    } catch {
+      // An unreadable host cannot establish local ownership.
+      return false;
+    }
+  };
+  const updateAppServerPatchReadiness = () => {
+    if (!installationIsCurrent()) return;
+    // Discovery can be idle or report a cached count. Readiness requires a
+    // live hook from this installation and a client that still has an owner.
+    state.appServerPatchInstalled = (state.appServerClients || []).some(
+      (client) =>
+        currentAppServerOriginalRequest(client) &&
+        codexAppServerClientHasCurrentOwner(client) &&
+        isLocalRequestClient(client),
+    );
+  };
+  const legacyAppServerOriginalRequest = (client, sendRequest, version) => {
+    // Releases before hook metadata used numbered versions and a named
+    // wrapper. Both client markers can survive a native method replacement.
+    if (
+      typeof version !== "string" ||
+      !/^(?:[3-9]|1[0-3])$/.test(version) ||
+      Object.getOwnPropertyDescriptor(client, "sendRequest")?.value !==
+        sendRequest ||
+      Object.getOwnPropertyDescriptor(sendRequest, "__ccSwitchRequestHook")
+    )
+      return null;
+    const original = Object.getOwnPropertyDescriptor(
+      client,
+      "__ccSwitchOriginalSendRequest",
+    )?.value;
+    if (typeof original !== "function" || original === sendRequest) return null;
+    const source = Function.prototype.toString
+      .call(sendRequest)
+      .replace(/\s+/g, "");
+    return source.startsWith(
+      "asyncfunctionccSwitchPatchedSendRequest(method,params,options){",
+    ) &&
+      source.includes(
+        "constnormalizedParams=normalizeAppServerRequestParams(method,params);",
+      ) &&
+      source.includes(
+        "constresult=awaitoriginal(method,normalizedParams,options);returnpatchAppServerResult(",
+      )
+      ? original
+      : null;
+  };
   const patchRequestClient = (client) => {
     if (!installationIsCurrent()) return false;
     const sendRequest = codexDeclaredMethod(client, "sendRequest");
-    if (!sendRequest || !isLocalAppServerTarget(client, null)) return false;
-    const requestHook = codexContinuationOwnData(
-      sendRequest,
-      "__ccSwitchRequestHook",
-    );
+    if (!sendRequest || !isLocalRequestClient(client)) return false;
     const retainVerifiedClient = () => {
       state.appServerClients = Array.isArray(state.appServerClients)
         ? state.appServerClients
@@ -735,23 +787,21 @@
     };
     if (
       !appServerRequestClientNeedsPatch(client) &&
-      codexContinuationOwnData(requestHook, "observeTurnStart") ===
-        captureCodexNativeUsageLimitTurnStart &&
-      codexVerifiedAppServerOriginalRequest(
-        client,
-        appServerRequestPatchVersion,
-      )
+      currentAppServerOriginalRequest(client)
     )
       return retainVerifiedClient();
     try {
-      const previousOriginal = Object.getOwnPropertyDescriptor(
+      // Desktop can replace sendRequest in place while our client markers
+      // remain. Reuse the saved transport only for a verified live wrapper
+      // or a known pre-metadata wrapper discovered on this local client.
+      const previousVersion = Object.getOwnPropertyDescriptor(
         client,
-        "__ccSwitchOriginalSendRequest",
+        "__ccSwitchModelRequestPatch",
       )?.value;
       const original =
-        typeof previousOriginal === "function"
-          ? previousOriginal
-          : sendRequest.bind(client);
+        codexVerifiedAppServerOriginalRequest(client, previousVersion) ||
+        legacyAppServerOriginalRequest(client, sendRequest, previousVersion) ||
+        sendRequest.bind(client);
       const wrapper = async function ccSwitchPatchedSendRequest(
         method,
         params,
@@ -818,12 +868,7 @@
       client.__ccSwitchOriginalSendRequest = original;
       client.sendRequest = wrapper;
       client.__ccSwitchModelRequestPatch = appServerRequestPatchVersion;
-      if (
-        codexVerifiedAppServerOriginalRequest(
-          client,
-          appServerRequestPatchVersion,
-        ) !== original
-      )
+      if (currentAppServerOriginalRequest(client) !== original)
         throw new Error(
           "Codex request client did not accept the guarded activity hook",
         );
@@ -1243,8 +1288,28 @@
     });
     state.reactRootObserver.observe(target, { childList: true, subtree: true });
   };
+  let rebindRetainedRequestClients = true;
   const installAppServerPatch = async () => {
     if (!installationIsCurrent()) return;
+    if (rebindRetainedRequestClients) {
+      rebindRetainedRequestClients = false;
+      // A same-fingerprint reinjection replaces the request observer while
+      // leaving discovery on cooldown. Rebind its verified wrappers once
+      // when their owners are current. Discovery handles new transports.
+      const retainedClients = (state.appServerClients || []).slice();
+      for (const client of retainedClients) {
+        if (
+          !currentAppServerOriginalRequest(client) &&
+          codexVerifiedAppServerOriginalRequest(
+            client,
+            appServerRequestPatchVersion,
+          ) &&
+          codexAppServerClientHasCurrentOwner(client)
+        )
+          patchRequestClient(client);
+      }
+      if (retainedClients.length > 0) updateAppServerPatchReadiness();
+    }
     const refreshMountedAppServerScopeHints = (patchedCaches) => {
       if (!installationIsCurrent()) return 0;
       const warmScopes = codexCurrentAppServerScopeHints();
@@ -1264,7 +1329,7 @@
         state.scopedAppServerRegistryClasses || [],
         patchedCaches,
       );
-      if (patched > 0) state.appServerPatchInstalled = true;
+      if (patched > 0) updateAppServerPatchReadiness();
       return patched;
     };
     const reconcileNativeReasoningVisibility = () => {
@@ -1296,7 +1361,7 @@
       scanInitialUsageLimitIfReady();
     }
     let patched = modulePatched;
-    if (modulePatched > 0) state.appServerPatchInstalled = true;
+    if (modulePatched > 0) updateAppServerPatchReadiness();
     const wallNow = Date.now();
     // Picker proof must not wait for continuation/request-client discovery.
     // Numeric modules may initialize after installation even when no RPC client
@@ -1512,7 +1577,10 @@
       }
     }
     scanInitialUsageLimitIfReady();
-    if (recoveryOnly) return;
+    if (recoveryOnly) {
+      updateAppServerPatchReadiness();
+      return;
+    }
     // History refresh is optional and may wait on a renderer-owned request that
     // never settles during startup. It must not gate model-list patching or the
     // heartbeat interval; its promise already records completion/failure above.
@@ -1541,7 +1609,7 @@
       }
     }
     reconcileNativeReasoningVisibility();
-    state.appServerPatchInstalled = patched > 0;
+    updateAppServerPatchReadiness();
     if (patched > 0 && state.historyQueryRefreshCompleted) {
       state.reactRequestClientPatchVersion = appServerRequestPatchVersion;
       state.appServerPatchVersion = appServerRequestPatchVersion;

@@ -647,6 +647,36 @@ describe("useCodexConfigConsistency", () => {
     }
   });
 
+  it("does not reopen a dismissed Codex status check when its reads settle", async () => {
+    const inspect = vi.mocked(codexConfigConsistencyApi.inspect);
+    inspect.mockResolvedValue(drift);
+    vi.mocked(
+      codexConfigConsistencyApi.inspectRuntimeRefresh,
+    ).mockResolvedValue(healthyPreflight);
+    const { result } = renderHook(() => useCodexConfigConsistency());
+    await waitFor(() => expect(result.current.report).toEqual(drift));
+
+    let finishConfigRead!: (report: CodexConfigConsistencyReport) => void;
+    inspect.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finishConfigRead = resolve;
+      }),
+    );
+    let statusCheck!: Promise<void>;
+    act(() => {
+      statusCheck = result.current.openStatusPanel();
+    });
+    expect(result.current.refresh.phase).toBe("inspecting");
+
+    act(() => result.current.dismiss());
+    await act(async () => {
+      finishConfigRead(consistent);
+      await statusCheck;
+    });
+    expect(result.current.refresh.phase).toBe("idle");
+    expect(result.current.report).toBeNull();
+  });
+
   it("opens a persistent status overview with a fresh snapshot despite the background cooldown", async () => {
     enableFakePollTimers();
     try {

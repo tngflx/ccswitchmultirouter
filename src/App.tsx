@@ -114,7 +114,7 @@ import { RoutingActivationBrand } from "@/components/proxy/RoutingActivationBran
 import { ClaudeDesktopRouteToggle } from "@/components/proxy/ClaudeDesktopRouteToggle";
 import { FailoverToggle } from "@/components/proxy/FailoverToggle";
 import {
-  CodexUsageLimitResumeButton,
+  CodexSessionRecoveryButton,
   StreamRetryHeaderToggle,
 } from "@/components/proxy/StreamRetryHeaderToggle";
 import UsageScriptModal from "@/components/UsageScriptModal";
@@ -196,7 +196,7 @@ interface SyncStatusUpdatedPayload {
 
 const DEFAULT_DRAG_BAR_HEIGHT = isWindows() || isLinux() ? 0 : 28; // px
 const HEADER_HEIGHT = 64; // px
-const CODEX_USAGE_RESUME_ROW_HEIGHT = 40; // px
+const CODEX_RECOVERY_ROW_HEIGHT = 40; // px
 const WIZARD_CHILD_PANEL_Z_INDEX_CLASS = "z-[140]";
 
 const STORAGE_KEY = "cc-switch-last-app";
@@ -464,8 +464,7 @@ function App() {
   const showCodexRecoveryRibbon =
     activeApp === "codex" && currentView === "providers";
   const headerHeight =
-    HEADER_HEIGHT +
-    (showCodexRecoveryRibbon ? CODEX_USAGE_RESUME_ROW_HEIGHT : 0);
+    HEADER_HEIGHT + (showCodexRecoveryRibbon ? CODEX_RECOVERY_ROW_HEIGHT : 0);
   const contentTopOffset = dragBarHeight + headerHeight;
   const visibleApps: VisibleApps = {
     ...DEFAULT_VISIBLE_APPS,
@@ -2445,14 +2444,12 @@ function App() {
             showCodexRecoveryRibbon && "flex",
           )}
           role="region"
-          aria-label={t("streamRetry.usageLimitResume.title", {
-            defaultValue: "Codex session recovery",
-          })}
+          aria-label={t("streamRetry.usageLimitResume.title")}
           {...DRAG_REGION_ATTR}
           style={
             {
               ...DRAG_REGION_STYLE,
-              height: CODEX_USAGE_RESUME_ROW_HEIGHT,
+              height: CODEX_RECOVERY_ROW_HEIGHT,
             } as any
           }
         >
@@ -2468,14 +2465,10 @@ function App() {
             </div>
             <div className="hidden min-w-0 flex-col leading-tight sm:flex">
               <span className="truncate text-xs font-medium text-foreground">
-                {t("streamRetry.usageLimitResume.title", {
-                  defaultValue: "Codex session recovery",
-                })}
+                {t("streamRetry.usageLimitResume.title")}
               </span>
               <span className="truncate text-[10px] text-muted-foreground">
-                {t("streamRetry.usageLimitResume.subtitle", {
-                  defaultValue: "Verified usage-limit sessions",
-                })}
+                {t("streamRetry.usageLimitResume.subtitle")}
               </span>
             </div>
           </div>
@@ -2483,7 +2476,7 @@ function App() {
             className="flex shrink-0 items-center"
             style={{ WebkitAppRegion: "no-drag" } as any}
           >
-            <CodexUsageLimitResumeButton visible={showCodexRecoveryRibbon} />
+            <CodexSessionRecoveryButton visible={showCodexRecoveryRibbon} />
           </div>
         </div>
       </header>
@@ -2830,7 +2823,9 @@ function App() {
         onRetry={() => void codexConfigConsistency.recheck()}
         refresh={codexConfigConsistency.refresh}
         onInspectRefresh={() =>
-          void codexConfigConsistency.inspectRuntimeRefresh()
+          void (codexConfigConsistency.refresh.phase === "status_failed"
+            ? codexConfigConsistency.openStatusPanel()
+            : codexConfigConsistency.inspectRuntimeRefresh())
         }
         onConfirmRefresh={() =>
           void codexConfigConsistency.confirmRuntimeRefresh()

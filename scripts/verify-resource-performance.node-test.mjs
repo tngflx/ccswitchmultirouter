@@ -13,6 +13,8 @@ import {
 } from "./verify-resource-performance.mjs";
 
 const REQUIRED_ADDED_WORK_TESTS = Object.freeze([
+  "paginated_history_free_subagent_imports_and_appends_without_parent",
+  "unchanged_incomplete_paginated_subagent_skips_proof_and_recovers_after_file_changes",
   "parent_timeline_cache_retention_bounds_real_lookup_work",
   "parent_timeline_cache_admission_counts_capacity_and_allocations_separately",
   "oversized_parent_timeline_returns_all_signatures_without_retaining_history",
@@ -22,8 +24,13 @@ const REQUIRED_ADDED_WORK_TESTS = Object.freeze([
   "native_usage_scan_cadence_skips_unchanged_sources_until_due",
   "repeated_incomplete_usage_scans_keep_the_normal_work_bound",
   "native_usage_sources_keep_shared_target_ids_and_dedupe_websocket_aliases",
+  "sse_prefix_caps_work_and_exits_early_for_large_chunks",
+  "declared_sse_prefix_skips_fragmented_extension_fields_within_the_byte_budget",
+  "native_responses_sniffing_never_turns_stalled_or_ambiguous_prefix_into_sse",
+  "native_replay_json_probe_stops_reading_at_byte_limit",
   "text_sse_frames_scan_each_wire_byte_once_across_fragment_sizes",
   "complete_sse_blocks_scan_each_frame_once",
+  "adapted_http_error_reuses_one_json_parse_across_encodings_and_sizes",
   "partial_custom_input_decoder_scans_appended_bytes_once",
   "repeated_call_updates_size_only_new_items",
   "repeated_deferred_polls_parse_only_through_first_unsettled_turn",
@@ -146,8 +153,8 @@ test("runs one fixed Cargo process with bounded capture and concurrency", () => 
   assert.doesNotMatch(logs.join(""), /CPU|percent|hang-proof/i);
 });
 
-test("configuration selects all 86 unique explicit regression names", () => {
-  assert.equal(PERFORMANCE_TEST_FILTERS.length, 86);
+test("configuration selects all 93 unique explicit regression names", () => {
+  assert.equal(PERFORMANCE_TEST_FILTERS.length, 93);
   assert.ok(
     PERFORMANCE_TEST_FILTERS.includes(
       "retryable_child_snapshot_reuse_bounds_parsing_and_retained_records",

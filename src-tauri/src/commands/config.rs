@@ -8,7 +8,9 @@ use crate::app_config::AppType;
 use crate::codex_config;
 use crate::config::{self, get_claude_settings_path, ConfigStatus};
 use crate::error::AppError;
-use crate::services::provider::ProviderService;
+use crate::services::provider::{
+    sanitize_codex_common_config_snippet, CodexCommonConfigEdit, ProviderService,
+};
 use crate::settings;
 use crate::store::AppState;
 
@@ -355,9 +357,9 @@ pub async fn set_common_config_snippet(
     app_handle: AppHandle,
 ) -> Result<(), String> {
     super::run_app_state_blocking(&app_handle, move |state| {
-        set_common_config_snippet_with_sync(state, app_type, snippet, |state, app| {
-            if app == AppType::Codex {
-                ProviderService::sync_current_codex_provider_after_switch_lock(state)
+        set_common_config_snippet_with_sync(state, app_type, snippet, |state, app, edit| {
+            if let Some(edit) = edit {
+                ProviderService::sync_current_codex_provider_after_common_config_edit(state, edit)
             } else {
                 ProviderService::sync_current_provider_for_app(state, app)
             }
@@ -370,7 +372,11 @@ fn set_common_config_snippet_with_sync(
     state: &AppState,
     app_type: String,
     snippet: String,
-    sync_current_provider: impl FnOnce(&AppState, AppType) -> Result<(), AppError>,
+    sync_current_provider: impl FnOnce(
+        &AppState,
+        AppType,
+        Option<&CodexCommonConfigEdit>,
+    ) -> Result<(), AppError>,
 ) -> Result<(), String> {
     // Legacy migration can rewrite provider rows, and sync publishes for the
     // active provider. Serialize both with Provider Set commits and switches.
@@ -378,25 +384,75 @@ fn set_common_config_snippet_with_sync(
     let _commit_guard = is_codex.then(|| state.lock_codex_provider_set_commit());
     let _switch_guard = is_codex.then(|| ProviderService::lock_codex_provider_switch(state));
 
-    let is_cleared = snippet.trim().is_empty();
-    let old_snippet = state
-        .db
-        .get_config_snippet(&app_type)
-        .map_err(|e| e.to_string())?;
+    let requested_clear = snippet.trim().is_empty();
+    let previous_rows = if is_codex {
+        state.db.get_config_snippet_rows(&app_type)
+    } else {
+        state
+            .db
+            .get_config_snippet(&app_type)
+            .map(|value| (value, None))
+    }
+    .map_err(|e| e.to_string())?;
+    let old_snippet = previous_rows.0.as_deref();
 
     validate_common_config_snippet(&app_type, &snippet)?;
 
+    // Persist Codex common config in its canonical, provider-agnostic form.
+    // Native routing fields must not leak between provider switches or reloads.
+    let snippet = if is_codex && !requested_clear {
+        sanitize_codex_common_config_snippet(&snippet).map_err(|e| e.to_string())?
+    } else {
+        snippet
+    };
+    // Sanitization can remove every key when the caller submits only
+    // provider-owned Codex routing fields (for example `profile` or
+    // `chatgpt_base_url`). Persist that result as the canonical cleared
+    // state instead of storing an empty string with a false marker.
+    let is_cleared = requested_clear || (is_codex && snippet.trim().is_empty());
     let value = if is_cleared { None } else { Some(snippet) };
+    let edit = is_codex
+        .then(|| CodexCommonConfigEdit::new(old_snippet, value.as_deref()))
+        .transpose()
+        .map_err(|e| e.to_string())?;
 
     if matches!(app_type.as_str(), "claude" | "codex" | "gemini") {
-        if let Some(legacy_snippet) = old_snippet
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-        {
+        if let Some(legacy_snippet) = old_snippet.filter(|value| !value.trim().is_empty()) {
             let app = AppType::from_str(&app_type).map_err(|e| e.to_string())?;
             ProviderService::migrate_legacy_common_config_usage(state, app, legacy_snippet)
                 .map_err(|e| e.to_string())?;
         }
+    }
+
+    if let Some(edit) = edit.as_ref() {
+        let saved_rows = (value, is_cleared.then(|| "true".to_owned()));
+        if !state
+            .db
+            .compare_and_set_config_snippet_rows(&app_type, &previous_rows, &saved_rows)
+            .map_err(|e| e.to_string())?
+        {
+            return Err("Codex Common Config changed while saving; reload and retry".to_owned());
+        }
+        return match sync_current_provider(state, AppType::Codex, Some(edit)) {
+            Ok(()) => Ok(()),
+            Err(sync_error) => {
+                // Projection reads the newly published settings. On failure, restore
+                // the database baseline so the same save can replay removals as well
+                // as additions. This does not roll back already-written live files.
+                match state
+                    .db
+                    .compare_and_set_config_snippet_rows(&app_type, &saved_rows, &previous_rows)
+                {
+                    Ok(true) => Err(sync_error.to_string()),
+                    Ok(false) => Err(format!(
+                        "{sync_error}; Codex Common Config changed during sync and was not restored"
+                    )),
+                    Err(restore_error) => Err(format!(
+                        "{sync_error}; failed to restore previous Codex Common Config: {restore_error}"
+                    )),
+                }
+            }
+        };
     }
 
     state
@@ -408,9 +464,9 @@ fn set_common_config_snippet_with_sync(
         .set_config_snippet_cleared(&app_type, is_cleared)
         .map_err(|e| e.to_string())?;
 
-    if matches!(app_type.as_str(), "claude" | "codex" | "gemini") {
+    if matches!(app_type.as_str(), "claude" | "gemini") {
         let app = AppType::from_str(&app_type).map_err(|e| e.to_string())?;
-        sync_current_provider(state, app).map_err(|e| e.to_string())?;
+        sync_current_provider(state, app, None).map_err(|e| e.to_string())?;
     }
 
     if app_type == "omo"
@@ -483,12 +539,197 @@ mod tests {
     }
 
     #[test]
+    fn codex_common_config_persists_canonical_provider_agnostic_snippet() {
+        use crate::{database::Database, store::AppState};
+        use std::sync::Arc;
+
+        let state = AppState::new(Arc::new(Database::memory().unwrap()));
+        let snippet = r#"
+profile = "work"
+chatgpt_base_url = "https://example.invalid"
+oss_provider = "local"
+disable_response_storage = true
+[profiles.work]
+model = "provider-model"
+[features]
+goals = false
+"#;
+
+        set_common_config_snippet_with_sync(
+            &state,
+            "codex".to_owned(),
+            snippet.to_owned(),
+            |_, _, _| Ok(()),
+        )
+        .expect("canonical Codex common config save should succeed");
+
+        let saved = state
+            .db
+            .get_config_snippet("codex")
+            .unwrap()
+            .expect("saved snippet");
+        let parsed: toml::Value = toml::from_str(&saved).expect("canonical TOML");
+        assert!(parsed.get("profile").is_none());
+        assert!(parsed.get("profiles").is_none());
+        assert!(parsed.get("chatgpt_base_url").is_none());
+        assert!(parsed.get("oss_provider").is_none());
+        assert_eq!(parsed["disable_response_storage"].as_bool(), Some(true));
+        assert_eq!(parsed["features"]["goals"].as_bool(), Some(false));
+    }
+    #[test]
+    fn codex_common_config_provider_only_snippet_persists_as_cleared() {
+        use crate::{database::Database, store::AppState};
+        use std::sync::Arc;
+
+        let state = AppState::new(Arc::new(Database::memory().unwrap()));
+        let snippet = r#"
+profile = "work"
+chatgpt_base_url = "https://example.invalid"
+oss_provider = "local"
+[profiles.work]
+model = "provider-model"
+"#;
+
+        set_common_config_snippet_with_sync(
+            &state,
+            "codex".to_owned(),
+            snippet.to_owned(),
+            |state, _, _| {
+                assert_eq!(
+                    state.db.get_config_snippet_rows("codex").unwrap(),
+                    (None, Some("true".to_owned()))
+                );
+                Ok(())
+            },
+        )
+        .expect("provider-only Codex snippet should persist as cleared");
+
+        assert_eq!(
+            state.db.get_config_snippet_rows("codex").unwrap(),
+            (None, Some("true".to_owned()))
+        );
+    }
+
+    #[test]
     fn validate_common_config_snippet_rejects_invalid_codex_snippet() {
         let err = validate_common_config_snippet("codex", "[broken")
             .expect_err("invalid codex snippet should be rejected");
         assert!(
             err.contains("TOML") || err.contains("toml") || err.contains("格式"),
             "expected TOML validation error, got {err}"
+        );
+    }
+
+    #[test]
+    fn codex_common_config_failed_sync_preserves_changed_and_removed_keys_on_retry() {
+        use crate::{database::Database, error::AppError, store::AppState};
+        use std::sync::Arc;
+
+        const OLD: &str = "model_verbosity = \"medium\"\n[features]\ngoals = false\n";
+        const NEW: &str = "model_verbosity = \"low\"\n";
+        const SYNC_ERROR: &str = "simulated Codex live sync failure";
+        let state = AppState::new(Arc::new(Database::memory().unwrap()));
+        state
+            .db
+            .set_config_snippet("codex", Some(OLD.into()))
+            .unwrap();
+        // A raw false marker has the same meaning as absence but must be restored as-is.
+        state
+            .db
+            .set_setting("common_config_codex_cleared", "false")
+            .unwrap();
+        let prior = (Some(OLD.to_owned()), Some("false".to_owned()));
+        let published = (Some(NEW.to_owned()), None);
+
+        let err = set_common_config_snippet_with_sync(
+            &state,
+            "codex".to_owned(),
+            NEW.to_owned(),
+            |state, _, _| {
+                assert_eq!(
+                    state.db.get_config_snippet_rows("codex").unwrap(),
+                    published
+                );
+                Err(AppError::Message(SYNC_ERROR.to_owned()))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, SYNC_ERROR);
+        assert_eq!(state.db.get_config_snippet_rows("codex").unwrap(), prior);
+
+        set_common_config_snippet_with_sync(
+            &state,
+            "codex".to_owned(),
+            NEW.to_owned(),
+            |_, _, edit| {
+                let live = edit.unwrap().apply(OLD)?;
+                let parsed: toml::Value = toml::from_str(&live).unwrap();
+                assert_eq!(parsed["model_verbosity"].as_str(), Some("low"));
+                assert!(parsed.get("features").is_none());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            state.db.get_config_snippet_rows("codex").unwrap(),
+            published
+        );
+    }
+
+    #[test]
+    fn codex_common_config_failed_clear_restores_snippet_and_absent_marker() {
+        use crate::{database::Database, error::AppError, store::AppState};
+        use std::sync::Arc;
+
+        const OLD: &str = "model_verbosity = \"medium\"\n";
+        let state = AppState::new(Arc::new(Database::memory().unwrap()));
+        state
+            .db
+            .set_config_snippet("codex", Some(OLD.into()))
+            .unwrap();
+        let err = set_common_config_snippet_with_sync(
+            &state,
+            "codex".to_owned(),
+            " ".to_owned(),
+            |state, _, _| {
+                assert_eq!(
+                    state.db.get_config_snippet_rows("codex").unwrap(),
+                    (None, Some("true".to_owned()))
+                );
+                Err(AppError::Message("simulated clear sync failure".to_owned()))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, "simulated clear sync failure");
+        assert_eq!(
+            state.db.get_config_snippet_rows("codex").unwrap(),
+            (Some(OLD.to_owned()), None)
+        );
+    }
+
+    #[test]
+    fn codex_common_config_failed_sync_does_not_clobber_a_concurrent_marker_edit() {
+        use crate::{database::Database, error::AppError, store::AppState};
+        use std::sync::Arc;
+
+        const NEW: &str = "model_verbosity = \"low\"\n";
+        let state = AppState::new(Arc::new(Database::memory().unwrap()));
+        let err = set_common_config_snippet_with_sync(
+            &state,
+            "codex".to_owned(),
+            NEW.to_owned(),
+            |state, _, _| {
+                // Model a writer that doesn't hold the provider set / switch locks.
+                state.db.set_config_snippet_cleared("codex", true)?;
+                Err(AppError::Message("simulated sync failure".to_owned()))
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("simulated sync failure"));
+        assert!(err.contains("changed during sync and was not restored"));
+        assert_eq!(
+            state.db.get_config_snippet_rows("codex").unwrap(),
+            (Some(NEW.to_owned()), Some("true".to_owned()))
         );
     }
 
@@ -512,8 +753,14 @@ mod tests {
                 &worker_state,
                 "codex".to_owned(),
                 SNIPPET.to_owned(),
-                |state, app| {
+                |state, app, edit| {
                     assert_eq!(app, AppType::Codex);
+                    let live = edit
+                        .expect("the sync receives the explicit edit")
+                        .apply(r#"model_verbosity = "medium""#)
+                        .expect("apply the edit to the current candidate");
+                    let parsed: toml::Value = toml::from_str(&live).unwrap();
+                    assert_eq!(parsed["model_verbosity"].as_str(), Some("low"));
                     assert!(block_on_tauri_runtime(
                         state.proxy_service.is_switch_in_progress_for_app("codex")
                     ));

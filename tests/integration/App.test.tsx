@@ -1115,11 +1115,9 @@ describe("App integration with MSW", () => {
     fireEvent.click(await screen.findByText("confirm-delete"));
 
     await waitFor(() => {
-      const currentStateQuery = client
-        .getQueryCache()
-        .build(client, {
-          queryKey: ["pi", "currentState"] as QueryKey,
-        });
+      const currentStateQuery = client.getQueryCache().build(client, {
+        queryKey: ["pi", "currentState"] as QueryKey,
+      });
       expect(
         invalidateSpy.mock.calls.some(([filters]) => {
           if (filters?.predicate?.(currentStateQuery)) return true;
@@ -1760,6 +1758,11 @@ describe("App integration with MSW", () => {
 
     fireEvent.click(screen.getByText("switch-codex"));
     expect(screen.getByRole("region", recoveryRegion)).toBeVisible();
+    expect(
+      within(screen.getByRole("region", recoveryRegion)).getByText(
+        "Verified main chats with no automatic retries left",
+      ),
+    ).toBeInTheDocument();
     expect(header).toHaveStyle({ height: "104px" });
     expect(header.parentElement).toHaveStyle({
       paddingTop: `${dragBarHeight + 104}px`,
@@ -1855,64 +1858,101 @@ describe("App integration with MSW", () => {
     ).toBeVisible();
   });
 
-  it("opens the persistent Codex status and repair entry when no drift dialog exists", async () => {
-    server.use(
-      http.post("http://tauri.local/inspect_codex_config_consistency", () =>
-        HttpResponse.json({
-          state: "consistent",
-          providerId: "codex-1",
-          expectedFingerprint: "expected",
-          actualFingerprint: "actual",
-          changedKeys: [],
-          reason: null,
-          runtimeActivation: {
-            state: "current",
-            appServerStartedAt: "2026-09-02T01:00:00+08:00",
-            configModifiedAt: "2026-09-02T00:59:00+08:00",
-            reason: null,
+  it.each([
+    { scenario: "without drift", failFirstRead: false },
+    {
+      scenario: "after retrying a failed configuration read",
+      failFirstRead: true,
+    },
+  ])(
+    "opens the persistent Codex status and repair entry $scenario",
+    async ({ failFirstRead }) => {
+      let manualConfigReads = 0;
+      server.use(
+        http.post(
+          "http://tauri.local/inspect_codex_config_consistency",
+          async ({ request }) => {
+            const body = (await request.json()) as {
+              includeAcknowledged: boolean;
+            };
+            if (body.includeAcknowledged) {
+              manualConfigReads += 1;
+              if (failFirstRead && manualConfigReads === 1) {
+                return HttpResponse.json("Synthetic backend detail", {
+                  status: 500,
+                });
+              }
+            }
+            return HttpResponse.json({
+              state: "consistent",
+              providerId: "codex-1",
+              expectedFingerprint: "expected",
+              actualFingerprint: "actual",
+              changedKeys: [],
+              reason: null,
+              runtimeActivation: {
+                state: "current",
+                appServerStartedAt: "2026-09-02T01:00:00+08:00",
+                configModifiedAt: "2026-09-02T00:59:00+08:00",
+                reason: null,
+              },
+            });
           },
-        }),
-      ),
-      http.post("http://tauri.local/inspect_codex_runtime_refresh", () =>
-        HttpResponse.json({
-          supported: true,
-          canRefresh: true,
-          snapshotToken: "status-snapshot",
-          desktopProcessCount: 1,
-          appServerProcessCount: 1,
-          processCount: 2,
-          launchTarget: "OpenAI.Codex_2p2nqsd0c76g0!App",
-          warning: null,
-          paginatedHistory: {
-            affectedRolloutCount: 0,
-            duplicateOrdinalCount: 0,
-            affectedBytes: 0,
-            blockedRolloutCount: 0,
-            blockedReason: null,
-          },
-        }),
-      ),
-    );
-    const { default: App } = await import("@/App");
-    renderApp(App);
+        ),
+        http.post("http://tauri.local/inspect_codex_runtime_refresh", () =>
+          HttpResponse.json({
+            supported: true,
+            canRefresh: true,
+            snapshotToken: "status-snapshot",
+            desktopProcessCount: 1,
+            appServerProcessCount: 1,
+            processCount: 2,
+            launchTarget: "OpenAI.Codex_2p2nqsd0c76g0!App",
+            warning: null,
+            paginatedHistory: {
+              affectedRolloutCount: 0,
+              duplicateOrdinalCount: 0,
+              affectedBytes: 0,
+              blockedRolloutCount: 0,
+              blockedReason: null,
+            },
+          }),
+        ),
+      );
+      const { default: App } = await import("@/App");
+      renderApp(App);
 
-    fireEvent.click(screen.getByText("switch-codex"));
-    await waitFor(() =>
-      expect(screen.getByTestId("provider-list").textContent).toContain(
-        "codex-1",
-      ),
-    );
-    fireEvent.click(screen.getByTitle("Codex status and repair"));
+      fireEvent.click(screen.getByText("switch-codex"));
+      await waitFor(() =>
+        expect(screen.getByTestId("provider-list").textContent).toContain(
+          "codex-1",
+        ),
+      );
+      fireEvent.click(screen.getByTitle("Codex status and repair"));
 
-    expect(
-      await screen.findByRole("dialog", {
-        name: "Codex status and repair",
-      }),
-    ).toBeInTheDocument();
-    expect(screen.getByText("Configuration and runtime")).toBeInTheDocument();
-    expect(screen.getByText("Paginated history")).toBeInTheDocument();
-    expect(screen.getByText("History-query compatibility")).toBeInTheDocument();
-  });
+      if (failFirstRead) {
+        const retry = await screen.findByRole("button", {
+          name: "Check again and retry",
+        });
+        expect(manualConfigReads).toBe(1);
+        expect(screen.getByText("Codex status check failed")).toBeVisible();
+        expect(screen.queryByText("Synthetic backend detail")).toBeNull();
+        fireEvent.click(retry);
+      }
+
+      expect(
+        await screen.findByRole("dialog", {
+          name: "Codex status and repair",
+        }),
+      ).toBeInTheDocument();
+      expect(manualConfigReads).toBe(failFirstRead ? 2 : 1);
+      expect(screen.getByText("Configuration and runtime")).toBeInTheDocument();
+      expect(screen.getByText("Paginated history")).toBeInTheDocument();
+      expect(
+        screen.getByText("History-query compatibility"),
+      ).toBeInTheDocument();
+    },
+  );
 
   it("shows toast when duplicate cannot load live provider ids", async () => {
     setProviders("openclaw", {

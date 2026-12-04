@@ -2132,6 +2132,24 @@ function writeDevLifecycleEvent(event, detail) {
   if (isMainModule) writeDevWatchdogEvent(event, detail);
 }
 
+export function recordUnexpectedTauriExit(
+  { code, signal, uncleanExit, appPid, workerPid },
+  { platform = process.platform, writeEvent = writeDevWatchdogEvent } = {},
+) {
+  const status =
+    platform === "win32" && Number.isInteger(code) ? code >>> 0 : null;
+  writeEvent("dev-tauri-unexpected-exit", {
+    workerPid,
+    appPid: appPid ?? null,
+    exitCode: code ?? null,
+    signal: signal ?? null,
+    crashMarkerPresent: uncleanExit,
+    windowsStatus:
+      status === null ? null : `0x${status.toString(16).padStart(8, "0")}`,
+    windowsStatusName: status === 0xc00000fd ? "STATUS_STACK_OVERFLOW" : null,
+  });
+}
+
 function devSupervisorIsAlive(session, processes) {
   if (!Number.isInteger(session?.supervisorPid) || session.supervisorPid < 1)
     return false;
@@ -3515,6 +3533,14 @@ Use "pnpm dev:immediate" for the same verified lifecycle with no quiet delay.`);
           void shutdown(0);
           return;
         }
+        // The backend cannot write its own exit code after a native crash.
+        recordUnexpectedTauriExit({
+          code,
+          signal,
+          uncleanExit,
+          appPid: appIdentity?.pid,
+          workerPid: process.pid,
+        });
         void shutdownWithError(
           new Error(
             `Tauri backend exited unexpectedly (${signal ?? `code ${code}`}${uncleanExit ? "; crash marker remains" : ""}); handing recovery to the pnpm dev watchdog.`,

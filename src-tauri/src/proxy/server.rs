@@ -1732,6 +1732,92 @@ base_url = "http://127.0.0.1:15721/v1"
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn v1_responses_streams_on_the_proxy_worker_stack() {
+        let _home = TestHomeGuard::new();
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let upstream_received = received.clone();
+        let upstream = Router::new().route(
+            "/v1/responses",
+            post(move |Json(body): Json<Value>| {
+                let upstream_received = upstream_received.clone();
+                async move {
+                    upstream_received
+                        .lock()
+                        .unwrap()
+                        .push(body["input"].as_str().map(str::len));
+                    (
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        concat!(
+                            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"fixture\",\"status\":\"in_progress\"}}\n\n",
+                            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"fixture output\"}\n\n",
+                            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"fixture\",\"status\":\"completed\"}}\n\n",
+                        ),
+                    )
+                }
+            }),
+        );
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_url = format!("http://{}/v1", upstream_listener.local_addr().unwrap());
+        let upstream_task = tokio::spawn(async move {
+            axum::serve(upstream_listener, upstream).await.unwrap();
+        });
+
+        let (server, db) = build_test_server();
+        let mut provider = Provider::with_id(
+            "native-stack".into(),
+            "Native Stack Fixture".into(),
+            json!({"base_url": upstream_url, "api_key": "test-key"}),
+            None,
+        );
+        provider.meta = Some(ProviderMeta {
+            api_format: Some("openai_responses".into()),
+            ..Default::default()
+        });
+        db.save_provider("codex", &provider).unwrap();
+        db.set_current_provider("codex", &provider.id).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let task = tokio::spawn(accept_proxy_connections(
+            listener,
+            server.build_router(),
+            shutdown_rx,
+            1,
+            REQUEST_HEADER_TIMEOUT,
+        ));
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        for input in ["ping".to_owned(), "x".repeat(606 * 1024)] {
+            let response = client
+                .post(format!("http://{addr}/v1/responses"))
+                .header(header::USER_AGENT, "Codex Desktop/test")
+                .header(header::AUTHORIZATION, "Bearer PROXY_MANAGED")
+                .header(header::CONNECTION, "close")
+                .json(&json!({"model": "gpt-6.2-sol", "input": input, "stream": true}))
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = response.text().await.unwrap();
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(body.contains("fixture output"), "{body}");
+            assert!(body.contains("event: response.completed"), "{body}");
+            assert!(!body.contains("event: response.failed"), "{body}");
+        }
+        assert_eq!(*received.lock().unwrap(), [Some(4), Some(606 * 1024)]);
+
+        shutdown_tx.send(()).unwrap();
+        task.await.unwrap();
+        upstream_task.abort();
+    }
+
     #[tokio::test]
     async fn v1_responses_converts_to_chat_only_backend() {
         let (upstream_base_url, _upstream_task) = spawn_openai_chat_mock().await;

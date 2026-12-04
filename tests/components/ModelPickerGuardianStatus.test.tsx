@@ -144,6 +144,45 @@ it("does not retain stale ready status when Codex or CDP becomes unavailable", (
   );
 });
 
+it.each([
+  "connecting",
+  "unconfirmed",
+  "noListener",
+  "closed",
+  undefined,
+] as const)(
+  "uses verified Desktop connection guidance for %s",
+  (desktopConnectionState) => {
+    const { errors } = en.streamRetry.usageLimitResume;
+    const staleMessage = "Legacy advice to quit the running Codex Desktop.";
+    render(
+      <ModelPickerGuardianStatus
+        status={{
+          ...installed(),
+          codexRunning: desktopConnectionState !== "closed",
+          cdpAvailable: false,
+          desktopConnectionState,
+          message: staleMessage,
+        }}
+      />,
+    );
+    const status = screen.getByRole("status");
+    const statusText = {
+      connecting: errors.desktopConnecting.status,
+      unconfirmed: errors.observerUnavailable.status,
+      noListener: errors.desktopNotLinked.status,
+      closed: errors.desktopNotRunning.status,
+    };
+    expect(status).toHaveTextContent(
+      statusText[desktopConnectionState ?? "unconfirmed"],
+    );
+    expect(status).not.toHaveTextContent(staleMessage);
+    expect(
+      screen.queryByText(errors.desktopNotLinked.description) !== null,
+    ).toBe(desktopConnectionState === "noListener");
+  },
+);
+
 it("surfaces a stale renderer runtime instead of waiting for installation", () => {
   render(
     <ModelPickerGuardianStatus

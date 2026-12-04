@@ -31,7 +31,11 @@ const looksLikeAppServerRequestClient = (value) =>
 // A declared original-request marker alone is not proof that user actions are
 // observed. Frozen/non-writable clients can silently reject the wrapper while
 // retaining callable methods. Verify the installed function's exact ownership.
-const codexVerifiedAppServerOriginalRequest = (client, expectedVersion) => {
+const codexVerifiedAppServerOriginalRequest = (
+  client,
+  expectedVersion,
+  expectedObserver,
+) => {
   try {
     const original = codexDeclaredMethod(
       client,
@@ -49,6 +53,8 @@ const codexVerifiedAppServerOriginalRequest = (client, expectedVersion) => {
     return fields.client?.value === client &&
       fields.original?.value === original &&
       fields.version?.value === expectedVersion &&
+      (expectedObserver === undefined ||
+        fields.observeTurnStart?.value === expectedObserver) &&
       Object.getOwnPropertyDescriptor(client, "__ccSwitchModelRequestPatch")
         ?.value === expectedVersion
       ? original

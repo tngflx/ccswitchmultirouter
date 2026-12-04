@@ -76,7 +76,7 @@ pub enum RequestHealthReviewMode {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestHealthConfig {
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
     pub optimization_mode: RequestOptimizationMode,
@@ -101,7 +101,7 @@ pub struct RequestHealthConfig {
 impl Default for RequestHealthConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             optimization_mode: RequestOptimizationMode::Safe,
             large_request_threshold_bytes: default_large_request_threshold_bytes(),
             max_codex_input_tokens: default_max_codex_input_tokens(),
@@ -1310,6 +1310,14 @@ pub fn request_health_diagnostics_active(config: &RequestHealthConfig) -> bool {
     config.enabled
 }
 
+/// Read the live master switch without cloning unrelated settings on each response.
+pub(crate) fn current_request_health_diagnostics_active() -> bool {
+    let settings = settings_store()
+        .read()
+        .unwrap_or_else(|err| err.into_inner());
+    request_health_diagnostics_active(&settings.request_health)
+}
+
 pub(crate) fn mutate_settings<F, R>(mutator: F) -> Result<R, AppError>
 where
     F: FnOnce(&mut AppSettings) -> R,
@@ -1903,22 +1911,34 @@ mod tests {
     }
 
     #[test]
+    fn request_health_diagnostics_are_off_without_an_explicit_opt_in() {
+        for settings in [
+            AppSettings::default(),
+            serde_json::from_str("{}").unwrap(),
+            serde_json::from_str(r#"{"requestHealth":{}}"#).unwrap(),
+        ] {
+            assert!(!settings.request_health.enabled);
+            assert!(!request_health_diagnostics_active(&settings.request_health));
+            assert!(!request_health_windows_notifications_active(
+                &settings.request_health
+            ));
+        }
+    }
+
+    #[test]
     fn request_health_diagnostics_and_notification_controls_are_independent() {
-        let defaults = RequestHealthConfig::default();
-        assert!(request_health_diagnostics_active(&defaults));
-        assert!(request_health_windows_notifications_active(&defaults));
+        let settings: AppSettings =
+            serde_json::from_str(r#"{"requestHealth":{"enabled":true}}"#).unwrap();
+        let enabled = settings.request_health;
+        assert!(request_health_diagnostics_active(&enabled));
+        assert!(request_health_windows_notifications_active(&enabled));
 
-        let mut disabled = defaults.clone();
-        disabled.enabled = false;
-        assert!(!request_health_diagnostics_active(&disabled));
-
-        let mut review_off = defaults.clone();
+        let mut review_off = enabled.clone();
         review_off.review_mode = RequestHealthReviewMode::Off;
         assert!(request_health_diagnostics_active(&review_off));
         assert!(!request_health_windows_notifications_active(&review_off));
 
-        let mut notifications_off = defaults;
-        assert!(request_health_diagnostics_active(&notifications_off));
+        let mut notifications_off = enabled;
         notifications_off.windows_notifications_enabled = false;
         assert!(!request_health_windows_notifications_active(
             &notifications_off
@@ -1934,7 +1954,7 @@ mod tests {
         settings.tool_auto_update.insert("codex".to_string(), true);
 
         let mut request_health = RequestHealthConfig::default();
-        request_health.enabled = false;
+        request_health.enabled = true;
         request_health.large_request_threshold_bytes = 512 * 1024;
 
         replace_request_health_config(&mut settings, request_health.clone());
@@ -2275,7 +2295,7 @@ mod tests {
         save_settings_file_to_path(&initial, &path).expect("save initial settings");
         let mut original_file = fs::File::open(&path).expect("open original settings");
         let mut edited = initial.clone();
-        edited.request_health.enabled = false;
+        edited.request_health.enabled = true;
         edited.request_health.review_mode = RequestHealthReviewMode::Off;
         edited.request_health.large_request_threshold_bytes = 512 * 1024;
         edited.request_health.windows_notifications_snoozed_until_ms = Some(9_999_999_999_999);

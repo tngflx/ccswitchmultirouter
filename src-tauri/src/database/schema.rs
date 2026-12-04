@@ -2181,6 +2181,11 @@ impl Database {
                 "0.30",
                 "3.75",
             ),
+            // OpenAI Standard short-context reference rates (2026-12-04),
+            // with 30-minute cache writes. These seed local usage estimates,
+            // not the actual amount billed by a third-party provider.
+            ("gpt-6.2-sol", "GPT-6.2 Sol", "2", "10", "0.10", "2.50"),
+            ("gpt-6.2-astra", "GPT-6.2 Astra", "8", "40", "0.40", "10"),
             // GPT-6 Astra 标准短上下文价（2026-09-07）；超长上下文与
             // Fast/Batch/Flex 倍率由计费模式决定，不折进基础种子。
             ("gpt-6-astra", "GPT-6 Astra", "10", "50", "1", "12.5"),

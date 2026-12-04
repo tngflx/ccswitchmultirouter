@@ -49,6 +49,12 @@ const codexWebpackInitializedExports = (module, id) => {
     return undefined;
   return codexWebpackOwnData(module, "exports");
 };
+// Rspack can rename locals between builds. Keep the factory export and chain
+// context bound to the same known variant, not independent alternatives.
+const CODEX_WEBPACK_NATIVE_VISIBILITY_SIGNATURES = [
+  ["K", "B"],
+  ["z", "V"],
+];
 const codexWebpackNativeVisibilityProvider = (runtime, cache, scope) => {
   const factories = codexWebpackOwnData(runtime, "m");
   const visibilityFactory = codexWebpackOwnData(factories, "Q3tq");
@@ -96,14 +102,16 @@ const codexWebpackNativeVisibilityProvider = (runtime, cache, scope) => {
     const exports = codexWebpackInitializedExports(providerModule, "Q840");
     if (!codexWebpackExportRecord(exports)) return null;
     const providerSource = Function.prototype.toString.call(providerFactory);
-    const exportPrefix = "function(e,t,n){n.d(t,{FU:()=>K,Ui:()=>en";
-    const declaration =
-      "function en({children:e,pendingRetainedScopes:t,scope:n,value:i}){let r=(0,G.useContext)(B),o=(0,G.useContext)(H),a=null==n.parent?void 0:r.get(n.parent.id)";
-    if (
-      !providerSource.startsWith(`${exportPrefix},`) ||
-      !providerSource.includes(declaration)
-    )
-      return null;
+    const signature = CODEX_WEBPACK_NATIVE_VISIBILITY_SIGNATURES.find(
+      ([firstExport]) =>
+        providerSource.startsWith(
+          `function(e,t,n){n.d(t,{FU:()=>${firstExport},Ui:()=>en,`,
+        ),
+    );
+    if (!signature) return null;
+    const [, chain] = signature;
+    const declaration = `function en({children:e,pendingRetainedScopes:t,scope:n,value:i}){let r=(0,G.useContext)(${chain}),o=(0,G.useContext)(H),a=null==n.parent?void 0:r.get(n.parent.id)`;
+    if (!providerSource.includes(declaration)) return null;
     // Rspack d installs the emitted lexical getter as an immutable descriptor.
     // Only this initialized export, verified against its own module factory,
     // may be read. Discovery never requires a module or calls the provider.
@@ -124,7 +132,7 @@ const codexWebpackNativeVisibilityProvider = (runtime, cache, scope) => {
         "let A=$(n),T=(0,X.jsx)(A,{value:c.current.chain,children:e})",
       ) &&
       initializedSource.endsWith(
-        "return(0,X.jsx)(B.Provider,{value:c.current.chain,children:T})}",
+        `return(0,X.jsx)(${chain}.Provider,{value:c.current.chain,children:T})}`,
       ) &&
       providerSource.includes(initializedSource)
       ? provider

@@ -54,7 +54,6 @@ enum ResponsesMode {
     AcceptedComplexSchemaReturnsEmptyArguments,
     MoonshotToolSchemaOnly,
     GenericMoonshotToolSchemaOnly,
-    GenericMoonshotToolSchemaIncompleteContinuation,
     MoonshotToolSchemaIncompleteContinuation,
     ResponsesCustomToolUnsupported,
     SummaryReplayOnly,
@@ -214,7 +213,6 @@ async fn upstream(
             state.responses_mode,
             ResponsesMode::MoonshotToolSchemaOnly
                 | ResponsesMode::GenericMoonshotToolSchemaOnly
-                | ResponsesMode::GenericMoonshotToolSchemaIncompleteContinuation
                 | ResponsesMode::MoonshotToolSchemaIncompleteContinuation
         )
         && tool_parameter_schemas_contain_keyword(
@@ -223,8 +221,7 @@ async fn upstream(
         )
     {
         return match state.responses_mode {
-            ResponsesMode::GenericMoonshotToolSchemaOnly
-            | ResponsesMode::GenericMoonshotToolSchemaIncompleteContinuation => (
+            ResponsesMode::GenericMoonshotToolSchemaOnly => (
                 StatusCode::BAD_REQUEST,
                 Json(json!({"error": {"message": "Invalid request Error"}})),
             )
@@ -323,7 +320,6 @@ async fn upstream(
         && matches!(
             state.responses_mode,
             ResponsesMode::IncompleteContinuation
-                | ResponsesMode::GenericMoonshotToolSchemaIncompleteContinuation
                 | ResponsesMode::MoonshotToolSchemaIncompleteContinuation
         )
     {

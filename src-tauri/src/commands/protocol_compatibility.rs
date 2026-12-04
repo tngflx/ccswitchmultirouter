@@ -1767,29 +1767,6 @@ fn remember_candidate_batch_receipts(
         .collect()
 }
 
-#[cfg(test)]
-pub(crate) async fn automatic_codex_provider_preflight(
-    state: &AppState,
-    provider: Provider,
-) -> Result<
-    (
-        Provider,
-        Vec<ProtocolCompatibilityRecord>,
-        Vec<ProtocolCompatibilityRecord>,
-    ),
-    String,
-> {
-    let (provider, candidates) = plan_automatic_codex_provider_preflight(state, provider)?;
-    if candidates.is_empty() {
-        return Ok((provider, Vec::new(), Vec::new()));
-    }
-    let batch = run_candidate_batch_with_observations(candidates, |candidate| {
-        run_automatic_candidate_result(state, candidate)
-    })
-    .await?;
-    Ok((provider, batch.records, batch.observations))
-}
-
 /// Variant used by async commands whose managed state must never be read on
 /// the async executor. Planning and cached-result reads run on a blocking
 /// worker, while network probes remain asynchronous.
@@ -2056,17 +2033,6 @@ where
     let _lease = state.acquire_protocol_probe(&candidate.lease_key()).await?;
     let client = crate::proxy::http_client::build_protocol_probe_client()?;
     Ok(run_protocol_compatibility_probe_with_reporter(candidate, &client, reporter).await)
-}
-
-#[cfg(test)]
-async fn run_automatic_candidate_result(
-    state: &AppState,
-    candidate: ProbeCandidate,
-) -> Result<ProtocolCompatibilityProbeResult, String> {
-    run_automatic_candidate_result_with(state, candidate, |candidate| {
-        run_candidate_result(state, candidate)
-    })
-    .await
 }
 
 async fn run_automatic_candidate_result_with_app(

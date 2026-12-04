@@ -1374,16 +1374,21 @@ pub fn materialize_codex_routed_provider_from_target(
         JsonValue::String(target_provider.name.clone()),
     );
 
-    // 保留 route provider 的 modelCatalog，使 apply_codex_request_upstream_model
-    // 能通过 catalog 把可见模型名映射回真实上游模型名。MultiRouter 的 modelCatalog
-    // 只存在于 parent plan 中，target provider 通常不携带。
-    if let Some(catalog) =
-        crate::codex_multirouter::catalog::read_catalog(&route_provider.settings_config).cloned()
-    {
-        settings.insert(
-            "modelCatalog".to_string(),
-            restore_isolated_key_group_bindings(catalog, &target_provider.settings_config),
-        );
+    // Preserve the route catalog only when the target has no usable catalog.
+    // A target-owned catalog is the current source of truth for schema-v2
+    // routes, including disabled and ambiguous rows that must remain visible
+    // to request validation. The route catalog is still needed for legacy
+    // wrappers whose target predates catalog persistence.
+    if crate::codex_multirouter::catalog::read_catalog(&target_provider.settings_config).is_none() {
+        if let Some(catalog) =
+            crate::codex_multirouter::catalog::read_catalog(&route_provider.settings_config)
+                .cloned()
+        {
+            settings.insert(
+                "modelCatalog".to_string(),
+                restore_isolated_key_group_bindings(catalog, &target_provider.settings_config),
+            );
+        }
     }
 
     if let Some(model_override) = route_settings
@@ -3543,6 +3548,21 @@ pub fn resolve_codex_upstream_model(
     }
     codex_request_model_mapping(provider, request_model)
         .or_else(|| codex_provider_upstream_model(provider))
+}
+
+/// Once a route matches a public model, only routing and protocol preparation
+/// may set its wire model. Standalone and unmatched providers keep their
+/// existing generic body override behavior.
+pub(crate) fn codex_route_owns_request_model(provider: &Provider) -> bool {
+    let settings = &provider.settings_config;
+    settings
+        .get("codexResolvedRouteMatched")
+        .and_then(JsonValue::as_bool)
+        == Some(true)
+        && settings
+            .get("codexResolvedRouteId")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|id| !id.is_empty())
 }
 
 /// Apply route or catalog model mapping for every converted Codex protocol.

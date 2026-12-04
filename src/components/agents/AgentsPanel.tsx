@@ -94,6 +94,7 @@ export function AgentsPanel({ onOpenChange }: AgentsPanelProps) {
   const queryClient = useQueryClient();
   const [draft, setDraft] = useState<OrchestrationSettings>(EMPTY_SETTINGS);
   const [runs, setRuns] = useState<OrchestrationRun[]>([]);
+  const [updatingRuns, setUpdatingRuns] = useState(false);
   const [providers, setProviders] = useState<
     Record<AppType, Record<string, Provider>>
   >({ claude: {}, codex: {} });
@@ -286,12 +287,18 @@ export function AgentsPanel({ onOpenChange }: AgentsPanelProps) {
     }
   };
 
-  const cancelRun = async (runId: string) => {
+  const updateRuns = async (runId?: string) => {
+    setUpdatingRuns(true);
     try {
-      await orchestrationApi.cancelRun(runId);
-      await reload();
+      if (runId !== undefined) {
+        await orchestrationApi.cancelRun(runId);
+      }
+      // Read the actual status even when the cancellation arrives too late.
+      setRuns(await orchestrationApi.listRuns());
     } catch (cause) {
       toast.error(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setUpdatingRuns(false);
     }
   };
 
@@ -904,7 +911,8 @@ export function AgentsPanel({ onOpenChange }: AgentsPanelProps) {
               variant="ghost"
               size="icon"
               className="h-8 w-8"
-              onClick={() => void reload()}
+              onClick={() => void updateRuns()}
+              disabled={updatingRuns}
               title="Refresh runs"
             >
               <RotateCcw className="h-4 w-4" />
@@ -943,7 +951,8 @@ export function AgentsPanel({ onOpenChange }: AgentsPanelProps) {
                       <Button
                         variant="outline"
                         size="sm"
-                        onClick={() => void cancelRun(run.id)}
+                        onClick={() => void updateRuns(run.id)}
+                        disabled={updatingRuns}
                       >
                         <CircleX className="h-4 w-4" />
                         Cancel

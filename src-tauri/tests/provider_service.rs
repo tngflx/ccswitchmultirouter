@@ -2440,7 +2440,7 @@ fn switch_codex_syncs_shared_keys_from_live_into_common_config() {
     let _home = ensure_test_home();
 
     // A 激活状态下的 live：A 专属路由 + 已共享的 [tui] + 用户刚加的
-    // disable_response_storage + cc-switch 注入产物 + MCP 同步投影
+    // check_for_update_on_startup + cc-switch 注入产物 + MCP 同步投影
     // + 顶层 wire_api（无 model_provider 时的 fallback 写法，属 A 的路由语义）
     // + 历史错误格式 [mcp.servers]（sync_all_enabled 清不掉的孤儿形态）
     let live_config = r#"model = "gpt-5.5"
@@ -2449,7 +2449,7 @@ wire_api = "chat"
 experimental_bearer_token = "sk-a-live-secret"
 model_catalog_json = "cc-switch-model-catalog.json"
 web_search = "disabled"
-disable_response_storage = true
+check_for_update_on_startup = false
 
 [tui]
 notifications = true
@@ -2523,7 +2523,7 @@ command = "ghost-cmd"
         .expect("read snippet")
         .expect("snippet present");
     assert!(
-        snippet.contains("disable_response_storage = true"),
+        snippet.contains("check_for_update_on_startup = false"),
         "newly added shared key should be captured, got: {snippet}"
     );
     assert!(
@@ -2551,7 +2551,7 @@ command = "ghost-cmd"
     let live_after = std::fs::read_to_string(cc_switch_lib::get_codex_config_path())
         .expect("read config.toml after switch");
     assert!(
-        live_after.contains("disable_response_storage = true"),
+        live_after.contains("check_for_update_on_startup = false"),
         "shared key should propagate to the next provider's live, got: {live_after}"
     );
     assert!(
@@ -2597,7 +2597,7 @@ command = "ghost-cmd"
         "provider-owned top-level wire_api must survive backfill, got: {stored_a_config}"
     );
     for forbidden in [
-        "disable_response_storage",
+        "check_for_update_on_startup",
         "notifications",
         "mcp_servers",
         "experimental_bearer_token",
@@ -2618,7 +2618,7 @@ fn switch_codex_syncs_deletions_from_live_into_common_config() {
     reset_test_fs();
     let _home = ensure_test_home();
 
-    // 片段里有两个共享键，但用户已在 live 里删掉 disable_response_storage
+    // 片段里有两个共享键，但用户已在 live 里删掉 check_for_update_on_startup
     let live_config = r#"model_provider = "aprov"
 
 [tui]
@@ -2661,7 +2661,9 @@ wire_api = "responses"
         .db
         .set_config_snippet(
             AppType::Codex.as_str(),
-            Some("disable_response_storage = true\n\n[tui]\nnotifications = true\n".to_string()),
+            Some(
+                "check_for_update_on_startup = false\n\n[tui]\nnotifications = true\n".to_string(),
+            ),
         )
         .expect("seed codex common config snippet");
 
@@ -2673,7 +2675,7 @@ wire_api = "responses"
         .expect("read snippet")
         .expect("snippet present");
     assert!(
-        !snippet.contains("disable_response_storage"),
+        !snippet.contains("check_for_update_on_startup"),
         "deleted shared key must be removed from the snippet, got: {snippet}"
     );
     assert!(
@@ -2683,8 +2685,17 @@ wire_api = "responses"
 
     let live_after = std::fs::read_to_string(cc_switch_lib::get_codex_config_path())
         .expect("read config.toml after switch");
+    let parsed_live: toml::Value =
+        toml::from_str(&live_after).expect("parse config.toml after switch");
+    assert_eq!(
+        parsed_live
+            .get("model_provider")
+            .and_then(toml::Value::as_str),
+        Some("bprov"),
+        "live config must select provider B"
+    );
     assert!(
-        !live_after.contains("disable_response_storage"),
+        !live_after.contains("check_for_update_on_startup"),
         "deleted shared key must not be re-injected into the next provider, got: {live_after}"
     );
     assert!(

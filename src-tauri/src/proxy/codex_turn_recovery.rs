@@ -15,16 +15,18 @@ use futures::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::codex_desktop::NativeUsageLimitSnapshot;
+use crate::codex_desktop::{CodexRibbonEvidence, NativeUsageLimitSnapshot};
 use crate::database::{Database, ProviderRevision};
 
 use super::providers::codex_terminal::{
-    classify_native_responses_terminal, deferred_usage_limit_period, is_deferred_usage_limit,
-    is_retryable_usage_limit_payload, terminal_error_code, terminal_error_code_from_body,
-    terminal_error_payload, NativeResponsesEvidence, NativeResponsesTerminalDisposition,
+    classify_native_responses_terminal, deferred_usage_limit_period, explicit_retry_decision,
+    is_deferred_usage_limit, is_retryable_usage_limit_payload, terminal_error_code,
+    terminal_excludes_manual_continuation, NativeResponsesEvidence,
+    NativeResponsesTerminalDisposition,
 };
-use super::sse::strip_sse_field;
+use super::sse::{strip_sse_field, BoundedSseFrames, SseFrame};
 
+pub(super) const MAX_RECOVERY_BODY_BYTES: usize = 64 * 1024;
 const RECOVERY_STATE_TTL: Duration = Duration::from_secs(15 * 60);
 // Keep the crash snapshot inside the restore TTL for long-running work. All
 // active turns share this checkpoint and durable transitions reset the clock.
@@ -184,16 +186,13 @@ impl ContinuationTransaction {
         if usage_limit.is_some_and(|candidate| candidate.turn.turn_id == self.base_turn_id) {
             return self.status != OwnerContinuationStatus::Refused;
         }
-        // Native turns can advance without a proxy request changing the epoch.
-        // Preserve previous mutation receipts and any current reservation.
+        // A distinct native turn can fail before proxy tracking advances the
+        // epoch (e.g. an exact request admission rejection). Require current
+        // Desktop proof and keep prior same-turn receipts and reservations.
         self.blocks_same_epoch(action_epoch)
             && (self.status == OwnerContinuationStatus::Reserved
-                || usage_limit.is_none_or(|candidate| {
-                    candidate
-                        .native_evidence
-                        .confirmed_at_ms(Instant::now())
-                        .is_none()
-                }))
+                || usage_limit
+                    .is_none_or(|candidate| !candidate.has_current_evidence(Instant::now())))
     }
 }
 
@@ -214,6 +213,28 @@ pub(crate) fn valid_continuation_identifier(value: &str) -> bool {
         && !value.chars().any(char::is_control)
 }
 
+fn exact_recovery_model(value: &str) -> Option<&str> {
+    (valid_continuation_identifier(value) && !value.eq_ignore_ascii_case("unknown"))
+        .then_some(value)
+}
+
+/// Only bounded model identifiers may cross to the renderer as request proof.
+/// Keep the accepted shape in sync with `codexContinuationProxyRequestModel`.
+pub(crate) fn proxy_recovery_request_model(value: &str) -> Option<&str> {
+    let value = exact_recovery_model(value)?;
+    let id = value.strip_prefix('~').unwrap_or(value);
+    let mut bytes = id.bytes();
+    (bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b"._/:@+-".contains(&b))
+        && !value.contains("://")
+        && !id.as_bytes().get(..3).is_some_and(|prefix| {
+            [b"sk-", b"sk_", b"rk-", b"rk_", b"pk-", b"pk_"]
+                .iter()
+                .any(|marker| prefix.eq_ignore_ascii_case(*marker))
+        }))
+    .then_some(value)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct TurnRecoveryContext {
     pub(crate) session_id: String,
@@ -231,7 +252,7 @@ pub(crate) struct TurnRecoveryContext {
     pub(crate) max_recoveries: u32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ObservedUsageLimitTurn {
     thread_id: String,
@@ -249,11 +270,28 @@ pub(crate) struct ProxyUsageLimitTurn {
 }
 
 impl ProxyUsageLimitTurn {
+    fn matches_observation(&self, turn: &ObservedUsageLimitTurn) -> bool {
+        self.thread_id == turn.thread_id
+            && self.turn_id == turn.turn_id
+            && self.observed_at_ms == turn.observed_at_ms
+    }
+
     pub(crate) fn is_valid(&self) -> bool {
         valid_continuation_identifier(&self.thread_id)
             && valid_continuation_identifier(&self.turn_id)
             && self.observed_at_ms > 0
     }
+}
+
+/// Outbound scan input only. Renderer receipts use `ProxyUsageLimitTurn`
+/// and cannot grant trust in a request model or change the canonical ticket.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProxyRecoveryScanTurn {
+    #[serde(flatten)]
+    turn: ProxyUsageLimitTurn,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_model: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -272,7 +310,7 @@ impl UnreadyUsageLimitTurn {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum NativeUsageLimitEvidence {
     Absent,
     Confirmed {
@@ -281,21 +319,22 @@ enum NativeUsageLimitEvidence {
     },
     ConfirmedProxyMainChat {
         confirmed_at: Instant,
+        model: String,
     },
     Conflicting,
     Displaced,
 }
 
 impl NativeUsageLimitEvidence {
-    fn confirmed_at_ms(self, now: Instant) -> Option<i64> {
+    fn confirmed_at_ms(&self, now: Instant) -> Option<i64> {
         match self {
             Self::Confirmed {
                 observed_at_ms,
                 confirmed_at,
-            } if now.saturating_duration_since(confirmed_at)
+            } if now.saturating_duration_since(*confirmed_at)
                 <= NATIVE_USAGE_LIMIT_CONFIRMATION_TTL =>
             {
-                Some(observed_at_ms)
+                Some(*observed_at_ms)
             }
             _ => None,
         }
@@ -315,20 +354,15 @@ impl UsageLimitCandidate {
         context: &TurnRecoveryContext,
         now: Instant,
     ) -> Option<Self> {
-        if !context.desktop_eligible
-            || state.phase != RecoveryPhase::ActiveRequest
-            || state.tracked_epoch.as_deref() != Some(state.action_epoch.as_str())
-            || state.tracked.as_ref().is_none_or(|tracked| {
-                tracked.recovery_id != context.recovery_id
-                    || tracked.desktop_turn_id != context.desktop_turn_id
-            })
-        {
+        if !owns_observed_turn(state, context) {
             return None;
         }
         let turn = ObservedUsageLimitTurn {
             thread_id: context.desktop_thread_id.clone(),
             turn_id: context.desktop_turn_id.clone()?,
-            model: Some(context.desktop_model.clone()),
+            // A rejected request may never identify a model. Keep passive exact
+            // evidence, but require Desktop to bind its current native model.
+            model: exact_recovery_model(&context.desktop_model).map(str::to_owned),
             observed_at_ms: context.observed_at_ms,
         };
         turn.is_valid().then_some(Self {
@@ -349,20 +383,43 @@ impl UsageLimitCandidate {
     }
 
     fn has_current_evidence(&self, now: Instant) -> bool {
-        if let NativeUsageLimitEvidence::ConfirmedProxyMainChat { confirmed_at } =
-            self.native_evidence
+        if let NativeUsageLimitEvidence::ConfirmedProxyMainChat { confirmed_at, .. } =
+            &self.native_evidence
         {
-            return now.saturating_duration_since(confirmed_at)
+            return now.saturating_duration_since(*confirmed_at)
                 <= NATIVE_USAGE_LIMIT_CONFIRMATION_TTL
                 && self.has_current_proxy_observation(now);
         }
         self.native_evidence.confirmed_at_ms(now).is_some()
     }
 
-    fn continuation_observation(&self) -> (i64, bool) {
-        match self.native_evidence {
-            NativeUsageLimitEvidence::Confirmed { observed_at_ms, .. } => (observed_at_ms, true),
-            _ => (self.turn.observed_at_ms, false),
+    fn request_model_for_scan(&self) -> Option<&str> {
+        self.turn
+            .model
+            .as_deref()
+            .and_then(proxy_recovery_request_model)
+    }
+
+    fn continuation_observation(&self) -> (i64, CodexRibbonEvidence) {
+        let observed = self.turn.observed_at_ms;
+        match &self.native_evidence {
+            NativeUsageLimitEvidence::Confirmed { observed_at_ms, .. } => {
+                (*observed_at_ms, CodexRibbonEvidence::NativeUsageLimit)
+            }
+            NativeUsageLimitEvidence::ConfirmedProxyMainChat { model, .. }
+                if self.proxy_observed_at.is_some()
+                    && self.request_model_for_scan() == Some(model.as_str()) =>
+            {
+                (observed, CodexRibbonEvidence::ProxyWithRequestModel)
+            }
+            _ => (observed, CodexRibbonEvidence::ProxyWithNativeModel),
+        }
+    }
+
+    fn expected_model(&self) -> Option<&str> {
+        match &self.native_evidence {
+            NativeUsageLimitEvidence::ConfirmedProxyMainChat { model, .. } => Some(model),
+            _ => self.turn.model.as_deref(),
         }
     }
 
@@ -374,6 +431,32 @@ impl UsageLimitCandidate {
         digest.update(self.turn.turn_id.as_bytes());
         format!("usage-limit-{}", hex::encode(digest.finalize()))
     }
+}
+
+fn owns_active_proxy_turn(state: &RecoveryState, context: &TurnRecoveryContext) -> bool {
+    context.desktop_eligible
+        && state.phase == RecoveryPhase::ActiveRequest
+        && state.tracked_epoch.as_deref() == Some(state.action_epoch.as_str())
+        && state.tracked.as_ref().is_some_and(|tracked| {
+            tracked.recovery_id == context.recovery_id
+                && tracked.desktop_turn_id == context.desktop_turn_id
+        })
+}
+
+fn owns_observed_turn(state: &RecoveryState, context: &TurnRecoveryContext) -> bool {
+    context.desktop_eligible
+        && matches!(
+            state.phase,
+            RecoveryPhase::ActiveRequest
+                | RecoveryPhase::ToolStepComplete
+                | RecoveryPhase::ReservedRecovery
+                | RecoveryPhase::CommittingRecovery
+        )
+        && state.tracked_epoch.as_deref() == Some(state.action_epoch.as_str())
+        && state.tracked.as_ref().is_some_and(|tracked| {
+            tracked.recovery_id == context.recovery_id
+                && tracked.desktop_turn_id == context.desktop_turn_id
+        })
 }
 
 fn usage_limit_candidate_is_current(
@@ -388,12 +471,14 @@ fn usage_limit_candidate_is_current_at(
     candidate: &UsageLimitCandidate,
     now: Instant,
 ) -> bool {
-    state.usage_limit.as_ref().is_some_and(|current| {
-        current.turn == candidate.turn
-            && current.proxy_observed_at == candidate.proxy_observed_at
-            && current.continuation_observation() == candidate.continuation_observation()
-            && current.has_current_evidence(now)
-    })
+    !ribbon_continuation_is_blocked(state.phase)
+        && state.usage_limit.as_ref().is_some_and(|current| {
+            current.turn == candidate.turn
+                && current.proxy_observed_at == candidate.proxy_observed_at
+                && current.continuation_observation() == candidate.continuation_observation()
+                && current.expected_model() == candidate.expected_model()
+                && current.has_current_evidence(now)
+        })
 }
 
 #[derive(Debug)]
@@ -404,11 +489,12 @@ struct RecoveryState {
     tracked: Option<TurnRecoveryContext>,
     action_epoch: String,
     tracked_epoch: Option<String>,
+    tool_step_completed_at_ms: Option<i64>,
     reservation_epoch: Option<String>,
     reservation_intent: Option<ContinuationIntent>,
     commit_charged: bool,
-    // Eligibility is live evidence from this CC Switch process. Only
-    // continuation transaction receipts are restored across a restart.
+    // Only passive terminal proxy evidence is restored across a restart.
+    // Eligibility still requires live native confirmation in this process.
     usage_limit: Option<UsageLimitCandidate>,
     // Retained native mutation evidence lives in this same canonical ledger;
     // it has no independent sender, retry loop, or timeout retirement.
@@ -424,10 +510,62 @@ enum RecoveryPhase {
     ToolStepComplete,
     ReservedRecovery,
     CommittingRecovery,
-    // Acknowledged or ambiguous submission, or cancelled queued recovery with
-    // an already-spent budget. Keep the budget for the next continuation, but
-    // never replay this old failed turn after a process restart.
+    // The local request is settled or a continuation might have been sent.
+    // Keep its exact binding and any spent budget, but never replay it after
+    // restart. An exact failure can still have a verified ribbon candidate.
     AwaitingContinuation,
+    // A definitive terminal failure was observed for this exact Desktop turn.
+    // It is dormant across restart: native confirmation may expose a manual
+    // ribbon candidate, but it must never schedule an automatic replay.
+    TerminalFailure,
+}
+
+impl RecoveryState {
+    fn automatic_reservation(&self) -> Option<&TurnRecoveryContext> {
+        if !matches!(
+            self.phase,
+            RecoveryPhase::ReservedRecovery | RecoveryPhase::CommittingRecovery
+        ) || self.reservation_epoch.as_deref() != Some(self.action_epoch.as_str())
+            || self.reservation_intent != Some(ContinuationIntent::AutoRecovery)
+        {
+            return None;
+        }
+        self.tracked.as_ref()
+    }
+
+    fn owns_automatic_reservation(&self, context: &TurnRecoveryContext) -> bool {
+        self.automatic_reservation()
+            .is_some_and(|tracked| tracked.recovery_id == context.recovery_id)
+    }
+
+    fn owns_reserved_proxy_candidate(&self, candidate: &UsageLimitCandidate) -> bool {
+        candidate.proxy_observed_at.is_some()
+            && self.tracked_epoch.as_deref() == Some(self.action_epoch.as_str())
+            && self.automatic_reservation().is_some_and(|tracked| {
+                tracked.desktop_eligible
+                    && tracked.desktop_thread_id == candidate.turn.thread_id
+                    && tracked.desktop_turn_id.as_deref() == Some(candidate.turn.turn_id.as_str())
+                    && tracked.observed_at_ms == candidate.turn.observed_at_ms
+            })
+    }
+
+    fn proxy_candidate_for_native_scan(&self, now: Instant) -> Option<&UsageLimitCandidate> {
+        self.usage_limit.as_ref().filter(|candidate| {
+            candidate.has_current_proxy_observation(now)
+                || self.owns_reserved_proxy_candidate(candidate)
+        })
+    }
+
+    fn terminal_proxy_candidate(&self, now: Instant) -> Option<&UsageLimitCandidate> {
+        self.usage_limit.as_ref().filter(|candidate| {
+            candidate.has_current_proxy_observation(now)
+                && candidate.native_evidence != NativeUsageLimitEvidence::Displaced
+        })
+    }
+
+    fn has_terminal_proxy_evidence(&self, now: Instant) -> bool {
+        self.terminal_proxy_candidate(now).is_some()
+    }
 }
 
 impl Default for RecoveryState {
@@ -439,6 +577,7 @@ impl Default for RecoveryState {
             tracked: None,
             action_epoch: uuid::Uuid::new_v4().to_string(),
             tracked_epoch: None,
+            tool_step_completed_at_ms: None,
             reservation_epoch: None,
             reservation_intent: None,
             commit_charged: false,
@@ -487,6 +626,24 @@ fn recovery_states() -> &'static Mutex<RecoveryStates> {
     RECOVERY_STATES.get_or_init(|| Mutex::new(RecoveryStates::default()))
 }
 
+fn prune_stale_recovery_states(states: &mut HashMap<String, RecoveryState>, now: Instant) {
+    states.retain(|_, state| {
+        !state.continuations.is_empty()
+            || matches!(
+                state.phase,
+                RecoveryPhase::ActiveRequest
+                    | RecoveryPhase::ToolStepComplete
+                    | RecoveryPhase::ReservedRecovery
+                    | RecoveryPhase::CommittingRecovery
+            )
+            || state
+                .usage_limit
+                .as_ref()
+                .is_some_and(|candidate| candidate.has_current_evidence(now))
+            || now.saturating_duration_since(state.updated_at) <= RECOVERY_STATE_TTL
+    });
+}
+
 fn reset_automatic_state(state: &mut RecoveryState, reset_budget: bool) {
     if reset_budget {
         state.submitted = 0;
@@ -506,6 +663,12 @@ fn make_automatic_budget_dormant(state: &mut RecoveryState) {
     state.reservation_intent = None;
     state.commit_charged = false;
     state.updated_at = Instant::now();
+}
+
+fn mark_terminal_failure(state: &mut RecoveryState, now: Instant) {
+    make_automatic_budget_dormant(state);
+    state.phase = RecoveryPhase::TerminalFailure;
+    state.updated_at = now;
 }
 
 fn has_owner_transaction_for_current_epoch(state: &RecoveryState) -> bool {
@@ -894,17 +1057,6 @@ pub(crate) fn reconcile_owner_accepted_turn(
     persist_states(&mut states)
 }
 
-fn prune_stale_recovery_states(states: &mut HashMap<String, RecoveryState>, now: Instant) {
-    states.retain(|_, state| {
-        !state.continuations.is_empty()
-            || state
-                .usage_limit
-                .as_ref()
-                .is_some_and(|candidate| candidate.has_current_observation(now))
-            || now.duration_since(state.updated_at) <= RECOVERY_STATE_TTL
-    });
-}
-
 fn reserve_recovery(context: &TurnRecoveryContext) -> Option<u32> {
     ensure_owner_ledger_loaded();
     if !context.desktop_eligible
@@ -918,7 +1070,17 @@ fn reserve_recovery(context: &TurnRecoveryContext) -> Option<u32> {
     let mut states = recovery_states().lock().ok()?;
     prune_stale_recovery_states(&mut states, now);
     let state = states.entry(context.desktop_thread_id.clone()).or_default();
-    if has_owner_transaction_for_current_epoch(state)
+    let attempt = reserve_recovery_state(state, context, now)?;
+    persist_states(&mut states).then_some(attempt)
+}
+
+fn reserve_recovery_state(
+    state: &mut RecoveryState,
+    context: &TurnRecoveryContext,
+    now: Instant,
+) -> Option<u32> {
+    if exact_recovery_model(&context.desktop_model).is_none()
+        || has_owner_transaction_for_current_epoch(state)
         || state.continuations.values().any(|operation| {
             operation.status == OwnerContinuationStatus::Committing
                 || operation.superseded_auto_recovery_id.as_deref()
@@ -932,11 +1094,13 @@ fn reserve_recovery(context: &TurnRecoveryContext) -> Option<u32> {
     {
         return None;
     }
-    if state.phase == RecoveryPhase::AwaitingContinuation
-        && state
-            .tracked
-            .as_ref()
-            .is_some_and(|tracked| tracked.recovery_id == context.recovery_id)
+    if matches!(
+        state.phase,
+        RecoveryPhase::AwaitingContinuation | RecoveryPhase::TerminalFailure
+    ) && state
+        .tracked
+        .as_ref()
+        .is_some_and(|tracked| tracked.recovery_id == context.recovery_id)
     {
         return None;
     }
@@ -969,8 +1133,7 @@ fn reserve_recovery(context: &TurnRecoveryContext) -> Option<u32> {
     state.reservation_intent = Some(ContinuationIntent::AutoRecovery);
     state.commit_charged = false;
     state.updated_at = now;
-    let attempt = state.submitted.saturating_add(1);
-    persist_states(&mut states).then_some(attempt)
+    Some(state.submitted.saturating_add(1))
 }
 
 // Test-only simulation/cleanup. Runtime completions must carry their observed context.
@@ -990,79 +1153,26 @@ pub(crate) fn mark_turn_completed(session_id: &str) {
 }
 
 pub(crate) fn mark_observed_turn_completed(context: &TurnRecoveryContext) {
-    finish_observed_turn(context, false);
+    settle_observed_turn(context, true);
 }
 
-pub(super) fn finish_observed_turn(context: &TurnRecoveryContext, deferred_usage_limit: bool) {
-    if let Ok(mut states) = recovery_states().lock() {
-        let owned = states.get(&context.desktop_thread_id).is_some_and(|state| {
-            state.phase != RecoveryPhase::AwaitingContinuation
-                && state.tracked_epoch.as_deref() == Some(state.action_epoch.as_str())
-                && state
-                    .tracked
-                    .as_ref()
-                    .is_some_and(|tracked| tracked.recovery_id == context.recovery_id)
-        });
-        if owned {
-            let state = states.get_mut(&context.desktop_thread_id).unwrap();
-            let candidate = if deferred_usage_limit {
-                UsageLimitCandidate::from_active_proxy_turn(state, context, Instant::now())
-            } else {
-                None
-            };
-            if let Some(candidate) = candidate {
-                state.usage_limit = Some(candidate);
-            } else if state.usage_limit.as_ref().is_some_and(|candidate| {
-                context.desktop_turn_id.as_deref() == Some(candidate.turn.turn_id.as_str())
-            }) {
-                state.usage_limit = None;
-            }
-            reset_automatic_state(state, true);
-            if state.continuations.is_empty() && state.usage_limit.is_none() {
-                states.remove(&context.desktop_thread_id);
-            }
-            persist_states(&mut states);
-        }
-    }
-}
-
-fn mark_observed_tool_step_completed(context: &TurnRecoveryContext) {
-    if let Ok(mut states) = recovery_states().lock() {
-        if let Some(state) = states.get_mut(&context.desktop_thread_id) {
-            if state.phase != RecoveryPhase::AwaitingContinuation
-                && state.tracked_epoch.as_deref() == Some(state.action_epoch.as_str())
-                && state
-                    .tracked
-                    .as_ref()
-                    .is_some_and(|tracked| tracked.recovery_id == context.recovery_id)
-            {
-                state.phase = RecoveryPhase::ToolStepComplete;
-                state.updated_at = Instant::now();
-                persist_states(&mut states);
-            }
-        }
-    }
-}
-
-fn retire_uninspectable_stream(context: &TurnRecoveryContext) {
+fn settle_observed_turn(context: &TurnRecoveryContext, reset_budget: bool) {
     let Ok(mut states) = recovery_states().lock() else {
         return;
     };
     let Some(state) = states.get_mut(&context.desktop_thread_id) else {
         return;
     };
-    if state.phase != RecoveryPhase::ActiveRequest
-        || state.tracked_epoch.as_deref() != Some(state.action_epoch.as_str())
-        || state
-            .tracked
-            .as_ref()
-            .is_none_or(|tracked| tracked.recovery_id != context.recovery_id)
-    {
+    if !owns_observed_turn(state, context) {
         return;
     }
-    // An unreadable event might contain a success or a permanent failure. Do
-    // not leave crash-recovery evidence, but do not refund earlier attempts.
-    if state.submitted > 0 {
+    state.usage_limit = None;
+    if reset_budget {
+        state.submitted = 0;
+    }
+    if context.desktop_turn_id.is_some() || state.submitted > 0 {
+        // Do not let an old native failed snapshot override a known success,
+        // cancellation, or unknown result for this very turn.
         make_automatic_budget_dormant(state);
     } else {
         reset_automatic_state(state, false);
@@ -1071,6 +1181,25 @@ fn retire_uninspectable_stream(context: &TurnRecoveryContext) {
         }
     }
     persist_states(&mut states);
+}
+
+fn mark_observed_tool_step_completed(context: &TurnRecoveryContext) {
+    if let Ok(mut states) = recovery_states().lock() {
+        if let Some(state) = states.get_mut(&context.desktop_thread_id) {
+            if owns_active_proxy_turn(state, context) {
+                state.phase = RecoveryPhase::ToolStepComplete;
+                state.tool_step_completed_at_ms = Some(chrono::Utc::now().timestamp_millis());
+                state.updated_at = Instant::now();
+                persist_states(&mut states);
+            }
+        }
+    }
+}
+
+pub(super) fn retire_uninspectable_response(context: &TurnRecoveryContext) {
+    // Unreadable bytes might contain a success, a cancellation, or a pending
+    // result. Retire replay eligibility without refunding automatic attempts.
+    settle_observed_turn(context, false);
 }
 
 /// Every unproven user input is a new native action epoch. A literal continue
@@ -1098,21 +1227,20 @@ pub(crate) fn begin_turn(session_id: &str, preserve_spent_budget: bool) {
 }
 
 fn recovery_is_active(context: &TurnRecoveryContext) -> bool {
-    recovery_states()
+    recovery_is_active_in(recovery_states(), context)
+}
+
+fn recovery_is_active_in(
+    state_lock: &Mutex<RecoveryStates>,
+    context: &TurnRecoveryContext,
+) -> bool {
+    state_lock
         .lock()
         .ok()
         .and_then(|states| {
             states.get(&context.desktop_thread_id).map(|state| {
-                matches!(
-                    state.phase,
-                    RecoveryPhase::ReservedRecovery | RecoveryPhase::CommittingRecovery
-                ) && state.reservation_epoch.as_deref() == Some(state.action_epoch.as_str())
-                    && state.reservation_intent == Some(ContinuationIntent::AutoRecovery)
+                state.owns_automatic_reservation(context)
                     && !has_owner_transaction_for_current_epoch(state)
-                    && state
-                        .tracked
-                        .as_ref()
-                        .is_some_and(|tracked| tracked.recovery_id == context.recovery_id)
             })
         })
         .unwrap_or(false)
@@ -1136,13 +1264,8 @@ fn authorize_reserved_recovery_with(
         return false;
     };
     if state.phase != RecoveryPhase::ReservedRecovery
-        || state.reservation_epoch.as_deref() != Some(state.action_epoch.as_str())
-        || state.reservation_intent != Some(ContinuationIntent::AutoRecovery)
+        || !state.owns_automatic_reservation(context)
         || has_owner_transaction_for_current_epoch(state)
-        || state
-            .tracked
-            .as_ref()
-            .is_none_or(|tracked| tracked.recovery_id != context.recovery_id)
     {
         return false;
     }
@@ -1164,12 +1287,7 @@ fn recovery_commit_started(context: &TurnRecoveryContext) -> bool {
     recovery_states().lock().ok().is_some_and(|states| {
         states.get(&context.desktop_thread_id).is_some_and(|state| {
             state.phase == RecoveryPhase::CommittingRecovery
-                && state.reservation_epoch.as_deref() == Some(state.action_epoch.as_str())
-                && state.reservation_intent == Some(ContinuationIntent::AutoRecovery)
-                && state
-                    .tracked
-                    .as_ref()
-                    .is_some_and(|tracked| tracked.recovery_id == context.recovery_id)
+                && state.owns_automatic_reservation(context)
         })
     })
 }
@@ -1184,13 +1302,7 @@ fn release_refused_recovery_commit(context: &TurnRecoveryContext) {
     let Some(state) = states.get_mut(&context.desktop_thread_id) else {
         return;
     };
-    if state.phase == RecoveryPhase::CommittingRecovery
-        && state.reservation_epoch.as_deref() == Some(state.action_epoch.as_str())
-        && state.reservation_intent == Some(ContinuationIntent::AutoRecovery)
-        && state
-            .tracked
-            .as_ref()
-            .is_some_and(|tracked| tracked.recovery_id == context.recovery_id)
+    if state.phase == RecoveryPhase::CommittingRecovery && state.owns_automatic_reservation(context)
     {
         state.phase = RecoveryPhase::ReservedRecovery;
         if state.commit_charged {
@@ -1209,18 +1321,19 @@ fn finish_reserved_recovery(context: &TurnRecoveryContext, submitted: bool) -> u
     let Some(state) = states.get_mut(&context.desktop_thread_id) else {
         return 0;
     };
-    if !matches!(
-        state.phase,
-        RecoveryPhase::ReservedRecovery | RecoveryPhase::CommittingRecovery
-    ) || state.reservation_epoch.as_deref() != Some(state.action_epoch.as_str())
-        || state.reservation_intent != Some(ContinuationIntent::AutoRecovery)
-        || state
-            .tracked
-            .as_ref()
-            .is_none_or(|tracked| tracked.recovery_id != context.recovery_id)
-    {
+    if !state.owns_automatic_reservation(context) {
         return state.submitted;
     }
+    let submitted = finish_owned_automatic_reservation(state, submitted, Instant::now());
+    persist_states(&mut states);
+    submitted
+}
+
+fn finish_owned_automatic_reservation(
+    state: &mut RecoveryState,
+    submitted: bool,
+    now: Instant,
+) -> u32 {
     let committed_submission = submitted && state.phase == RecoveryPhase::CommittingRecovery;
     if committed_submission {
         state.usage_limit = None;
@@ -1230,37 +1343,64 @@ fn finish_reserved_recovery(context: &TurnRecoveryContext, submitted: bool) -> u
     if !submitted && state.commit_charged {
         state.submitted = state.submitted.saturating_sub(1);
     }
-    state.phase = if committed_submission {
-        RecoveryPhase::AwaitingContinuation
+    if !submitted && settle_unmutated_proxy_failure(state, now) {
+        return state.submitted;
+    }
+    if committed_submission {
+        make_automatic_budget_dormant(state);
     } else {
-        RecoveryPhase::Idle
-    };
-    state.commit_charged = false;
-    state.reservation_epoch = None;
-    state.reservation_intent = None;
-    state.updated_at = Instant::now();
-    let submitted = state.submitted;
-    persist_states(&mut states);
-    submitted
+        state.phase = RecoveryPhase::Idle;
+        state.commit_charged = false;
+        state.reservation_epoch = None;
+        state.reservation_intent = None;
+        state.updated_at = now;
+    }
+    state.submitted
+}
+
+fn settle_unmutated_proxy_failure(state: &mut RecoveryState, now: Instant) -> bool {
+    if !state.usage_limit.as_ref().is_some_and(|candidate| {
+        state.owns_reserved_proxy_candidate(candidate)
+            && candidate.native_evidence != NativeUsageLimitEvidence::Displaced
+    }) {
+        return false;
+    }
+    // The passive lifetime starts when automatic recovery ends without a
+    // mutation. Keep the original request binding and native receipt age.
+    if let Some(candidate) = state.usage_limit.as_mut() {
+        candidate.proxy_observed_at = Some(now);
+    }
+    mark_terminal_failure(state, now);
+    true
 }
 
 fn cancel_reserved_recovery(context: &TurnRecoveryContext) {
-    let Ok(mut states) = recovery_states().lock() else {
+    cancel_reserved_recovery_with_clock(recovery_states(), context, Instant::now);
+}
+
+fn cancel_reserved_recovery_with_clock(
+    state_lock: &Mutex<RecoveryStates>,
+    context: &TurnRecoveryContext,
+    now: impl Fn() -> Instant,
+) {
+    let Ok(mut states) = state_lock.lock() else {
         return;
     };
     let Some(state) = states.get_mut(&context.desktop_thread_id) else {
         return;
     };
-    if !matches!(
-        state.phase,
-        RecoveryPhase::ReservedRecovery | RecoveryPhase::CommittingRecovery
-    ) || state.reservation_epoch.as_deref() != Some(state.action_epoch.as_str())
-        || state.reservation_intent != Some(ContinuationIntent::AutoRecovery)
-        || state
-            .tracked
-            .as_ref()
-            .is_none_or(|tracked| tracked.recovery_id != context.recovery_id)
+    // Policy or lease cancellation is not proof of a no-mutation outcome
+    // once the renderer was authorized to commit.
+    if state.phase != RecoveryPhase::ReservedRecovery
+        || state.commit_charged
+        || !state.owns_automatic_reservation(context)
     {
+        return;
+    }
+    if RECOVERY_STORAGE_HEALTHY.load(Ordering::SeqCst)
+        && settle_unmutated_proxy_failure(state, now())
+    {
+        persist_states(&mut states);
         return;
     }
     if state.submitted > 0 {
@@ -1268,7 +1408,7 @@ fn cancel_reserved_recovery(context: &TurnRecoveryContext) {
         state.reservation_epoch = None;
         state.reservation_intent = None;
         state.commit_charged = false;
-        state.updated_at = Instant::now();
+        state.updated_at = now();
     } else {
         reset_automatic_state(state, false);
         if state.continuations.is_empty() && state.usage_limit.is_none() {
@@ -1346,13 +1486,15 @@ pub(crate) fn track_turn(context: &TurnRecoveryContext) -> TrackedTurn {
         if let Ok(mut states) = recovery_states().lock() {
             let state = states.entry(context.desktop_thread_id.clone()).or_default();
             let can_claim = state.tracked.as_ref().is_none_or(|tracked| {
-                (tracked.recovery_id == context.recovery_id
-                    && state.phase != RecoveryPhase::AwaitingContinuation
-                    && state.tracked_epoch.as_deref() == Some(state.action_epoch.as_str()))
-                    || (tracked.recovery_id != context.recovery_id
-                        && state.phase == RecoveryPhase::AwaitingContinuation
+                if tracked.recovery_id == context.recovery_id {
+                    // A live request can transfer its observer to the final
+                    // response body. A settled or reserved one cannot reopen.
+                    owns_active_proxy_turn(state, context)
+                } else {
+                    (state.phase == RecoveryPhase::AwaitingContinuation
                         && state.tracked_epoch.as_deref() != Some(state.action_epoch.as_str()))
-                    || context.observed_at_ms > tracked.observed_at_ms
+                        || context.observed_at_ms > tracked.observed_at_ms
+                }
             });
             if can_claim {
                 // A tool-only followup is not a new user action, but its exact
@@ -1430,6 +1572,12 @@ fn validate_ledger(ledger: &RecoveryLedger, config_scope: &str) -> bool {
     matches!(ledger.version, 1 | RECOVERY_LEDGER_VERSION)
         && (ledger.version == RECOVERY_LEDGER_VERSION || ledger.continuations.is_empty())
         && ledger.config_scope == config_scope
+        && {
+            let mut thread_ids = std::collections::HashSet::new();
+            ledger.turns.iter().all(|turn| {
+                turn.thread_id().is_some_and(|id| thread_ids.insert(id)) && turn.is_valid()
+            })
+        }
         && ledger.continuations.iter().all(|entry| {
             valid_continuation_identifier(&entry.thread_id)
                 && entry.transaction.intent == ContinuationIntent::OwnerContinue
@@ -1465,7 +1613,7 @@ fn validate_ledger(ledger: &RecoveryLedger, config_scope: &str) -> bool {
         }
 }
 
-fn import_owner_continuations(ledger: &RecoveryLedger) {
+fn import_startup_recovery_evidence(ledger: &RecoveryLedger) {
     if let Ok(mut states) = recovery_states().lock() {
         for entry in &ledger.continuations {
             if entry.transaction.status == OwnerContinuationStatus::Reserved {
@@ -1485,18 +1633,38 @@ fn import_owner_continuations(ledger: &RecoveryLedger) {
                 .entry(transaction.operation_id.clone())
                 .or_insert(transaction);
         }
+        let now = Instant::now();
+        let wall_now_ms = chrono::Utc::now().timestamp_millis();
+        let current_checkpoint =
+            ledger_is_current(ledger, &ledger.config_scope, wall_now_ms / 1000);
         for turn in &ledger.turns {
-            if turn.submitted == 0 {
+            if import_terminal_failure(&mut states, turn, now, wall_now_ms) {
                 continue;
             }
-            let Some(state) = states.get_mut(&turn.context.desktop_thread_id) else {
+            let Some(context) = turn.context.as_ref() else {
                 continue;
             };
-            if state.continuations.is_empty() || state.tracked.is_some() {
+            let possibly_submitted = current_checkpoint
+                && matches!(
+                    turn.phase,
+                    RecoveryPhase::AwaitingContinuation | RecoveryPhase::CommittingRecovery
+                )
+                && (turn.submitted > 0 || turn.phase == RecoveryPhase::CommittingRecovery);
+            if possibly_submitted {
+                states.entry(context.desktop_thread_id.clone()).or_default();
+            }
+            let Some(state) = states.get_mut(&context.desktop_thread_id) else {
+                continue;
+            };
+            if (!possibly_submitted && (turn.submitted == 0 || state.continuations.is_empty()))
+                || state.tracked.is_some()
+            {
                 continue;
             }
-            state.submitted = turn.submitted;
-            state.tracked = Some(turn.context.clone());
+            state.submitted = turn.submitted.saturating_add(u32::from(
+                turn.phase == RecoveryPhase::CommittingRecovery && !turn.commit_charged,
+            ));
+            state.tracked = Some(context.clone());
             state.tracked_epoch = Some(state.action_epoch.clone());
             make_automatic_budget_dormant(state);
         }
@@ -1522,7 +1690,7 @@ fn ensure_owner_ledger_loaded() {
             match loaded {
                 Ok(ledger) => {
                     if let Some(ledger) = &ledger {
-                        import_owner_continuations(ledger);
+                        import_startup_recovery_evidence(ledger);
                     }
                     let _ = STARTUP_LEDGER.set(Mutex::new(ledger));
                 }
@@ -1557,7 +1725,10 @@ pub(crate) fn capture_startup_recovery(
 
 #[derive(Serialize, Deserialize)]
 struct PersistedTurn {
-    context: TurnRecoveryContext,
+    // Admission failures can have an exact header binding without a parsed
+    // request, selected provider or replay context. Never invent those fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    context: Option<TurnRecoveryContext>,
     submitted: u32,
     #[serde(default)]
     phase: RecoveryPhase,
@@ -1565,25 +1736,133 @@ struct PersistedTurn {
     // charges before send so restore must never add the same charge twice.
     #[serde(default)]
     commit_charged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    terminal_failure: Option<PersistedTerminalFailure>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedTerminalFailure {
+    turn: ObservedUsageLimitTurn,
+    failed_at_ms: i64,
+}
+
+impl PersistedTurn {
+    fn thread_id(&self) -> Option<&str> {
+        self.context
+            .as_ref()
+            .map(|context| context.desktop_thread_id.as_str())
+            .or_else(|| {
+                self.terminal_failure
+                    .as_ref()
+                    .map(|failure| failure.turn.thread_id())
+            })
+    }
+
+    fn is_valid(&self) -> bool {
+        match self.terminal_failure.as_ref() {
+            Some(failure) => {
+                self.phase == RecoveryPhase::TerminalFailure
+                    && !self.commit_charged
+                    && failure.turn.is_valid()
+                    && failure.failed_at_ms >= failure.turn.observed_at_ms
+                    && match self.context.as_ref() {
+                        Some(context) => {
+                            context.desktop_thread_id == failure.turn.thread_id
+                                && failure.turn.model.as_deref().is_none_or(|model| {
+                                    context.desktop_eligible
+                                        && context.desktop_turn_id.as_deref()
+                                            == Some(failure.turn.turn_id.as_str())
+                                        && context.observed_at_ms == failure.turn.observed_at_ms
+                                        && context.desktop_model == model
+                                })
+                        }
+                        None => self.submitted == 0 && failure.turn.model.is_none(),
+                    }
+            }
+            None => self.context.is_some(),
+        }
+    }
+}
+
+fn import_terminal_failure(
+    states: &mut HashMap<String, RecoveryState>,
+    turn: &PersistedTurn,
+    now: Instant,
+    wall_now_ms: i64,
+) -> bool {
+    let Some(failure) = turn.terminal_failure.as_ref().filter(|_| turn.is_valid()) else {
+        return false;
+    };
+    let Ok(age_ms) = u64::try_from(wall_now_ms.saturating_sub(failure.failed_at_ms)) else {
+        return false;
+    };
+    let age = Duration::from_millis(age_ms);
+    let Some(proxy_observed_at) = now.checked_sub(age).filter(|_| age <= RECOVERY_STATE_TTL) else {
+        return false;
+    };
+    let state = states.entry(failure.turn.thread_id.clone()).or_default();
+    if state.phase != RecoveryPhase::Idle || state.tracked.is_some() || state.usage_limit.is_some()
+    {
+        return false;
+    }
+    state.tracked.clone_from(&turn.context);
+    state.tracked_epoch = state.tracked.as_ref().map(|_| state.action_epoch.clone());
+    state.submitted = turn.submitted;
+    state.usage_limit = Some(UsageLimitCandidate {
+        turn: failure.turn.clone(),
+        proxy_observed_at: Some(proxy_observed_at),
+        native_evidence: NativeUsageLimitEvidence::Absent,
+    });
+    mark_terminal_failure(state, now);
+    true
 }
 
 fn ledger_from_states(states: &HashMap<String, RecoveryState>) -> RecoveryLedger {
-    ledger_from_states_at(states, Instant::now())
+    ledger_from_states_at(
+        states,
+        Instant::now(),
+        chrono::Utc::now().timestamp_millis(),
+    )
 }
 
-fn ledger_from_states_at(states: &HashMap<String, RecoveryState>, now: Instant) -> RecoveryLedger {
+fn ledger_from_states_at(
+    states: &HashMap<String, RecoveryState>,
+    now: Instant,
+    wall_now_ms: i64,
+) -> RecoveryLedger {
     RecoveryLedger {
         version: RECOVERY_LEDGER_VERSION,
         config_scope: crate::process_identity::config_scope_fingerprint(),
-        saved_at: chrono::Utc::now().timestamp(),
+        saved_at: wall_now_ms / 1000,
         turns: states
             .values()
             .filter_map(|state| {
-                let context = state.tracked.as_ref()?;
-                (now.saturating_duration_since(state.updated_at) <= RECOVERY_STATE_TTL
-                    || (state.submitted > 0 && !state.continuations.is_empty()))
-                .then(|| PersistedTurn {
-                    context: context.clone(),
+                let terminal_failure = (state.phase == RecoveryPhase::TerminalFailure)
+                    .then(|| state.terminal_proxy_candidate(now))
+                    .flatten()
+                    .and_then(|candidate| {
+                        let failed_at_ms = wall_now_ms.saturating_sub(
+                            now.saturating_duration_since(candidate.proxy_observed_at?)
+                                .as_millis() as i64,
+                        );
+                        (failed_at_ms >= candidate.turn.observed_at_ms).then(|| {
+                            PersistedTerminalFailure {
+                                turn: candidate.turn.clone(),
+                                failed_at_ms,
+                            }
+                        })
+                    });
+                // A pending or uncertain mutation never becomes a terminal ticket.
+                if terminal_failure.is_none()
+                    && (state.tracked.is_none()
+                        || (now.saturating_duration_since(state.updated_at) > RECOVERY_STATE_TTL
+                            && (state.submitted == 0 || state.continuations.is_empty())))
+                {
+                    return None;
+                }
+                Some(PersistedTurn {
+                    context: state.tracked.clone(),
                     submitted: state.submitted,
                     phase: if state.phase == RecoveryPhase::Idle && state.usage_limit.is_some() {
                         RecoveryPhase::AwaitingContinuation
@@ -1591,6 +1870,7 @@ fn ledger_from_states_at(states: &HashMap<String, RecoveryState>, now: Instant) 
                         state.phase
                     },
                     commit_charged: state.commit_charged,
+                    terminal_failure,
                 })
             })
             .collect(),
@@ -1728,17 +2008,35 @@ fn refresh_recovery_lease(
 }
 
 fn retire_automatic_scheduling_for_exit(state: &mut RecoveryState) -> bool {
-    if !state.continuations.is_empty() && state.submitted > 0 && state.tracked.is_some() {
+    let now = Instant::now();
+    let keep_terminal =
+        state.phase == RecoveryPhase::TerminalFailure && state.has_terminal_proxy_evidence(now);
+    let terminal = keep_terminal.then(|| state.usage_limit.take()).flatten();
+    let keep_budget = state.submitted > 0
+        && state.tracked.is_some()
+        && (!state.continuations.is_empty()
+            || (now.saturating_duration_since(state.updated_at) <= RECOVERY_STATE_TTL
+                && matches!(
+                    state.phase,
+                    RecoveryPhase::CommittingRecovery | RecoveryPhase::AwaitingContinuation
+                )));
+    if keep_terminal {
+        mark_terminal_failure(state, now);
+    } else if keep_budget {
         make_automatic_budget_dormant(state);
     } else {
         reset_automatic_state(state, true);
     }
     advance_action_epoch(state);
-    !state.continuations.is_empty()
+    if let Some(mut terminal) = terminal {
+        terminal.native_evidence = NativeUsageLimitEvidence::Absent;
+        state.usage_limit = Some(terminal);
+    }
+    keep_terminal || keep_budget || !state.continuations.is_empty()
 }
 
-/// An explicit exit retires automatic crash scheduling, not durable owner
-/// mutation evidence. A malformed document is preserved without overwriting it.
+/// An explicit exit retires automatic crash scheduling, not exact passive
+/// failures or durable owner mutation evidence. Preserve malformed documents.
 pub(crate) fn clear_persisted_recovery() {
     ensure_owner_ledger_loaded();
     if let Ok(mut states) = recovery_states().lock() {
@@ -1758,17 +2056,23 @@ fn should_skip_reserved_only_turn(
     continuations: &[PersistedContinuation],
 ) -> bool {
     if turn.submitted != 0
-        || turn.phase != RecoveryPhase::AwaitingContinuation
+        || !matches!(
+            turn.phase,
+            RecoveryPhase::AwaitingContinuation | RecoveryPhase::TerminalFailure
+        )
         || turn.commit_charged
     {
         return false;
     }
-    let Some(desktop_turn_id) = turn.context.desktop_turn_id.as_deref() else {
+    let Some(context) = &turn.context else {
+        return false;
+    };
+    let Some(desktop_turn_id) = context.desktop_turn_id.as_deref() else {
         return false;
     };
     let same_thread = continuations
         .iter()
-        .filter(|entry| entry.thread_id == turn.context.desktop_thread_id);
+        .filter(|entry| entry.thread_id == context.desktop_thread_id);
     let mut found_owner_evidence = false;
     for entry in same_thread {
         if entry.transaction.status != OwnerContinuationStatus::Reserved {
@@ -1817,7 +2121,9 @@ fn restore_ledger(ledger: Option<RecoveryLedger>, budget: u32, db: &crate::datab
             // observation of the same thread and turn.
             continue;
         }
-        let mut context = turn.context;
+        let Some(mut context) = turn.context else {
+            continue;
+        };
         let submitted = turn.submitted.saturating_add(u32::from(
             turn.phase == RecoveryPhase::CommittingRecovery && !turn.commit_charged,
         ));
@@ -1826,7 +2132,9 @@ fn restore_ledger(ledger: Option<RecoveryLedger>, budget: u32, db: &crate::datab
         }
         let dormant = matches!(
             turn.phase,
-            RecoveryPhase::AwaitingContinuation | RecoveryPhase::CommittingRecovery
+            RecoveryPhase::AwaitingContinuation
+                | RecoveryPhase::TerminalFailure
+                | RecoveryPhase::CommittingRecovery
         ) || (submitted > 0 && (budget == 0 || submitted >= context.max_recoveries));
         let provider_matches = db
             .get_provider_by_id(&context.durable_provider_id, "codex")
@@ -1858,7 +2166,9 @@ fn restore_ledger(ledger: Option<RecoveryLedger>, budget: u32, db: &crate::datab
                 continue;
             }
             state.submitted = submitted;
-            state.phase = if dormant {
+            state.phase = if turn.phase == RecoveryPhase::TerminalFailure {
+                RecoveryPhase::TerminalFailure
+            } else if dormant {
                 RecoveryPhase::AwaitingContinuation
             } else {
                 RecoveryPhase::Idle
@@ -1973,7 +2283,13 @@ fn recovery_policy_allows_attempt(
     next_attempt > 0 && next_attempt <= context.max_recoveries && next_attempt <= current_budget
 }
 
-pub(crate) fn forward_error_is_recoverable(error: &super::error::ProxyError) -> bool {
+// Automatic continuation has a narrower policy than a deliberate ribbon action.
+// In particular, an upstream operation whose result is unknown must not start
+// another turn by either path.
+fn forward_recovery_decision(
+    error: &super::error::ProxyError,
+    reason: &'static str,
+) -> RecoveryDecision {
     use super::error::ProxyError;
     match error {
         ProxyError::ForwardFailed(_)
@@ -1983,18 +2299,187 @@ pub(crate) fn forward_error_is_recoverable(error: &super::error::ProxyError) -> 
         | ProxyError::NoAvailableProvider
         | ProxyError::AdmissionQueueTimeout { .. }
         | ProxyError::MaxRetriesExceeded
-        | ProxyError::ProviderUnhealthy(_) => true,
-        ProxyError::UpstreamError { status, body } => {
-            let permanent = body
-                .as_deref()
-                .and_then(terminal_error_code_from_body)
-                .is_some();
-            !permanent && super::providers::codex_terminal::http_error_status_is_retryable(*status)
-        }
-        // ResponsePending is an unknown still-running upstream operation;
-        // neither a replay nor a new turn may duplicate it.
-        _ => false,
+        | ProxyError::ProviderUnhealthy(_) => RecoveryDecision::Recover(reason),
+        ProxyError::UpstreamError {
+            status,
+            body: Some(body),
+        } => final_http_recovery_decision(*status, body.as_bytes(), false, true, reason),
+        // The forwarder represents an inspected, empty body as Some("").
+        // None means the error entity was not readable; it may hide a veto.
+        ProxyError::UpstreamError { body: None, .. } => RecoveryDecision::Ignore,
+        ProxyError::NoProvidersConfigured
+        | ProxyError::DatabaseError(_)
+        | ProxyError::ConfigError(_)
+        | ProxyError::TransformError(_)
+        | ProxyError::InvalidRequest(_)
+        | ProxyError::AuthError(_)
+        | ProxyError::RequestHealthBlocked(_)
+        | ProxyError::Internal(_)
+        | ProxyError::ResponseBodyTooLarge(_) => RecoveryDecision::Manual,
+        ProxyError::ResponsePending(_)
+        | ProxyError::AlreadyRunning
+        | ProxyError::NotRunning
+        | ProxyError::BindFailed(_)
+        | ProxyError::StopTimeout
+        | ProxyError::StopFailed(_) => RecoveryDecision::Ignore,
     }
+}
+
+fn recovery_http_status_is_terminal(status: u16) -> bool {
+    (400..600).contains(&status) && status != http::StatusCode::FAILED_DEPENDENCY.as_u16()
+}
+
+#[cfg(test)]
+thread_local! {
+    static FINAL_HTTP_JSON_PARSE_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+pub(super) fn take_final_http_json_parse_work_for_test() -> (usize, usize) {
+    FINAL_HTTP_JSON_PARSE_WORK.with(std::cell::Cell::take)
+}
+
+/// Parse final HTTP error evidence once so adapters can also use the decoded value.
+pub(super) fn parse_final_http_error_json(body: &[u8]) -> serde_json::Result<Value> {
+    #[cfg(test)]
+    FINAL_HTTP_JSON_PARSE_WORK.with(|work| {
+        let (passes, bytes) = work.get();
+        work.set((passes + 1, bytes + body.len()));
+    });
+    serde_json::from_slice(body)
+}
+
+/// Classify a fully received HTTP error before a response adapter can strip
+/// its policy. An empty body is definitive by status, but unreadable JSON
+/// can hide an exclusion or retry veto.
+pub(super) fn final_http_recovery_decision(
+    status: u16,
+    body: &[u8],
+    expects_json: bool,
+    allow_automatic: bool,
+    reason: &'static str,
+) -> RecoveryDecision {
+    if !recovery_http_status_is_terminal(status) || body.len() > MAX_RECOVERY_BODY_BYTES {
+        return RecoveryDecision::Ignore;
+    }
+    match parse_final_http_error_json(body.trim_ascii()) {
+        Ok(payload) => {
+            parsed_final_http_recovery_decision(status, &payload, allow_automatic, reason)
+        }
+        Err(_) => unparsed_final_http_recovery_decision(
+            status,
+            body,
+            expects_json,
+            allow_automatic,
+            reason,
+        ),
+    }
+}
+
+/// A completed body that failed to parse as JSON may be empty or plaintext.
+/// Neither malformed structured data nor an SSE frame is plain-text evidence.
+pub(super) fn unparsed_final_http_recovery_decision(
+    status: u16,
+    body: &[u8],
+    expects_json: bool,
+    allow_automatic: bool,
+    reason: &'static str,
+) -> RecoveryDecision {
+    if !recovery_http_status_is_terminal(status) || body.len() > MAX_RECOVERY_BODY_BYTES {
+        return RecoveryDecision::Ignore;
+    }
+    let body = body.trim_ascii();
+    if body.is_empty() {
+        return parsed_final_http_recovery_decision(status, &Value::Null, allow_automatic, reason);
+    }
+    let stream = body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(body);
+    if expects_json
+        || matches!(body.first(), Some(b'{' | b'[' | b'"'))
+        || stream.split(|byte| *byte == b'\n').any(|line| {
+            let field = line.trim_ascii_end().split(|byte| *byte == b':').next();
+            matches!(field, Some(b"" | b"data" | b"event" | b"id" | b"retry"))
+                && !line.trim_ascii().is_empty()
+        })
+    {
+        return RecoveryDecision::Ignore;
+    }
+    let Ok(plain) = std::str::from_utf8(body) else {
+        return RecoveryDecision::Ignore;
+    };
+    parsed_final_http_recovery_decision(
+        status,
+        &Value::String(plain.to_owned()),
+        allow_automatic,
+        reason,
+    )
+}
+
+/// Apply the same terminal policy to a payload already decoded by an adapter.
+/// Callers must prove framing and enforce MAX_RECOVERY_BODY_BYTES before parsing.
+pub(super) fn parsed_final_http_recovery_decision(
+    status: u16,
+    payload: &Value,
+    allow_automatic: bool,
+    reason: &'static str,
+) -> RecoveryDecision {
+    if !recovery_http_status_is_terminal(status) {
+        return RecoveryDecision::Ignore;
+    }
+    // Forwarded permission responses may include usage-limit wording. The
+    // upstream boundary must honor the stable permission category before the
+    // generic quota/manual policy can publish a recovery candidate.
+    if terminal_error_code("error", payload) == Some("permission_denied")
+        && super::providers::codex_terminal::has_usage_limit_evidence(payload)
+    {
+        return RecoveryDecision::Ignore;
+    }
+    blocking_terminal_decision(
+        "error",
+        payload,
+        reason,
+        allow_automatic && super::providers::codex_terminal::http_error_status_is_retryable(status),
+        status == http::StatusCode::FORBIDDEN.as_u16(),
+    )
+}
+
+fn blocking_terminal_decision(
+    event_name: &str,
+    payload: &Value,
+    reason: &'static str,
+    automatic_allowed: bool,
+    auth_status: bool,
+) -> RecoveryDecision {
+    if terminal_excludes_manual_continuation(event_name, payload) {
+        return RecoveryDecision::Ignore;
+    }
+    let temporary = is_retryable_usage_limit_payload(payload);
+    if deferred_usage_limit_period(event_name, payload).is_some()
+        || (temporary && auth_status)
+        || (!temporary && is_deferred_usage_limit(event_name, payload))
+    {
+        return RecoveryDecision::DeferredUsageLimit;
+    }
+    // An upstream `retryable: false` (or canonical non-retryable code/message)
+    // is authoritative even when the transport status is normally retryable.
+    // Preserve a manual ribbon candidate, but never turn an explicit refusal
+    // into an automatic prompt replay.
+    if explicit_retry_decision(payload) == Some(false) {
+        return RecoveryDecision::Manual;
+    }
+    match terminal_error_code(event_name, payload) {
+        None if automatic_allowed => RecoveryDecision::Recover(reason),
+        // Do not promote an ambiguous quota/billing reply to an exact usage limit.
+        Some("insufficient_quota") => RecoveryDecision::Ignore,
+        _ => RecoveryDecision::Manual,
+    }
+}
+
+#[cfg(test)]
+fn forward_error_is_recoverable(error: &super::error::ProxyError) -> bool {
+    matches!(
+        forward_recovery_decision(error, "test"),
+        RecoveryDecision::Recover(_)
+    )
 }
 
 pub(crate) fn handle_recovery_forward_error(
@@ -2002,77 +2487,117 @@ pub(crate) fn handle_recovery_forward_error(
     error: &super::error::ProxyError,
     reason: &'static str,
 ) {
-    if forward_error_is_recoverable(error) {
-        if matches!(
-            error,
-            super::error::ProxyError::UpstreamError { body: Some(body), .. }
-                if super::providers::streaming_retry::is_retryable_usage_limit_body(body)
-        ) {
-            record_proxy_usage_limit(&context);
-        }
-        schedule_turn_recovery(context, reason);
-    } else {
-        let manual_usage_limit = matches!(
-            error,
-            super::error::ProxyError::UpstreamError { status, body: Some(body) }
-                if {
-                    let payload = terminal_error_payload(body);
-                    is_deferred_usage_limit("error", &payload)
-                        || (*status == 403 && is_retryable_usage_limit_payload(&payload))
-                }
-        );
-        finish_observed_turn(&context, manual_usage_limit);
-    }
+    apply_recovery_decision(&context, forward_recovery_decision(error, reason));
 }
 
-/// Observe an authoritative upstream usage limit before an adapter can strip
-/// its evidence. A handled response must bypass the final response observer
-/// for the same request so it cannot reopen or clear the completed turn.
-pub(crate) fn observe_recovery_forward_response(
+/// Record one terminal result for the currently owned request. Registering
+/// evidence and deciding whether an automatic attempt owns the turn are one
+/// transition: a poll cannot publish a clickable ticket between the two.
+fn observe_final_blocking_failure(
     context: &TurnRecoveryContext,
-    status: http::StatusCode,
-    body: &[u8],
-) -> bool {
-    if !matches!(
-        status,
-        http::StatusCode::FORBIDDEN | http::StatusCode::TOO_MANY_REQUESTS
-    ) {
-        return false;
-    }
-    let body = String::from_utf8_lossy(body);
-    let payload = terminal_error_payload(&body);
-    if is_deferred_usage_limit("error", &payload) {
-        finish_observed_turn(context, true);
-    } else if is_retryable_usage_limit_payload(&payload) {
-        if status == http::StatusCode::TOO_MANY_REQUESTS {
-            record_proxy_usage_limit(context);
-            schedule_turn_recovery(context.clone(), "upstream_usage_limit_response");
-        } else {
-            finish_observed_turn(context, true);
+    automatic_reason: Option<&'static str>,
+) {
+    let next_attempt = {
+        let Ok(mut states) = recovery_states().lock() else {
+            return;
+        };
+        let Some(state) = states.get_mut(&context.desktop_thread_id) else {
+            return;
+        };
+        if !owns_active_proxy_turn(state, context) {
+            return;
         }
-    } else {
-        return false;
+        let now = Instant::now();
+        state.usage_limit = UsageLimitCandidate::from_active_proxy_turn(state, context, now);
+        let next_attempt =
+            automatic_reason.and_then(|_| reserve_recovery_state(state, context, now));
+        if next_attempt.is_none() {
+            // A final error does not refund the cap or admit a second callback
+            // for this request. A new user action advances the epoch instead.
+            if state.usage_limit.is_some() && context.desktop_turn_id.is_some() {
+                // Preserve a distinct, persisted definitive failure. It is
+                // eligible for an exact native/manual ribbon projection but
+                // can never be mistaken for an interrupted request on restart.
+                mark_terminal_failure(state, now);
+            } else if context.desktop_turn_id.is_some() || state.submitted > 0 {
+                make_automatic_budget_dormant(state);
+            } else {
+                reset_automatic_state(state, false);
+                if state.continuations.is_empty() {
+                    states.remove(&context.desktop_thread_id);
+                }
+            }
+        }
+        if persist_states(&mut states) {
+            next_attempt
+        } else {
+            // No task was dispatched if the reservation could not be saved.
+            if next_attempt.is_some() {
+                if let Some(state) = states.get_mut(&context.desktop_thread_id) {
+                    make_automatic_budget_dormant(state);
+                }
+            }
+            None
+        }
+    };
+    if let Some(reason) = automatic_reason {
+        dispatch_reserved_recovery(context, reason, next_attempt);
     }
-    true
 }
 
-fn record_proxy_usage_limit(context: &TurnRecoveryContext) {
-    let Ok(mut states) = recovery_states().lock() else {
-        return;
+/// A locally rejected Responses request has no upstream retry to await and no
+/// usable body/provider binding for automatic recovery. Its verified header
+/// identity can only corroborate a fresh, exact native main-chat failure.
+pub(super) fn observe_final_request_admission_failure(
+    thread_id: &str,
+    turn_id: &str,
+    observed_at_ms: i64,
+) {
+    let turn = ObservedUsageLimitTurn {
+        thread_id: thread_id.to_owned(),
+        turn_id: turn_id.to_owned(),
+        model: None,
+        observed_at_ms,
     };
-    let Some(state) = states.get_mut(&context.desktop_thread_id) else {
+    if !turn.is_valid() {
         return;
-    };
-    let now = Instant::now();
-    let Some(candidate) = UsageLimitCandidate::from_active_proxy_turn(state, context, now) else {
-        return;
-    };
-    // The running request reached a terminal failure. Its Drop must retain
-    // the click candidate independently of the automatic retry budget.
-    state.phase = RecoveryPhase::Idle;
-    state.usage_limit = Some(candidate);
-    state.updated_at = now;
-    persist_states(&mut states);
+    }
+    ensure_owner_ledger_loaded();
+    if let Ok(mut states) = recovery_states().lock() {
+        let now = Instant::now();
+        prune_stale_recovery_states(&mut states, now);
+        let state = states.entry(turn.thread_id.clone()).or_default();
+        if matches!(
+            state.phase,
+            RecoveryPhase::ActiveRequest
+                | RecoveryPhase::ReservedRecovery
+                | RecoveryPhase::CommittingRecovery
+        ) || state.tracked.as_ref().is_some_and(|tracked| {
+            tracked.observed_at_ms > observed_at_ms
+                || (state.phase == RecoveryPhase::AwaitingContinuation
+                    && tracked.desktop_turn_id.as_deref() == Some(turn_id))
+        }) || state.usage_limit.as_ref().is_some_and(|candidate| {
+            candidate.turn.observed_at_ms >= observed_at_ms
+                || (candidate.turn.turn_id == turn_id && candidate.has_current_observation(now))
+        }) {
+            // A second, malformed request cannot displace active retries, an
+            // uncertain/settled mutation, or stronger evidence for this turn.
+            return;
+        }
+        state.usage_limit = Some(UsageLimitCandidate {
+            turn,
+            proxy_observed_at: Some(now),
+            native_evidence: NativeUsageLimitEvidence::Absent,
+        });
+        mark_terminal_failure(state, now);
+        persist_states(&mut states);
+    }
+}
+
+pub(super) fn observe_final_turn_interruption(context: &TurnRecoveryContext, reason: &'static str) {
+    // This is downstream of request replay. Starting a new turn here never
+    // replays tool calls or text from the failed request.
+    observe_final_blocking_failure(context, Some(reason));
 }
 
 impl ObservedUsageLimitTurn {
@@ -2083,9 +2608,10 @@ impl ObservedUsageLimitTurn {
     pub(crate) fn is_valid(&self) -> bool {
         valid_continuation_identifier(&self.thread_id)
             && valid_continuation_identifier(&self.turn_id)
-            && self.model.as_deref().is_none_or(|model| {
-                valid_continuation_identifier(model) && !model.eq_ignore_ascii_case("unknown")
-            })
+            && self
+                .model
+                .as_deref()
+                .is_none_or(|model| exact_recovery_model(model).is_some())
             && self.observed_at_ms > 0
     }
 
@@ -2094,12 +2620,22 @@ impl ObservedUsageLimitTurn {
     }
 }
 
-pub(crate) fn proxy_usage_limit_turns() -> Vec<ProxyUsageLimitTurn> {
+pub(crate) fn proxy_recovery_scan_turns() -> Vec<ProxyRecoveryScanTurn> {
     ensure_owner_ledger_loaded();
     recovery_states()
         .lock()
-        .map(|states| states.proxy_usage_limit_turns())
+        .map(|states| states.proxy_recovery_scan_turns())
         .unwrap_or_default()
+}
+
+// Tests that only assert ticket identity use the receipt shape. Production scans
+// keep the additional trusted request-model evidence in the outbound wrapper.
+#[cfg(test)]
+pub(crate) fn proxy_usage_limit_turns() -> Vec<ProxyUsageLimitTurn> {
+    proxy_recovery_scan_turns()
+        .into_iter()
+        .map(|scan| scan.turn)
+        .collect()
 }
 
 pub(crate) fn replace_native_usage_limit_candidates(snapshot: Option<NativeUsageLimitSnapshot>) {
@@ -2107,7 +2643,9 @@ pub(crate) fn replace_native_usage_limit_candidates(snapshot: Option<NativeUsage
     let Ok(mut states) = recovery_states().lock() else {
         return;
     };
-    states.apply_native_usage_limit_snapshot(snapshot);
+    if states.apply_native_usage_limit_snapshot(snapshot) {
+        persist_states(&mut states);
+    }
 }
 
 pub(crate) fn clear_native_usage_limit_candidates() {
@@ -2119,19 +2657,21 @@ pub(crate) fn clear_native_usage_limit_candidates() {
 }
 
 impl RecoveryStates {
-    fn proxy_usage_limit_turns(&self) -> Vec<ProxyUsageLimitTurn> {
-        self.proxy_usage_limit_turns_at(Instant::now())
+    fn proxy_recovery_scan_turns(&self) -> Vec<ProxyRecoveryScanTurn> {
+        self.proxy_recovery_scan_turns_at(Instant::now())
     }
 
-    fn proxy_usage_limit_turns_at(&self, now: Instant) -> Vec<ProxyUsageLimitTurn> {
+    fn proxy_recovery_scan_turns_at(&self, now: Instant) -> Vec<ProxyRecoveryScanTurn> {
         self.threads
             .values()
-            .filter_map(|state| state.usage_limit.as_ref())
-            .filter(|candidate| candidate.has_current_proxy_observation(now))
-            .map(|candidate| ProxyUsageLimitTurn {
-                thread_id: candidate.turn.thread_id.clone(),
-                turn_id: candidate.turn.turn_id.clone(),
-                observed_at_ms: candidate.turn.observed_at_ms,
+            .filter_map(|state| state.proxy_candidate_for_native_scan(now))
+            .map(|candidate| ProxyRecoveryScanTurn {
+                turn: ProxyUsageLimitTurn {
+                    thread_id: candidate.turn.thread_id.clone(),
+                    turn_id: candidate.turn.turn_id.clone(),
+                    observed_at_ms: candidate.turn.observed_at_ms,
+                },
+                request_model: candidate.request_model_for_scan().map(str::to_owned),
             })
             .collect()
     }
@@ -2170,7 +2710,10 @@ impl RecoveryStates {
         );
     }
 
-    fn apply_native_usage_limit_snapshot(&mut self, snapshot: Option<NativeUsageLimitSnapshot>) {
+    fn apply_native_usage_limit_snapshot(
+        &mut self,
+        snapshot: Option<NativeUsageLimitSnapshot>,
+    ) -> bool {
         self.apply_native_usage_limit_snapshot_at(snapshot, Instant::now())
     }
 
@@ -2178,22 +2721,24 @@ impl RecoveryStates {
         &mut self,
         snapshot: Option<NativeUsageLimitSnapshot>,
         now: Instant,
-    ) {
+    ) -> bool {
         let Some(snapshot) = snapshot else {
             // An unavailable scan provides no new thread evidence. Retain
             // existing exact bindings only through their normal expiry.
             self.native_usage_limit_scan = None;
-            return;
+            return false;
         };
         let complete = snapshot.complete;
         let scan_in_progress = snapshot.scan_in_progress;
-        merge_native_usage_limit_candidates_at(&mut self.threads, snapshot, now);
+        let durable_change =
+            merge_native_usage_limit_candidates_at(&mut self.threads, snapshot, now);
         self.native_usage_limit_scan = Some(NativeUsageLimitScanReceipt {
             verified_at: now,
             verified_at_ms: chrono::Utc::now().timestamp_millis(),
             complete,
             scan_in_progress,
         });
+        durable_change
     }
 
     fn clear_native_usage_limit_snapshot(&mut self) {
@@ -2236,14 +2781,27 @@ impl RecoveryStates {
 
 enum UsageLimitScanObservation {
     Native(ObservedUsageLimitTurn),
-    ProxyMainChat,
+    ProxyMainChat {
+        model: String,
+        native: Option<ObservedUsageLimitTurn>,
+    },
     Conflicting,
+}
+
+impl UsageLimitScanObservation {
+    fn native_turn(&self) -> Option<&ObservedUsageLimitTurn> {
+        match self {
+            Self::Native(turn) => Some(turn),
+            Self::ProxyMainChat { native, .. } => native.as_ref(),
+            Self::Conflicting => None,
+        }
+    }
 }
 
 fn merge_native_usage_limit_candidates(
     states: &mut HashMap<String, RecoveryState>,
     snapshot: NativeUsageLimitSnapshot,
-) {
+) -> bool {
     merge_native_usage_limit_candidates_at(states, snapshot, Instant::now())
 }
 
@@ -2251,13 +2809,14 @@ fn merge_native_usage_limit_candidates_at(
     states: &mut HashMap<String, RecoveryState>,
     snapshot: NativeUsageLimitSnapshot,
     now: Instant,
-) {
+) -> bool {
     use UsageLimitScanObservation::{Conflicting, Native, ProxyMainChat};
 
     let NativeUsageLimitSnapshot {
         candidates: turns,
         conflicting_thread_ids,
         stale_proxy_turns,
+        blocked_proxy_turns,
         main_chat_proxy_turns,
         unready_turns,
         complete,
@@ -2289,16 +2848,16 @@ fn merge_native_usage_limit_candidates_at(
         // from another renderer during the same scan.
         observed.insert(thread_id, Conflicting);
     }
+    prune_stale_recovery_states(states, now);
     for confirmation in main_chat_proxy_turns
         .into_iter()
         .filter(ObservedUsageLimitTurn::is_valid_main_chat_proxy_turn)
     {
         let Some(candidate) = states
             .get(&confirmation.thread_id)
-            .and_then(|state| state.usage_limit.as_ref())
+            .and_then(|state| state.proxy_candidate_for_native_scan(now))
             .filter(|candidate| {
-                candidate.has_current_proxy_observation(now)
-                    && candidate.turn.turn_id == confirmation.turn_id
+                candidate.turn.turn_id == confirmation.turn_id
                     && candidate.turn.observed_at_ms == confirmation.observed_at_ms
             })
         else {
@@ -2306,22 +2865,71 @@ fn merge_native_usage_limit_candidates_at(
         };
         // A proxy error identifies the failed request. Only the Desktop
         // read can verify it is a settled turn in a main chat.
-        if candidate.turn.model != confirmation.model {
+        let Some(model) = confirmation.model else {
+            continue;
+        };
+        if candidate
+            .turn
+            .model
+            .as_ref()
+            .is_some_and(|expected| expected != &model)
+        {
             observed.insert(confirmation.thread_id, Conflicting);
             continue;
         }
-        observed
-            .entry(confirmation.thread_id)
-            .and_modify(|previous| {
-                if let Native(turn) = previous {
-                    if turn.turn_id != confirmation.turn_id
-                        || (turn.model.is_some() && turn.model != confirmation.model)
+        use std::collections::hash_map::Entry;
+        match observed.entry(confirmation.thread_id) {
+            Entry::Vacant(entry) => {
+                entry.insert(ProxyMainChat {
+                    model,
+                    native: None,
+                });
+            }
+            Entry::Occupied(mut entry) => {
+                let previous = entry.get_mut();
+                *previous = match std::mem::replace(previous, Conflicting) {
+                    Native(turn)
+                        if turn.turn_id == confirmation.turn_id
+                            && turn.model.as_ref().is_none_or(|native| native == &model) =>
                     {
-                        *previous = Conflicting;
+                        ProxyMainChat {
+                            model,
+                            native: Some(turn),
+                        }
                     }
-                }
+                    ProxyMainChat {
+                        model: peer,
+                        native,
+                    } if peer == model => ProxyMainChat {
+                        model: peer,
+                        native,
+                    },
+                    _ => Conflicting,
+                };
+            }
+        }
+    }
+    for blocked in blocked_proxy_turns {
+        let Some(candidate) = states
+            .get(&blocked.thread_id)
+            .and_then(|state| state.proxy_candidate_for_native_scan(now))
+            .filter(|candidate| blocked.matches_observation(&candidate.turn))
+        else {
+            continue;
+        };
+        if observed
+            .get(&blocked.thread_id)
+            .and_then(UsageLimitScanObservation::native_turn)
+            .is_some_and(|turn| {
+                turn.turn_id != candidate.turn.turn_id
+                    && turn.observed_at_ms > candidate.turn.observed_at_ms
             })
-            .or_insert(ProxyMainChat);
+        {
+            continue;
+        }
+        // An exact fresh peer veto withholds the ribbon, but is not enough
+        // to retire a ticket permanently. A later agreeing scan can restore it.
+        observed.insert(blocked.thread_id, Conflicting);
     }
     for unready in unready_turns
         .into_iter()
@@ -2330,11 +2938,13 @@ fn merge_native_usage_limit_candidates_at(
         let stored = states
             .get(&unready.thread_id)
             .and_then(|state| state.usage_limit.as_ref());
-        let turn = match observed.get(&unready.thread_id) {
-            Some(Native(turn)) => Some(turn),
-            Some(Conflicting) => continue,
-            Some(ProxyMainChat) | None => stored.map(|candidate| &candidate.turn),
-        };
+        let observation = observed.get(&unready.thread_id);
+        if matches!(observation, Some(Conflicting)) {
+            continue;
+        }
+        let turn = observation
+            .and_then(UsageLimitScanObservation::native_turn)
+            .or_else(|| stored.map(|candidate| &candidate.turn));
         let Some(turn) = turn.filter(|turn| turn.turn_id == unready.turn_id) else {
             continue;
         };
@@ -2354,58 +2964,51 @@ fn merge_native_usage_limit_candidates_at(
             observed.insert(unready.thread_id, Conflicting);
         }
     }
+    let mut durable_change = false;
     for stale in stale_proxy_turns {
-        let Some(candidate) = states
-            .get_mut(&stale.thread_id)
-            .and_then(|state| state.usage_limit.as_mut())
-            .filter(|candidate| {
-                candidate.has_current_proxy_observation(now)
-                    && candidate.turn.turn_id == stale.turn_id
-                    && candidate.turn.observed_at_ms == stale.observed_at_ms
-            })
-        else {
+        let Some(state) = states.get_mut(&stale.thread_id) else {
             continue;
         };
-        candidate.native_evidence = NativeUsageLimitEvidence::Displaced;
-    }
-    // A renderer can report the terminal usage-limit failure after CC Switch
-    // has been restarted. The restored ledger may still describe the exact
-    // request as active, which would otherwise block the native observation
-    // forever. Reconcile only an exact, current tracked turn. A mismatched
-    // turn, model, or action epoch must remain blocked by the normal guards.
-    for observation in observed.values() {
-        if let Native(turn) = observation {
-            let Some(state) = states.get_mut(&turn.thread_id) else {
-                continue;
-            };
-            if native_terminal_turn_matches_active_state(state, turn) {
-                reset_automatic_state(state, false);
+        let displaced = state
+            .proxy_candidate_for_native_scan(now)
+            .is_some_and(|candidate| {
+                candidate.native_evidence != NativeUsageLimitEvidence::Displaced
+                    && stale.matches_observation(&candidate.turn)
+            });
+        if displaced {
+            if let Some(candidate) = state.usage_limit.as_mut() {
+                candidate.native_evidence = NativeUsageLimitEvidence::Displaced;
+                durable_change = true;
             }
         }
     }
+    // A renderer snapshot observes native state, not the proxy retry loop.
+    // A live request keeps ownership. A settled tool leg can only be retired
+    // by fresh native failure evidence for that exact action below.
     let reconcile_candidate =
         |state: &mut RecoveryState, observation: Option<&UsageLimitScanObservation>| {
+            let has_proxy_evidence = state.proxy_candidate_for_native_scan(now).is_some();
             let Some(candidate) = state.usage_limit.as_mut() else {
                 return true;
             };
-            let observed_turn = match observation {
-                Some(Native(turn)) => Some(turn),
-                _ => None,
-            };
+            let observed_turn = observation.and_then(UsageLimitScanObservation::native_turn);
             if candidate.native_evidence == NativeUsageLimitEvidence::Displaced
                 && !observed_turn.is_some_and(|turn| {
                     turn.turn_id != candidate.turn.turn_id
                         && turn.observed_at_ms > candidate.turn.observed_at_ms
                 })
-                && (observed_turn.is_some() || candidate.has_current_proxy_observation(now))
+                && (observed_turn.is_some() || has_proxy_evidence)
             {
                 // A renderer still reporting the displaced turn cannot make it
                 // eligible again. A proven newer failed turn can replace it.
                 return true;
             }
-            candidate.native_evidence = match observation {
-                Some(Native(turn))
-                    if turn.turn_id == candidate.turn.turn_id
+            let needs_main_chat_model =
+                candidate.proxy_observed_at.is_some() && candidate.turn.model.is_none();
+            candidate.native_evidence = match (observation, observed_turn) {
+                (_, Some(turn))
+                    if !needs_main_chat_model
+                        && turn.turn_id == candidate.turn.turn_id
                         && (turn.model == candidate.turn.model
                             || (turn.model.is_none() && candidate.proxy_observed_at.is_some())) =>
                 {
@@ -2414,10 +3017,13 @@ fn merge_native_usage_limit_candidates_at(
                         confirmed_at: now,
                     }
                 }
-                Some(ProxyMainChat) => {
-                    NativeUsageLimitEvidence::ConfirmedProxyMainChat { confirmed_at: now }
+                (Some(ProxyMainChat { model, .. }), _) => {
+                    NativeUsageLimitEvidence::ConfirmedProxyMainChat {
+                        confirmed_at: now,
+                        model: model.clone(),
+                    }
                 }
-                Some(_)
+                (Some(_), _)
                     if candidate.proxy_observed_at.is_some()
                         && observed_turn
                             .is_none_or(|turn| turn.turn_id == candidate.turn.turn_id) =>
@@ -2437,7 +3043,7 @@ fn merge_native_usage_limit_candidates_at(
                 }
                 _ => NativeUsageLimitEvidence::Absent,
             };
-            if candidate.has_current_observation(now) {
+            if has_proxy_evidence || candidate.native_evidence.confirmed_at_ms(now).is_some() {
                 return true;
             }
             state.usage_limit = None;
@@ -2460,22 +3066,41 @@ fn merge_native_usage_limit_candidates_at(
         }
     }
     for (thread_id, observation) in observed {
-        let Native(turn) = observation else {
-            continue;
+        let turn = match observation {
+            Native(turn)
+            | ProxyMainChat {
+                native: Some(turn), ..
+            } => turn,
+            _ => continue,
         };
         let state = states.entry(thread_id).or_default();
         if state.usage_limit.as_ref().is_some_and(|candidate| {
             candidate.native_evidence != NativeUsageLimitEvidence::Absent
                 || candidate.turn.observed_at_ms >= turn.observed_at_ms
-        }) || matches!(
-            state.phase,
-            RecoveryPhase::ActiveRequest | RecoveryPhase::ToolStepComplete
-        ) || state.tracked.as_ref().is_some_and(|tracked| {
-            tracked.observed_at_ms > turn.observed_at_ms
-                || (state.phase == RecoveryPhase::AwaitingContinuation
-                    && tracked.desktop_turn_id.as_deref() == Some(turn.turn_id.as_str()))
-        }) {
+        }) || state.phase == RecoveryPhase::ActiveRequest
+            || state.tracked.as_ref().is_some_and(|tracked| {
+                tracked.observed_at_ms > turn.observed_at_ms
+                    || (matches!(state.phase, RecoveryPhase::AwaitingContinuation)
+                        && tracked.desktop_turn_id.as_deref() == Some(turn.turn_id.as_str()))
+            })
+        {
             continue;
+        }
+        if state.phase == RecoveryPhase::ToolStepComplete {
+            if state
+                .tool_step_completed_at_ms
+                .is_none_or(|settled_at| turn.observed_at_ms < settled_at)
+                || state.tracked_epoch.as_deref() != Some(state.action_epoch.as_str())
+                || !state.tracked.as_ref().is_some_and(|tracked| {
+                    tracked.desktop_eligible
+                        && tracked.desktop_turn_id.as_deref() == Some(turn.turn_id.as_str())
+                        && turn.model.as_deref() == Some(tracked.desktop_model.as_str())
+                })
+            {
+                continue;
+            }
+            mark_terminal_failure(state, now);
+            durable_change = true;
         }
         state.usage_limit = Some(UsageLimitCandidate {
             native_evidence: NativeUsageLimitEvidence::Confirmed {
@@ -2486,28 +3111,17 @@ fn merge_native_usage_limit_candidates_at(
             proxy_observed_at: None,
         });
     }
+    durable_change
 }
 
-fn native_terminal_turn_matches_active_state(
-    state: &RecoveryState,
-    turn: &ObservedUsageLimitTurn,
-) -> bool {
-    if !matches!(
-        state.phase,
-        RecoveryPhase::ActiveRequest | RecoveryPhase::ToolStepComplete
-    ) || state.tracked_epoch.as_deref() != Some(state.action_epoch.as_str())
-    {
-        return false;
-    }
-    let Some(tracked) = state.tracked.as_ref() else {
-        return false;
-    };
-    tracked.desktop_thread_id == turn.thread_id
-        && tracked.desktop_turn_id.as_deref() == Some(turn.turn_id.as_str())
-        && turn
-            .model
-            .as_ref()
-            .is_none_or(|model| model == &tracked.desktop_model)
+fn ribbon_continuation_is_blocked(phase: RecoveryPhase) -> bool {
+    matches!(
+        phase,
+        RecoveryPhase::ActiveRequest
+            | RecoveryPhase::ToolStepComplete
+            | RecoveryPhase::ReservedRecovery
+            | RecoveryPhase::CommittingRecovery
+    )
 }
 
 fn eligible_usage_limit_candidate(state: &RecoveryState) -> Option<&UsageLimitCandidate> {
@@ -2520,12 +3134,7 @@ fn eligible_usage_limit_candidate_at(
 ) -> Option<&UsageLimitCandidate> {
     let candidate = state.usage_limit.as_ref()?;
     if !candidate.has_current_evidence(now)
-        || matches!(
-            state.phase,
-            RecoveryPhase::ActiveRequest
-                | RecoveryPhase::ToolStepComplete
-                | RecoveryPhase::CommittingRecovery
-        )
+        || ribbon_continuation_is_blocked(state.phase)
         || state.continuations.len() >= MAX_OWNER_OPERATIONS_PER_THREAD
         || state.continuations.contains_key(&candidate.operation_id())
         || state.continuations.values().any(|operation| {
@@ -2537,14 +3146,27 @@ fn eligible_usage_limit_candidate_at(
     Some(candidate)
 }
 
+#[cfg(test)]
+pub(super) fn ribbon_candidate_for_test(thread_id: &str) -> Option<ProxyUsageLimitTurn> {
+    let states = recovery_states().lock().ok()?;
+    let candidate = eligible_usage_limit_candidate(states.get(thread_id)?)?;
+    Some(ProxyUsageLimitTurn {
+        thread_id: candidate.turn.thread_id.clone(),
+        turn_id: candidate.turn.turn_id.clone(),
+        observed_at_ms: candidate.turn.observed_at_ms,
+    })
+}
+
 fn usage_limit_resume_states() -> Result<MutexGuard<'static, RecoveryStates>, String> {
     ensure_owner_ledger_loaded();
     if !RECOVERY_STORAGE_HEALTHY.load(Ordering::SeqCst) {
         return Err("Codex continuation evidence storage is unavailable".into());
     }
-    recovery_states()
+    let mut states = recovery_states()
         .lock()
-        .map_err(|_| "Codex continuation evidence storage is unavailable".into())
+        .map_err(|_| String::from("Codex continuation evidence storage is unavailable"))?;
+    prune_stale_recovery_states(&mut states, Instant::now());
+    Ok(states)
 }
 
 fn usage_limit_resume_snapshot(
@@ -2710,16 +3332,16 @@ async fn resume_usage_limited_turn(
         _ => return UsageLimitResumeOutcome::Skipped,
     };
     let renderer_operation_id = uuid::Uuid::new_v4().to_string();
-    let (observed_at_ms, require_native_observation) = candidate.continuation_observation();
+    let (observed_at_ms, evidence) = candidate.continuation_observation();
     let commit_started = AtomicBool::new(false);
     let result = await_desktop_continuation(
         crate::codex_desktop::submit_codex_usage_limit_continuation(
             &turn.thread_id,
             &renderer_operation_id,
-            turn.model.as_deref(),
+            candidate.expected_model(),
             observed_at_ms,
             &turn.turn_id,
-            require_native_observation,
+            evidence,
             |final_commit| {
                 if !final_commit {
                     return owner_continuation_is_reserved(&operation);
@@ -2821,10 +3443,19 @@ fn finish_usage_limit_resume(
 }
 
 pub(crate) fn schedule_turn_recovery(context: TurnRecoveryContext, reason: &'static str) {
-    let Some(next_attempt) = reserve_recovery(&context) else {
+    let next_attempt = reserve_recovery(&context);
+    dispatch_reserved_recovery(&context, reason, next_attempt);
+}
+
+fn dispatch_reserved_recovery(
+    context: &TurnRecoveryContext,
+    reason: &'static str,
+    next_attempt: Option<u32>,
+) {
+    let Some(next_attempt) = next_attempt else {
         if context.desktop_eligible {
             log_recovery_event(
-                &context,
+                context,
                 if context.max_recoveries == 0 {
                     "disabled"
                 } else {
@@ -2837,7 +3468,7 @@ pub(crate) fn schedule_turn_recovery(context: TurnRecoveryContext, reason: &'sta
         return;
     };
 
-    log_recovery_event(&context, "scheduled", reason, Some(next_attempt));
+    log_recovery_event(context, "scheduled", reason, Some(next_attempt));
     #[cfg(not(test))]
     {
         let binding = Arc::new(RecoveryProviderBinding::new(
@@ -2845,7 +3476,7 @@ pub(crate) fn schedule_turn_recovery(context: TurnRecoveryContext, reason: &'sta
         ));
         let submit_binding = Arc::clone(&binding);
         tokio::spawn(run_turn_recovery(
-            context,
+            context.clone(),
             reason,
             next_attempt,
             move |context, next_attempt| {
@@ -2857,6 +3488,7 @@ pub(crate) fn schedule_turn_recovery(context: TurnRecoveryContext, reason: &'sta
                         &format!("{}:{next_attempt}", context.recovery_id),
                         &context.desktop_model,
                         context.observed_at_ms,
+                        context.desktop_turn_id.as_deref(),
                         move |final_commit| {
                             recovery_is_active(&authorization_context)
                                 && recovery_binding_is_current(
@@ -2886,14 +3518,15 @@ fn continuation_backoff(attempt: u32) -> Duration {
 }
 
 async fn wait_for_continuation_backoff(
+    state_lock: &Mutex<RecoveryStates>,
     context: &TurnRecoveryContext,
     next_attempt: u32,
     binding_is_current: &impl Fn(&TurnRecoveryContext, u32) -> bool,
-    lease_now: impl Fn() -> Instant,
+    recovery_now: impl Fn() -> Instant,
 ) -> bool {
     let until = tokio::time::Instant::now() + continuation_backoff(next_attempt);
     loop {
-        if !recovery_is_active(context) {
+        if !recovery_is_active_in(state_lock, context) {
             // A new user turn or another owner may clear the reservation while
             // this task is asleep. Surface that cancellation to the activity
             // feed instead of making the scheduled retry look like it vanished.
@@ -2906,7 +3539,7 @@ async fn wait_for_continuation_backoff(
             return false;
         }
         if !binding_is_current(context, next_attempt) {
-            cancel_reserved_recovery(context);
+            cancel_reserved_recovery_with_clock(state_lock, context, &recovery_now);
             log_recovery_event(
                 context,
                 "cancelled",
@@ -2917,16 +3550,16 @@ async fn wait_for_continuation_backoff(
         }
         // Refresh the canonical lease during a long wait. Otherwise unrelated
         // thread activity could prune a third (20-minute) wait at the 15m TTL.
-        let lease_current = recovery_states().lock().is_ok_and(|mut states| {
+        let lease_current = state_lock.lock().is_ok_and(|mut states| {
             refresh_recovery_lease(
                 &mut states,
                 context,
                 RecoveryPhase::ReservedRecovery,
-                lease_now(),
+                recovery_now(),
             )
         });
         if !lease_current {
-            cancel_reserved_recovery(context);
+            cancel_reserved_recovery_with_clock(state_lock, context, &recovery_now);
             let reason = if RECOVERY_STORAGE_HEALTHY.load(Ordering::SeqCst) {
                 "turn_activity_changed"
             } else {
@@ -2955,8 +3588,14 @@ async fn run_turn_recovery<Submit, SubmitFuture, Binding>(
         std::future::Future<Output = Result<crate::codex_desktop::CodexContinuationResult, String>>,
     Binding: Fn(&TurnRecoveryContext, u32) -> bool,
 {
-    if !wait_for_continuation_backoff(&context, next_attempt, &binding_is_current, Instant::now)
-        .await
+    if !wait_for_continuation_backoff(
+        recovery_states(),
+        &context,
+        next_attempt,
+        &binding_is_current,
+        Instant::now,
+    )
+    .await
     {
         return;
     }
@@ -2994,8 +3633,16 @@ fn desktop_readiness_blocker(message: &str) -> &'static str {
         "compatibility_runtime_unavailable"
     } else if message.contains("request client was not found") {
         "desktop_request_client_unavailable"
-    } else if message.contains("still active") || message.contains("latest codex turn is") {
-        "thread_not_terminal"
+    } else if message == "the interrupted codex thread is still active" {
+        "thread_active"
+    } else if matches!(
+        message.as_str(),
+        "the codex turn is still active" | "the usage-limited codex turn is still active"
+    ) {
+        "latest_turn_active"
+    } else if message.starts_with("the latest codex turn is ") {
+        // The renderer can report a completed (terminal) turn here, too.
+        "latest_turn_not_recoverable"
     } else if message.contains("interrupted without a recoverable error") {
         "interrupted_error_unrecognized"
     } else if message.contains("needs a user action") {
@@ -3226,34 +3873,29 @@ fn log_recovery_event_with_blocker(
     crate::proxy::codex_router_log::append_event("turn_recovery", &fields);
 }
 
-#[derive(Default)]
 struct RecoverySseInspection {
-    frame: Vec<u8>,
+    frames: BoundedSseFrames,
     evidence: NativeResponsesEvidence,
 }
 
+impl Default for RecoverySseInspection {
+    fn default() -> Self {
+        Self {
+            frames: BoundedSseFrames::new(MAX_RECOVERY_SSE_FRAME_BYTES),
+            evidence: NativeResponsesEvidence::default(),
+        }
+    }
+}
+
 impl RecoverySseInspection {
-    fn inspect_chunk(&mut self, chunk: &[u8]) -> Result<Option<RecoveryDecision>, ()> {
-        // Inspect raw bytes up to one complete SSE frame at a time. This keeps
-        // UTF-8 and LF/CRLF delimiters intact across transport chunk boundaries
-        // without copying an arbitrarily large chunk into the frame buffer.
-        for line in chunk.split_inclusive(|byte| *byte == b'\n') {
-            if line.len() > MAX_RECOVERY_SSE_FRAME_BYTES.saturating_sub(self.frame.len()) {
+    fn inspect_chunk(&mut self, mut chunk: &[u8]) -> Result<Option<RecoveryDecision>, ()> {
+        // A frame the observer could not inspect may contain the real terminal
+        // event. Do not authorize recovery from a later, unrelated event.
+        while let Some(frame) = self.frames.read(&mut chunk) {
+            let SseFrame::Complete(frame) = frame else {
                 return Err(());
-            }
-            self.frame.extend_from_slice(line);
-            let delimiter = if self.frame.ends_with(b"\r\n\r\n") {
-                4
-            } else if self.frame.ends_with(b"\n\n") {
-                2
-            } else {
-                continue;
             };
-            let parsed = parse_event(&String::from_utf8_lossy(
-                &self.frame[..self.frame.len() - delimiter],
-            ));
-            self.frame.clear();
-            let Some((event_name, payload)) = parsed else {
+            let Some((event_name, payload)) = parse_event(&String::from_utf8_lossy(&frame)) else {
                 continue;
             };
             self.evidence.observe_event(&event_name, &payload);
@@ -3294,23 +3936,22 @@ pub(crate) fn observe_responses_turn_stream(
                         }
                         Ok(None) => {}
                         Err(()) => {
-                            retire_uninspectable_stream(&context);
+                            retire_uninspectable_response(&context);
                             log_recovery_event(&context, "not_scheduled", "sse_frame_too_large", None);
                             inspection = None;
                         }
                     },
-                    Err(_) if stream_interruption_is_recoverable(observer.evidence) => {
-                        schedule_turn_recovery(context.clone(), "downstream_stream_error");
+                    Err(_) => {
+                        observe_final_turn_interruption(&context, "downstream_stream_error");
                         inspection = None;
                     }
-                    Err(_) => {}
                 }
             }
             yield item;
         }
 
-        if inspection.is_some_and(|observer| stream_interruption_is_recoverable(observer.evidence)) {
-            schedule_turn_recovery(context, "terminal_event_missing");
+        if inspection.is_some() {
+            observe_final_turn_interruption(&context, "terminal_event_missing");
         }
     }
 }
@@ -3366,27 +4007,24 @@ pub(crate) fn observe_responses_turn_json(value: &Value, context: &TurnRecoveryC
     }
 }
 
-fn apply_recovery_decision(context: &TurnRecoveryContext, decision: RecoveryDecision) {
+pub(super) fn apply_recovery_decision(context: &TurnRecoveryContext, decision: RecoveryDecision) {
     match decision {
-        RecoveryDecision::Complete | RecoveryDecision::Ignore => {
-            mark_observed_turn_completed(context)
-        }
+        RecoveryDecision::Complete => mark_observed_turn_completed(context),
+        RecoveryDecision::Ignore => settle_observed_turn(context, false),
         RecoveryDecision::ToolStepComplete => mark_observed_tool_step_completed(context),
-        RecoveryDecision::Recover(reason) => schedule_turn_recovery(context.clone(), reason),
-        RecoveryDecision::UsageLimit(reason) => {
-            record_proxy_usage_limit(context);
-            schedule_turn_recovery(context.clone(), reason);
+        RecoveryDecision::Recover(reason) => observe_final_blocking_failure(context, Some(reason)),
+        RecoveryDecision::Manual | RecoveryDecision::DeferredUsageLimit => {
+            observe_final_blocking_failure(context, None)
         }
-        RecoveryDecision::DeferredUsageLimit => finish_observed_turn(context, true),
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RecoveryDecision {
+pub(super) enum RecoveryDecision {
     Complete,
     ToolStepComplete,
     Recover(&'static str),
-    UsageLimit(&'static str),
+    Manual,
     DeferredUsageLimit,
     Ignore,
 }
@@ -3397,38 +4035,25 @@ fn recovery_decision(
     payload: &Value,
     evidence: NativeResponsesEvidence,
 ) -> RecoveryDecision {
-    let deferred = if matches!(disposition, NativeResponsesTerminalDisposition::Completed) {
-        deferred_usage_limit_period(event_name, payload).is_some()
-    } else {
-        is_deferred_usage_limit(event_name, payload)
-    };
-    if deferred {
-        return RecoveryDecision::DeferredUsageLimit;
-    }
-
     let reason = match disposition {
-        NativeResponsesTerminalDisposition::Completed if evidence.valid_tool_calls > 0 => {
-            return RecoveryDecision::ToolStepComplete;
+        NativeResponsesTerminalDisposition::Completed => {
+            if terminal_excludes_manual_continuation(event_name, payload) {
+                return RecoveryDecision::Ignore;
+            }
+            if deferred_usage_limit_period(event_name, payload).is_some() {
+                return RecoveryDecision::DeferredUsageLimit;
+            }
+            return if evidence.valid_tool_calls > 0 {
+                RecoveryDecision::ToolStepComplete
+            } else {
+                RecoveryDecision::Complete
+            };
         }
-        NativeResponsesTerminalDisposition::Completed => return RecoveryDecision::Complete,
         NativeResponsesTerminalDisposition::Incomplete => "response_incomplete",
         NativeResponsesTerminalDisposition::Failed => "response_failed",
         NativeResponsesTerminalDisposition::ProtocolError { .. } => "protocol_error",
     };
-    if !terminal_is_recoverable(event_name, payload) {
-        RecoveryDecision::Ignore
-    } else if is_retryable_usage_limit_payload(payload) {
-        RecoveryDecision::UsageLimit(reason)
-    } else {
-        RecoveryDecision::Recover(reason)
-    }
-}
-
-fn stream_interruption_is_recoverable(_evidence: NativeResponsesEvidence) -> bool {
-    // This is a new Desktop turn with retained history, never an upstream
-    // request replay. The bridge waits for terminal failure before continuing,
-    // including interruptions after a tool item was delivered.
-    true
+    blocking_terminal_decision(event_name, payload, reason, true, false)
 }
 
 fn parse_event(block: &str) -> Option<(String, Value)> {
@@ -3461,6 +4086,7 @@ fn parse_event(block: &str) -> Option<(String, Value)> {
     Some((event_name, payload))
 }
 
+#[cfg(test)]
 fn terminal_is_recoverable(event_name: &str, payload: &Value) -> bool {
     terminal_error_code(event_name, payload).is_none()
 }
@@ -3569,19 +4195,22 @@ mod tests {
         );
         drop(quota_tracking);
 
-        let proxy_turns = proxy_usage_limit_turns();
+        let proxy_turns = proxy_recovery_scan_turns();
         for turn in [&http, &sse, &unconfirmed] {
             let proxy_turn = proxy_turns
                 .iter()
-                .find(|proxy_turn| proxy_turn.thread_id == turn.desktop_thread_id)
+                .find(|proxy_turn| proxy_turn.turn.thread_id == turn.desktop_thread_id)
                 .unwrap();
-            assert_eq!(Some(&proxy_turn.turn_id), turn.desktop_turn_id.as_ref());
-            assert_eq!(proxy_turn.observed_at_ms, turn.observed_at_ms);
+            assert_eq!(
+                Some(&proxy_turn.turn.turn_id),
+                turn.desktop_turn_id.as_ref()
+            );
+            assert_eq!(proxy_turn.turn.observed_at_ms, turn.observed_at_ms);
         }
         for turn in [&pending, &cancelled, &hard_limit, &no_turn_id, &external] {
             assert!(proxy_turns
                 .iter()
-                .all(|proxy_turn| proxy_turn.thread_id != turn.desktop_thread_id));
+                .all(|proxy_turn| proxy_turn.turn.thread_id != turn.desktop_thread_id));
         }
 
         let candidates = usage_limit_resume_snapshot().unwrap();
@@ -3622,13 +4251,18 @@ mod tests {
     fn terminal_usage_limit_response_records_exact_active_proxy_turn() {
         let context = exact_usage_limit_context("response-boundary", 1);
         let tracking = track_turn(&context);
-        assert!(observe_recovery_forward_response(
-            &context,
-            http::StatusCode::TOO_MANY_REQUESTS,
+        let decision = final_http_recovery_decision(
+            429,
             br#"{"error":{"code":"usage_limit_reached","message":"Daily usage limit exceeded."}}"#,
-        ));
-        let candidate = proxy_usage_limit_turns()
+            true,
+            true,
+            "final_http_error",
+        );
+        assert_eq!(decision, RecoveryDecision::DeferredUsageLimit);
+        apply_recovery_decision(&context, decision);
+        let candidate = proxy_recovery_scan_turns()
             .into_iter()
+            .map(|candidate| candidate.turn)
             .find(|candidate| candidate.thread_id == context.desktop_thread_id);
         assert_eq!(
             candidate.map(|candidate| candidate.turn_id),
@@ -3639,34 +4273,136 @@ mod tests {
     }
 
     #[test]
-    fn terminal_usage_limit_response_ignores_generic_rate_limit_body() {
-        let context = exact_usage_limit_context("response-boundary-generic", 1);
-        let tracking = track_turn(&context);
-        assert!(!observe_recovery_forward_response(
-            &context,
-            http::StatusCode::TOO_MANY_REQUESTS,
-            br#"{"error":{"code":"rate_limit_exceeded","message":"Try again later."}}"#,
-        ));
-        assert!(!proxy_usage_limit_turns()
-            .into_iter()
-            .any(|candidate| candidate.thread_id == context.desktop_thread_id));
-        drop(tracking);
-        mark_turn_completed(&context.desktop_thread_id);
+    fn terminal_http_returns_retry_only_for_complete_allowed_errors() {
+        let raw_rate_limit =
+            br#"{"error":{"code":"rate_limit_exceeded","message":"Try again later."}}"#;
+        assert_eq!(
+            final_http_recovery_decision(429, raw_rate_limit, true, true, "final_http_error"),
+            RecoveryDecision::Recover("final_http_error")
+        );
+        assert_eq!(
+            final_http_recovery_decision(429, raw_rate_limit, true, false, "final_http_error"),
+            RecoveryDecision::Manual
+        );
+        for expects_json in [true, false] {
+            assert_eq!(
+                final_http_recovery_decision(
+                    429,
+                    &raw_rate_limit[..raw_rate_limit.len() - 1],
+                    expects_json,
+                    true,
+                    "final_http_error",
+                ),
+                RecoveryDecision::Ignore
+            );
+        }
     }
 
     #[test]
-    fn usage_limit_candidate_preserves_the_existing_automatic_budget_and_fences_old_clicks() {
+    fn upstream_http_error_without_inspectable_evidence_never_offers_recovery() {
+        use super::super::error::ProxyError;
+
+        let reason = "final_http_error";
+        assert_eq!(
+            forward_recovery_decision(
+                &ProxyError::UpstreamError {
+                    status: 503,
+                    body: None
+                },
+                reason
+            ),
+            RecoveryDecision::Ignore,
+        );
+        assert_eq!(
+            forward_recovery_decision(
+                &ProxyError::UpstreamError {
+                    status: 503,
+                    body: Some(String::new())
+                },
+                reason,
+            ),
+            RecoveryDecision::Recover(reason),
+        );
+        for body in [
+            "event: response.cancelled\ndata: {\"type\":\"response.cancelled\"}\n\n",
+            ": upstream comment\r\nevent: error\r\ndata: {\"error\":{\"code\":\"cc_switch_response_pending\"}}\r\n\r\n",
+            "\u{feff}event: error\ndata: {\"retryable\":false}\n\n",
+        ] {
+            assert_eq!(
+                forward_recovery_decision(
+                    &ProxyError::UpstreamError { status: 503, body: Some(body.into()) },
+                    reason,
+                ),
+                RecoveryDecision::Ignore,
+                "SSE on HTTP errors must not become definitive plaintext evidence: {body}",
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_request_model_keeps_only_native_corroborated_manual_failure() {
+        for (index, invalid_model) in ["unknown", "", " ", " bad-model "].into_iter().enumerate() {
+            let mut context = exact_usage_limit_context(&format!("no-request-model-{index}"), 3);
+            context.desktop_model = invalid_model.into();
+            let tracking = track_turn(&context);
+            apply_recovery_decision(
+                &context,
+                RecoveryDecision::Recover("upstream_request_failed"),
+            );
+            drop(tracking);
+
+            assert!(!recovery_is_active(&context));
+            assert!(ribbon_candidate_for_test(&context.desktop_thread_id).is_none());
+            assert!(proxy_recovery_scan_turns().iter().any(|ticket| {
+                ticket.turn.thread_id == context.desktop_thread_id
+                    && Some(&ticket.turn.turn_id) == context.desktop_turn_id.as_ref()
+                    && ticket.request_model.is_none()
+            }));
+            // The original request did not bind a model. A fresh native read
+            // supplies the real model, but must still corroborate this exact turn.
+            context.desktop_model = "gpt-test".into();
+            confirm_proxy_main_chats(&[&context]);
+            assert_eq!(
+                ribbon_candidate_for_test(&context.desktop_thread_id).map(|turn| turn.turn_id),
+                context.desktop_turn_id
+            );
+            mark_turn_completed(&context.desktop_thread_id);
+        }
+    }
+
+    #[test]
+    fn ribbon_waits_for_automatic_reservation_and_commit_to_finish() {
         let context = exact_usage_limit_context("bulk-resume-aggressive", 1);
         let tracking = track_turn(&context);
-        apply_recovery_decision(&context, RecoveryDecision::UsageLimit("response_failed"));
+        apply_recovery_decision(&context, RecoveryDecision::Recover("response_failed"));
         drop(tracking);
         assert!(recovery_is_active(&context));
         confirm_proxy_main_chats(&[&context]);
-        let (epoch, candidate) = usage_limit_resume_snapshot()
+        assert!(ribbon_candidate_for_test(&context.desktop_thread_id).is_none());
+        let epoch = capture_owner_continuation_epoch(&context.desktop_thread_id).unwrap();
+        let queued_candidate = recovery_states().lock().unwrap()[&epoch.thread_id]
+            .usage_limit
+            .clone()
+            .unwrap();
+        assert!(matches!(
+            reserve_continuation(
+                &epoch,
+                &queued_candidate.turn.turn_id,
+                &queued_candidate.operation_id(),
+                Some(&queued_candidate),
+            ),
+            Err(OwnerContinuationError::StaleEpoch)
+        ));
+        assert!(authorize_reserved_recovery(&context));
+        confirm_proxy_main_chats(&[&context]);
+        assert!(ribbon_candidate_for_test(&context.desktop_thread_id).is_none());
+        assert_eq!(finish_reserved_recovery(&context, false), 0);
+        let (_, candidate) = usage_limit_resume_snapshot()
             .unwrap()
             .into_iter()
             .find(|(epoch, _)| epoch.thread_id == context.desktop_thread_id)
-            .unwrap();
+            .expect("a proven no-send may expose one ticket");
+        assert_eq!(candidate.operation_id(), queued_candidate.operation_id());
         let OwnerContinuationReservation::Reserved(operation) = reserve_continuation(
             &epoch,
             &candidate.turn.turn_id,
@@ -3674,9 +4410,8 @@ mod tests {
             Some(&candidate),
         )
         .unwrap() else {
-            panic!("the explicit click should reserve the exact turn");
+            panic!("the explicit click should reserve the exact turn after automatic retries");
         };
-        assert!(!recovery_is_active(&context));
         begin_turn(&context.desktop_thread_id, false);
         assert!(!authorize_continuation_commit(
             &operation,
@@ -3691,10 +4426,234 @@ mod tests {
     }
 
     #[test]
+    fn long_automatic_backoff_refreshes_only_exact_unmutated_proxy_failure() {
+        let backoff = continuation_backoff(3);
+        assert!(backoff > RECOVERY_STATE_TTL);
+        for (case, committed, submitted, displaced) in [
+            ("not-authorized", false, false, false),
+            ("no-send", true, false, false),
+            ("uncertain", true, true, false),
+            ("displaced", true, false, true),
+        ] {
+            let context = exact_usage_limit_context(&format!("long-auto-backoff-{case}"), 3);
+            let original_observation = Instant::now();
+            let settled_at = original_observation + backoff;
+            let mut state = RecoveryState {
+                phase: RecoveryPhase::ActiveRequest,
+                tracked: Some(context.clone()),
+                ..RecoveryState::default()
+            };
+            state.tracked_epoch = Some(state.action_epoch.clone());
+            state.usage_limit =
+                UsageLimitCandidate::from_active_proxy_turn(&state, &context, original_observation);
+            assert_eq!(
+                reserve_recovery_state(&mut state, &context, original_observation),
+                Some(1)
+            );
+            let candidate = state.usage_limit.as_ref().unwrap();
+            assert!(!candidate.has_current_proxy_observation(settled_at));
+            let confirmed_turn = candidate.turn.clone();
+            let proxy_turn = ProxyRecoveryScanTurn {
+                turn: ProxyUsageLimitTurn {
+                    thread_id: confirmed_turn.thread_id.clone(),
+                    turn_id: confirmed_turn.turn_id.clone(),
+                    observed_at_ms: confirmed_turn.observed_at_ms,
+                },
+                request_model: confirmed_turn.model.clone(),
+            };
+            let mut states = RecoveryStates::default();
+            states.insert(context.desktop_thread_id.clone(), state);
+            assert_eq!(
+                states.proxy_recovery_scan_turns_at(settled_at),
+                vec![proxy_turn.clone()]
+            );
+            // Empty complete scans may run repeatedly during the backoff.
+            for _ in 0..2 {
+                states.apply_native_usage_limit_snapshot_at(
+                    Some(NativeUsageLimitSnapshot {
+                        complete: true,
+                        ..Default::default()
+                    }),
+                    settled_at,
+                );
+                assert_eq!(
+                    states.proxy_recovery_scan_turns_at(settled_at),
+                    vec![proxy_turn.clone()]
+                );
+            }
+            if committed {
+                let state = states.get_mut(&context.desktop_thread_id).unwrap();
+                state.phase = RecoveryPhase::CommittingRecovery;
+                state.commit_charged = true;
+                state.submitted += 1;
+            }
+            let confirm = |states: &mut RecoveryStates, displaced| {
+                states.apply_native_usage_limit_snapshot_at(
+                    Some(NativeUsageLimitSnapshot {
+                        main_chat_proxy_turns: vec![confirmed_turn.clone()],
+                        stale_proxy_turns: if displaced {
+                            vec![proxy_turn.turn.clone()]
+                        } else {
+                            vec![]
+                        },
+                        complete: true,
+                        ..Default::default()
+                    }),
+                    settled_at,
+                );
+            };
+            confirm(&mut states, displaced);
+            assert_eq!(states.usage_limit_resume_count_at(settled_at).count, 0);
+
+            let state = states.get_mut(&context.desktop_thread_id).unwrap();
+            assert_eq!(
+                finish_owned_automatic_reservation(state, submitted, settled_at),
+                u32::from(submitted)
+            );
+            if submitted || displaced {
+                confirm(&mut states, false);
+                assert_eq!(states.usage_limit_resume_count_at(settled_at).count, 0);
+            } else {
+                let candidate = state.usage_limit.as_ref().unwrap();
+                assert_eq!(candidate.proxy_observed_at, Some(settled_at));
+                assert_eq!(state.phase, RecoveryPhase::TerminalFailure);
+                assert!(state.proxy_candidate_for_native_scan(settled_at).is_some());
+                assert!(state
+                    .proxy_candidate_for_native_scan(
+                        settled_at + RECOVERY_STATE_TTL + Duration::from_secs(1)
+                    )
+                    .is_none());
+                assert_eq!(states.usage_limit_resume_count_at(settled_at).count, 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn long_backoff_policy_cancellation_keeps_only_current_unmutated_proxy_failure() {
+        for case in ["no-mutation", "displaced", "unknown-commit"] {
+            let context = exact_usage_limit_context(&format!("long-policy-cancel-{case}"), 3);
+            let old_proxy_observation = Instant::now();
+            let old_native_confirmation = old_proxy_observation;
+            let now = old_proxy_observation + continuation_backoff(3);
+            let mut state = RecoveryState {
+                phase: RecoveryPhase::ActiveRequest,
+                tracked: Some(context.clone()),
+                submitted: 2,
+                ..RecoveryState::default()
+            };
+            state.tracked_epoch = Some(state.action_epoch.clone());
+            state.usage_limit = UsageLimitCandidate::from_active_proxy_turn(
+                &state,
+                &context,
+                old_proxy_observation,
+            );
+            assert_eq!(
+                reserve_recovery_state(&mut state, &context, old_proxy_observation),
+                Some(3)
+            );
+            let evidence = if case == "displaced" {
+                NativeUsageLimitEvidence::Displaced
+            } else {
+                NativeUsageLimitEvidence::ConfirmedProxyMainChat {
+                    confirmed_at: old_native_confirmation,
+                    model: context.desktop_model.clone(),
+                }
+            };
+            let candidate = state.usage_limit.as_mut().unwrap();
+            let original_turn = candidate.turn.clone();
+            candidate.native_evidence = evidence.clone();
+            assert!(!candidate.has_current_proxy_observation(now));
+            if case == "unknown-commit" {
+                state.phase = RecoveryPhase::CommittingRecovery;
+                state.commit_charged = true;
+                state.submitted = 3;
+            }
+            let mut states = RecoveryStates::default();
+            states.insert(context.desktop_thread_id.clone(), state);
+            let state_lock = Mutex::new(states);
+
+            assert!(
+                !wait_for_continuation_backoff(&state_lock, &context, 3, &|_, _| false, || now)
+                    .await
+            );
+
+            let mut states = state_lock.into_inner().unwrap();
+            let state = states.remove(&context.desktop_thread_id).unwrap();
+            assert!(eligible_usage_limit_candidate_at(&state, now).is_none());
+            let candidate = state.usage_limit.as_ref().unwrap();
+            assert_eq!(candidate.turn, original_turn);
+            assert_eq!(candidate.native_evidence, evidence);
+            match case {
+                "no-mutation" => {
+                    assert_eq!(state.phase, RecoveryPhase::TerminalFailure);
+                    assert_eq!(state.submitted, 2);
+                    assert_eq!(candidate.proxy_observed_at, Some(now));
+                    states.insert(context.desktop_thread_id.clone(), state);
+                    states.apply_native_usage_limit_snapshot_at(
+                        Some(NativeUsageLimitSnapshot {
+                            main_chat_proxy_turns: vec![original_turn.clone()],
+                            complete: true,
+                            ..Default::default()
+                        }),
+                        now,
+                    );
+                    let candidate =
+                        eligible_usage_limit_candidate_at(&states[&context.desktop_thread_id], now)
+                            .unwrap();
+                    assert_eq!(candidate.turn, original_turn);
+                }
+                "displaced" => {
+                    assert_ne!(state.phase, RecoveryPhase::TerminalFailure);
+                    assert_eq!(state.submitted, 2);
+                    assert_eq!(candidate.proxy_observed_at, Some(old_proxy_observation));
+                }
+                "unknown-commit" => {
+                    assert_eq!(state.phase, RecoveryPhase::CommittingRecovery);
+                    assert!(state.commit_charged);
+                    assert_eq!(state.submitted, 3);
+                    assert_eq!(candidate.proxy_observed_at, Some(old_proxy_observation));
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn exhausted_turn_is_not_rearmed_by_duplicate_final_callbacks() {
+        let mut turn = exact_usage_limit_context("ribbon-exhausted-terminal-once", 1);
+        assert_eq!(reserve_recovery(&turn), Some(1));
+        assert!(authorize_reserved_recovery(&turn));
+        assert_eq!(finish_reserved_recovery(&turn, true), 1);
+        let previous_turn = turn.desktop_turn_id.clone().unwrap();
+        turn.desktop_turn_id = Some(format!("{previous_turn}-next"));
+        let tracking = observe_next_continuation(&mut turn);
+        observe_final_turn_interruption(&turn, "terminal_event_missing");
+        drop(tracking);
+        confirm_proxy_main_chats(&[&turn]);
+        let candidate = ribbon_candidate_for_test(&turn.desktop_thread_id).unwrap();
+        assert_eq!(Some(&candidate.turn_id), turn.desktop_turn_id.as_ref());
+
+        let duplicate_tracking = track_turn(&turn);
+        mark_observed_turn_completed(&turn);
+        observe_final_turn_interruption(&turn, "late_callback");
+        drop(duplicate_tracking);
+        assert_eq!(
+            ribbon_candidate_for_test(&turn.desktop_thread_id),
+            Some(candidate)
+        );
+        assert_eq!(
+            recovery_states().lock().unwrap()[&turn.desktop_thread_id].submitted,
+            1
+        );
+        assert!(!recovery_reserved_for_test(&turn.desktop_thread_id));
+        mark_turn_completed(&turn.desktop_thread_id);
+    }
+
+    #[test]
     fn bulk_resume_can_retry_after_native_confirmation_temporarily_conflicts() {
         let context = exact_usage_limit_context("bulk-resume-confirmation-conflict", 0);
         let tracking = track_turn(&context);
-        record_proxy_usage_limit(&context);
+        apply_recovery_decision(&context, RecoveryDecision::Manual);
         drop(tracking);
         confirm_proxy_main_chats(&[&context]);
         let (epoch, candidate) = usage_limit_resume_snapshot()
@@ -3765,7 +4724,7 @@ mod tests {
     fn bulk_resume_retries_preparation_after_timeout_and_fences_a_possible_send() {
         let context = exact_usage_limit_context("bulk-resume-timeout", 0);
         let tracking = track_turn(&context);
-        record_proxy_usage_limit(&context);
+        apply_recovery_decision(&context, RecoveryDecision::Manual);
         drop(tracking);
         confirm_proxy_main_chats(&[&context]);
         let (epoch, candidate) = usage_limit_resume_snapshot()
@@ -3820,7 +4779,7 @@ mod tests {
     fn bulk_resume_reports_an_unavailable_desktop_only_before_a_possible_send() {
         let context = exact_usage_limit_context("bulk-resume-desktop-unavailable", 0);
         let tracking = track_turn(&context);
-        record_proxy_usage_limit(&context);
+        apply_recovery_decision(&context, RecoveryDecision::Manual);
         drop(tracking);
         confirm_proxy_main_chats(&[&context]);
         let (epoch, candidate) = usage_limit_resume_snapshot()
@@ -3953,41 +4912,157 @@ mod tests {
     }
 
     #[test]
-    fn exact_native_terminal_turn_reconciles_a_restored_active_request() {
-        let mut tracked = exact_usage_limit_context("native-restored-active", 3);
-        tracked.desktop_turn_id = Some("native-restored-active-turn".into());
-        let action_epoch = "current-action-epoch".to_string();
-        let mut states = HashMap::from([(
-            tracked.desktop_thread_id.clone(),
+    fn exact_native_failure_cannot_retire_a_live_request_or_override_a_success() {
+        let tracked = exact_usage_limit_context("native-active-current-process", 3);
+        let exact_failure_read = || NativeUsageLimitSnapshot {
+            candidates: vec![ObservedUsageLimitTurn {
+                thread_id: tracked.desktop_thread_id.clone(),
+                turn_id: tracked.desktop_turn_id.clone().unwrap(),
+                model: Some(tracked.desktop_model.clone()),
+                observed_at_ms: tracked.observed_at_ms + 1,
+            }],
+            ..Default::default()
+        };
+        let tracking = track_turn(&tracked);
+        replace_native_usage_limit_candidates(Some(exact_failure_read()));
+        {
+            let states = recovery_states().lock().unwrap();
+            let state = &states[&tracked.desktop_thread_id];
+            assert_eq!(state.phase, RecoveryPhase::ActiveRequest);
+            assert!(owns_active_proxy_turn(state, &tracked));
+            assert!(state.usage_limit.is_none());
+        }
+        mark_observed_turn_completed(&tracked);
+        drop(tracking);
+        replace_native_usage_limit_candidates(Some(exact_failure_read()));
+        assert!(ribbon_candidate_for_test(&tracked.desktop_thread_id).is_none());
+        assert!(!proxy_recovery_scan_turns()
+            .iter()
+            .any(|ticket| ticket.turn.thread_id == tracked.desktop_thread_id));
+        mark_turn_completed(&tracked.desktop_thread_id);
+    }
+
+    #[test]
+    fn only_a_current_exact_native_failure_can_retire_a_settled_tool_step() {
+        let mut tracked = exact_usage_limit_context("settled-tool-step", 3);
+        tracked.observed_at_ms = 100;
+        let action_epoch = "tool-action-epoch".to_owned();
+        let mut states = RecoveryStates::default();
+        let thread = tracked.desktop_thread_id.clone();
+        let ready = ObservedUsageLimitTurn {
+            thread_id: thread.clone(),
+            turn_id: tracked.desktop_turn_id.clone().unwrap(),
+            model: Some(tracked.desktop_model.clone()),
+            observed_at_ms: 200,
+        };
+        states.insert(
+            thread.clone(),
             RecoveryState {
+                phase: RecoveryPhase::ToolStepComplete,
                 submitted: 2,
-                phase: RecoveryPhase::ActiveRequest,
-                tracked: Some(tracked.clone()),
+                tracked: Some(tracked),
                 tracked_epoch: Some(action_epoch.clone()),
-                action_epoch,
+                action_epoch: action_epoch.clone(),
+                tool_step_completed_at_ms: Some(200),
                 ..RecoveryState::default()
             },
-        )]);
+        );
+        let publish = |states: &mut RecoveryStates, row| {
+            states.apply_native_usage_limit_snapshot(Some(NativeUsageLimitSnapshot {
+                candidates: vec![row],
+                ..Default::default()
+            }))
+        };
+        for row in [
+            ObservedUsageLimitTurn {
+                observed_at_ms: 199,
+                ..ready.clone()
+            },
+            ObservedUsageLimitTurn {
+                model: None,
+                ..ready.clone()
+            },
+            ObservedUsageLimitTurn {
+                model: Some("wrong-model".into()),
+                ..ready.clone()
+            },
+            ObservedUsageLimitTurn {
+                turn_id: "wrong-turn".into(),
+                ..ready.clone()
+            },
+        ] {
+            assert!(!publish(&mut states, row));
+            assert_eq!(states[&thread].phase, RecoveryPhase::ToolStepComplete);
+            assert!(states[&thread].usage_limit.is_none());
+        }
+        states.get_mut(&thread).unwrap().tracked_epoch = Some("stale-epoch".into());
+        assert!(!publish(&mut states, ready.clone()));
+        states.get_mut(&thread).unwrap().tracked_epoch = Some(action_epoch);
+        assert!(
+            !states.apply_native_usage_limit_snapshot(Some(NativeUsageLimitSnapshot {
+                candidates: vec![ready.clone()],
+                unready_turns: vec![UnreadyUsageLimitTurn {
+                    thread_id: thread.clone(),
+                    turn_id: ready.turn_id.clone(),
+                    read_at_ms: 201,
+                }],
+                ..Default::default()
+            }))
+        );
+        assert_eq!(states[&thread].phase, RecoveryPhase::ToolStepComplete);
+        assert!(states[&thread].usage_limit.is_none());
+        assert!(publish(&mut states, ready.clone()));
+        assert_eq!(states[&thread].phase, RecoveryPhase::TerminalFailure);
+        assert_eq!(states[&thread].submitted, 2);
+        let candidate = eligible_usage_limit_candidate(&states[&thread]).unwrap();
+        assert_eq!(
+            candidate.continuation_observation(),
+            (200, CodexRibbonEvidence::NativeUsageLimit)
+        );
+        assert_eq!(candidate.turn, ready);
+        assert!(!publish(&mut states, ready));
+    }
 
-        merge_native_usage_limit_candidates(
-            &mut states,
-            NativeUsageLimitSnapshot {
+    #[test]
+    fn stale_native_failure_cannot_reclassify_cancelled_or_pending_turns() {
+        use super::super::error::ProxyError;
+        for (fixture, error) in [
+            ("pending", ProxyError::ResponsePending("fixture".into())),
+            (
+                "bare-424",
+                ProxyError::UpstreamError {
+                    status: 424,
+                    body: Some(String::new()),
+                },
+            ),
+            (
+                "cancelled",
+                ProxyError::UpstreamError {
+                    status: 400,
+                    body: Some(r#"{"error":{"code":"cancelled"}}"#.into()),
+                },
+            ),
+        ] {
+            let tracked = exact_usage_limit_context(&format!("native-excluded-{fixture}"), 3);
+            let tracking = track_turn(&tracked);
+            handle_recovery_forward_error(tracked.clone(), &error, "upstream_request_failed");
+            drop(tracking);
+            replace_native_usage_limit_candidates(Some(NativeUsageLimitSnapshot {
                 candidates: vec![ObservedUsageLimitTurn {
                     thread_id: tracked.desktop_thread_id.clone(),
                     turn_id: tracked.desktop_turn_id.clone().unwrap(),
                     model: Some(tracked.desktop_model.clone()),
                     observed_at_ms: tracked.observed_at_ms + 1,
                 }],
-                complete: true,
                 ..Default::default()
-            },
-        );
-
-        let state = &states[&tracked.desktop_thread_id];
-        assert_eq!(state.phase, RecoveryPhase::Idle);
-        assert_eq!(state.submitted, 2);
-        assert!(state.tracked.is_none());
-        assert!(eligible_usage_limit_candidate(state).is_some());
+            }));
+            assert!(
+                ribbon_candidate_for_test(&tracked.desktop_thread_id).is_none(),
+                "{fixture}"
+            );
+            assert!(!recovery_reserved_for_test(&tracked.desktop_thread_id));
+            mark_turn_completed(&tracked.desktop_thread_id);
+        }
     }
 
     #[test]
@@ -4235,7 +5310,7 @@ mod tests {
         assert!(eligible_usage_limit_candidate(&states[&unrelated.thread_id]).is_some());
         assert!(!states.contains_key(&native.thread_id));
         assert!(eligible_usage_limit_candidate(&states[&proxy.thread_id]).is_none());
-        assert_eq!(states.proxy_usage_limit_turns().len(), 1);
+        assert_eq!(states.proxy_recovery_scan_turns().len(), 1);
 
         states.apply_native_usage_limit_snapshot(Some(NativeUsageLimitSnapshot {
             candidates: vec![native],
@@ -4243,6 +5318,66 @@ mod tests {
             ..Default::default()
         }));
         assert_eq!(states.usage_limit_resume_count().count, 3);
+    }
+
+    #[test]
+    fn exact_proxy_peer_veto_is_temporary_and_ignores_other_ticket_epochs() {
+        let failed = ObservedUsageLimitTurn {
+            thread_id: "disputed-thread".into(),
+            turn_id: "failed-turn".into(),
+            model: Some("gpt-test".into()),
+            observed_at_ms: 200,
+        };
+        let unrelated = ObservedUsageLimitTurn {
+            thread_id: "unrelated-thread".into(),
+            ..failed.clone()
+        };
+        let mut states = RecoveryStates::default();
+        for turn in [&failed, &unrelated] {
+            states
+                .entry(turn.thread_id.clone())
+                .or_default()
+                .usage_limit = Some(UsageLimitCandidate {
+                turn: turn.clone(),
+                proxy_observed_at: Some(Instant::now()),
+                native_evidence: NativeUsageLimitEvidence::Absent,
+            });
+        }
+        let exact = ProxyUsageLimitTurn {
+            thread_id: failed.thread_id.clone(),
+            turn_id: failed.turn_id.clone(),
+            observed_at_ms: failed.observed_at_ms,
+        };
+        let confirm = |blocked_proxy_turns| NativeUsageLimitSnapshot {
+            main_chat_proxy_turns: vec![failed.clone(), unrelated.clone()],
+            blocked_proxy_turns,
+            ..Default::default()
+        };
+        assert!(!states.apply_native_usage_limit_snapshot(Some(confirm(vec![
+            ProxyUsageLimitTurn {
+                observed_at_ms: exact.observed_at_ms - 1,
+                ..exact.clone()
+            },
+            ProxyUsageLimitTurn {
+                turn_id: "previous-turn".into(),
+                ..exact.clone()
+            },
+        ]))));
+        assert_eq!(states.usage_limit_resume_count().count, 2);
+
+        assert!(!states.apply_native_usage_limit_snapshot(Some(confirm(vec![exact.clone()]))));
+        assert_eq!(states.usage_limit_resume_count().count, 1);
+        assert!(eligible_usage_limit_candidate(&states[&failed.thread_id]).is_none());
+        assert!(eligible_usage_limit_candidate(&states[&unrelated.thread_id]).is_some());
+        assert!(states
+            .proxy_recovery_scan_turns()
+            .iter()
+            .any(|scan| scan.turn == exact));
+
+        states.apply_native_usage_limit_snapshot(Some(NativeUsageLimitSnapshot::default()));
+        assert_eq!(states.usage_limit_resume_count().count, 1);
+        assert!(!states.apply_native_usage_limit_snapshot(Some(confirm(vec![]))));
+        assert_eq!(states.usage_limit_resume_count().count, 2);
     }
 
     #[test]
@@ -4359,7 +5494,7 @@ mod tests {
         assert!(candidate.proxy_observed_at.is_some());
         assert_eq!(
             candidate.continuation_observation(),
-            (native.observed_at_ms, true)
+            (native.observed_at_ms, CodexRibbonEvidence::NativeUsageLimit)
         );
         let pending = candidate.clone();
 
@@ -4377,7 +5512,10 @@ mod tests {
         let candidate = eligible_usage_limit_candidate_at(state, now).unwrap();
         assert_eq!(
             candidate.continuation_observation(),
-            (reobserved.observed_at_ms, true)
+            (
+                reobserved.observed_at_ms,
+                CodexRibbonEvidence::NativeUsageLimit
+            )
         );
         assert!(!usage_limit_candidate_is_current_at(state, &pending, now));
     }
@@ -4412,7 +5550,10 @@ mod tests {
         assert_eq!(states.usage_limit_resume_count().count, 1);
         assert_eq!(
             proxy.continuation_observation(),
-            (turn.observed_at_ms, false)
+            (
+                turn.observed_at_ms,
+                CodexRibbonEvidence::ProxyWithNativeModel
+            )
         );
 
         // A separate window may agree while another reports a conflicting
@@ -4435,7 +5576,7 @@ mod tests {
         assert_eq!(candidate.turn, turn);
         assert_eq!(
             candidate.continuation_observation(),
-            (turn.observed_at_ms, true)
+            (turn.observed_at_ms, CodexRibbonEvidence::NativeUsageLimit)
         );
     }
 
@@ -4467,9 +5608,23 @@ mod tests {
         assert!(count.complete);
 
         let thread_id = turn.thread_id.clone();
-        let confirmed_observation = eligible_usage_limit_candidate(&states[&thread_id])
-            .unwrap()
-            .continuation_observation();
+        let confirmed_candidate = eligible_usage_limit_candidate(&states[&thread_id]).unwrap();
+        let confirmed_observation = confirmed_candidate.continuation_observation();
+        let confirmed_evidence = confirmed_candidate.native_evidence.clone();
+
+        // Temporary unavailability invalidates scan coverage, not exact turn evidence.
+        assert!(!states.apply_native_usage_limit_snapshot(None));
+        assert_eq!(
+            serde_json::to_value(states.usage_limit_resume_count()).unwrap(),
+            serde_json::json!({"count": 1, "complete": false, "scanState": "unverified"})
+        );
+        assert_eq!(
+            eligible_usage_limit_candidate(&states[&thread_id])
+                .unwrap()
+                .native_evidence,
+            confirmed_evidence
+        );
+
         states.replace_native_usage_limit_snapshot(vec![turn.clone()], Vec::new(), false);
         let count = states.usage_limit_resume_count();
         assert_eq!(count.count, 1);
@@ -4602,6 +5757,160 @@ mod tests {
     }
 
     #[test]
+    fn a_model_less_proxy_ticket_requires_exact_main_chat_confirmation_and_keeps_its_identity() {
+        let ticket = ObservedUsageLimitTurn {
+            thread_id: "model-less-admission-thread".into(),
+            turn_id: "model-less-admission-turn".into(),
+            model: None,
+            observed_at_ms: 100,
+        };
+        let confirmed = ObservedUsageLimitTurn {
+            model: Some("model-a".into()),
+            ..ticket.clone()
+        };
+        let conflicting = ObservedUsageLimitTurn {
+            model: Some("model-b".into()),
+            ..ticket.clone()
+        };
+        let mut states = RecoveryStates::default();
+        states
+            .entry(ticket.thread_id.clone())
+            .or_default()
+            .usage_limit = Some(UsageLimitCandidate {
+            turn: ticket.clone(),
+            proxy_observed_at: Some(Instant::now()),
+            native_evidence: NativeUsageLimitEvidence::Absent,
+        });
+        let publish = |states: &mut RecoveryStates, candidates, main_chat_proxy_turns| {
+            states.apply_native_usage_limit_snapshot(Some(NativeUsageLimitSnapshot {
+                candidates,
+                main_chat_proxy_turns,
+                complete: true,
+                ..Default::default()
+            }));
+        };
+        for native in [ticket.clone(), confirmed.clone()] {
+            publish(&mut states, vec![native], Vec::new());
+            assert_eq!(states.usage_limit_resume_count().count, 0);
+        }
+        let newer_native = ObservedUsageLimitTurn {
+            observed_at_ms: 101,
+            ..confirmed.clone()
+        };
+        publish(&mut states, vec![newer_native], vec![confirmed.clone()]);
+        let candidate = eligible_usage_limit_candidate(&states[&ticket.thread_id])
+            .unwrap()
+            .clone();
+        assert_eq!(candidate.turn, ticket);
+        assert_eq!(candidate.expected_model(), Some("model-a"));
+        assert_eq!(
+            candidate.continuation_observation(),
+            (100, CodexRibbonEvidence::ProxyWithNativeModel)
+        );
+        assert!(usage_limit_candidate_is_current(
+            &states[&ticket.thread_id],
+            &candidate
+        ));
+        publish(&mut states, Vec::new(), vec![conflicting.clone()]);
+        assert_eq!(states.usage_limit_resume_count().count, 1);
+        assert!(!usage_limit_candidate_is_current(
+            &states[&ticket.thread_id],
+            &candidate
+        ));
+        publish(
+            &mut states,
+            Vec::new(),
+            vec![confirmed.clone(), conflicting.clone()],
+        );
+        assert_eq!(states.usage_limit_resume_count().count, 0);
+        publish(&mut states, vec![conflicting], vec![confirmed]);
+        assert_eq!(states.usage_limit_resume_count().count, 0);
+        assert_eq!(
+            states[&ticket.thread_id].usage_limit.as_ref().unwrap().turn,
+            ticket
+        );
+    }
+
+    #[test]
+    fn passive_proxy_displacement_is_durable_once() {
+        let ticket = ObservedUsageLimitTurn {
+            thread_id: "displaced-durable-thread".into(),
+            turn_id: "displaced-durable-turn".into(),
+            model: None,
+            observed_at_ms: 100,
+        };
+        let now = Instant::now();
+        let mut states = RecoveryStates::default();
+        let state = states.entry(ticket.thread_id.clone()).or_default();
+        state.usage_limit = Some(UsageLimitCandidate {
+            turn: ticket.clone(),
+            proxy_observed_at: Some(now),
+            native_evidence: NativeUsageLimitEvidence::Absent,
+        });
+        mark_terminal_failure(state, now);
+        let snapshot = || {
+            Some(NativeUsageLimitSnapshot {
+                stale_proxy_turns: vec![ProxyUsageLimitTurn {
+                    thread_id: ticket.thread_id.clone(),
+                    turn_id: ticket.turn_id.clone(),
+                    observed_at_ms: ticket.observed_at_ms,
+                }],
+                ..Default::default()
+            })
+        };
+        assert_eq!(
+            ledger_from_states_at(&states.threads, now, 200).turns.len(),
+            1
+        );
+        assert!(states.apply_native_usage_limit_snapshot(snapshot()));
+        assert!(ledger_from_states_at(&states.threads, now, 200)
+            .turns
+            .is_empty());
+        assert!(!states.apply_native_usage_limit_snapshot(snapshot()));
+    }
+
+    #[test]
+    fn proxy_recovery_scan_serializes_only_a_safe_canonical_request_model() {
+        let long_model = "x".repeat(257);
+        for (model, request_model) in [
+            (
+                Some("~route/model:variant+1"),
+                Some("~route/model:variant+1"),
+            ),
+            (None, None),
+            (Some("UNKNOWN"), None),
+            (Some("not a model id"), None),
+            (Some("https://example.invalid"), None),
+            (Some("~SK-redacted"), None),
+            (Some(long_model.as_str()), None),
+        ] {
+            let mut states = RecoveryStates::default();
+            states.entry("exact-thread".into()).or_default().usage_limit =
+                Some(UsageLimitCandidate {
+                    turn: ObservedUsageLimitTurn {
+                        thread_id: "exact-thread".into(),
+                        turn_id: "failed-turn".into(),
+                        observed_at_ms: 100,
+                        model: model.map(str::to_owned),
+                    },
+                    proxy_observed_at: Some(Instant::now()),
+                    native_evidence: NativeUsageLimitEvidence::Absent,
+                });
+            let mut expected = serde_json::json!({
+                "threadId": "exact-thread", "turnId": "failed-turn", "observedAtMs": 100,
+            });
+            if let Some(request_model) = request_model {
+                expected["requestModel"] = serde_json::json!(request_model);
+            }
+            assert_eq!(
+                serde_json::to_value(states.proxy_recovery_scan_turns()).unwrap(),
+                serde_json::json!([expected]),
+            );
+            assert_eq!(states.usage_limit_resume_count().count, 0);
+        }
+    }
+
+    #[test]
     fn proxy_usage_limit_requires_an_exact_current_main_chat_confirmation() {
         let turn = ObservedUsageLimitTurn {
             thread_id: "proxy-count-thread".into(),
@@ -4621,7 +5930,7 @@ mod tests {
             states.usage_limit_resume_count(),
             UsageLimitResumeCount::default()
         );
-        assert_eq!(states.proxy_usage_limit_turns().len(), 1);
+        assert_eq!(states.proxy_recovery_scan_turns().len(), 1);
 
         let publish = |states: &mut RecoveryStates, confirmation, now| {
             states.apply_native_usage_limit_snapshot_at(
@@ -4661,7 +5970,10 @@ mod tests {
         let candidate = eligible_usage_limit_candidate(&states[&turn.thread_id]).unwrap();
         assert_eq!(
             candidate.continuation_observation(),
-            (turn.observed_at_ms, false)
+            (
+                turn.observed_at_ms,
+                CodexRibbonEvidence::ProxyWithRequestModel
+            )
         );
 
         states.apply_native_usage_limit_snapshot(None);
@@ -4678,19 +5990,20 @@ mod tests {
             states.usage_limit_resume_count(),
             UsageLimitResumeCount::default()
         );
-        assert_eq!(states.proxy_usage_limit_turns().len(), 1);
+        assert_eq!(states.proxy_recovery_scan_turns().len(), 1);
 
         publish(&mut states, turn.clone(), observed_at);
         let state = states.get_mut(&turn.thread_id).unwrap();
         state.usage_limit.as_mut().unwrap().native_evidence =
             NativeUsageLimitEvidence::ConfirmedProxyMainChat {
+                model: turn.model.clone().unwrap(),
                 confirmed_at: observed_at,
             };
         let native_expired_at =
             observed_at + NATIVE_USAGE_LIMIT_CONFIRMATION_TTL + Duration::from_secs(1);
         assert!(eligible_usage_limit_candidate_at(state, native_expired_at).is_none());
         assert_eq!(
-            states.proxy_usage_limit_turns_at(native_expired_at).len(),
+            states.proxy_recovery_scan_turns_at(native_expired_at).len(),
             1
         );
 
@@ -4702,7 +6015,7 @@ mod tests {
             0
         );
         assert!(states
-            .proxy_usage_limit_turns_at(proxy_expired_at)
+            .proxy_recovery_scan_turns_at(proxy_expired_at)
             .is_empty());
 
         states.clear_native_usage_limit_snapshot();
@@ -4786,7 +6099,11 @@ mod tests {
             main_chat_proxy_turns: vec![turn.clone(), unrelated_turn.clone()],
             ..Default::default()
         }));
-        let mut watched = states.proxy_usage_limit_turns();
+        let mut watched: Vec<_> = states
+            .proxy_recovery_scan_turns()
+            .into_iter()
+            .map(|ticket| ticket.turn)
+            .collect();
         watched.sort_by(|left, right| left.thread_id.cmp(&right.thread_id));
         assert_eq!(watched.len(), 2);
         let observed = watched.remove(0);
@@ -5019,6 +6336,83 @@ mod tests {
         }
     }
 
+    #[test]
+    fn exact_admission_successor_can_resume_after_a_settled_owner_attempt() {
+        for outcome in [
+            OwnerContinuationOutcome::Submitted {
+                turn_id: "next-turn".into(),
+            },
+            OwnerContinuationOutcome::Uncertain,
+        ] {
+            let (epoch, prior) = owner_test_operation("repeat-admission-failure");
+            assert!(authorize_owner_continuation_commit(&prior));
+            let prior_receipt = finish_owner_continuation(&prior, outcome);
+            let thread_id = &epoch.thread_id;
+            let observed_at_ms = chrono::Utc::now().timestamp_millis();
+            observe_final_request_admission_failure(thread_id, "next-turn", observed_at_ms);
+
+            // Use only this thread's state to test the actual count projection.
+            let mut states = RecoveryStates::default();
+            let state = recovery_states().lock().unwrap().remove(thread_id).unwrap();
+            assert_eq!(state.action_epoch, epoch.action_epoch);
+            assert_eq!(state.phase, RecoveryPhase::TerminalFailure);
+            assert!(state.tracked.is_none());
+            states.insert(thread_id.clone(), state);
+            assert_eq!(states.usage_limit_resume_count().count, 0);
+
+            let confirmation = ObservedUsageLimitTurn {
+                thread_id: thread_id.clone(),
+                turn_id: "next-turn".into(),
+                model: Some("gpt-test".into()),
+                observed_at_ms,
+            };
+            let publish = |states: &mut RecoveryStates, turn| {
+                states.apply_native_usage_limit_snapshot(Some(NativeUsageLimitSnapshot {
+                    main_chat_proxy_turns: vec![turn],
+                    ..Default::default()
+                }));
+            };
+            publish(
+                &mut states,
+                ObservedUsageLimitTurn {
+                    observed_at_ms: observed_at_ms - 1,
+                    ..confirmation.clone()
+                },
+            );
+            assert_eq!(states.usage_limit_resume_count().count, 0);
+            publish(&mut states, confirmation);
+            assert_eq!(states.usage_limit_resume_count().count, 1);
+
+            let mut state = states.remove(thread_id).unwrap();
+            let candidate = eligible_usage_limit_candidate(&state).unwrap().clone();
+            assert_eq!(candidate.expected_model(), Some("gpt-test"));
+            let mut same_turn = candidate.clone();
+            same_turn.turn.turn_id = "base-turn".into();
+            state.usage_limit = Some(same_turn);
+            assert!(eligible_usage_limit_candidate(&state).is_none());
+            assert_eq!(
+                state.continuations[&prior_receipt.operation_id].status,
+                prior_receipt.status
+            );
+            state.usage_limit = Some(candidate.clone());
+            recovery_states()
+                .lock()
+                .unwrap()
+                .insert(thread_id.clone(), state);
+            let reservation = reserve_continuation(
+                &epoch,
+                &candidate.turn.turn_id,
+                &candidate.operation_id(),
+                Some(&candidate),
+            );
+            cleanup_owner_test(&epoch);
+            assert!(matches!(
+                reservation,
+                Ok(OwnerContinuationReservation::Reserved(_))
+            ));
+        }
+    }
+
     fn owner_test_operation(label: &str) -> (OwnerContinuationEpoch, OwnerContinuationOperation) {
         let thread_id = format!("owner-{label}-{}", uuid::Uuid::new_v4());
         let epoch = capture_owner_continuation_epoch(&thread_id).unwrap();
@@ -5180,7 +6574,7 @@ mod tests {
             let turn = ledger
                 .turns
                 .iter()
-                .find(|turn| turn.context.desktop_thread_id == automatic.desktop_thread_id)
+                .find(|turn| turn.thread_id() == Some(automatic.desktop_thread_id.as_str()))
                 .unwrap();
             assert_eq!(
                 turn.submitted, 1,
@@ -5197,11 +6591,12 @@ mod tests {
             .unwrap();
         let expired_at = state.updated_at + RECOVERY_STATE_TTL + Duration::from_secs(1);
         let states = HashMap::from([(automatic.desktop_thread_id.clone(), state)]);
-        let mut ledger = ledger_from_states_at(&states, expired_at);
+        let mut ledger =
+            ledger_from_states_at(&states, expired_at, chrono::Utc::now().timestamp_millis());
         assert_eq!(ledger.turns.len(), 1, "the retained owner evidence must also retain its conservative old-chain cap beyond auto TTL");
         assert_eq!(ledger.turns[0].submitted, 1);
         ledger.saved_at -= RECOVERY_STATE_TTL.as_secs() as i64 + 1;
-        import_owner_continuations(&ledger);
+        import_startup_recovery_evidence(&ledger);
         {
             let mut states = recovery_states().lock().unwrap();
             let state = states.get_mut(&automatic.desktop_thread_id).unwrap();
@@ -5261,7 +6656,7 @@ mod tests {
             .unwrap();
         let ledger = ledger_from_states(&HashMap::from([(epoch.thread_id.clone(), state)]));
         assert_eq!(ledger.turns[0].phase, RecoveryPhase::ActiveRequest);
-        import_owner_continuations(&ledger);
+        import_startup_recovery_evidence(&ledger);
         assert_eq!(
             recovery_states().lock().unwrap()[&epoch.thread_id].phase,
             RecoveryPhase::AwaitingContinuation
@@ -5614,7 +7009,7 @@ mod tests {
             let ledger = ledger_from_states(&HashMap::from([(epoch.thread_id.clone(), state)]));
             assert!(ledger.turns.is_empty());
             assert_eq!(ledger.continuations.len(), 1);
-            import_owner_continuations(&ledger);
+            import_startup_recovery_evidence(&ledger);
             assert!(!owner_continuation_epoch_is_current(&epoch));
             assert!(!authorize_owner_continuation_commit(&operation));
             let states = recovery_states().lock().unwrap();
@@ -5666,7 +7061,7 @@ mod tests {
             .remove(&epoch.thread_id)
             .unwrap();
         let ledger = ledger_from_states(&HashMap::from([(epoch.thread_id.clone(), state)]));
-        import_owner_continuations(&ledger);
+        import_startup_recovery_evidence(&ledger);
         assert!(!recovery_states()
             .lock()
             .unwrap()
@@ -5714,7 +7109,7 @@ mod tests {
         context.durable_provider_id = provider.id.clone();
         context.provider_fingerprint = provider_fingerprint(&provider);
         let tracking = track_turn(&context);
-        record_proxy_usage_limit(&context);
+        apply_recovery_decision(&context, RecoveryDecision::Manual);
         drop(tracking);
         confirm_proxy_main_chats(&[&context]);
         let epoch = capture_owner_continuation_epoch(&context.desktop_thread_id).unwrap();
@@ -5742,16 +7137,17 @@ mod tests {
             ledger_from_states(&HashMap::from([(context.desktop_thread_id.clone(), state)]));
         assert_eq!(ledger.turns.len(), 1);
         assert_eq!(ledger.turns[0].submitted, 0);
-        assert_eq!(ledger.turns[0].phase, RecoveryPhase::AwaitingContinuation);
+        assert_eq!(ledger.turns[0].phase, RecoveryPhase::TerminalFailure);
         assert!(should_skip_reserved_only_turn(
             ledger.turns.last().unwrap(),
             &ledger.continuations,
         ));
         let submitted_turn = PersistedTurn {
-            context: context.clone(),
+            context: Some(context.clone()),
             submitted: 1,
             phase: RecoveryPhase::AwaitingContinuation,
             commit_charged: false,
+            terminal_failure: None,
         };
         assert!(!should_skip_reserved_only_turn(
             &submitted_turn,
@@ -5759,12 +7155,13 @@ mod tests {
         ));
         let mut newer_turn = submitted_turn;
         newer_turn.submitted = 0;
-        newer_turn.context.desktop_turn_id = Some("newer-turn-after-reservation".into());
+        newer_turn.context.as_mut().unwrap().desktop_turn_id =
+            Some("newer-turn-after-reservation".into());
         assert!(!should_skip_reserved_only_turn(
             &newer_turn,
             &ledger.continuations,
         ));
-        import_owner_continuations(&ledger);
+        import_startup_recovery_evidence(&ledger);
         restore_ledger(Some(ledger), 0, &database);
 
         let turn = ObservedUsageLimitTurn {
@@ -5997,6 +7394,7 @@ mod tests {
         let beat_at = previous + Duration::from_nanos(1);
         let binding_is_current = |_: &TurnRecoveryContext, _: u32| true;
         let mut wait = Box::pin(wait_for_continuation_backoff(
+            recovery_states(),
             &pending,
             3,
             &binding_is_current,
@@ -6071,7 +7469,12 @@ mod tests {
         );
         let ended = started + continuation_backoff(3);
         prune_stale_recovery_states(&mut states, ended);
-        assert_eq!(ledger_from_states_at(&states, ended).turns.len(), 2);
+        assert_eq!(
+            ledger_from_states_at(&states, ended, chrono::Utc::now().timestamp_millis())
+                .turns
+                .len(),
+            2
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -6186,7 +7589,7 @@ mod tests {
             let ledger = ledger_from_states(&recovery_states().lock().unwrap());
             assert!(
                 ledger.turns.iter().any(|turn| {
-                    turn.context.desktop_thread_id == context.desktop_thread_id
+                    turn.thread_id() == Some(context.desktop_thread_id.as_str())
                         && turn.submitted == 1
                 }),
                 "an acknowledged continuation must retain its consumed budget in the crash ledger"
@@ -6326,7 +7729,8 @@ mod tests {
                 saved_at: chrono::Utc::now().timestamp(),
                 turns: vec![PersistedTurn {
                     commit_charged: false,
-                    context: context.clone(),
+                    terminal_failure: None,
+                    context: Some(context.clone()),
                     submitted: 1,
                     phase,
                 }],
@@ -6667,7 +8071,32 @@ mod tests {
             ),
             (
                 "The interrupted Codex thread is still active",
-                "thread_not_terminal",
+                "thread_active",
+            ),
+            ("The Codex turn is still active", "latest_turn_active"),
+            (
+                "The usage-limited Codex turn is still active",
+                "latest_turn_active",
+            ),
+            (
+                "The latest Codex turn is inprogress",
+                "latest_turn_not_recoverable",
+            ),
+            (
+                "The latest Codex turn is completed",
+                "latest_turn_not_recoverable",
+            ),
+            (
+                "The latest Codex turn is no longer a verified blocking failure",
+                "latest_turn_not_recoverable",
+            ),
+            (
+                "The latest Codex turn is REDACTED arbitrary status text",
+                "latest_turn_not_recoverable",
+            ),
+            (
+                "REDACTED arbitrary error containing still active",
+                "desktop_readiness_unknown",
             ),
             (
                 "The latest Codex turn was interrupted without a recoverable error",
@@ -6704,6 +8133,52 @@ mod tests {
         ] {
             assert_eq!(desktop_readiness_blocker(message), expected);
             assert!(!desktop_readiness_blocker(message).contains("REDACTED"));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deadline_distinguishes_active_thread_from_unrecoverable_latest_turn() {
+        for (name, message, expected) in [
+            (
+                "recovery-active-thread-diagnostic",
+                "The interrupted Codex thread is still active",
+                "thread_active",
+            ),
+            (
+                "recovery-latest-turn-diagnostic",
+                "The latest Codex turn is completed",
+                "latest_turn_not_recoverable",
+            ),
+        ] {
+            let context = context(name, 1);
+            assert_eq!(reserve_recovery(&context), Some(1));
+            let started = tokio::time::Instant::now();
+            let mut diagnostics = Vec::new();
+            run_turn_recovery_with_deadline_reporter(
+                context.clone(),
+                "test_desktop_state_diagnostic",
+                1,
+                |_, _| {
+                    std::future::ready(Ok(crate::codex_desktop::CodexContinuationResult {
+                        submitted: false,
+                        mutation_attempted: false,
+                        usage_limit_deferred: false,
+                        turn_id: None,
+                        debug_port: None,
+                        target_id: None,
+                        message: message.into(),
+                    }))
+                },
+                |_, _| true,
+                |_, attempt, commit_started, blocker| {
+                    diagnostics.push((attempt, commit_started, blocker));
+                },
+            )
+            .await;
+            assert_eq!(started.elapsed(), DESKTOP_READY_TIMEOUT);
+            assert_eq!(diagnostics, vec![(1, false, expected)]);
+            assert_eq!(reserve_recovery(&context), Some(1));
+            mark_turn_completed(&context.desktop_thread_id);
         }
     }
 
@@ -7064,10 +8539,7 @@ mod tests {
         assert!(!ledger_is_current(&decoded, "scope-a", 999));
         assert!(!ledger_is_current(&decoded, "scope-a", 1_901));
         assert_eq!(decoded.turns[0].submitted, 1);
-        assert_eq!(
-            decoded.turns[0].context.desktop_thread_id,
-            "recovery-ledger"
-        );
+        assert_eq!(decoded.turns[0].thread_id(), Some("recovery-ledger"));
         assert!(!encoded.contains("input"));
         assert!(!encoded.contains("headers"));
     }
@@ -7180,19 +8652,22 @@ mod tests {
             turns: vec![
                 PersistedTurn {
                     commit_charged: false,
-                    context: valid.clone(),
+                    terminal_failure: None,
+                    context: Some(valid.clone()),
                     submitted: 1,
                     phase: RecoveryPhase::Idle,
                 },
                 PersistedTurn {
                     commit_charged: false,
-                    context: changed.clone(),
+                    terminal_failure: None,
+                    context: Some(changed.clone()),
                     submitted: 0,
                     phase: RecoveryPhase::Idle,
                 },
                 PersistedTurn {
                     commit_charged: false,
-                    context: old,
+                    terminal_failure: None,
+                    context: Some(old),
                     submitted: 0,
                     phase: RecoveryPhase::Idle,
                 },
@@ -7272,6 +8747,31 @@ mod tests {
             .lock()
             .unwrap()
             .contains_key(&context.desktop_thread_id));
+    }
+
+    #[test]
+    fn final_mixed_line_ending_stream_failure_is_not_lost_to_a_later_frame() {
+        let wire = concat!(
+            "event:response.created\r\n",
+            "data:{\"type\":\"response.created\"}\r\n\n",
+            "event:response.failed\n",
+            "data:{\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"invalid_api_key\"}}}\n\r\n",
+            "event:response.completed\n",
+            "data:{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+        );
+        for size in [1, 7, wire.len()] {
+            let mut inspection = RecoverySseInspection::default();
+            let decision = wire
+                .as_bytes()
+                .chunks(size)
+                .find_map(|chunk| inspection.inspect_chunk(chunk).unwrap());
+            // Authentication is blocking but cannot trigger automatic replay.
+            assert_eq!(
+                decision,
+                Some(RecoveryDecision::Manual),
+                "chunk size {size}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -7424,7 +8924,7 @@ mod tests {
             },
             ProxyError::UpstreamError {
                 status: 502,
-                body: None,
+                body: Some(String::new()),
             },
         ] {
             assert!(forward_error_is_recoverable(&error));
@@ -7615,8 +9115,16 @@ mod tests {
     fn request_failure_recovery_includes_retryable_http_timeouts_and_early_rejections() {
         use super::super::error::ProxyError;
         for status in [408, 425] {
+            assert_eq!(
+                forward_recovery_decision(
+                    &ProxyError::UpstreamError { status, body: None },
+                    "test",
+                ),
+                RecoveryDecision::Ignore,
+                "HTTP {status} alone must not allow recovery when the body was unreadable"
+            );
             for body in [
-                None,
+                Some(String::new()),
                 Some("Temporary request timeout; try again later".into()),
             ] {
                 assert!(
@@ -7735,7 +9243,7 @@ mod tests {
                 &payload,
                 evidence,
             ),
-            RecoveryDecision::UsageLimit("response_failed")
+            RecoveryDecision::Recover("response_failed")
         );
         assert!(forward_error_is_recoverable(&ProxyError::UpstreamError {
             status: 429,
@@ -7769,11 +9277,11 @@ mod tests {
             ),
             (
                 "Daily usage limit reached. Permission denied; retry later.",
-                RecoveryDecision::Ignore,
+                RecoveryDecision::Manual,
             ),
             (
                 "Daily usage limit reached. Token expired; retry later.",
-                RecoveryDecision::Ignore,
+                RecoveryDecision::Manual,
             ),
             (
                 "Daily usage limit reached. User cancelled the turn; retry later.",
@@ -7781,7 +9289,7 @@ mod tests {
             ),
             (
                 "Daily usage limit reached. Do not retry.",
-                RecoveryDecision::Ignore,
+                RecoveryDecision::Manual,
             ),
         ] {
             let error = serde_json::json!({"type": "usage_limit_reached", "message": message});
@@ -7939,7 +9447,7 @@ mod tests {
                 &serde_json::json!({"response":{"incomplete_details":{"reason":"context_length_exceeded"}}}),
                 empty,
             ),
-            RecoveryDecision::Ignore
+            RecoveryDecision::Manual
         );
 
         let tool_call = NativeResponsesEvidence {
@@ -7955,8 +9463,6 @@ mod tests {
             ),
             RecoveryDecision::Recover("response_failed")
         );
-        assert!(stream_interruption_is_recoverable(tool_call));
-        assert!(stream_interruption_is_recoverable(empty));
     }
 
     #[test]
@@ -8029,5 +9535,185 @@ mod tests {
         assert_eq!(reserve_recovery(&context), Some(1));
         finish_reserved_recovery(&context, false);
         mark_turn_completed(&context.session_id);
+    }
+
+    #[test]
+    fn definitive_terminal_failure_is_distinct_and_never_auto_replayed() {
+        let context = exact_usage_limit_context("terminal-failure-persisted", 0);
+        let tracked = track_turn(&context);
+        observe_final_blocking_failure(&context, None);
+        let states = recovery_states().lock().unwrap();
+        let state = states.get(&context.desktop_thread_id).unwrap();
+        assert_eq!(state.phase, RecoveryPhase::TerminalFailure);
+        assert_eq!(state.submitted, 0);
+        assert!(state.usage_limit.is_some());
+        let ledger = ledger_from_states(&states.threads);
+        let turn = ledger
+            .turns
+            .iter()
+            .find(|turn| turn.thread_id() == Some(context.desktop_thread_id.as_str()))
+            .unwrap();
+        assert_eq!(turn.phase, RecoveryPhase::TerminalFailure);
+        assert!(turn.terminal_failure.is_some());
+        drop(states);
+        drop(tracked);
+    }
+
+    #[test]
+    fn passive_terminal_evidence_survives_exit_and_restart_without_renewing_expiry() {
+        let observed_at = Instant::now();
+        let now = observed_at + Duration::from_secs(7);
+        let wall_now_ms = 2_000_000;
+        let mut context = exact_usage_limit_context("terminal-restart-exact", 2);
+        // Corroboration is timestamped with the request's ownership epoch,
+        // but the recovery TTL starts at its final error (a long turn here).
+        context.observed_at_ms = wall_now_ms - 1_000_000;
+        let mut state = RecoveryState::default();
+        state.phase = RecoveryPhase::ActiveRequest;
+        state.tracked = Some(context.clone());
+        state.tracked_epoch = Some(state.action_epoch.clone());
+        state.submitted = 1;
+        state.usage_limit =
+            UsageLimitCandidate::from_active_proxy_turn(&state, &context, observed_at);
+        let candidate = state.usage_limit.as_mut().unwrap();
+        candidate.native_evidence = NativeUsageLimitEvidence::Confirmed {
+            observed_at_ms: wall_now_ms,
+            confirmed_at: now,
+        };
+        mark_terminal_failure(&mut state, now);
+        assert!(eligible_usage_limit_candidate(&state).is_some());
+        assert!(retire_automatic_scheduling_for_exit(&mut state));
+        assert!(eligible_usage_limit_candidate(&state).is_none());
+        let states = HashMap::from([(context.desktop_thread_id.clone(), state)]);
+        let ledger = ledger_from_states_at(&states, now, wall_now_ms);
+        let bytes = serde_json::to_vec(&ledger).unwrap();
+        let ledger: RecoveryLedger = serde_json::from_slice(&bytes).unwrap();
+        assert!(validate_ledger(&ledger, &ledger.config_scope));
+        let turn = &ledger.turns[0];
+        let failure = turn.terminal_failure.as_ref().unwrap();
+        assert_eq!(failure.failed_at_ms, wall_now_ms - 7000);
+        assert_eq!(failure.turn.observed_at_ms, context.observed_at_ms);
+        let restart_delay = Duration::from_secs(30);
+        let restart_now = now + restart_delay;
+        let restart_wall_ms = wall_now_ms + restart_delay.as_millis() as i64;
+        let mut restarted = HashMap::new();
+        assert!(import_terminal_failure(
+            &mut restarted,
+            turn,
+            restart_now,
+            restart_wall_ms
+        ));
+        let restored = restarted.get_mut(&context.desktop_thread_id).unwrap();
+        assert_eq!(restored.phase, RecoveryPhase::TerminalFailure);
+        assert_eq!(restored.submitted, 1);
+        assert!(eligible_usage_limit_candidate(restored).is_none());
+        assert_eq!(
+            reserve_recovery_state(restored, &context, restart_now),
+            None
+        );
+        let checkpoint = ledger_from_states_at(&restarted, restart_now, restart_wall_ms);
+        assert_eq!(
+            checkpoint.turns[0]
+                .terminal_failure
+                .as_ref()
+                .unwrap()
+                .failed_at_ms,
+            failure.failed_at_ms
+        );
+        restarted.clear();
+        // A recent checkpoint doesn't renew an expired ticket. A future
+        // timestamp also cannot turn into a fresh observation on import.
+        assert!(!import_terminal_failure(
+            &mut restarted,
+            &checkpoint.turns[0],
+            now + RECOVERY_STATE_TTL,
+            wall_now_ms + RECOVERY_STATE_TTL.as_millis() as i64,
+        ));
+        assert!(!import_terminal_failure(
+            &mut restarted,
+            turn,
+            now,
+            failure.failed_at_ms - 1
+        ));
+        assert!(restarted.is_empty());
+    }
+
+    #[test]
+    fn admission_ticket_is_passive_deduplicated_and_cannot_supersede_active_retry() {
+        let context = exact_usage_limit_context("admission-ledger-exact", 2);
+        let thread = &context.desktop_thread_id;
+        let turn = context.desktop_turn_id.as_deref().unwrap();
+        let tracked = track_turn(&context);
+        observe_final_request_admission_failure(thread, turn, context.observed_at_ms);
+        {
+            let states = recovery_states().lock().unwrap();
+            assert_eq!(states[thread].phase, RecoveryPhase::ActiveRequest);
+            assert!(states[thread].usage_limit.is_none());
+        }
+        drop(tracked);
+        observe_final_request_admission_failure(thread, turn, context.observed_at_ms);
+        let first = recovery_states().lock().unwrap()[thread]
+            .usage_limit
+            .clone()
+            .unwrap();
+        observe_final_request_admission_failure(thread, turn, context.observed_at_ms + 1);
+        let state = recovery_states().lock().unwrap().remove(thread).unwrap();
+        assert_eq!(state.phase, RecoveryPhase::TerminalFailure);
+        assert!(state.tracked.is_none());
+        assert_eq!(state.usage_limit.as_ref(), Some(&first));
+        assert!(eligible_usage_limit_candidate(&state).is_none());
+        let ledger = ledger_from_states(&HashMap::from([(thread.clone(), state)]));
+        assert!(validate_ledger(&ledger, &ledger.config_scope));
+        let mut restored = HashMap::new();
+        assert!(import_terminal_failure(
+            &mut restored,
+            &ledger.turns[0],
+            Instant::now(),
+            chrono::Utc::now().timestamp_millis()
+        ));
+        assert!(restored[thread].tracked.is_none());
+        assert!(eligible_usage_limit_candidate(&restored[thread]).is_none());
+    }
+
+    #[test]
+    fn stale_settled_states_are_pruned_but_live_and_owner_states_are_retained() {
+        let mut states = HashMap::new();
+        let updated_at = Instant::now();
+        let boundary = updated_at + RECOVERY_STATE_TTL;
+        let stale = context("prune-stale-settled", 1);
+        let mut stale_state = RecoveryState::default();
+        stale_state.updated_at = updated_at;
+        states.insert(stale.desktop_thread_id.clone(), stale_state);
+
+        let active = context("prune-active", 1);
+        let mut active_state = RecoveryState::default();
+        active_state.phase = RecoveryPhase::ActiveRequest;
+        active_state.updated_at = updated_at;
+        states.insert(active.desktop_thread_id.clone(), active_state);
+
+        let owner = context("prune-owner", 1);
+        let mut owner_state = RecoveryState::default();
+        owner_state.updated_at = updated_at;
+        owner_state.continuations.insert(
+            "owner-receipt-prune".to_string(),
+            ContinuationTransaction {
+                intent: ContinuationIntent::OwnerContinue,
+                operation_id: "owner-receipt-prune".to_string(),
+                action_epoch: owner_state.action_epoch.clone(),
+                base_turn_id: "base-prune".to_string(),
+                status: OwnerContinuationStatus::Uncertain,
+                accepted_turn_id: None,
+                budget_reconciled: false,
+                superseded_auto_recovery_id: None,
+            },
+        );
+        states.insert(owner.desktop_thread_id.clone(), owner_state);
+
+        prune_stale_recovery_states(&mut states, boundary);
+        assert!(states.contains_key(&stale.desktop_thread_id));
+        prune_stale_recovery_states(&mut states, boundary + Duration::from_secs(1));
+        assert!(!states.contains_key(&stale.desktop_thread_id));
+        assert!(states.contains_key(&active.desktop_thread_id));
+        assert!(states.contains_key(&owner.desktop_thread_id));
     }
 }

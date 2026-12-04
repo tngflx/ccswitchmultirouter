@@ -798,7 +798,7 @@ mod tests {
     #[test]
     fn stale_general_save_preserves_dedicated_request_health_configuration() {
         let mut existing = AppSettings::default();
-        existing.request_health.enabled = false;
+        existing.request_health.enabled = true;
         existing.request_health.large_request_threshold_bytes = 512 * 1024;
         existing
             .request_health
@@ -1078,14 +1078,14 @@ mod tests {
         current.unify_codex_session_history = false;
         current.unify_codex_migrate_existing = None;
         current.language = Some("ja".to_string());
-        current.request_health.enabled = false;
+        current.request_health.enabled = true;
 
         restore_codex_history_unify_settings(&mut current, &previous);
 
         assert!(current.unify_codex_session_history);
         assert_eq!(current.unify_codex_migrate_existing, Some(true));
         assert_eq!(current.language.as_deref(), Some("ja"));
-        assert!(!current.request_health.enabled);
+        assert!(current.request_health.enabled);
     }
     use crate::services::preset_registry::PresetRegistrySettings;
     use crate::settings::{

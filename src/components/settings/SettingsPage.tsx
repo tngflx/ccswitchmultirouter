@@ -2,7 +2,6 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
-  useMemo,
   useRef,
   useState,
 } from "react";
@@ -95,6 +94,9 @@ export function SettingsPage({
   const {
     settings,
     isLoading,
+    hasSettingsLoadError,
+    isRetryingSettings,
+    retrySettings,
     isSaving,
     isPortable,
     appConfigDir,
@@ -265,7 +267,8 @@ export function SettingsPage({
     [autoSaveSettings, settings?.envInjection, updateSettings],
   );
 
-  const isBusy = useMemo(() => isLoading && !settings, [isLoading, settings]);
+  const showSettingsLoadError = hasSettingsLoadError && !settings;
+  const isBusy = isLoading && !settings && !showSettingsLoadError;
 
   return (
     <div className="flex flex-col h-full overflow-hidden px-6">
@@ -302,6 +305,22 @@ export function SettingsPage({
             <TabsTrigger value="usage">{t("usage.title")}</TabsTrigger>
             <TabsTrigger value="about">{t("common.about")}</TabsTrigger>
           </TabsList>
+
+          {showSettingsLoadError && (
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-destructive/30 p-4">
+              <p role="alert" className="text-sm text-destructive">
+                {t("settings.loadFailed")}
+              </p>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={retrySettings}
+                disabled={isRetryingSettings}
+              >
+                {t("settings.retry")}
+              </Button>
+            </div>
+          )}
 
           <div className="flex-1 min-h-0 flex flex-col">
             <div
@@ -716,8 +735,9 @@ export function SettingsPage({
                   onSaveConfig={saveRequestHealthSettings}
                   onSetEnabled={setRequestHealthEnabled}
                   onSaved={(config) => {
-                    acceptSavedRequestHealthConfig(config);
-                    void refreshRequestHealth();
+                    void acceptSavedRequestHealthConfig(config).then(() => {
+                      if (config.enabled) return refreshRequestHealth();
+                    });
                   }}
                 />
               </TabsContent>

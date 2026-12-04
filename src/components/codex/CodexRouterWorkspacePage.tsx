@@ -249,14 +249,6 @@ type StatusView =
 
 type SpawnAgentCandidateView = "selected" | "routed" | "priority" | "all";
 
-// 模型菜单解锁只处理 Codex Desktop renderer 白名单，不改变 MultiRouter 路由或凭据。
-const MODEL_PICKER_UNLOCK_TOOLTIP =
-  "After enabling or confirming Codex takeover, CCSwitchMulti tries once automatically. Only a normally started Codex Desktop without remote debugging needs a full exit before using this action; after a CDP launch, switching a third-party API key does not require another unlock. This only patches the Desktop renderer model allowlist and does not change routes, API keys, or catalogs; CLI/app-server still use config.toml, model_catalog_json, local /v1/models, and MultiRouter routes.";
-
-// 链路页需要给出明确下一步，避免用户只看到诊断异常却不知道要触发解锁。
-const MODEL_PICKER_UNLOCK_HINT =
-  "After enabling or confirming Codex takeover, CCSwitchMulti tries once automatically. If Desktop was started normally and the menu still only shows “Custom,” fully exit Codex Desktop and use “Unlock model menu.” CLI/app-server catalog repair uses live config, model_catalog_json, and local /v1/models; lowercase codex.exe does not need to be treated as a Desktop launch.";
-
 type CodexRoute = {
   id?: string;
   label?: string;
@@ -9668,12 +9660,25 @@ function StatusTab({
   const projectionQueryKey =
     codexMultiRouterProjectionQueryKey(projectionRouterId);
 
-  const { data: guardianStatus } = useQuery<CodexGuardianStatus | null>({
-    queryKey: ["codexGuardianStatus"],
-    queryFn: () => proxyApi.getCodexGuardianStatus(),
-    enabled: statusView === "link",
-    refetchInterval: 10_000,
-  });
+  const { data: guardianStatus, isError: guardianStatusError } =
+    useQuery<CodexGuardianStatus | null>({
+      queryKey: ["codexGuardianStatus"],
+      queryFn: () => proxyApi.getCodexGuardianStatus(),
+      enabled: statusView === "link",
+      networkMode: "always",
+      retry: false,
+      refetchInterval: 10_000,
+    });
+  // A no-port unlock result can contain restart advice. Current guardian
+  // evidence supersedes that advice when it reports a different state.
+  const showUnlockMessage =
+    modelPickerUnlockResult &&
+    (modelPickerUnlockResult.debugPort != null ||
+      (!guardianStatusError &&
+        (!guardianStatus?.active ||
+          (guardianStatus.desktopConnectionState ??
+            (guardianStatus.cdpAvailable ? "connected" : "noListener")) ===
+            "noListener")));
   const {
     data: projectionStatus,
     dataUpdatedAt: projectionUpdatedAt,
@@ -9953,6 +9958,7 @@ function StatusTab({
   /// Codex Desktop 模型菜单还会被 renderer 白名单二次过滤；这里显式触发 CDP 注入/启动修复。
   async function unlockModelPicker() {
     setIsUnlockingModelPicker(true);
+    setModelPickerUnlockResult(null);
     setModelPickerUnlockError(null);
     try {
       const result = await proxyApi.unlockCodexModelPicker();
@@ -10053,7 +10059,7 @@ function StatusTab({
                       <TooltipTrigger asChild>
                         <span
                           className="inline-flex"
-                          title={MODEL_PICKER_UNLOCK_TOOLTIP}
+                          title={t("modelPickerGuardian.unlockDescription")}
                         >
                           <Button
                             size="sm"
@@ -10076,7 +10082,7 @@ function StatusTab({
                         align="end"
                         className="max-w-80 whitespace-normal text-left leading-5"
                       >
-                        {MODEL_PICKER_UNLOCK_TOOLTIP}
+                        {t("modelPickerGuardian.unlockDescription")}
                       </TooltipContent>
                     </Tooltip>
                   </TooltipProvider>
@@ -10207,7 +10213,16 @@ function StatusTab({
                 {validationRefreshMessage}
               </div>
             ) : null}
-            {guardianStatus?.active ? (
+            {guardianStatusError ? (
+              <div
+                role="status"
+                className="mt-3 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs leading-5 text-slate-600 dark:border-slate-600/50 dark:bg-slate-900/60 dark:text-slate-300"
+              >
+                {t(
+                  "streamRetry.usageLimitResume.errors.observerUnavailable.status",
+                )}
+              </div>
+            ) : guardianStatus?.active ? (
               <ModelPickerGuardianStatus status={guardianStatus} />
             ) : isCodexTakeoverActive ? (
               <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs leading-5 text-slate-600 dark:border-slate-600/50 dark:bg-slate-900/60 dark:text-slate-300">
@@ -10278,7 +10293,7 @@ function StatusTab({
             ) : null}
             {!modelPickerUnlockResult ? (
               <div className="mt-3 rounded-lg border border-indigo-200 bg-indigo-50 p-3 text-xs leading-5 text-indigo-800 dark:border-indigo-700/50 dark:bg-indigo-950/25 dark:text-indigo-100">
-                {MODEL_PICKER_UNLOCK_HINT}
+                {t("modelPickerGuardian.unlockHint")}
               </div>
             ) : null}
             {modelPickerUnlockError ? (
@@ -10300,7 +10315,9 @@ function StatusTab({
                     ? "Model picker allowlist injected"
                     : "Model picker allowlist not injected"}
                 </div>
-                <div className="mt-1">{modelPickerUnlockResult.message}</div>
+                {showUnlockMessage && (
+                  <div className="mt-1">{modelPickerUnlockResult.message}</div>
+                )}
                 <div className="mt-1 font-mono text-[11px] opacity-80">
                   models={modelPickerUnlockResult.modelCount} port=
                   {modelPickerUnlockResult.debugPort ?? "-"} launched=
@@ -10312,9 +10329,6 @@ function StatusTab({
                     <span className="font-mono break-all">
                       {modelPickerUnlockResult.codexExecutable}
                     </span>
-                    {!modelPickerUnlockResult.injected
-                      ? "The Desktop path was captured. Fully exit Codex Desktop, then click “Unlock model picker” again so CCSwitchMulti starts the same Desktop with remote debugging. After successful injection, switching third-party API keys does not require unlocking again; CLI/app-server continues using live config, model_catalog_json, and the local /v1/models path."
-                      : ""}
                   </div>
                 ) : null}
               </div>

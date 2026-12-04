@@ -16,7 +16,7 @@ import userEvent from "@testing-library/user-event";
 import { useContext } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  CodexUsageLimitResumeButton,
+  CodexSessionRecoveryButton,
   StreamRetryHeaderToggle,
 } from "@/components/proxy/StreamRetryHeaderToggle";
 
@@ -99,7 +99,7 @@ function renderCodexHeader(
 ) {
   render(
     <QueryClientProvider client={client}>
-      <CodexUsageLimitResumeButton />
+      <CodexSessionRecoveryButton />
     </QueryClientProvider>,
   );
   return client;
@@ -295,7 +295,7 @@ describe("StreamRetryHeaderToggle", () => {
     });
     const view = render(
       <QueryClientProvider client={client}>
-        <CodexUsageLimitResumeButton visible />
+        <CodexSessionRecoveryButton visible />
       </QueryClientProvider>,
     );
 
@@ -310,12 +310,12 @@ describe("StreamRetryHeaderToggle", () => {
 
       view.rerender(
         <QueryClientProvider client={client}>
-          <CodexUsageLimitResumeButton visible={false} />
+          <CodexSessionRecoveryButton visible={false} />
         </QueryClientProvider>,
       );
       view.rerender(
         <QueryClientProvider client={client}>
-          <CodexUsageLimitResumeButton visible />
+          <CodexSessionRecoveryButton visible />
         </QueryClientProvider>,
       );
 
@@ -490,6 +490,7 @@ describe("StreamRetryHeaderToggle", () => {
     ["Codex recovery observer stopped", "observerStopped"],
     ["observerUnavailable", "observerUnavailable"],
     ["Codex recovery observer is unavailable", "observerUnavailable"],
+    ["desktopConnecting", "desktopConnecting"],
     ["desktopNotLinked", "desktopNotLinked"],
     ["desktopNotRunning", "desktopNotRunning"],
   ])(
@@ -587,12 +588,13 @@ describe("StreamRetryHeaderToggle", () => {
     { reason: "scanTimedOut", complete: true, readyCount: 3 },
     { reason: "observerStopped", complete: true, readyCount: 3 },
     { reason: "observerUnavailable", complete: true, readyCount: 3 },
+    { reason: "desktopConnecting", complete: true, readyCount: 3 },
     { reason: "desktopNotLinked", complete: true, readyCount: 3 },
     { reason: "desktopNotRunning", complete: true, readyCount: 3 },
     { reason: "scanTimedOut", complete: false, readyCount: 3 },
     { reason: "observerUnavailable", complete: false, readyCount: 0 },
   ])(
-    "recovers from $reason only after a fresh verified background scan (complete=$complete, count=$readyCount)",
+    "keeps the $reason warning until a fresh background scan receipt (complete=$complete, count=$readyCount)",
     async ({ reason, complete, readyCount }) => {
       vi.useFakeTimers();
       const cachedCount = {
@@ -617,15 +619,17 @@ describe("StreamRetryHeaderToggle", () => {
       const resume = screen.getByTestId("codex-usage-limit-resume-button");
       const status = screen.getByTestId("codex-usage-limit-resume-status-text");
       const refresh = screen.getByTestId("codex-usage-limit-refresh-button");
-      const expectFailure = () => {
+      const expectFailure = (readyCount: number | null = null) => {
         expect(status).toHaveTextContent(
           reason === "failed"
             ? "streamRetry.usageLimitResume.unavailableStatus"
             : `streamRetry.usageLimitResume.errors.${reason}.status`,
         );
-        expect(count).toHaveTextContent("…");
+        expect(count).toHaveTextContent(String(readyCount ?? "…"));
         expect(resume).toHaveAccessibleName(
-          "streamRetry.usageLimitResume.unavailable",
+          readyCount === null
+            ? "streamRetry.usageLimitResume.unavailable"
+            : "streamRetry.usageLimitResume.action",
         );
         expect(resume).toBeEnabled();
       };
@@ -656,9 +660,11 @@ describe("StreamRetryHeaderToggle", () => {
         await advance(20);
         expectFailure();
 
+        // Fresh responses to the count IPC re-check ticket eligibility even
+        // when the scan receipt is old or missing. Neither clears the warning.
         invoke.mockResolvedValueOnce(cachedCount);
         await advance(5_000);
-        expectFailure();
+        expectFailure(2);
 
         invoke.mockResolvedValueOnce({
           ...cachedCount,
@@ -666,11 +672,11 @@ describe("StreamRetryHeaderToggle", () => {
           complete: false,
         });
         await advance(5_000);
-        expectFailure();
+        expectFailure(1);
 
         invoke.mockResolvedValueOnce({ count: 1, complete: false });
         await advance(5_000);
-        expectFailure();
+        expectFailure(1);
 
         invoke.mockResolvedValueOnce({
           count: readyCount,
@@ -710,6 +716,89 @@ describe("StreamRetryHeaderToggle", () => {
       }
     },
   );
+
+  it("keeps freshly revalidated chats actionable after a manual scan times out", async () => {
+    vi.useFakeTimers();
+    invoke
+      .mockResolvedValueOnce({
+        count: 2,
+        complete: true,
+        scanVerifiedAtMs: Date.now(),
+      })
+      .mockRejectedValueOnce("scanTimedOut")
+      .mockResolvedValueOnce({
+        count: 1,
+        complete: false,
+        scanState: "unverified",
+      })
+      .mockResolvedValueOnce({
+        candidateCount: 1,
+        submitted: 1,
+        deferred: 0,
+        skipped: 0,
+        uncertain: 0,
+      })
+      .mockResolvedValueOnce({
+        count: 0,
+        complete: false,
+        scanState: "unverified",
+      });
+    const client = renderCodexHeader();
+    const advance = (milliseconds: number) =>
+      act(async () => {
+        await vi.advanceTimersByTimeAsync(milliseconds);
+      });
+    const count = screen.getByTestId("codex-usage-limit-resume-count");
+    const resume = screen.getByTestId("codex-usage-limit-resume-button");
+    const refresh = screen.getByTestId("codex-usage-limit-refresh-button");
+    const status = screen.getByTestId("codex-usage-limit-resume-status-text");
+    const timeoutStatus =
+      "streamRetry.usageLimitResume.errors.scanTimedOut.status";
+
+    try {
+      await advance(20);
+      expect(count).toHaveTextContent(/^2$/);
+      await act(async () => fireEvent.click(refresh));
+      expect(status).toHaveTextContent(timeoutStatus);
+      expect(count).toHaveTextContent(/^…$/);
+      expect(resume).toHaveAccessibleName(
+        "streamRetry.usageLimitResume.unavailable",
+      );
+
+      // Flush the failed scan's query notification before advancing the next
+      // poll; it can reschedule the interval when polling resumes.
+      await advance(20);
+      await advance(5_000);
+      expect(invoke).toHaveBeenNthCalledWith(
+        3,
+        "get_codex_usage_limit_resume_count",
+      );
+      expect(status).toHaveTextContent(timeoutStatus);
+      expect(count).toHaveTextContent(/^1$/);
+      expect(resume).toHaveAccessibleName(
+        "streamRetry.usageLimitResume.action",
+      );
+      expect(resume).toBeEnabled();
+
+      await act(async () => fireEvent.click(resume));
+      await advance(20);
+      expect(invoke.mock.calls).toEqual([
+        ["get_codex_usage_limit_resume_count"],
+        ["refresh_codex_usage_limit_resume_count"],
+        ["get_codex_usage_limit_resume_count"],
+        ["resume_codex_usage_limited_turns"],
+        ["get_codex_usage_limit_resume_count"],
+      ]);
+      expect(count).toHaveTextContent(/^…$/);
+      expect(resume).toHaveAccessibleName(
+        "streamRetry.usageLimitResume.unavailable",
+      );
+    } finally {
+      cleanup();
+      client.clear();
+      vi.useRealTimers();
+    }
+  });
 
   it("reports unavailable recovery storage if the count read fails after a scan", async () => {
     const storageError = "Codex continuation evidence storage is unavailable";
@@ -1026,7 +1115,7 @@ describe("StreamRetryHeaderToggle", () => {
     }
   });
 
-  it("keeps discovering usage-limit sessions while the window is hidden", async () => {
+  it("keeps discovering stalled sessions while the window is hidden", async () => {
     vi.useFakeTimers();
     const visibilityState = Object.getOwnPropertyDescriptor(
       document,
@@ -1117,6 +1206,68 @@ describe("StreamRetryHeaderToggle", () => {
       cleanup();
       client.clear();
       onlineManager.setOnline(wasOnline);
+      vi.useRealTimers();
+    }
+  });
+
+  it("pauses background count reads while Continue is in flight", async () => {
+    vi.useFakeTimers();
+    const result = {
+      candidateCount: 2,
+      submitted: 2,
+      deferred: 0,
+      skipped: 0,
+      uncertain: 0,
+    };
+    let finishResume!: (value: typeof result) => void;
+    const resume = new Promise<typeof result>((resolve) => {
+      finishResume = resolve;
+    });
+    invoke
+      .mockResolvedValueOnce({ count: 2, complete: true })
+      .mockReturnValueOnce(resume)
+      .mockResolvedValue({ count: 0, complete: true });
+    const client = renderCodexHeader();
+    const button = screen.getByTestId("codex-usage-limit-resume-button");
+    const advance = (milliseconds: number) =>
+      act(async () => {
+        await vi.advanceTimersByTimeAsync(milliseconds);
+      });
+
+    try {
+      await advance(20);
+      expect(button).toBeEnabled();
+      fireEvent.click(button);
+      expect(button).toBeDisabled();
+      expect(
+        screen.getByTestId("codex-usage-limit-refresh-button"),
+      ).toBeDisabled();
+
+      await advance(16_000);
+      expect(invoke.mock.calls).toEqual([
+        ["get_codex_usage_limit_resume_count"],
+        ["resume_codex_usage_limited_turns"],
+      ]);
+      expect(
+        screen.getByTestId("codex-usage-limit-resume-count"),
+      ).toHaveTextContent(/^2$/);
+
+      await act(async () => finishResume(result));
+      await advance(20);
+      expect(invoke).toHaveBeenCalledTimes(3);
+      expect(invoke).toHaveBeenLastCalledWith(
+        "get_codex_usage_limit_resume_count",
+      );
+      expect(button).toBeDisabled();
+      expect(
+        screen.getByTestId("codex-usage-limit-resume-count"),
+      ).toHaveTextContent(/^0$/);
+
+      await advance(5_000);
+      expect(invoke).toHaveBeenCalledTimes(4);
+    } finally {
+      cleanup();
+      client.clear();
       vi.useRealTimers();
     }
   });

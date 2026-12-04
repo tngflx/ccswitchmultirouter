@@ -1152,7 +1152,8 @@ pub fn create_responses_sse_stream_from_chat_with_context_and_projection<
                         };
 
                         if event_name.as_deref() == Some("error") || chunk.get("error").is_some() {
-                            yield Ok(state.failed_error_event(extract_chat_sse_error(&chunk)));
+                            let event = event_name.as_deref().unwrap_or("error");
+                            yield Ok(state.failed_error_event(extract_chat_sse_error(event, &chunk)));
                             stream_failed = true;
                             break;
                         }
@@ -1287,7 +1288,8 @@ where
                                 Err(_) => continue,
                             };
                             if event_name.as_deref() == Some("error") || chunk.get("error").is_some() {
-                                yield Ok(state.failed_error_event(extract_chat_sse_error(&chunk)));
+                                let event = event_name.as_deref().unwrap_or("error");
+                                yield Ok(state.failed_error_event(extract_chat_sse_error(event, &chunk)));
                                 stream_failed = true;
                                 break;
                             }
@@ -1387,7 +1389,7 @@ where
     }
 }
 
-fn extract_chat_sse_error(value: &Value) -> Value {
+fn extract_chat_sse_error(event_name: &str, value: &Value) -> Value {
     let error = value.get("error").unwrap_or(value);
     let message = error
         .as_str()
@@ -1418,13 +1420,7 @@ fn extract_chat_sse_error(value: &Value) -> Value {
     {
         converted["code"] = json!(code);
     }
-    // Preserve only canonical retry metadata across known envelopes, never
-    // arbitrary provider fields. A refusal wins over a conflicting true;
-    // a true flag remains metadata, not permission to bypass terminal policy.
-    if let Some(retryable) = super::codex_terminal::explicit_retry_decision(value) {
-        converted["retryable"] = json!(retryable);
-    }
-    converted
+    super::codex_terminal::preserve_responses_terminal_error(event_name, value, converted)
 }
 
 #[cfg(test)]

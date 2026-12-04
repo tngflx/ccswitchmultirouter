@@ -35,7 +35,7 @@ impl TerminalErrorCategory {
 struct TemporaryUsageLimitPolicy {
     category_code: String,
     usage_markers: Vec<String>,
-    retry_message_paths: Vec<String>,
+    retry_error_paths: Vec<String>,
     retry_markers: Vec<String>,
     retry_denial_markers: Vec<String>,
     hard_limit_markers: Vec<String>,
@@ -186,7 +186,7 @@ fn terminal_error_policy() -> &'static TerminalErrorPolicy {
                 .categories
                 .iter()
                 .any(|category| category.code == policy.temporary_usage_limit.category_code)
-                && !policy.temporary_usage_limit.retry_message_paths.is_empty(),
+                && !policy.temporary_usage_limit.retry_error_paths.is_empty(),
             "temporary usage-limit policy must preserve a permanent category"
         );
         let normalize_markers = |markers: &mut Vec<String>| {
@@ -284,28 +284,44 @@ fn temporary_usage_limit_matches(policy: &TerminalErrorPolicy, payload: &Value) 
     }) {
         return false;
     }
-    let has_usage_limit = summary.iter().any(|value| {
-        rule.usage_markers
-            .iter()
-            .any(|marker| value.contains(marker))
-    });
-    let has_retry_window = rule
-        .retry_message_paths
-        .iter()
-        .filter_map(|pointer| payload.pointer(pointer))
-        .filter_map(Value::as_str)
-        .map(|value| policy.normalize(value))
-        .any(|value| {
-            rule.retry_markers
-                .iter()
-                .any(|marker| value.contains(marker))
-        });
-    let has_hard_limit = summary.iter().chain(serialized.iter()).any(|value| {
+    if summary.iter().chain(serialized.iter()).any(|value| {
         rule.hard_limit_markers
             .iter()
             .any(|marker| value.contains(marker))
-    });
-    has_usage_limit && has_retry_window && !has_hard_limit
+    }) {
+        return false;
+    }
+    // A retry hint about an overload must not make a separate quota error
+    // eligible for automatic replay.
+    rule.retry_error_paths
+        .iter()
+        .filter_map(|pointer| payload.pointer(pointer))
+        .any(|error| {
+            let message = error
+                .as_str()
+                .or_else(|| error.get("message").and_then(Value::as_str));
+            let Some(message) = message.map(|message| policy.normalize(message)) else {
+                return false;
+            };
+            rule.retry_markers
+                .iter()
+                .any(|marker| message.contains(marker))
+                && (rule
+                    .usage_markers
+                    .iter()
+                    .any(|marker| message.contains(marker))
+                    || ["code", "type"].into_iter().any(|field| {
+                        error
+                            .get(field)
+                            .and_then(Value::as_str)
+                            .is_some_and(|value| {
+                                let value = policy.normalize(value);
+                                rule.usage_markers
+                                    .iter()
+                                    .any(|marker| value.contains(marker))
+                            })
+                    }))
+        })
 }
 
 /// Map a decoded terminal payload to one stable category shared by reconnect
@@ -327,22 +343,192 @@ pub(crate) fn terminal_error_code(event_name: &str, payload: &Value) -> Option<&
     // keys. JSON punctuation keeps separate fields from forming new markers.
     let serialized = policy.details(payload);
     let temporary_usage_limit = temporary_usage_limit_matches(policy, payload);
-    let category = policy.categories.iter().find_map(|category| {
-        // Skip only the ambiguous usage category. Continue checking every
-        // other permanent guard so mixed auth/permission/cancellation errors
-        // cannot become replayable through a retry message.
-        if temporary_usage_limit && category.code == policy.temporary_usage_limit.category_code {
-            return None;
-        }
-        category
-            .matches(&summary, &serialized)
-            .then_some(category.code.as_str())
-    });
+    let category = policy
+        .categories
+        .iter()
+        .find(|category| {
+            // Both runtimes use the shared order. Specific permission evidence
+            // wins over quota, while a generic policy label alone does not.
+            !(temporary_usage_limit && category.code == policy.temporary_usage_limit.category_code)
+                && category.matches(&summary, &serialized)
+        })
+        .map(|category| category.code.as_str());
     // Preserve the established auth/quota/cancellation reason priority while
     // still stopping unrecognized server errors that explicitly forbid retry.
     category.or_else(|| {
         explicit_retry_denial_matches(policy, payload)
             .then_some(policy.non_retryable.category_code.as_str())
+    })
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum TerminalContinuationExclusion {
+    Cancelled,
+    Pending,
+}
+
+impl TerminalContinuationExclusion {
+    pub(crate) const fn code(self) -> &'static str {
+        match self {
+            Self::Cancelled => "cancelled",
+            Self::Pending => "response_pending",
+        }
+    }
+
+    pub(crate) const fn message(self) -> &'static str {
+        match self {
+            Self::Cancelled => "The upstream response was cancelled.",
+            Self::Pending => "The upstream response outcome is still unknown.",
+        }
+    }
+}
+
+/// Keep this separate from automatic retry precedence: mixed auth, failure,
+/// or cancellation evidence must not hide an unknown upstream outcome.
+pub(crate) fn terminal_continuation_exclusion(
+    event_name: &str,
+    payload: &Value,
+) -> Option<TerminalContinuationExclusion> {
+    let policy = terminal_error_policy();
+    let summary = policy.summary(payload);
+    if summary.iter().any(|value| {
+        matches!(
+            value.as_str(),
+            "ccswitchresponsepending" | "ccswitchresponseresultunknown"
+        )
+    }) || policy
+        .categories
+        .iter()
+        .find(|category| category.code == "response_pending")
+        .is_some_and(|category| category.matches(&summary, &policy.details(payload)))
+    {
+        return Some(TerminalContinuationExclusion::Pending);
+    }
+
+    let is_cancel_event = |event: &str| policy.cancelled_events.iter().any(|name| name == event);
+    if is_cancel_event(event_name)
+        || payload
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(is_cancel_event)
+    {
+        return Some(TerminalContinuationExclusion::Cancelled);
+    }
+
+    summary
+        .iter()
+        .any(|value| {
+            value == &policy.cancelled_code
+                || matches!(value.as_str(), "canceled" | "aborted" | "aborterror")
+                || [
+                    "usercancel",
+                    "userabort",
+                    "userinterrupt",
+                    "userstop",
+                    "userchangedorstopped",
+                    "turnwascancelled",
+                    "turnwascanceled",
+                    "turnwasaborted",
+                    "turnwasinterrupted",
+                    "turnwasstopped",
+                    "cancelledbytheuser",
+                    "canceledbytheuser",
+                    "abortedbytheuser",
+                    "interruptedbytheuser",
+                    "stoppedbytheuser",
+                ]
+                .iter()
+                .any(|marker| value.contains(marker))
+                || matches!(
+                    value.as_str(),
+                    "turncancelled"
+                        | "turncanceled"
+                        | "turnaborted"
+                        | "turninterrupted"
+                        | "turnstopped"
+                )
+        })
+        .then_some(TerminalContinuationExclusion::Cancelled)
+}
+
+pub(crate) fn terminal_excludes_manual_continuation(event_name: &str, payload: &Value) -> bool {
+    terminal_continuation_exclusion(event_name, payload).is_some()
+}
+
+/// Keep authoritative terminal evidence when an adapter collapses the original
+/// envelope into one `response.error` object. Ordinary error fields supplied by
+/// the adapter survive unchanged unless flattening would lose the terminal class.
+pub(crate) fn preserve_responses_terminal_error(
+    event_name: &str,
+    payload: &Value,
+    mut converted: Value,
+) -> Value {
+    if let Some(exclusion) = terminal_continuation_exclusion(event_name, payload) {
+        return serde_json::json!({
+            "type": exclusion.code(),
+            "code": exclusion.code(),
+            "message": exclusion.message(),
+            "retryable": false,
+        });
+    }
+    // Only canonical retry metadata survives the conversion. A refusal wins
+    // over a conflicting true anywhere in the original error envelope.
+    let retryable = explicit_retry_decision(payload);
+    if let Some(retryable) = retryable {
+        converted["retryable"] = Value::Bool(retryable);
+    }
+    let Some(
+        code @ ("authentication_error"
+        | "permission_denied"
+        | "insufficient_quota"
+        | "context_length_exceeded"
+        | "invalid_request_error"),
+    ) = terminal_error_code(event_name, payload)
+    else {
+        return converted;
+    };
+    let mut projected = serde_json::json!({"response":{"error": converted}});
+    let category_matches = terminal_error_code("response.failed", &projected) == Some(code);
+    if code == "insufficient_quota" {
+        // The quota class itself vetoes replay. Do not manufacture an explicit
+        // retry refusal: that would conflate ambiguous billing with a known
+        // usage limit or grant a manual ticket for an otherwise ambiguous reply.
+        let period = deferred_usage_limit_period(event_name, payload);
+        let deferred = period.is_some() || is_deferred_usage_limit(event_name, payload);
+        if category_matches
+            && period == deferred_usage_limit_period("response.failed", &projected)
+            && deferred == is_deferred_usage_limit("response.failed", &projected)
+        {
+            return projected["response"]["error"].take();
+        }
+        let (code, message) = match period {
+            Some(period) => (
+                "usage_limit_reached",
+                format!("{period} usage limit reached."),
+            ),
+            None if deferred => (
+                "usage_limit_reached",
+                "The upstream usage limit was reached.".to_owned(),
+            ),
+            None => (
+                code,
+                "The upstream provider has no usable quota.".to_owned(),
+            ),
+        };
+        let mut error = serde_json::json!({"type": code, "code": code, "message": message});
+        if retryable == Some(false) {
+            error["retryable"] = Value::Bool(false);
+        }
+        return error;
+    }
+    if category_matches {
+        return projected["response"]["error"].take();
+    }
+    serde_json::json!({
+        "type": code,
+        "code": code,
+        "message": "The upstream provider rejected the request.",
+        "retryable": false,
     })
 }
 
@@ -353,6 +539,21 @@ pub(crate) fn is_retryable_usage_limit_payload(payload: &Value) -> bool {
         && terminal_error_code("response.failed", payload).is_none()
 }
 
+/// Detect usage-limit evidence independently of retryability. Explicit provider
+/// denials must still be recognized at the forwarding boundary so an adapter
+/// cannot replace the body with a transient-looking error and reopen recovery.
+pub(crate) fn has_usage_limit_evidence(payload: &Value) -> bool {
+    let policy = terminal_error_policy();
+    let summary = policy.summary(payload);
+    let serialized = policy.details(payload);
+    summary.iter().chain(serialized.iter()).any(|value| {
+        policy
+            .temporary_usage_limit
+            .usage_markers
+            .iter()
+            .any(|marker| value.contains(marker))
+    })
+}
 /// A hard daily/weekly/monthly usage limit cannot be replayed automatically,
 /// but it still identifies a failed Desktop turn that the user may continue
 /// after switching providers or waiting for the quota reset. Keep this
@@ -522,6 +723,7 @@ fn deferred_usage_limit_period_for_payload(
 /// Apply the same terminal policy to structured provider errors and plaintext
 /// gateway responses. HTTP 429/5xx must not turn a quota or authentication
 /// rejection into a transient failure merely because its body is not JSON.
+#[allow(dead_code)]
 pub(crate) fn terminal_error_code_from_body(body: &str) -> Option<&'static str> {
     terminal_error_code("response.failed", &terminal_error_payload(body))
 }
@@ -852,6 +1054,167 @@ fn is_complete_client_tool_call(item_type: &str, item: &Value) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn hard_quota_preservation_overrides_nested_retryable_capacity() {
+        let capacity = json!({
+            "code": "overloaded_error",
+            "message": "Model is at capacity. Please try again later.",
+            "retryable": true
+        });
+        for (code, message, period, deferred, retryable) in [
+            ("insufficient_quota", "Quota exhausted", None, false, None),
+            (
+                "usage_limit_reached",
+                "Weekly usage limit reached",
+                Some("Weekly"),
+                true,
+                None,
+            ),
+            (
+                "USAGE_LIMIT_EXCEEDED",
+                "Usage limit reached",
+                None,
+                true,
+                None,
+            ),
+            (
+                "insufficient_quota",
+                "Quota exhausted; do not retry",
+                None,
+                false,
+                Some(false),
+            ),
+        ] {
+            let payload = json!({"code": code, "message": message, "error": capacity});
+            assert_eq!(
+                terminal_error_code("error", &payload),
+                Some("insufficient_quota"),
+                "{payload}"
+            );
+            assert!(!is_retryable_usage_limit_payload(&payload), "{payload}");
+            let projected = json!({"response": {"error": preserve_responses_terminal_error(
+                "error", &payload, capacity.clone(),
+            )}});
+            assert_eq!(
+                terminal_error_code("response.failed", &projected),
+                Some("insufficient_quota")
+            );
+            assert_eq!(
+                deferred_usage_limit_period("response.failed", &projected),
+                period
+            );
+            assert_eq!(
+                is_deferred_usage_limit("response.failed", &projected),
+                deferred
+            );
+            assert_eq!(explicit_retry_decision(&projected), retryable);
+            assert!(!is_retryable_usage_limit_payload(&projected));
+        }
+    }
+
+    #[test]
+    fn temporary_usage_limit_keeps_its_retryable_payload_when_flattened() {
+        let error = json!({
+            "type": "usage_limit_reached",
+            "message": "Usage limit reached. Please retry later.",
+            "retryable": true
+        });
+        let payload = json!({"error": error});
+        let converted = preserve_responses_terminal_error("error", &payload, error.clone());
+        assert_eq!(converted, error);
+        assert!(is_retryable_usage_limit_payload(
+            &json!({"response": {"error": converted}})
+        ));
+    }
+
+    #[test]
+    fn manual_continuation_excludes_cancellation_and_unknown_results_only() {
+        for (event, payload, expected) in [
+            (
+                "response.cancelled",
+                json!({"error":{"code":"usage_limit_reached"}}),
+                true,
+            ),
+            (
+                "response.failed",
+                json!({"response":{"status":"aborted","error":{"code":"authentication_error"}}}),
+                true,
+            ),
+            (
+                "error",
+                json!({"type":"response.canceled","error":{"code":"insufficient_quota"}}),
+                true,
+            ),
+            ("error", json!({"error":{"code":"cancelled"}}), true),
+            (
+                "error",
+                json!({"error":{"code":"AbortError","message":"This operation was aborted"}}),
+                true,
+            ),
+            (
+                "response.failed",
+                json!({"error":{"code":"authentication_error","message":"The user cancelled the request"}}),
+                true,
+            ),
+            (
+                "response.failed",
+                json!({"error":{"code":"permission_denied","message":"The turn was stopped by the user"}}),
+                true,
+            ),
+            (
+                "response.incomplete",
+                json!({"response":{"incomplete_details":{"reason":"turn_interrupted"}}}),
+                true,
+            ),
+            (
+                "error",
+                json!({"error":{"type":"permission_denied","code":"response.pending"}}),
+                true,
+            ),
+            (
+                "error",
+                json!({"error":{"code":"cc_switch_response_result_unknown"}}),
+                true,
+            ),
+            (
+                "response.failed",
+                json!({"error":{"code":"authentication_error","message":"Sign in again"}}),
+                false,
+            ),
+            (
+                "response.failed",
+                json!({"error":{"code":"permission_denied","message":"Request rejected","retryable":false}}),
+                false,
+            ),
+            (
+                "response.failed",
+                json!({"error":{"code":"usage_limit_reached","message":"Please retry later"}}),
+                false,
+            ),
+            (
+                "response.failed",
+                json!({"error":{"code":"stream_error","message":"The connection reset before completion"}}),
+                false,
+            ),
+            (
+                "response.failed",
+                json!({"error":{"code":"upstream_transport_aborted","message":"The connection was aborted during reconnect"}}),
+                false,
+            ),
+            (
+                "response.failed",
+                json!({"request":{"status":"cancelled"},"output_text":"The user stopped the turn"}),
+                false,
+            ),
+        ] {
+            assert_eq!(
+                terminal_excludes_manual_continuation(event, &payload),
+                expected,
+                "{event}: {payload}"
+            );
+        }
+    }
 
     #[test]
     fn embedded_period_limit_requires_a_standalone_quota_notice() {

@@ -475,9 +475,6 @@ const TOML_PROVIDER_NAME_PATTERN =
   /^\s*name\s*=\s*(["'])([^"'\r\n]+)\1\s*(?:#.*)?$/;
 const TOML_PROVIDER_NAME_REPLACE_PATTERN =
   /^(\s*name\s*=\s*)(?:"(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*')(\s*(?:#.*)?)$/;
-const TOML_GOALS_FEATURE_PATTERN = /^\s*goals\s*=\s*(true|false)\s*(?:#.*)?$/;
-const TOML_GOALS_FEATURE_REPLACE_PATTERN =
-  /^(\s*goals\s*=\s*)(true|false)(\s*(?:#.*)?)$/;
 const CODEX_RESERVED_MODEL_PROVIDER_IDS = new Set([
   "amazon-bedrock",
   "openai",
@@ -487,6 +484,7 @@ const CODEX_RESERVED_MODEL_PROVIDER_IDS = new Set([
   "ollama-chat",
 ]);
 const CODEX_OPENAI_MODEL_PROVIDER_ID = "openai";
+const CODEX_GCP_MODEL_PROVIDER_ID = "gcp";
 
 interface TomlSectionRange {
   bodyEndIndex: number;
@@ -729,8 +727,12 @@ const isCodexBuiltinOpenAiProviderName = (
   providerName?.trim().toLowerCase() === CODEX_OPENAI_MODEL_PROVIDER_ID;
 
 const isCustomCodexModelProviderId = (providerName: string): boolean => {
-  const id = providerName.trim().toLowerCase();
-  return Boolean(id) && !CODEX_RESERVED_MODEL_PROVIDER_IDS.has(id);
+  const id = providerName.trim();
+  return (
+    Boolean(id) &&
+    id !== CODEX_GCP_MODEL_PROVIDER_ID &&
+    !CODEX_RESERVED_MODEL_PROVIDER_IDS.has(id.toLowerCase())
+  );
 };
 
 const getCodexCustomProviderSectionName = (
@@ -879,14 +881,6 @@ const getTopLevelModelProviderLineIndex = (lines: string[]): number => {
   );
 };
 
-const hasTomlSectionBodyContent = (
-  lines: string[],
-  sectionRange: TomlSectionRange,
-): boolean =>
-  lines
-    .slice(sectionRange.bodyStartIndex, sectionRange.bodyEndIndex)
-    .some((line) => line.trim() !== "");
-
 const TOML_BASIC_STRING_ESCAPES: Record<string, string> = {
   '"': '\\"',
   "\\": "\\\\",
@@ -986,6 +980,14 @@ export const extractCodexWireApi = (
     if (!text) return undefined;
 
     const lines = text.split("\n");
+    const providerName = getCodexModelProviderName(text);
+    const doc = readCodexProviderToml(raw) ?? readCodexProviderToml(text);
+    const providerValue = getCodexProviderTomlField(
+      doc,
+      providerName,
+      "wire_api",
+    );
+    if (providerValue) return providerValue;
     const targetSectionName = getCodexProviderSectionName(text);
 
     if (targetSectionName) {
@@ -1032,6 +1034,19 @@ export const setCodexWireApi = (
   wireApi: "responses" | "chat",
 ): string => {
   const normalizedText = normalizeTomlText(configText);
+  const providerName = getCodexModelProviderName(normalizedText);
+  if (providerName === CODEX_GCP_MODEL_PROVIDER_ID) {
+    return configText;
+  }
+  if (providerName) {
+    const edit = editInlineOrDottedCodexProviderField(
+      configText,
+      providerName,
+      "wire_api",
+      wireApi,
+    );
+    if (edit !== undefined) return edit;
+  }
   const lines = normalizedText ? normalizedText.split("\n") : [];
   const targetSectionName = getCodexProviderSectionName(normalizedText);
   const replacementLine = `wire_api = "${wireApi}"`;
@@ -1102,101 +1117,225 @@ export const setCodexWireApi = (
   return finalizeTomlText(lines);
 };
 
-export const isCodexGoalModeEnabled = (
-  configText: string | undefined | null,
-): boolean => {
-  try {
-    const raw = typeof configText === "string" ? configText : "";
-    const text = normalizeTomlText(raw);
-    if (!text) return false;
-
+const parseCodexGoalModeOverride = (
+  configText: string,
+): { text: string; override: boolean | null } | undefined => {
+  for (const text of new Set([configText, normalizeTomlText(configText)])) {
     try {
-      const parsed = parseToml(text) as Record<string, any>;
-      return parsed.features?.goals === true;
+      const { features } = parseToml(text);
+      if (features === undefined) return { text, override: null };
+      if (Object.prototype.toString.call(features) !== "[object Object]") {
+        return undefined;
+      }
+      const { goals } = features as Record<string, unknown>;
+      if (goals === undefined) return { text, override: null };
+      if (typeof goals === "boolean") return { text, override: goals };
+      return undefined;
     } catch {
-      // Fall back to line scanning while the user is editing invalid TOML.
+      // Leave drafts that cannot be parsed unchanged.
     }
-
-    const lines = text.split("\n");
-    const featureRange = getTomlSectionRange(lines, "features");
-    if (!featureRange) return false;
-
-    const index = findTomlLineInRange(
-      lines,
-      TOML_GOALS_FEATURE_PATTERN,
-      featureRange.bodyStartIndex,
-      featureRange.bodyEndIndex,
-    );
-    if (index === -1) return false;
-
-    return lines[index].match(TOML_GOALS_FEATURE_PATTERN)?.[1] === "true";
-  } catch {
-    return false;
   }
+  return undefined;
 };
 
-export const setCodexGoalMode = (
+/** Reads the shared override: null is absent; undefined is not editable. */
+export const readCodexGoalModeOverride = (
   configText: string,
-  enabled: boolean,
+): boolean | null | undefined =>
+  parseCodexGoalModeOverride(configText)?.override;
+
+// Split only at statement newlines or outer inline-table commas. Strings,
+// comments, and nested values may contain either without starting a new key.
+function* goalModeTomlEntries(text: string, start = 0, inline = false) {
+  const tokens =
+    /"""(?:\\[\s\S]|"(?!"")|[^"\\])*"{3,5}|'''(?:'(?!'')|[^'])*'{3,5}|"(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*'|#[^\r\n]*|[\n,\[\]{}]/g;
+  tokens.lastIndex = start;
+  let depth = 0;
+  let token: RegExpExecArray | null;
+  while ((token = tokens.exec(text))) {
+    const value = token[0];
+    const end = token.index;
+    if (depth === 0 && inline && value === "}") {
+      yield { start, end };
+      return;
+    }
+    if (depth === 0 && value === (inline ? "," : "\n")) {
+      yield { start, end };
+      start = end + 1;
+    } else if (value === "{" || value === "[") {
+      depth += 1;
+    } else if (value === "}" || value === "]") {
+      depth -= 1;
+    }
+  }
+  yield { start, end: text.length };
+}
+
+const goalModeTomlKey = String.raw`(?:[A-Za-z0-9_-]+|"(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*')`;
+const goalModeTomlAssignment = new RegExp(
+  String.raw`^(?<leading>(?:[\t \r\n]|#[^\r\n]*\r?\n)*)(?<key>${goalModeTomlKey}(?:[\t ]*\.[\t ]*${goalModeTomlKey})*)[\t ]*=[\t ]*`,
+);
+
+const editInlineGoalMode = (
+  text: string,
+  start: number,
+  enabled: boolean | null,
 ): string => {
-  const normalizedText = normalizeTomlText(configText);
-  const lines = normalizedText ? normalizedText.split("\n") : [];
-  let featureRange = getTomlSectionRange(lines, "features");
+  let separator = -1;
+  let firstKeyStart: number | undefined;
+  for (const entry of goalModeTomlEntries(text, start, true)) {
+    const member = text.slice(entry.start, entry.end);
+    const assignment = member.match(goalModeTomlAssignment);
+    if (assignment?.groups) {
+      const keyStart = entry.start + assignment.groups.leading.length;
+      firstKeyStart ??= keyStart;
+      if (normalizeTomlTableName(assignment.groups.key) === "goals") {
+        const valueStart = entry.start + assignment[0].length;
+        const value = text
+          .slice(valueStart, entry.end)
+          .match(/^(true|false)\b/);
+        if (!value) return text;
+        const valueEnd = valueStart + value[0].length;
+        if (enabled !== null) {
+          return (
+            text.slice(0, valueStart) + String(enabled) + text.slice(valueEnd)
+          );
+        }
 
-  if (featureRange) {
-    const goalLineIndex = findTomlLineInRange(
-      lines,
-      TOML_GOALS_FEATURE_REPLACE_PATTERN,
-      featureRange.bodyStartIndex,
-      featureRange.bodyEndIndex,
+        // Remove one comma as well as the assignment, but retain any comments.
+        if (text[entry.end] === ",") {
+          return (
+            text.slice(0, keyStart) +
+            text.slice(valueEnd, entry.end) +
+            text.slice(entry.end + 1)
+          );
+        }
+        return (
+          (separator < 0
+            ? text.slice(0, keyStart)
+            : text.slice(0, separator) + text.slice(separator + 1, keyStart)) +
+          text.slice(valueEnd)
+        );
+      }
+    }
+    if (text[entry.end] === "}" && enabled !== null) {
+      const insert = firstKeyStart ?? start;
+      const suffix = firstKeyStart !== undefined ? ", " : "";
+      return (
+        text.slice(0, insert) +
+        `goals = ${enabled}${suffix}` +
+        text.slice(insert)
+      );
+    }
+    separator = entry.end;
+  }
+  return text;
+};
+
+export const setCodexGoalModeOverride = (
+  configText: string,
+  enabled: boolean | null,
+): string => {
+  const parsed = parseCodexGoalModeOverride(configText);
+  if (!parsed || parsed.override === enabled) return configText;
+  const { text } = parsed;
+
+  const textStart = text.charCodeAt(0) === 0xfeff ? 1 : 0;
+  let firstHeader = text.length;
+  let featuresHeader: { start: number; end: number } | undefined;
+  let featuresEnd = text.length;
+  let assignment:
+    | {
+        start: number;
+        end: number;
+        keyStart: number;
+        valueStart: number;
+        valueEnd: number;
+      }
+    | undefined;
+  let dottedFeatures = false;
+  let inFeatures = false;
+  for (const entry of goalModeTomlEntries(text, textStart)) {
+    const statement = text.slice(entry.start, entry.end);
+    const header = getTomlTableHeader(statement);
+    if (header) {
+      if (inFeatures) featuresEnd = entry.start;
+      if (firstHeader === text.length) firstHeader = entry.start;
+      inFeatures = header.name === "features";
+      if (inFeatures) featuresHeader = entry;
+      continue;
+    }
+    if (!inFeatures && firstHeader !== text.length) continue;
+    const match = statement.match(goalModeTomlAssignment);
+    if (!match?.groups) continue;
+    const key = normalizeTomlTableName(match.groups.key);
+    const valueStart = entry.start + match[0].length;
+    if (!inFeatures && key === "features" && text[valueStart] === "{") {
+      return editInlineGoalMode(text, valueStart + 1, enabled);
+    }
+    if (!inFeatures && key.startsWith("features.")) dottedFeatures = true;
+    if (key !== (inFeatures ? "goals" : "features.goals")) continue;
+    const value = text.slice(valueStart, entry.end).match(/^(true|false)\b/);
+    if (value) {
+      assignment = {
+        ...entry,
+        keyStart: entry.start + match.groups.leading.length,
+        valueStart,
+        valueEnd: valueStart + value[0].length,
+      };
+    }
+  }
+
+  if (assignment) {
+    const { start, end, keyStart, valueStart, valueEnd } = assignment;
+    if (enabled !== null) {
+      return text.slice(0, valueStart) + String(enabled) + text.slice(valueEnd);
+    }
+    const comment = text.slice(valueEnd, end).trimStart();
+    if (comment.startsWith("#")) {
+      return text.slice(0, keyStart) + comment + text.slice(end);
+    }
+    const after = text[end] === "\n" ? end + 1 : end;
+    if (
+      featuresHeader &&
+      !text.slice(featuresHeader.start, featuresHeader.end).includes("#") &&
+      !text.slice(featuresHeader.end, start).trim() &&
+      !text.slice(after, featuresEnd).trim()
+    ) {
+      return text.slice(0, featuresHeader.start) + text.slice(featuresEnd);
+    }
+    return text.slice(0, start) + text.slice(after);
+  }
+
+  if (enabled === null) return configText;
+  const newline = text.includes("\r\n") ? "\r\n" : "\n";
+  const boundary = featuresHeader ? featuresEnd : firstHeader;
+  // Insert before trailing blank lines without changing unrelated formatting.
+  const before = text.slice(textStart, boundary);
+  const contentEnd = before.trimEnd().length;
+  const lineEnd = before.indexOf("\n", contentEnd);
+  const insert =
+    textStart +
+    (contentEnd === 0 ? 0 : lineEnd < 0 ? before.length : lineEnd + 1);
+  const leading =
+    insert > textStart && text[insert - 1] !== "\n" ? newline : "";
+  const trailing = insert < text.length || text.endsWith("\n") ? newline : "";
+  if (featuresHeader || dottedFeatures) {
+    const key = featuresHeader ? "goals" : "features.goals";
+    return (
+      text.slice(0, insert) +
+      `${leading}${key} = ${enabled}${trailing}` +
+      text.slice(insert)
     );
-
-    if (enabled) {
-      if (goalLineIndex !== -1) {
-        lines[goalLineIndex] = lines[goalLineIndex].replace(
-          TOML_GOALS_FEATURE_REPLACE_PATTERN,
-          "$1true$3",
-        );
-      } else {
-        lines.splice(
-          getTomlSectionInsertIndex(lines, featureRange),
-          0,
-          "goals = true",
-        );
-      }
-      return finalizeTomlText(lines);
-    }
-
-    if (goalLineIndex !== -1) {
-      lines.splice(goalLineIndex, 1);
-      featureRange = getTomlSectionRange(lines, "features");
-      if (featureRange && !hasTomlSectionBodyContent(lines, featureRange)) {
-        lines.splice(
-          featureRange.headerLineIndex,
-          featureRange.bodyEndIndex - featureRange.headerLineIndex,
-        );
-      }
-    }
-    return finalizeTomlText(lines);
   }
-
-  if (!enabled) return normalizedText;
-
-  const topLevelEndIndex = getTopLevelEndIndex(lines);
-  const sectionLines: string[] = [];
-  if (topLevelEndIndex > 0 && lines[topLevelEndIndex - 1].trim() !== "") {
-    sectionLines.push("");
-  }
-  sectionLines.push("[features]", "goals = true");
-  if (
-    topLevelEndIndex < lines.length &&
-    lines[topLevelEndIndex]?.trim() !== ""
-  ) {
-    sectionLines.push("");
-  }
-
-  lines.splice(topLevelEndIndex, 0, ...sectionLines);
-  return finalizeTomlText(lines);
+  const gap = insert > textStart ? newline : "";
+  const sectionBreak =
+    insert === firstHeader && firstHeader < text.length ? newline : "";
+  return (
+    text.slice(0, insert) +
+    `${leading}${gap}[features]${newline}goals = ${enabled}${trailing}${sectionBreak}` +
+    text.slice(insert)
+  );
 };
 
 export const isCodexRemoteCompactionEnabled = (
@@ -1299,6 +1438,152 @@ export const setCodexRemoteCompaction = (
   return targetSectionRange ? finalizeTomlText(lines) : normalizedText;
 };
 
+const readCodexProviderToml = (text: string) => {
+  try {
+    return parseToml(text);
+  } catch {
+    return undefined;
+  }
+};
+
+// Keep TOML dates and arrays out of table lookups, and only read own data
+// properties, even if the selected provider ID is also a built-in JS key.
+const getOwnCodexTomlValue = (table: unknown, key: string): unknown =>
+  isPlainObject(table)
+    ? Object.getOwnPropertyDescriptor(table, key)?.value
+    : undefined;
+
+const getCodexProviderTomlField = (
+  doc: ReturnType<typeof readCodexProviderToml>,
+  provider: string | undefined,
+  field: "base_url" | "wire_api",
+): string | undefined => {
+  if (!provider) return undefined;
+  const providers = getOwnCodexTomlValue(doc, "model_providers");
+  const entry = getOwnCodexTomlValue(providers, provider);
+  const value = getOwnCodexTomlValue(entry, field);
+  return typeof value === "string" ? value.trim() || undefined : undefined;
+};
+
+// The regular line editor remains the fallback for bracket tables and invalid
+// drafts. Use source spans for explicit inline/dotted ownership: appending a
+// [model_providers.<id>] section can redefine a valid TOML table on form save.
+const editInlineOrDottedCodexProviderField = (
+  text: string,
+  provider: string,
+  field: "base_url" | "wire_api",
+  value: string,
+): string | undefined => {
+  const start = text.charCodeAt(0) === 0xfeff ? 1 : 0;
+  if (!readCodexProviderToml(text.slice(start))) return undefined;
+
+  const providerPath = tomlTableName("model_providers", provider);
+  const target = `${providerPath}.${field}`;
+  const replacement = tomlBasicString(value);
+  const newline = text.includes("\r\n") ? "\r\n" : "\n";
+  const stringValue =
+    /^(?:"""(?:\\[\s\S]|"(?!"")|[^"\\])*"{3,5}|'''(?:'(?!'')|[^'])*'{3,5}|"(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*')/;
+
+  const scan = (offset: number, scope?: string): string | undefined => {
+    const inline = scope !== undefined;
+    let table = scope ?? "";
+    let firstKey: number | undefined;
+    let previousComma: number | undefined;
+    let dotted: { at: number; key: string } | undefined;
+    for (const entry of goalModeTomlEntries(text, offset, inline)) {
+      const statement = text.slice(entry.start, entry.end);
+      const header = !inline && getTomlTableHeader(statement);
+      if (header) {
+        table = header.name ?? "\0"; // Ignore array-table contents.
+        continue;
+      }
+      const assignment = statement.match(goalModeTomlAssignment);
+      if (assignment?.groups) {
+        const key = normalizeTomlTableName(assignment.groups.key);
+        const path = table ? `${table}.${key}` : key;
+        const keyStart = entry.start + assignment.groups.leading.length;
+        const valueStart = entry.start + assignment[0].length;
+        firstKey ??= keyStart;
+
+        if (
+          path === target &&
+          (inline || table !== providerPath || assignment.groups.key !== field)
+        ) {
+          const original = text.slice(valueStart, entry.end).match(stringValue);
+          if (!original) return text;
+          const valueEnd = valueStart + original[0].length;
+          if (value)
+            return (
+              text.slice(0, valueStart) + replacement + text.slice(valueEnd)
+            );
+          if (!inline) {
+            const comment = text.slice(valueEnd, entry.end).trim();
+            if (comment.startsWith("#"))
+              return (
+                text.slice(0, keyStart) +
+                comment +
+                text.slice(entry.end - (text[entry.end - 1] === "\r" ? 1 : 0))
+              );
+            return (
+              text.slice(0, keyStart) +
+              text.slice(entry.end + (text[entry.end] === "\n" ? 1 : 0))
+            );
+          }
+          if (text[entry.end] === ",")
+            return (
+              text.slice(0, keyStart) +
+              text.slice(valueEnd, entry.end) +
+              text.slice(entry.end + 1)
+            );
+          return (
+            (previousComma === undefined
+              ? text.slice(0, keyStart)
+              : text.slice(0, previousComma) +
+                text.slice(previousComma + 1, keyStart)) + text.slice(valueEnd)
+          );
+        }
+        if (target.startsWith(`${path}.`) && text[valueStart] === "{") {
+          return scan(valueStart + 1, path);
+        }
+        if (
+          !inline &&
+          (!table || providerPath.startsWith(`${table}.`)) &&
+          path.startsWith(`${providerPath}.`)
+        ) {
+          dotted = {
+            at: entry.end + Number(text[entry.end] === "\n"),
+            key: table ? target.slice(table.length + 1) : target,
+          };
+        }
+      }
+      if (inline && text[entry.end] === "}") {
+        if (!value) return text;
+        const insert = firstKey ?? offset;
+        const key = target.slice(table.length + 1);
+        return (
+          text.slice(0, insert) +
+          `${key} = ${replacement}${firstKey === undefined ? "" : ", "}` +
+          text.slice(insert)
+        );
+      }
+      if (inline && text[entry.end] === ",") previousComma = entry.end;
+    }
+    if (dotted) {
+      if (!value) return text;
+      const before = text.slice(0, dotted.at);
+      return (
+        before +
+        (before.endsWith("\n") ? "" : newline) +
+        `${dotted.key} = ${replacement}${newline}` +
+        text.slice(dotted.at)
+      );
+    }
+    return undefined;
+  };
+
+  return scan(start);
+};
+
 // 从 Codex 的 TOML 配置文本中提取 base_url（支持单/双引号）
 export const extractCodexBaseUrl = (
   configText: string | undefined | null,
@@ -1311,8 +1596,14 @@ export const extractCodexBaseUrl = (
     const lines = text.split("\n");
     const providerName = getCodexModelProviderName(text);
     const isBuiltinOpenAi = isCodexBuiltinOpenAiProviderName(providerName);
+    const doc = readCodexProviderToml(raw) ?? readCodexProviderToml(text);
 
     if (isBuiltinOpenAi || !providerName) {
+      if (
+        typeof doc?.openai_base_url === "string" &&
+        doc.openai_base_url.trim()
+      )
+        return doc.openai_base_url.trim();
       const openAiBaseUrlMatch = findTomlAssignmentInRange(
         lines,
         TOML_OPENAI_BASE_URL_PATTERN,
@@ -1323,6 +1614,13 @@ export const extractCodexBaseUrl = (
         return openAiBaseUrlMatch.value;
       }
     }
+
+    const providerValue = getCodexProviderTomlField(
+      doc,
+      providerName,
+      "base_url",
+    );
+    if (providerValue) return providerValue;
 
     const targetSectionName = getCodexProviderSectionName(text);
 
@@ -1372,6 +1670,9 @@ export const extractCodexExperimentalBearerToken = (
     const raw = typeof configText === "string" ? configText : "";
     const text = normalizeTomlText(raw);
     if (!text) return undefined;
+    if (getCodexModelProviderName(text) === CODEX_GCP_MODEL_PROVIDER_ID) {
+      return undefined;
+    }
 
     try {
       const parsed = parseToml(text) as Record<string, any>;
@@ -1441,7 +1742,8 @@ export const updateCodexExperimentalBearerToken = (
   const normalizedText = normalizeTomlText(configText);
   if (
     !normalizedText ||
-    !normalizedText.includes("experimental_bearer_token")
+    !normalizedText.includes("experimental_bearer_token") ||
+    getCodexModelProviderName(normalizedText) === CODEX_GCP_MODEL_PROVIDER_ID
   ) {
     return configText;
   }
@@ -1513,10 +1815,23 @@ export const setCodexBaseUrl = (
   baseUrl: string,
 ): string => {
   const trimmed = baseUrl.trim();
-  const normalizedText = normalizeTomlText(configText);
-  const lines = normalizedText ? normalizedText.split("\n") : [];
+  let normalizedText = normalizeTomlText(configText);
   const providerName = getCodexModelProviderName(normalizedText);
   const isBuiltinOpenAi = isCodexBuiltinOpenAiProviderName(providerName);
+  const normalizedUrl = trimmed.replace(/\s+/g, "");
+  if (providerName) {
+    const edit = editInlineOrDottedCodexProviderField(
+      configText,
+      providerName,
+      "base_url",
+      isBuiltinOpenAi ? "" : normalizedUrl,
+    );
+    if (edit !== undefined) {
+      if (!isBuiltinOpenAi) return edit;
+      normalizedText = normalizeTomlText(edit);
+    }
+  }
+  const lines = normalizedText ? normalizedText.split("\n") : [];
   const targetSectionName = getCodexProviderSectionName(normalizedText);
   const allAssignments = findTomlAssignments(lines, TOML_BASE_URL_PATTERN);
   const recoverableAssignments = getRecoverableBaseUrlAssignments(
@@ -1576,7 +1891,6 @@ export const setCodexBaseUrl = (
     return finalizeTomlText(lines);
   }
 
-  const normalizedUrl = trimmed.replace(/\s+/g, "");
   if (isBuiltinOpenAi) {
     const staleBaseUrlIndexes = allAssignments
       .filter(

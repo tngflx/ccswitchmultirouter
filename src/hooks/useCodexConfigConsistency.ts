@@ -18,6 +18,7 @@ export type CodexRuntimeRefreshPhase =
   | "idle"
   | "inspecting"
   | "status"
+  | "status_failed"
   | "confirm"
   | "refreshing"
   | "completed"
@@ -460,6 +461,7 @@ export function useCodexConfigConsistency(): CodexConfigConsistencyState {
   }, []);
 
   const openStatusPanel = useCallback(async () => {
+    const runId = ++refreshRunIdRef.current;
     runtimeRefreshActiveRef.current = true;
     setRefresh({
       phase: "inspecting",
@@ -477,6 +479,7 @@ export function useCodexConfigConsistency(): CodexConfigConsistencyState {
         codexConfigConsistencyApi.inspect(true),
         codexConfigConsistencyApi.inspectRuntimeRefresh(),
       ]);
+      if (refreshRunIdRef.current !== runId) return;
       setReport(nextReport);
       setRefresh({
         phase: "status",
@@ -488,17 +491,17 @@ export function useCodexConfigConsistency(): CodexConfigConsistencyState {
         lastProgressAt: null,
         stageStartedAt: null,
       });
-    } catch (cause) {
+    } catch {
+      if (refreshRunIdRef.current !== runId) return;
       setRefresh({
-        phase: "failed",
+        phase: "status_failed",
         preflight: null,
         progress: null,
         result: null,
-        error:
-          extractErrorMessage(cause) ||
-          i18n.t("codexRuntimeUi.statusCheckFailed", {
-            defaultValue: "Codex status check failed",
-          }),
+        // Unexpected backend errors can include raw configuration snippets.
+        error: i18n.t("codexRuntimeUi.statusCheckFailed", {
+          defaultValue: "Codex status check failed",
+        }),
         logs: [],
         lastProgressAt: null,
         stageStartedAt: null,

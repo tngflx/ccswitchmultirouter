@@ -7,11 +7,17 @@
 //! protocol-shaped response returned to the client.
 
 use super::{
-    handler_context::RequestContext, response_processor::read_decoded_body, server::ProxyState,
+    handler_context::RequestContext,
+    providers::{codex_terminal, streaming_retry},
+    response_processor::read_decoded_body,
+    server::ProxyState,
+    sse::{strip_sse_field, SseBlocks},
     ProxyError,
 };
 use crate::{
     app_config::AppType,
+    database::Database,
+    error::AppError,
     orchestration::{Event, ModelApp, ModelRef, Profile, Route, Run, Settings},
     proxy::forwarder::ClientRequestBodyBytes,
     proxy::providers::openai_compat,
@@ -24,24 +30,68 @@ use axum::{
 use bytes::Bytes;
 use once_cell::sync::Lazy;
 use serde_json::{json, Value};
-use std::{collections::HashSet, sync::Mutex, time::Duration};
+use std::{
+    collections::HashMap,
+    future::Future,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
+use tokio::sync::Notify;
 
-static CANCELLATION_REQUESTS: Lazy<Mutex<HashSet<String>>> =
-    Lazy::new(|| Mutex::new(HashSet::new()));
+// SQLite owns the cancellation decision. The active run keeps only a wakeup
+// target so it can stop waiting on a role without polling the database.
+static ACTIVE_RUN_WAKEUPS: Lazy<Mutex<HashMap<String, Arc<Notify>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
 
-/// Mark an in-flight orchestration for cancellation.
-pub(crate) fn request_cancel(run_id: &str) -> bool {
-    CANCELLATION_REQUESTS
+fn active_run_wakeups() -> MutexGuard<'static, HashMap<String, Arc<Notify>>> {
+    ACTIVE_RUN_WAKEUPS
         .lock()
-        .map(|mut runs| runs.insert(run_id.to_string()))
-        .unwrap_or(false)
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
-pub(crate) fn is_cancelled(run_id: &str) -> bool {
-    CANCELLATION_REQUESTS
-        .lock()
-        .map(|runs| runs.contains(run_id))
-        .unwrap_or(false)
+struct ActiveRunCancellation {
+    run_id: String,
+    wakeup: Arc<Notify>,
+}
+
+impl ActiveRunCancellation {
+    fn register(run_id: &str) -> Self {
+        let wakeup = Arc::new(Notify::new());
+        active_run_wakeups().insert(run_id.to_string(), Arc::clone(&wakeup));
+        Self {
+            run_id: run_id.to_string(),
+            wakeup,
+        }
+    }
+
+    async fn wait_for<T>(
+        &self,
+        work: impl Future<Output = Result<T, ProxyError>>,
+    ) -> Result<T, ProxyError> {
+        tokio::select! {
+            biased;
+            _ = self.wakeup.notified() => Err(profile_cancelled_error()),
+            response = work => response,
+        }
+    }
+}
+
+impl Drop for ActiveRunCancellation {
+    fn drop(&mut self) {
+        active_run_wakeups().remove(&self.run_id);
+    }
+}
+
+pub(crate) fn request_cancel(db: &Database, run_id: &str) -> Result<bool, AppError> {
+    let wakeup = active_run_wakeups().get(run_id).cloned();
+    let Some(wakeup) = wakeup else {
+        return Ok(false);
+    };
+    let accepted = db.request_orchestration_run_cancellation(run_id)?;
+    if accepted {
+        wakeup.notify_one();
+    }
+    Ok(accepted)
 }
 
 pub(crate) fn provider_for_role(
@@ -62,12 +112,6 @@ pub(crate) fn provider_for_role(
     crate::orchestration::validate_role_provider(role, &provider)
         .map_err(ProxyError::ConfigError)?;
     Ok(provider)
-}
-
-fn clear_cancel(run_id: &str) {
-    if let Ok(mut runs) = CANCELLATION_REQUESTS.lock() {
-        runs.remove(run_id);
-    }
 }
 
 /// Resolve a request once. This is shared by the handlers so a profile alias
@@ -105,42 +149,61 @@ pub(crate) async fn run_profile(
     profile: Profile,
     request: ClientRequest<'_>,
 ) -> Result<Response, ProxyError> {
-    let ClientRequest {
-        body: original_body,
-        headers,
-        app: outer_app,
-        app_type: outer_app_type,
-        endpoint,
-        is_stream,
-    } = request;
-    let run_id = format!("orch-{}", uuid::Uuid::new_v4());
+    let outer_protocol = protocol_for_app(request.app).ok_or_else(|| {
+        ProxyError::ConfigError(format!(
+            "Orchestration is not supported for {}",
+            request.app_type
+        ))
+    })?;
     let session_id =
-        crate::proxy::extract_session_id(headers, original_body, outer_app_type).session_id;
+        crate::proxy::extract_session_id(request.headers, request.body, request.app_type)
+            .session_id;
     let mut run = Run {
-        id: run_id.clone(),
+        id: format!("orch-{}", uuid::Uuid::new_v4()),
         profile_id: profile.id.clone(),
-        app_type: outer_app_type.to_string(),
+        app_type: request.app_type.to_string(),
         session_id,
         status: "running".to_string(),
         started_at: chrono::Utc::now().timestamp(),
         finished_at: None,
         events: Vec::new(),
     };
-    persist_run(state, &mut run)?;
-
-    let outer_protocol = protocol_for_app(outer_app).ok_or_else(|| {
-        ProxyError::ConfigError(format!(
-            "Orchestration is not supported for {}",
-            outer_app_type
+    let cancellation = ActiveRunCancellation::register(&run.id);
+    persist_run(&state.db, &run)?;
+    let response = cancellation
+        .wait_for(execute_profile_request(
+            state,
+            &profile,
+            request,
+            outer_protocol,
+            &mut run,
         ))
-    })?;
+        .await;
+    finish_profile_run(&state.db, &mut run, response)
+}
+
+async fn execute_profile_request(
+    state: &ProxyState,
+    profile: &Profile,
+    request: ClientRequest<'_>,
+    outer_protocol: ModelApp,
+    run: &mut Run,
+) -> Result<Response, ProxyError> {
+    let ClientRequest {
+        body: original_body,
+        headers,
+        app: outer_app,
+        endpoint,
+        is_stream,
+        ..
+    } = request;
     let has_tools = request_has_tools(original_body);
     let same_protocol_worker = profile.worker.app_type == outer_protocol;
     if has_tools && !same_protocol_worker {
-        record_stage(state, &mut run, "tool_request_fallback", Some("worker"))?;
+        record_stage(state, run, "tool_request_fallback", Some("worker"))?;
         let fallback = bounded_fallback(
             state,
-            &profile,
+            profile,
             request,
             "Tool-bearing orchestration requests require the worker and client to use the same protocol",
         )
@@ -150,99 +213,152 @@ pub(crate) async fn run_profile(
         } else {
             "failed".to_string()
         };
-        run.finished_at = Some(chrono::Utc::now().timestamp());
-        persist_run(state, &mut run)?;
-        clear_cancel(&run_id);
         return fallback;
     }
 
     let result = tokio::time::timeout(
         Duration::from_secs(profile.budget.timeout_seconds),
-        execute_profile(
-            state,
-            &profile,
-            original_body,
-            headers,
-            outer_protocol,
-            &run_id,
-            &mut run,
-        ),
+        execute_profile(state, profile, original_body, headers, outer_protocol, run),
     )
     .await;
 
-    let response = match result {
+    match result {
         Ok(Ok(answer)) => {
             run.status = if matches!(answer, ProfileAnswer::ToolCall(_)) {
                 "tool_pending".to_string()
-            } else if run.status == "fallback" {
-                "fallback".to_string()
             } else {
                 "verified".to_string()
             };
-            Some(match answer {
-                ProfileAnswer::Text(answer) => build_client_response(
-                    outer_app,
-                    endpoint,
-                    is_stream,
-                    original_body
-                        .get("model")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&profile.picker_model()),
-                    &answer,
-                )?,
-                ProfileAnswer::ToolCall(value) => build_client_tool_response(
-                    outer_app,
-                    endpoint,
-                    is_stream,
-                    original_body
-                        .get("model")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&profile.picker_model()),
-                    value,
-                )?,
-            })
-        }
-        Ok(Err(error)) => {
-            if is_cancelled(&run_id) {
-                run.status = "cancelled".to_string();
-                None
-            } else {
-                let fallback = bounded_fallback(state, &profile, request, &error.to_string()).await;
-                run.status = if fallback.is_ok() {
-                    "fallback".to_string()
-                } else {
-                    "failed".to_string()
-                };
-                run.finished_at = Some(chrono::Utc::now().timestamp());
-                persist_run(state, &mut run)?;
-                clear_cancel(&run_id);
-                return fallback;
+            let picker_model = profile.picker_model();
+            let model = original_body
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or(&picker_model);
+            let response = match answer {
+                ProfileAnswer::Text(answer) => {
+                    build_client_response(outer_app, endpoint, is_stream, model, &answer)
+                }
+                ProfileAnswer::ToolCall(value) => {
+                    build_client_tool_response(outer_app, endpoint, is_stream, model, value)
+                }
+            };
+            if response.is_err() {
+                run.status = "failed".to_string();
             }
+            response
+        }
+        Ok(Err(failure)) => {
+            let response = finish_profile_failure(failure, &profile.failure_fallback, || async {
+                record_stage(state, run, "direct_fallback_started", Some("worker"))?;
+                bounded_fallback(
+                    state,
+                    profile,
+                    request,
+                    "A bounded orchestration stage did not finish",
+                )
+                .await
+            })
+            .await;
+            run.status = if response.is_ok() {
+                "fallback"
+            } else {
+                "failed"
+            }
+            .to_string();
+            response
         }
         Err(_) => {
-            let fallback = bounded_fallback(
-                state,
-                &profile,
-                request,
-                "Orchestration timed out before the bounded budget completed",
-            )
-            .await;
-            run.status = if fallback.is_ok() {
-                "fallback".to_string()
-            } else {
-                "failed".to_string()
-            };
-            run.finished_at = Some(chrono::Utc::now().timestamp());
-            persist_run(state, &mut run)?;
-            clear_cancel(&run_id);
-            return fallback;
+            // Dropping the bounded profile future can leave a role in flight.
+            run.status = "failed".to_string();
+            Err(ProxyError::ResponsePending(
+                "The orchestration budget expired before the current role returned a final result"
+                    .to_string(),
+            ))
         }
-    };
+    }
+}
 
+fn finish_profile_run<T>(
+    db: &Database,
+    run: &mut Run,
+    response: Result<T, ProxyError>,
+) -> Result<T, ProxyError> {
+    if run.status == "running" {
+        run.status = "failed".to_string();
+    }
     run.finished_at = Some(chrono::Utc::now().timestamp());
-    persist_run(state, &mut run)?;
-    clear_cancel(&run_id);
-    response.ok_or_else(|| ProxyError::InvalidRequest("Orchestration cancelled".to_string()))
+    match persist_run(db, run) {
+        Ok(status) => {
+            run.status = status;
+            // Cancellation can win even after the role returned its result.
+            if run.status == "cancelled" {
+                Err(profile_cancelled_error())
+            } else {
+                response
+            }
+        }
+        // Preserve typed upstream failures even when their trace can't be written.
+        Err(error) => response.and(Err(error)),
+    }
+}
+
+struct ProfileFailure {
+    error: ProxyError,
+    allow_direct: bool,
+}
+
+impl From<ProxyError> for ProfileFailure {
+    fn from(error: ProxyError) -> Self {
+        let allow_direct = match &error {
+            // These errors prove this role was not dispatched.
+            ProxyError::NoAvailableProvider
+            | ProxyError::AllProvidersCircuitOpen
+            | ProxyError::AdmissionQueueTimeout { .. } => true,
+            ProxyError::UpstreamError {
+                status,
+                body: Some(body),
+            } => {
+                let payload = codex_terminal::terminal_error_payload(body);
+                codex_terminal::http_error_status_is_retryable(*status)
+                    && !codex_terminal::terminal_excludes_manual_continuation("error", &payload)
+                    && codex_terminal::terminal_error_code("error", &payload).is_none()
+                    && (codex_terminal::explicit_retry_decision(&payload) == Some(true)
+                        || StatusCode::from_u16(*status).is_ok_and(|status| {
+                            streaming_retry::is_capacity_error_response(status, Some(body))
+                        }))
+            }
+            _ => false,
+        };
+        Self {
+            error,
+            allow_direct,
+        }
+    }
+}
+
+impl ProfileFailure {
+    fn verifier_rejected(reason: &'static str) -> Self {
+        Self {
+            error: ProxyError::InvalidRequest(reason.to_string()),
+            // This local decision is made after all role calls returned.
+            allow_direct: true,
+        }
+    }
+}
+
+async fn finish_profile_failure<T, F>(
+    failure: ProfileFailure,
+    fallback_policy: &str,
+    direct: impl FnOnce() -> F,
+) -> Result<T, ProxyError>
+where
+    F: std::future::Future<Output = Result<T, ProxyError>>,
+{
+    if fallback_policy == "direct" && failure.allow_direct {
+        direct().await
+    } else {
+        Err(failure.error)
+    }
 }
 
 async fn execute_profile(
@@ -251,15 +367,14 @@ async fn execute_profile(
     original_body: &Value,
     headers: &HeaderMap,
     outer_protocol: ModelApp,
-    run_id: &str,
     run: &mut Run,
-) -> Result<ProfileAnswer, ProxyError> {
-    check_cancelled(run_id)?;
+) -> Result<ProfileAnswer, ProfileFailure> {
     let task = extract_task_text(original_body);
     if task.is_empty() {
         return Err(ProxyError::InvalidRequest(
             "Orchestration requires a textual user request".to_string(),
-        ));
+        )
+        .into());
     }
 
     record_stage(state, run, "planner_started", Some("orchestrator"))?;
@@ -282,7 +397,6 @@ async fn execute_profile(
     let mut answer = String::new();
     let mut verifier_feedback = String::new();
     for (worker_calls, round) in (0..profile.budget.max_rounds).enumerate() {
-        check_cancelled(run_id)?;
         if worker_calls as u32 >= profile.budget.max_worker_calls {
             break;
         }
@@ -353,7 +467,6 @@ async fn execute_profile(
         let Some(verifier) = &profile.verifier else {
             return Ok(ProfileAnswer::Text(answer));
         };
-        check_cancelled(run_id)?;
         record_stage(state, run, "verifier_started", Some("verifier"))?;
         let verifier_prompt = format!(
             "Review the execution result against the user task and plan. Start your response \
@@ -377,12 +490,12 @@ async fn execute_profile(
     }
 
     if answer.is_empty() {
-        Err(ProxyError::InvalidRequest(
-            "Orchestration exhausted its worker budget without a result".to_string(),
+        Err(ProfileFailure::verifier_rejected(
+            "Orchestration exhausted its worker budget without a result",
         ))
     } else {
-        Err(ProxyError::InvalidRequest(
-            "Verifier did not approve the bounded worker result".to_string(),
+        Err(ProfileFailure::verifier_rejected(
+            "Verifier did not approve the bounded worker result",
         ))
     }
 }
@@ -449,16 +562,15 @@ async fn bounded_fallback(
     )
     .await
     .map_err(|_| {
-        ProxyError::InvalidRequest(
-            "Direct fallback timed out before the profile budget completed".to_string(),
+        ProxyError::ResponsePending(
+            "The direct fallback budget expired before the worker returned a final result"
+                .to_string(),
         )
     })?
 }
 
-fn persist_run(state: &ProxyState, run: &mut Run) -> Result<(), ProxyError> {
-    state
-        .db
-        .save_orchestration_run(run)
+fn persist_run(db: &Database, run: &Run) -> Result<String, ProxyError> {
+    db.save_orchestration_run(run)
         .map_err(|error| ProxyError::DatabaseError(error.to_string()))
 }
 
@@ -475,17 +587,17 @@ fn record_stage(
         input_tokens: None,
         output_tokens: None,
     });
-    persist_run(state, run)
+    if persist_run(&state.db, run)? == "cancellation_requested" {
+        return Err(profile_cancelled_error());
+    }
+    Ok(())
 }
 
-fn check_cancelled(run_id: &str) -> Result<(), ProxyError> {
-    if is_cancelled(run_id) {
-        Err(ProxyError::InvalidRequest(
-            "Orchestration cancelled by the client".to_string(),
-        ))
-    } else {
-        Ok(())
-    }
+fn profile_cancelled_error() -> ProxyError {
+    cancelled_role_error(
+        StatusCode::BAD_REQUEST,
+        "Orchestration cancelled by the client",
+    )
 }
 
 async fn call_role(
@@ -686,85 +798,240 @@ fn parse_role_value(
     bytes: &Bytes,
 ) -> Result<Value, ProxyError> {
     let body = String::from_utf8_lossy(bytes);
-    let value = if headers
+    if headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.contains("text/event-stream"))
-        || body.trim_start().starts_with("event:")
-        || body.trim_start().starts_with("data:")
+        || [":", "event:", "data:"]
+            .iter()
+            .any(|marker| body.trim_start().starts_with(*marker))
     {
-        parse_sse_response(app_type, &body)?
-    } else {
-        serde_json::from_slice(bytes).map_err(|error| {
-            ProxyError::TransformError(format!("Failed to parse orchestration response: {error}"))
-        })?
-    };
+        return parse_sse_response(app_type, &body);
+    }
+    let value = serde_json::from_slice::<Value>(bytes).map_err(|error| {
+        if error.is_eof() {
+            role_response_pending()
+        } else {
+            ProxyError::TransformError("Orchestration could not decode the role response".into())
+        }
+    })?;
+    let event = value
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    check_role_terminal_failure(event, &value)?;
+    if matches!(
+        value
+            .pointer("/response/status")
+            .or_else(|| value.get("status"))
+            .and_then(Value::as_str),
+        Some("queued" | "in_progress")
+    ) {
+        return Err(role_response_pending());
+    }
     Ok(value)
 }
 
-fn parse_sse_response(app_type: ModelApp, body: &str) -> Result<Value, ProxyError> {
-    let normalized = body.replace("\r\n", "\n");
-    if matches!(app_type, ModelApp::Codex) {
-        let mut completed = None;
-        let mut deltas = String::new();
-        for block in normalized.split("\n\n") {
-            for line in block.lines() {
-                let data = line.strip_prefix("data:").map(str::trim).unwrap_or("");
-                if data.is_empty() || data == "[DONE]" {
-                    continue;
-                }
-                let Ok(value) = serde_json::from_str::<Value>(data) else {
-                    continue;
-                };
-                match value.get("type").and_then(Value::as_str) {
-                    Some("response.completed") => completed = value.get("response").cloned(),
-                    Some("response.output_text.delta") => {
-                        if let Some(delta) = value.get("delta").and_then(Value::as_str) {
-                            deltas.push_str(delta);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if let Some(mut value) = completed {
-            if extract_response_text(ModelApp::Codex, &value).is_none() && !deltas.is_empty() {
-                value["output_text"] = json!(deltas);
-            }
-            return Ok(value);
-        }
-        return Ok(json!({"output_text": deltas}));
-    }
+fn role_response_pending() -> ProxyError {
+    ProxyError::ResponsePending("Orchestration received no conclusive role response".into())
+}
 
-    let mut text = String::new();
-    let mut final_value = None;
-    for block in normalized.split("\n\n") {
-        for line in block.lines() {
-            let data = line.strip_prefix("data:").map(str::trim).unwrap_or("");
-            if data.is_empty() || data == "[DONE]" {
-                continue;
-            }
-            let Ok(value) = serde_json::from_str::<Value>(data) else {
-                continue;
+fn cancelled_role_error(status: StatusCode, message: &'static str) -> ProxyError {
+    ProxyError::UpstreamError {
+        status: status.as_u16(),
+        body: Some(
+            json!({"error": {"code": "cancelled", "message": message, "retryable": false}})
+                .to_string(),
+        ),
+    }
+}
+
+fn role_failure_error(event: &str, payload: &Value) -> ProxyError {
+    if let Some(exclusion) = codex_terminal::terminal_continuation_exclusion(event, payload) {
+        // Preserve the canonical exclusion independently of automatic retry
+        // precedence. Mixed auth/capacity/usage fields must never reclassify a
+        // confirmed cancellation or inconclusive response.
+        return match exclusion {
+            codex_terminal::TerminalContinuationExclusion::Cancelled => cancelled_role_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Upstream role was cancelled",
+            ),
+            codex_terminal::TerminalContinuationExclusion::Pending => role_response_pending(),
+        };
+    }
+    let code = codex_terminal::terminal_error_code(event, payload);
+    // Preserve only normalized evidence: the provider's message and response
+    // body may contain sensitive role content and are never needed by fallback.
+    let (status, code, message, retryable) =
+        if let Some(period) = codex_terminal::deferred_usage_limit_period(event, payload) {
+            let code = match period {
+                "daily" => "daily_usage_limit_exceeded",
+                "weekly" => "weekly_usage_limit_exceeded",
+                "monthly" => "monthly_usage_limit_exceeded",
+                _ => "usage_limit_reached",
             };
-            if let Some(delta) = value
-                .pointer("/delta/text")
-                .and_then(Value::as_str)
-                .or_else(|| value.pointer("/content_block/text").and_then(Value::as_str))
+            (429, code, "Upstream role reached its usage limit", false)
+        } else if code.is_none() && codex_terminal::is_retryable_usage_limit_payload(payload) {
+            (
+                429,
+                "usage_limit_reached",
+                "Upstream role reached its usage limit. Try again later.",
+                true,
+            )
+        } else if codex_terminal::is_deferred_usage_limit(event, payload) {
+            (
+                429,
+                "usage_limit_reached",
+                "Upstream role reached its usage limit",
+                false,
+            )
+        } else if let Some(code) = code {
+            let status = match code {
+                "authentication_error" => 401,
+                "permission_denied" => 403,
+                _ => 422,
+            };
+            (status, code, "Upstream role did not complete", false)
+        } else if codex_terminal::explicit_retry_decision(payload) == Some(true)
+            || streaming_retry::is_capacity_error_payload(payload, None)
+        {
+            (
+                503,
+                "role_retryable_error",
+                "Upstream role did not complete",
+                true,
+            )
+        } else {
+            (
+                422,
+                "role_terminal_error",
+                "Upstream role did not complete",
+                false,
+            )
+        };
+    // Only include a positive retry flag. Synthesizing `false` for a known
+    // usage-limit response would block manual recovery in the shared policy.
+    let mut error = json!({"code": code, "message": message});
+    if retryable {
+        error["retryable"] = Value::Bool(true);
+    }
+    ProxyError::UpstreamError {
+        status,
+        body: Some(json!({"error": error}).to_string()),
+    }
+}
+
+fn check_role_terminal_failure(event: &str, value: &Value) -> Result<(), ProxyError> {
+    let status = value
+        .pointer("/response/status")
+        .or_else(|| value.get("status"))
+        .and_then(Value::as_str);
+    let event = match event {
+        "response.failed"
+        | "response.incomplete"
+        | "response.cancelled"
+        | "response.canceled"
+        | "response.aborted"
+        | "response.error"
+        | "error" => event,
+        _ => match status {
+            Some("failed") => "response.failed",
+            Some("incomplete") => "response.incomplete",
+            Some("cancelled") => "response.cancelled",
+            Some("canceled") => "response.canceled",
+            Some("aborted") => "response.aborted",
+            _ if value.get("error").is_some_and(|error| !error.is_null())
+                || value
+                    .pointer("/response/error")
+                    .is_some_and(|error| !error.is_null()) =>
             {
-                text.push_str(delta);
+                "error"
             }
-            if value.get("type").and_then(Value::as_str) == Some("message_stop") {
-                final_value = Some(value);
+            _ => return Ok(()),
+        },
+    };
+    Err(role_failure_error(event, value))
+}
+
+fn parse_sse_response(app_type: ModelApp, body: &str) -> Result<Value, ProxyError> {
+    let mut deltas = String::new();
+    let mut codex_done = false;
+    // Parse each complete frame once without normalizing/copying the full
+    // buffered body. An unterminated tail cannot establish final success.
+    for block in SseBlocks::new(body) {
+        let mut event = None;
+        let mut data = Vec::new();
+        for line in block.lines() {
+            if let Some(name) = strip_sse_field(line, "event") {
+                event = Some(name.trim());
+            } else if let Some(line) = strip_sse_field(line, "data") {
+                data.push(line);
             }
         }
-    }
-    if let Some(value) = final_value {
-        if extract_response_text(ModelApp::Claude, &value).is_some() {
-            return Ok(value);
+        let payload = match data.as_slice() {
+            [] => continue,
+            [line] => std::borrow::Cow::Borrowed(*line),
+            _ => std::borrow::Cow::Owned(data.join("\n")),
+        };
+        if payload.trim() == "[DONE]" && event.is_none_or(|name| name == "message") {
+            // Preserve the legacy Codex completion signal after text deltas.
+            codex_done = app_type == ModelApp::Codex && !deltas.is_empty();
+            continue;
+        }
+        let value = serde_json::from_str::<Value>(&payload).map_err(|_| role_response_pending())?;
+        let kind = value
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let event = event.filter(|event| *event != "message").unwrap_or(kind);
+        check_role_terminal_failure(event, &value)?;
+        if kind != event {
+            check_role_terminal_failure(kind, &value)?;
+        }
+        match (app_type, event) {
+            (ModelApp::Codex, "response.completed") => {
+                let mut final_value = value
+                    .get("response")
+                    .filter(|value| value.is_object())
+                    .cloned()
+                    .ok_or_else(role_response_pending)?;
+                if final_value
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .is_some_and(|status| status != "completed")
+                {
+                    return Err(role_response_pending());
+                }
+                if extract_response_text(app_type, &final_value).is_none() && !deltas.is_empty() {
+                    final_value["output_text"] = json!(deltas);
+                }
+                return Ok(final_value);
+            }
+            (ModelApp::Codex, "response.output_text.delta") => {
+                if let Some(text) = value.get("delta").and_then(Value::as_str) {
+                    deltas.push_str(text);
+                }
+            }
+            (ModelApp::Claude, "message_stop") => {
+                return Ok(json!({"content": [{"type": "text", "text": deltas}]}));
+            }
+            (ModelApp::Claude, _) => {
+                if let Some(text) = value
+                    .pointer("/delta/text")
+                    .and_then(Value::as_str)
+                    .or_else(|| value.pointer("/content_block/text").and_then(Value::as_str))
+                {
+                    deltas.push_str(text);
+                }
+            }
+            _ => {}
         }
     }
-    Ok(json!({"content": [{"type": "text", "text": text}]}))
+    if codex_done {
+        Ok(json!({"output_text": deltas}))
+    } else {
+        Err(role_response_pending())
+    }
 }
 
 fn extract_response_text(app_type: ModelApp, value: &Value) -> Option<String> {
@@ -1336,6 +1603,260 @@ mod tests {
     }
 
     #[test]
+    fn profile_role_stream_never_treats_partial_output_as_success() {
+        for (protocol, delta, error, status) in [
+            (
+                ModelApp::Codex,
+                r#"data: {"type":"response.output_text.delta","delta":"partial"}"#,
+                r#"event: response.incomplete
+data: {"response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}"#,
+                422,
+            ),
+            (
+                ModelApp::Codex,
+                r#"data: {"type":"response.output_text.delta","delta":"partial"}"#,
+                r#"data: {"type":"response.failed","response":{"status":"failed","error":{"code":"authentication_error","message":"sensitive placeholder"}}}"#,
+                401,
+            ),
+            (
+                ModelApp::Claude,
+                r#"data: {"type":"content_block_delta","delta":{"text":"partial"}}"#,
+                r#"event: error
+data: {"error":{"type":"permission_denied","message":"sensitive placeholder"}}"#,
+                403,
+            ),
+        ] {
+            let interrupted = format!("{delta}\n\n");
+            assert!(matches!(
+                parse_sse_response(protocol, &interrupted),
+                Err(ProxyError::ResponsePending(_))
+            ));
+            let failed = format!("{interrupted}{error}\n\ndata: [DONE]\n\n");
+            let error = parse_sse_response(protocol, &failed).unwrap_err();
+            assert!(
+                matches!(error, ProxyError::UpstreamError { status: actual, .. } if actual == status)
+            );
+            assert!(!error.to_string().contains("sensitive placeholder"));
+        }
+    }
+
+    #[test]
+    fn profile_role_stream_explicit_cancellation_overrides_retryable_usage_error() {
+        let body = concat!(
+            "event: response.cancelled\n",
+            "data: {\"error\":{\"code\":\"usage_limit_reached\",\"message\":\"Usage limit reached. Try again later.\",\"retryable\":true}}\n\n",
+        );
+        let error = parse_sse_response(ModelApp::Codex, body).unwrap_err();
+        let ProxyError::UpstreamError {
+            body: Some(body), ..
+        } = &error
+        else {
+            panic!("expected a confirmed terminal failure");
+        };
+        let payload = codex_terminal::terminal_error_payload(body);
+        assert_eq!(
+            codex_terminal::terminal_error_code("error", &payload),
+            Some("invalid_request_error")
+        );
+        assert_eq!(payload["error"]["code"], "cancelled");
+        assert!(codex_terminal::terminal_excludes_manual_continuation(
+            "error", &payload
+        ));
+        assert!(!codex_terminal::is_deferred_usage_limit("error", &payload));
+        assert!(!ProfileFailure::from(error).allow_direct);
+    }
+
+    #[test]
+    fn profile_role_preserves_canonical_pending_before_named_cancellation() {
+        let body = concat!(
+            "event: response.cancelled\n",
+            "data: {\"error\":{\"code\":\"response_pending\",\"message\":\"authentication error\",\"retryable\":true}}\n\n",
+        );
+        let error = parse_sse_response(ModelApp::Codex, body).unwrap_err();
+        assert!(matches!(error, ProxyError::ResponsePending(_)));
+    }
+
+    #[test]
+    fn profile_role_preserves_named_cancellation_over_mixed_auth_failure() {
+        let body = concat!(
+            "event: response.cancelled\n",
+            "data: {\"error\":{\"code\":\"authentication_error\",\"message\":\"cancelled by upstream\",\"retryable\":true}}\n\n",
+        );
+        let error = parse_sse_response(ModelApp::Codex, body).unwrap_err();
+        let ProxyError::UpstreamError {
+            body: Some(body), ..
+        } = error
+        else {
+            panic!("expected a confirmed cancellation");
+        };
+        let payload = codex_terminal::terminal_error_payload(&body);
+        assert_eq!(payload["error"]["code"], "cancelled");
+        assert_eq!(payload["error"]["retryable"], false);
+    }
+    #[test]
+    fn profile_role_does_not_normalize_mixed_pending_or_stop_as_auth_failure() {
+        use axum::response::IntoResponse;
+
+        #[derive(Clone, Copy)]
+        enum TerminalExclusionExpectation {
+            Pending,
+            Cancelled,
+        }
+
+        for (code, expected) in [
+            (
+                "cc_switch_response_result_unknown",
+                TerminalExclusionExpectation::Pending,
+            ),
+            ("AbortError", TerminalExclusionExpectation::Cancelled),
+        ] {
+            let payload = json!({
+                "status": "failed",
+                "error": {"code": code, "message": "authentication error", "retryable": true},
+                "output_text": "partial"
+            });
+            assert_eq!(
+                codex_terminal::terminal_error_code("response.failed", &payload),
+                Some("authentication_error")
+            );
+            let error = parse_role_value(
+                ModelApp::Codex,
+                &HeaderMap::new(),
+                &Bytes::from(payload.to_string()),
+            )
+            .unwrap_err();
+            match (&expected, &error) {
+                (TerminalExclusionExpectation::Pending, ProxyError::ResponsePending(_)) => {}
+                (
+                    TerminalExclusionExpectation::Cancelled,
+                    ProxyError::UpstreamError {
+                        status,
+                        body: Some(body),
+                    },
+                ) => {
+                    assert_eq!(*status, StatusCode::UNPROCESSABLE_ENTITY.as_u16());
+                    let projected = codex_terminal::terminal_error_payload(body);
+                    assert_eq!(projected["error"]["code"], "cancelled");
+                    assert_eq!(projected["error"]["retryable"], false);
+                }
+                _ => panic!("unexpected exclusion result for {code}: {error:?}"),
+            }
+            let failure = ProfileFailure::from(error);
+            assert!(!failure.allow_direct);
+            let response = failure.error.into_response();
+            assert!(
+                (matches!(expected, TerminalExclusionExpectation::Pending)
+                    && response.status() == StatusCode::FAILED_DEPENDENCY)
+                    || (matches!(expected, TerminalExclusionExpectation::Cancelled)
+                        && response.status() == StatusCode::UNPROCESSABLE_ENTITY)
+            );
+            assert!(!response.headers().contains_key(header::RETRY_AFTER));
+        }
+    }
+
+    #[test]
+    fn profile_role_json_checks_failure_before_accepting_tools_or_text() {
+        let headers = HeaderMap::new();
+        for (raw, expected) in [
+            (
+                r#"{"status":"failed","error":{"code":"daily_usage_limit_exceeded","message":"Daily usage limit exceeded."},"output":[{"type":"function_call","call_id":"fixture","arguments":"{}"}]}"#,
+                429,
+            ),
+            (r#"{"status":"incomplete","output_text":"partial"}"#, 422),
+            (
+                r#"{"type":"error","error":{"type":"permission_denied"},"output_text":"partial"}"#,
+                403,
+            ),
+        ] {
+            let error = parse_role_value(
+                ModelApp::Codex,
+                &headers,
+                &Bytes::from_static(raw.as_bytes()),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, ProxyError::UpstreamError { status, .. } if status == expected)
+            );
+            if expected == 429 {
+                let ProxyError::UpstreamError {
+                    body: Some(body), ..
+                } = error
+                else {
+                    unreachable!()
+                };
+                assert!(codex_terminal::is_deferred_usage_limit(
+                    "error",
+                    &codex_terminal::terminal_error_payload(&body)
+                ));
+            }
+        }
+        let completed = Bytes::from_static(br#"{"status":"completed","output_text":"final"}"#);
+        let value = parse_role_value(ModelApp::Codex, &headers, &completed).unwrap();
+        assert_eq!(value["output_text"], "final");
+        let pending = Bytes::from_static(br#"{"status":"in_progress","output_text":"partial"}"#);
+        assert!(matches!(
+            parse_role_value(ModelApp::Codex, &headers, &pending),
+            Err(ProxyError::ResponsePending(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn profile_preserves_typed_failures_and_only_runs_safe_direct_fallback() {
+        use std::cell::Cell;
+
+        let calls = Cell::new(0);
+        let direct = || {
+            calls.set(calls.get() + 1);
+            std::future::ready(Err::<(), _>(ProxyError::Timeout("fixture fallback".into())))
+        };
+        let failure = || ProxyError::UpstreamError {
+            status: 503,
+            body: Some(r#"{"error":{"retryable":true,"code":"role_retryable_error"}}"#.into()),
+        };
+        assert!(matches!(
+            finish_profile_failure(failure().into(), "fail_closed", direct).await,
+            Err(ProxyError::UpstreamError { status: 503, .. })
+        ));
+        for error in [
+            ProxyError::ResponsePending("fixture pending".into()),
+            ProxyError::UpstreamError {
+                status: 503,
+                body: Some(r#"{"error":{"retryable":true,"code":"authentication_error"}}"#.into()),
+            },
+            ProxyError::UpstreamError {
+                status: 503,
+                body: Some(r#"{"error":{"retryable":true,"code":"AbortError"}}"#.into()),
+            },
+            ProxyError::UpstreamError {
+                status: 503,
+                body: Some(
+                    r#"{"error":{"retryable":true,"code":"cc_switch_response_result_unknown"}}"#
+                        .into(),
+                ),
+            },
+            ProxyError::UpstreamError {
+                status: 503,
+                body: None,
+            },
+        ] {
+            let expected = error.to_string();
+            assert_eq!(
+                finish_profile_failure(error.into(), "direct", direct)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                expected
+            );
+        }
+        assert_eq!(calls.get(), 0);
+        assert!(matches!(
+            finish_profile_failure(failure().into(), "direct", direct).await,
+            Err(ProxyError::Timeout(_))
+        ));
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
     fn accepts_only_pass_like_verdicts() {
         assert!(verifier_accepts("PASS - all checks green"));
         assert!(verifier_accepts("approved"));
@@ -1343,15 +1864,90 @@ mod tests {
         assert!(!verifier_accepts("The result is probably okay"));
     }
 
+    fn running_trace() -> Run {
+        Run {
+            id: format!("test-{}", uuid::Uuid::new_v4()),
+            profile_id: "test".into(),
+            app_type: "codex".into(),
+            session_id: "session".into(),
+            status: "running".into(),
+            started_at: 1,
+            finished_at: None,
+            events: vec![Event {
+                stage: "direct_fallback_started".into(),
+                at: 2,
+                role: Some("worker".into()),
+                input_tokens: None,
+                output_tokens: None,
+            }],
+        }
+    }
+
+    fn assert_terminal_cancellation(error: ProxyError) {
+        let ProxyError::UpstreamError {
+            status: 400,
+            body: Some(body),
+        } = &error
+        else {
+            panic!("local cancellation must keep its 400 status and a structured stop marker");
+        };
+        let payload = codex_terminal::terminal_error_payload(body);
+        assert_eq!(payload["error"]["code"], "cancelled");
+        assert!(codex_terminal::terminal_excludes_manual_continuation(
+            "error", &payload
+        ));
+        assert!(!ProfileFailure::from(error).allow_direct);
+    }
+
+    #[tokio::test]
+    async fn cancellation_wakes_pending_profile_work_and_keeps_the_trace() {
+        let db = Database::memory().unwrap();
+        let mut run = running_trace();
+        let unrelated = running_trace();
+        let cancellation = ActiveRunCancellation::register(&run.id);
+        persist_run(&db, &run).unwrap();
+        persist_run(&db, &unrelated).unwrap();
+        let (started, awaiting) = tokio::sync::oneshot::channel();
+        let work = cancellation.wait_for(async {
+            started.send(()).unwrap();
+            std::future::pending::<Result<(), ProxyError>>().await
+        });
+        let stop = async {
+            awaiting.await.unwrap();
+            assert!(!request_cancel(&db, &unrelated.id).unwrap());
+            assert!(request_cancel(&db, &run.id).unwrap());
+            assert!(!request_cancel(&db, &run.id).unwrap());
+        };
+        let (response, ()) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(work, stop) })
+                .await
+                .expect("cancellation should wake work even when the role never responds");
+        assert_terminal_cancellation(finish_profile_run(&db, &mut run, response).unwrap_err());
+
+        let trace = db.get_orchestration_run(&run.id).unwrap().unwrap();
+        assert_eq!(trace.status, "cancelled");
+        assert!(trace.finished_at.is_some());
+        assert_eq!(trace.events.len(), 1);
+        assert_eq!(trace.events[0].stage, "direct_fallback_started");
+        drop(cancellation);
+        assert!(!active_run_wakeups().contains_key(&run.id));
+    }
+
     #[test]
-    fn cancellation_registry_is_request_scoped() {
-        let id = format!("test-{}", uuid::Uuid::new_v4());
-        assert!(!is_cancelled(&id));
-        assert!(request_cancel(&id));
-        assert!(is_cancelled(&id));
-        assert!(!request_cancel(&id));
-        clear_cancel(&id);
-        assert!(!is_cancelled(&id));
+    fn cancellation_accepted_after_role_completion_overrides_the_reply() {
+        let db = Database::memory().unwrap();
+        let mut run = running_trace();
+        let _cancellation = ActiveRunCancellation::register(&run.id);
+        persist_run(&db, &run).unwrap();
+
+        run.status = "fallback".into();
+        assert!(request_cancel(&db, &run.id).unwrap());
+        assert_terminal_cancellation(finish_profile_run(&db, &mut run, Ok(())).unwrap_err());
+        assert!(!request_cancel(&db, &run.id).unwrap());
+        let trace = db.get_orchestration_run(&run.id).unwrap().unwrap();
+        assert_eq!(trace.status, "cancelled");
+        assert_eq!(trace.finished_at, run.finished_at);
+        assert_eq!(trace.events[0].stage, "direct_fallback_started");
     }
 
     #[test]

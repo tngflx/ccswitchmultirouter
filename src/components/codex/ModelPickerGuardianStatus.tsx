@@ -52,19 +52,30 @@ export function ModelPickerGuardianStatus({
   const { t } = useTranslation();
   const installed = safeCount(status.injectedTargetCount);
   const readyCount = safeCount(status.pickerReadyTargetCount);
-  const current =
-    status.active &&
+  const rendererConnected =
     status.codexRunning &&
     status.cdpAvailable &&
-    status.injected;
+    (status.desktopConnectionState === undefined ||
+      status.desktopConnectionState === "connected");
+  const current = status.active && rendererConnected && status.injected;
+  const connectionIssue =
+    status.desktopConnectionState === "connecting"
+      ? "desktopConnecting"
+      : status.desktopConnectionState === "noListener"
+        ? "desktopNotLinked"
+        : status.desktopConnectionState === "closed"
+          ? "desktopNotRunning"
+          : "observerUnavailable";
+  const needsLaunchHelp =
+    connectionIssue === "desktopNotRunning" ||
+    connectionIssue === "desktopNotLinked";
   const ready =
     current &&
     installed > 0 &&
     status.pickerStatus === "ready" &&
     readyCount === installed;
   const runtimeNotCurrent =
-    status.codexRunning &&
-    status.cdpAvailable &&
+    rendererConnected &&
     Array.isArray(status.pickerVerificationIssues) &&
     status.pickerVerificationIssues.includes("runtime_not_current");
   const observedLabel = ["pending", "error", "mismatch", "unverified"].includes(
@@ -72,18 +83,17 @@ export function ModelPickerGuardianStatus({
   )
     ? status.pickerStatus
     : "unverified";
-  const label =
-    !status.codexRunning || !status.cdpAvailable
-      ? "polling"
-      : status.pickerStatus === "not_required"
-        ? "notRequired"
-        : runtimeNotCurrent
-          ? "unverified"
-          : !status.injected
-            ? "pendingInjection"
-            : ready
-              ? "ready"
-              : observedLabel;
+  const label = !rendererConnected
+    ? "polling"
+    : status.pickerStatus === "not_required"
+      ? "notRequired"
+      : runtimeNotCurrent
+        ? "unverified"
+        : !status.injected
+          ? "pendingInjection"
+          : ready
+            ? "ready"
+            : observedLabel;
 
   // Never retain diagnostic evidence after the runtime loses currentness.
   const diagnostics = current ? status.pickerDiagnostics : null;
@@ -133,9 +143,24 @@ export function ModelPickerGuardianStatus({
                 : "bg-slate-400",
           )}
         />
-        {t("modelPickerGuardian.title")} · {t(`modelPickerGuardian.${label}`)}
+        {t("modelPickerGuardian.title")} ·{" "}
+        {status.desktopConnectionState && !rendererConnected
+          ? t(`streamRetry.usageLimitResume.errors.${connectionIssue}.status`)
+          : t(`modelPickerGuardian.${label}`)}
       </div>
-      <div className="mt-1">{status.message}</div>
+      {rendererConnected ? (
+        <div className="mt-1">{status.message}</div>
+      ) : needsLaunchHelp ? (
+        <div className="mt-1">
+          {t(
+            `streamRetry.usageLimitResume.errors.${connectionIssue}.description`,
+          )}
+        </div>
+      ) : status.desktopConnectionState === undefined ? (
+        <div className="mt-1">
+          {t("streamRetry.usageLimitResume.errors.observerUnavailable.status")}
+        </div>
+      ) : null}
       {showComposer && (
         <div className="mt-1">
           {composer

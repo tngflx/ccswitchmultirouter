@@ -75,6 +75,16 @@ type RuntimeState = {
   reasoningQueryCaches?: Map<object, { dispose?: () => void }>;
   reasoningObserverPrototypes?: Map<object, { dispose: () => void }>;
   readCodexModelPickerDiagnostics?: () => Record<string, unknown>;
+  startCodexContinuation?: (
+    threadId: string,
+    recoveryId: string,
+    model: string,
+    observedAtMs: number,
+    turnId: string,
+  ) => unknown;
+  confirmCodexContinuation?: (recoveryId: string) => unknown;
+  commitCodexContinuation?: (recoveryId: string) => unknown;
+  readCodexContinuationJob?: (recoveryId: string) => unknown;
   collectCodexNativeUsageLimitCandidates?: () => Promise<{
     candidates: unknown[];
     complete: boolean;
@@ -150,6 +160,7 @@ const createHarness = (
   moduleNamespace: object,
   options: {
     reactScope?: object;
+    reactContainer?: HTMLElement;
     additionalReactScopes?: object[];
     scripts?: { src: string; type: string }[];
     performanceEntries?: string[];
@@ -197,7 +208,7 @@ const createHarness = (
   const document = {
     scripts,
     baseURI: "https://codex.test/index.html",
-    body: null,
+    body: options.reactContainer ?? null,
     documentElement: null,
     getElementById: () => null,
     querySelectorAll: () => [],
@@ -293,6 +304,8 @@ const createHarness = (
       };
     },
     dispose: () => {
+      if (state.reactRootObserver instanceof MutationObserver)
+        state.reactRootObserver.disconnect();
       for (const entry of state.reasoningObserverPrototypes?.values() ?? [])
         entry.dispose();
       for (const entry of state.reasoningQueryCaches?.values() ?? [])
@@ -397,9 +410,14 @@ const createNativeVisibilityFixture = (
 const installNativeVisibilityProvider = (
   webpack: ReturnType<typeof createWebpackNamespace>,
   token: object,
+  {
+    firstExport = "K",
+    chain = "B",
+    renderedChain = chain,
+  }: { firstExport?: string; chain?: string; renderedChain?: string } = {},
 ) => {
   const factory = new Function(
-    `return (function(e,t,n){n.d(t,{FU:()=>K,Ui:()=>en,un:()=>j.u});function en({children:e,pendingRetainedScopes:t,scope:n,value:i}){let r=(0,G.useContext)(B),o=(0,G.useContext)(H),a=null==n.parent?void 0:r.get(n.parent.id);let A=$(n),T=(0,X.jsx)(A,{value:c.current.chain,children:e});return(0,X.jsx)(B.Provider,{value:c.current.chain,children:T})}})`,
+    `return (function(e,t,n){n.d(t,{FU:()=>${firstExport},Ui:()=>en,un:()=>j.u});function en({children:e,pendingRetainedScopes:t,scope:n,value:i}){let r=(0,G.useContext)(${chain}),o=(0,G.useContext)(H),a=null==n.parent?void 0:r.get(n.parent.id);let A=$(n),T=(0,X.jsx)(A,{value:c.current.chain,children:e});return(0,X.jsx)(${renderedChain}.Provider,{value:c.current.chain,children:T})}})`,
   )();
   webpack.factories.Q3tq = new Function(
     `return (function(e,t,n){var r=n("Q840"),c=n("OWtl");let _=(0,r.un)(c.u,()=>{});n.d(t,{},{pN:_})})`,
@@ -432,71 +450,144 @@ const nativeVisible = (
     )
     .map((level) => level.reasoningEffort);
 describe("Codex Desktop current numeric-bundle runtime integration", () => {
-  it("publishes only initialized same-runtime visibility providers and refreshes ambiguous bindings", async () => {
-    const client = new QueryClient();
-    const native = createNativeVisibilityFixture(client);
-    const token = Object.assign(native.atom.scope, {
-      __scopeBrand: "AppScope",
-      id: Symbol(),
-      parent: undefined as object | undefined,
-    });
-    const provider = installNativeVisibilityProvider(native.webpack, token);
-    const other = createWebpackNamespace({});
-    const secondEntryUrl = "https://codex.test/assets/348411.fixture.js";
-    const harness = createHarness(native.webpack.namespace, {
-      scripts: [
-        { src: entryUrl, type: "module" },
-        { src: secondEntryUrl, type: "module" },
-      ],
-      moduleNamespaces: { [secondEntryUrl]: other.namespace },
-    });
-    const readBinding = () =>
-      (
-        harness.state.nativeReasoningVisibilityProviders as Map<object, unknown>
-      )?.get(native.atom);
-    const rescan = async () => {
-      harness.state.webpackPickerDiscoveryRetryAt = 0;
-      harness.pulse();
-      await harness.tick();
-    };
-    try {
-      await harness.execute();
-      expect(provider).toBeTypeOf("function");
-      expect(readBinding()).toBe(provider);
-
-      token.parent = {};
-      await rescan();
-      expect(readBinding()).toBeNull();
-      token.parent = undefined;
-      await rescan();
-      expect(readBinding()).toBe(provider);
-
-      other.cache.Q3tq = native.webpack.cache.Q3tq;
-      const foreignProvider = installNativeVisibilityProvider(other, token);
-      expect(foreignProvider).not.toBe(provider);
-      await rescan();
-      expect(readBinding()).toBeNull();
-
-      delete other.cache.Q3tq;
-      const foreignGetter = vi.fn(() => foreignProvider);
-      native.webpack.cache.Q840.exports = Object.defineProperty({}, "Ui", {
-        get: foreignGetter,
-        enumerable: true,
+  it.each([
+    ["previous bundle", { firstExport: "K", chain: "B" }],
+    ["current bundle", { firstExport: "z", chain: "V" }],
+  ] as const)(
+    "publishes only initialized same-runtime visibility providers and refreshes ambiguous bindings (%s)",
+    async (_bundle, signature) => {
+      const client = new QueryClient();
+      const native = createNativeVisibilityFixture(client);
+      const token = Object.assign(native.atom.scope, {
+        __scopeBrand: "AppScope",
+        id: Symbol(),
+        parent: undefined as object | undefined,
       });
-      await rescan();
-      expect(readBinding()).toBeNull();
-      expect(foreignGetter).not.toHaveBeenCalled();
+      const provider = installNativeVisibilityProvider(
+        native.webpack,
+        token,
+        signature,
+      );
+      const other = createWebpackNamespace({});
+      const secondEntryUrl = "https://codex.test/assets/348411.fixture.js";
+      const harness = createHarness(native.webpack.namespace, {
+        scripts: [
+          { src: entryUrl, type: "module" },
+          { src: secondEntryUrl, type: "module" },
+        ],
+        moduleNamespaces: { [secondEntryUrl]: other.namespace },
+      });
+      const readBinding = () =>
+        (
+          harness.state.nativeReasoningVisibilityProviders as Map<
+            object,
+            unknown
+          >
+        )?.get(native.atom);
+      const rescan = async () => {
+        harness.state.webpackPickerDiscoveryRetryAt = 0;
+        harness.pulse();
+        await harness.tick();
+      };
+      try {
+        await harness.execute();
+        expect(provider).toBeTypeOf("function");
+        expect(readBinding()).toBe(provider);
 
-      delete native.webpack.cache.Q840;
-      await rescan();
-      expect(readBinding()).toBeNull();
-      expect(native.webpack.requireModule).not.toHaveBeenCalled();
-      expect(other.requireModule).not.toHaveBeenCalled();
-    } finally {
-      harness.dispose();
-      client.clear();
-    }
-  });
+        token.parent = {};
+        await rescan();
+        expect(readBinding()).toBeNull();
+        token.parent = undefined;
+        await rescan();
+        expect(readBinding()).toBe(provider);
+
+        other.cache.Q3tq = native.webpack.cache.Q3tq;
+        const foreignProvider = installNativeVisibilityProvider(
+          other,
+          token,
+          signature,
+        );
+        expect(foreignProvider).not.toBe(provider);
+        await rescan();
+        expect(readBinding()).toBeNull();
+
+        delete other.cache.Q3tq;
+        const trustedGetter = Object.getOwnPropertyDescriptor(
+          native.webpack.cache.Q840.exports,
+          "Ui",
+        )?.get;
+        native.webpack.cache.Q840.exports = Object.defineProperty({}, "Ui", {
+          get: trustedGetter,
+          configurable: true,
+          enumerable: true,
+        });
+        await rescan();
+        expect(readBinding()).toBeNull();
+
+        const foreignGetter = vi.fn(() => foreignProvider);
+        native.webpack.cache.Q840.exports = Object.defineProperty({}, "Ui", {
+          get: foreignGetter,
+          enumerable: true,
+        });
+        await rescan();
+        expect(readBinding()).toBeNull();
+        expect(foreignGetter).not.toHaveBeenCalled();
+
+        delete native.webpack.cache.Q840;
+        await rescan();
+        expect(readBinding()).toBeNull();
+        expect(native.webpack.requireModule).not.toHaveBeenCalled();
+        expect(other.requireModule).not.toHaveBeenCalled();
+      } finally {
+        harness.dispose();
+        client.clear();
+      }
+    },
+  );
+
+  it.each([
+    { firstExport: "z", chain: "B" },
+    { firstExport: "z", chain: "V", renderedChain: "B" },
+    { firstExport: "K", chain: "V" },
+  ])(
+    "keeps native visibility fail-closed for a mixed provider signature (%j)",
+    async (signature) => {
+      const client = new QueryClient();
+      const native = createNativeVisibilityFixture(client);
+      const token = Object.assign(native.atom.scope, {
+        __scopeBrand: "AppScope",
+        id: Symbol(),
+        parent: undefined,
+      });
+      const provider = installNativeVisibilityProvider(
+        native.webpack,
+        token,
+        signature,
+      );
+      const harness = createHarness(native.webpack.namespace);
+      try {
+        await harness.execute();
+        expect(provider).toBeTypeOf("function");
+        expect(harness.state.nativeReasoningVisibilityRequired).toBe(true);
+        expect(harness.state.nativeReasoningVisibilityAtoms).toEqual([
+          native.atom,
+        ]);
+        expect(
+          (
+            harness.state.nativeReasoningVisibilityProviders as Map<
+              object,
+              unknown
+            >
+          ).get(native.atom),
+        ).toBeNull();
+        expect(native.webpack.requireModule).not.toHaveBeenCalled();
+        expect(native.webpack.factory).not.toHaveBeenCalled();
+      } finally {
+        harness.dispose();
+        client.clear();
+      }
+    },
+  );
 
   it.each([
     ["a new committed revision", "commit-a", "commit-b", "Sol"],
@@ -710,6 +801,21 @@ describe("Codex Desktop current numeric-bundle runtime integration", () => {
 
   it.each([
     { helper: null, acknowledgedStatus: null, reinject: false, expected: true },
+    ...(
+      [
+        ["substantive failure", "inProgress", true],
+        ["generic failure", "inProgress", false],
+        ["newer user stop", "inProgress", false],
+        ["wrong thread acknowledgement", "inProgress", false],
+        ["terminal acknowledgement", "failed", false],
+      ] as const
+    ).map(([label, acknowledgedStatus, expected]) => ({
+      helper: "automatic" as const,
+      label,
+      acknowledgedStatus,
+      reinject: false,
+      expected,
+    })),
     {
       helper: "startTurn",
       acknowledgedStatus: "inProgress",
@@ -735,8 +841,10 @@ describe("Codex Desktop current numeric-bundle runtime integration", () => {
       expected: false,
     },
   ] as const)(
-    "observes running turns with picker patches disabled ($helper, $acknowledgedStatus, reinject=$reinject)",
-    async ({ helper, acknowledgedStatus, reinject, expected }) => {
+    "observes running turns with picker patches disabled ($helper, $acknowledgedStatus, reinject=$reinject, $label)",
+    async (scenario) => {
+      const { helper, acknowledgedStatus, reinject, expected } = scenario;
+      const automaticCase = "label" in scenario ? scenario.label : null;
       const queryClient = new QueryClient();
       const picker = createPicker(queryClient);
       const native = createNativeVisibilityFixture(queryClient);
@@ -767,7 +875,29 @@ describe("Codex Desktop current numeric-bundle runtime integration", () => {
       Object.assign(native.webpack.requireModule, {
         m: { manager: managerFactory },
       });
-      let turnStatus = helper ? "idle" : "inProgress";
+      const baseTurnId = "fixture-turn";
+      const successorTurnId = "successor-turn";
+      let turnId = baseTurnId;
+      let turnStatus = automaticCase
+        ? "failed"
+        : helper
+          ? "idle"
+          : "inProgress";
+      let acknowledgeAutomatic: (() => void) | undefined;
+      const automaticAcknowledgement = new Promise<object>((resolve) => {
+        acknowledgeAutomatic = () =>
+          resolve({
+            threadId:
+              automaticCase === "wrong thread acknowledgement"
+                ? "foreign-thread"
+                : "fixture-thread",
+            turn: {
+              id: successorTurnId,
+              status: acknowledgedStatus,
+              model: "sol",
+            },
+          });
+      });
       const acknowledgement = Promise.resolve({
         turn: { id: "fixture-turn", status: acknowledgedStatus, model: "sol" },
       });
@@ -779,6 +909,11 @@ describe("Codex Desktop current numeric-bundle runtime integration", () => {
       );
       const sendRequest = vi.fn(
         async (method: string, _params?: object, _options?: unknown) => {
+          if (automaticCase && method === "turn/start") {
+            turnId = successorTurnId;
+            return automaticAcknowledgement;
+          }
+          if (method === "turn/interrupt") return {};
           if (method === "thread/loaded/list")
             return { data: ["fixture-thread"], nextCursor: null };
           if (method === "thread/list")
@@ -801,18 +936,26 @@ describe("Codex Desktop current numeric-bundle runtime integration", () => {
             return {
               data: [
                 {
-                  id: "fixture-turn",
+                  id: turnId,
                   status: turnStatus,
                   items: [],
                   itemsView: "notLoaded",
                   error:
                     turnStatus === "inProgress"
                       ? null
-                      : {
-                          message:
-                            "You've hit your usage limit. Try again later.",
-                          codexErrorInfo: "usageLimitExceeded",
-                        },
+                      : automaticCase
+                        ? {
+                            message:
+                              turnId === successorTurnId &&
+                              automaticCase === "generic failure"
+                                ? "Something went wrong."
+                                : "The upstream connection timed out.",
+                          }
+                        : {
+                            message:
+                              "You've hit your usage limit. Try again later.",
+                            codexErrorInfo: "usageLimitExceeded",
+                          },
                 },
               ],
               nextCursor: null,
@@ -898,7 +1041,60 @@ describe("Codex Desktop current numeric-bundle runtime integration", () => {
           hook = managerProvider.forHost("local");
           expect(hook).not.toBe(previousHook);
         }
-        if (helper) {
+        if (helper === "automatic") {
+          const { state } = harness;
+          const recoveryId = "automatic-recovery";
+          expect(
+            state.startCodexContinuation?.(
+              "fixture-thread",
+              recoveryId,
+              "sol",
+              Date.now(),
+              baseTurnId,
+            ),
+          ).toMatchObject({ started: true });
+          await vi.waitFor(() =>
+            expect(state.readCodexContinuationJob?.(recoveryId)).toMatchObject({
+              status: "prepared",
+              baseTurnId,
+            }),
+          );
+          expect(state.confirmCodexContinuation?.(recoveryId)).toMatchObject({
+            started: true,
+          });
+          await vi.waitFor(() =>
+            expect(state.readCodexContinuationJob?.(recoveryId)).toMatchObject({
+              status: "confirmed",
+            }),
+          );
+          expect(state.commitCodexContinuation?.(recoveryId)).toMatchObject({
+            started: true,
+          });
+          expect(sendRequest).toHaveBeenCalledWith("turn/start", {
+            threadId: "fixture-thread",
+            input: [{ type: "text", text: "continue" }],
+          });
+          // The successor failed before a scan could see it running. There is
+          // no unread receipt or proxy evidence, and a send alone is not proof.
+          expect(
+            await state.collectCodexNativeUsageLimitCandidates?.(),
+          ).toEqual({ candidates: [], complete: true });
+          if (automaticCase === "newer user stop")
+            await hook.sendRequest("turn/interrupt", {
+              threadId: "fixture-thread",
+              turnId,
+            });
+          acknowledgeAutomatic?.();
+          await vi.waitFor(() =>
+            expect(state.readCodexContinuationJob?.(recoveryId)).toMatchObject({
+              status: "completed",
+              mutationAttempted: true,
+              submitted: automaticCase !== "wrong thread acknowledgement",
+            }),
+          );
+          expect(requestCalls("turn/start")).toBe(1);
+          expect(namedRequest).not.toHaveBeenCalled();
+        } else if (helper) {
           const params = { threadId: "fixture-thread", model: "sol" };
           const result = hook[helper](params);
           expect(result).toBe(acknowledgement);
@@ -918,7 +1114,7 @@ describe("Codex Desktop current numeric-bundle runtime integration", () => {
             ? [
                 expect.objectContaining({
                   threadId: "fixture-thread",
-                  turnId: "fixture-turn",
+                  turnId,
                 }),
               ]
             : [],
@@ -2481,6 +2677,283 @@ describe("Codex Desktop current numeric-bundle runtime integration", () => {
       }
     },
   );
+  it("reports app-server readiness across idle heartbeats only while the hooked client is owned", async () => {
+    const url =
+      "https://codex.test/assets/app-server-manager-signals-fixture.js";
+    const sendRequest = vi.fn(async () => ({}));
+    const requestClient = {
+      hostId: "local",
+      sendRequest,
+      getCompatibleThreadSortKey() {},
+      supportsPaginatedThreadHistory() {},
+    };
+    const namespace: { requestClient?: typeof requestClient } = {
+      requestClient,
+    };
+    const harness = createHarness(
+      {},
+      {
+        catalog: {
+          ...payload(),
+          catalogAvailable: false,
+          modelNames: [],
+          models: [],
+        },
+        scripts: [{ src: url, type: "module" }],
+        moduleNamespaces: { [url]: namespace },
+      },
+    );
+    try {
+      await harness.execute();
+      const installed = requestClient.sendRequest;
+      expect(installed).not.toBe(sendRequest);
+      expect(harness.state.appServerPatchInstalled).toBe(true);
+
+      // Only the heartbeat runs while module discovery is on cooldown.
+      harness.state.appServerModuleRetryAt = Infinity;
+      await harness.tick();
+      expect(requestClient.sendRequest).toBe(installed);
+      expect(harness.state.appServerPatchInstalled).toBe(true);
+
+      delete namespace.requestClient;
+      await harness.tick();
+      expect(requestClient.sendRequest).toBe(installed);
+      expect(harness.state.appServerPatchInstalled).toBe(false);
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  it("rebinds only current local React request clients on same-fingerprint reinjection during discovery cooldowns", async () => {
+    const requestClient = () => ({
+      hostId: "local",
+      sendRequest: vi.fn(async (..._request: unknown[]) => ({})),
+      getCompatibleThreadSortKey() {},
+      supportsPaginatedThreadHistory() {},
+    });
+    const current = requestClient();
+    const detached = requestClient();
+    const remote = requestClient();
+    const fiber = { current, detached, remote };
+    const reactContainer = Object.assign(document.createElement("div"), {
+      __reactContainer$fixture: fiber,
+    });
+    const harness = createHarness({}, { reactContainer, scripts: [] });
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    const original = current.sendRequest;
+    try {
+      expect(await harness.execute()).toMatchObject({
+        appServerPatchInstalled: true,
+      });
+      expect(harness.state.appServerClients).toEqual(
+        expect.arrayContaining([current, detached, remote]),
+      );
+      expect(harness.state.lastReactFullScanAt).toBe(now);
+      expect(harness.state.appServerModuleRetryAt).toBe(now + 30000);
+      const currentHook = current.sendRequest;
+      const detachedHook = detached.sendRequest;
+      const remoteHook = remote.sendRequest;
+      expect(currentHook).not.toBe(original);
+
+      fiber.detached = requestClient();
+      const replacementOriginal = fiber.detached.sendRequest;
+      remote.hostId = "ssh-host";
+      clock.mockReturnValue(now + 1000);
+
+      expect(await harness.execute()).toMatchObject({
+        appServerPatchInstalled: true,
+      });
+      expect(harness.state.lastReactFullScanAt).toBe(now);
+      expect(harness.state.appServerModuleRetryAt).toBe(now + 30000);
+      expect(harness.importModule).not.toHaveBeenCalled();
+      const rebound = current.sendRequest;
+      expect(rebound).not.toBe(currentHook);
+      expect(detached.sendRequest).toBe(detachedHook);
+      expect(remote.sendRequest).toBe(remoteHook);
+      expect(fiber.detached.sendRequest).toBe(replacementOriginal);
+      await rebound("thread/list", {});
+      expect(original).toHaveBeenCalledTimes(1);
+
+      await harness.tick();
+      expect(current.sendRequest).toBe(rebound);
+      expect(harness.state.appServerPatchInstalled).toBe(true);
+
+      fiber.current = requestClient();
+      await harness.tick();
+      expect(harness.state.appServerPatchInstalled).toBe(false);
+    } finally {
+      clock.mockRestore();
+      harness.dispose();
+    }
+  });
+
+  it("upgrades a legacy request wrapper without stacking it", async () => {
+    const original = vi.fn(async (..._request: unknown[]) => ({ ok: true }));
+    const rememberCodexUserTurnAction = vi.fn();
+    const normalizeAppServerRequestParams = (_method: string, params: object) =>
+      params;
+    const appServerMethod = (method: string, _params: object) => method;
+    const patchAppServerResult = (_method: string, result: { ok: boolean }) =>
+      result;
+    const legacy = async function ccSwitchPatchedSendRequest(
+      method: string,
+      params: object,
+      options?: object,
+    ) {
+      rememberCodexUserTurnAction(method, params);
+      const normalizedParams = normalizeAppServerRequestParams(method, params);
+      const result = await original(method, normalizedParams, options);
+      return patchAppServerResult(appServerMethod(method, params), result);
+    };
+    const requestClient = {
+      hostId: "local",
+      sendRequest: legacy,
+      __ccSwitchOriginalSendRequest: original,
+      __ccSwitchModelRequestPatch: "13",
+      getCompatibleThreadSortKey() {},
+      supportsPaginatedThreadHistory() {},
+    };
+    const reactContainer = Object.assign(document.createElement("div"), {
+      __reactContainer$fixture: { requestClient },
+    });
+    const harness = createHarness({}, { reactContainer, scripts: [] });
+    try {
+      expect(await harness.execute()).toMatchObject({
+        appServerPatchInstalled: true,
+      });
+      expect(requestClient.sendRequest).not.toBe(legacy);
+      await expect(
+        requestClient.sendRequest("thread/list", {}),
+      ).resolves.toEqual({
+        ok: true,
+      });
+      expect(original).toHaveBeenCalledTimes(1);
+      expect(rememberCodexUserTurnAction).not.toHaveBeenCalled();
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  it.each([false, true])(
+    "preserves the replacement transport on a retained React request client (legacy namesake: %s)",
+    async (legacyNamesake) => {
+      const original = vi.fn(async (..._request: unknown[]) => ({}));
+      const replacement = vi.fn(async (..._request: unknown[]) => ({
+        ok: true,
+      }));
+      const transport = legacyNamesake
+        ? async function ccSwitchPatchedSendRequest(
+            method: string,
+            params: object,
+            options?: object,
+          ) {
+            return replacement(method, params, options);
+          }
+        : replacement;
+      const initialTransport: (
+        method: string,
+        params: object,
+        options?: object,
+      ) => Promise<object> = original;
+      const requestClient = {
+        hostId: "local",
+        sendRequest: initialTransport,
+        getCompatibleThreadSortKey() {},
+        supportsPaginatedThreadHistory() {},
+      };
+      const reactContainer = Object.assign(document.createElement("div"), {
+        __reactContainer$fixture: { requestClient },
+      });
+      const harness = createHarness({}, { reactContainer, scripts: [] });
+      const now = Date.now();
+      const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+      try {
+        expect(await harness.execute()).toMatchObject({
+          appServerPatchInstalled: true,
+        });
+        expect(requestClient.sendRequest).not.toBe(original);
+
+        if (legacyNamesake)
+          Object.assign(requestClient, { __ccSwitchModelRequestPatch: "13" });
+        requestClient.sendRequest = transport;
+        clock.mockReturnValue(now + 1000);
+        expect(await harness.execute()).toMatchObject({
+          appServerPatchInstalled: false,
+        });
+        expect(requestClient.sendRequest).toBe(transport);
+
+        clock.mockReturnValue(now + 31000);
+        await harness.tick();
+        expect(harness.state.appServerPatchInstalled).toBe(true);
+        expect(requestClient.sendRequest).not.toBe(transport);
+        await expect(
+          requestClient.sendRequest("thread/list", {}),
+        ).resolves.toEqual({ ok: true });
+        expect(replacement).toHaveBeenCalledTimes(1);
+        expect(original).not.toHaveBeenCalled();
+      } finally {
+        clock.mockRestore();
+        harness.dispose();
+      }
+    },
+  );
+
+  it("isolates throwing host accessors on a retained React request client", async () => {
+    const requestClient = () => ({
+      hostId: "local",
+      sendRequest: vi.fn(async () => ({})),
+      getCompatibleThreadSortKey() {},
+      supportsPaginatedThreadHistory() {},
+    });
+    const breaksBeforeReinjection = requestClient();
+    const breaksBeforeHeartbeat = requestClient();
+    const healthy = requestClient();
+    const fiber = { breaksBeforeReinjection, breaksBeforeHeartbeat, healthy };
+    const reactContainer = Object.assign(document.createElement("div"), {
+      __reactContainer$fixture: fiber,
+    });
+    const harness = createHarness({}, { reactContainer, scripts: [] });
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    const unreadableHost = {
+      get() {
+        throw new Error("Host identity is unavailable");
+      },
+    };
+    try {
+      expect(await harness.execute()).toMatchObject({
+        appServerPatchInstalled: true,
+      });
+      expect(harness.state.appServerClients).toEqual([
+        breaksBeforeReinjection,
+        breaksBeforeHeartbeat,
+        healthy,
+      ]);
+      const invalidHook = breaksBeforeReinjection.sendRequest;
+      const healthyHook = healthy.sendRequest;
+      Object.defineProperty(breaksBeforeReinjection, "hostId", unreadableHost);
+
+      clock.mockReturnValue(now + 1000);
+      expect(await harness.execute()).toMatchObject({
+        appServerPatchInstalled: true,
+      });
+      expect(breaksBeforeReinjection.sendRequest).toBe(invalidHook);
+      expect(healthy.sendRequest).not.toBe(healthyHook);
+
+      Object.defineProperty(breaksBeforeHeartbeat, "host_id", unreadableHost);
+      await harness.tick();
+      expect(harness.state.appServerPatchInstalled).toBe(true);
+
+      fiber.healthy = requestClient();
+      await harness.tick();
+      expect(harness.state.appServerPatchInstalled).toBe(false);
+    } finally {
+      clock.mockRestore();
+      harness.dispose();
+    }
+  });
+
   it("rejects foreign semantic-name fallback assets before fetching or importing their valid-looking exports", async () => {
     const client = new QueryClient();
     const picker = createPicker(client);

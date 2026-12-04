@@ -9,7 +9,7 @@ use crate::{
     protocol_compatibility::{HistoryReplay, ToolSchemaDialect},
     provider::{LocalProxyRequestOverrides, Provider, ProviderMeta},
     proxy::{
-        body_filter::filter_private_params_with_whitelist,
+        body_filter::{apply_local_proxy_body_overrides, filter_private_params_with_whitelist},
         error::ProxyError,
         json_canonical::{canonical_json_string, canonicalize_value},
     },
@@ -17,7 +17,7 @@ use crate::{
 
 use super::{
     apply_codex_upstream_model,
-    codex::validate_codex_catalog_request_model,
+    codex::{codex_route_owns_request_model, validate_codex_catalog_request_model},
     codex_provider_text_only_input, inject_codex_chat_prompt_cache_key,
     prepare_codex_native_responses_model, provider_needs_responses_namespace_flatten,
     resolve_codex_cache_config, resolve_codex_chat_reasoning_config,
@@ -438,7 +438,11 @@ pub(crate) fn apply_provider_body_policy(provider: &Provider, body: Value) -> Va
         .as_ref()
         .and_then(|meta| meta.local_proxy_request_overrides.as_ref())
     {
-        if apply_provider_body_overrides(&mut body, overrides) {
+        if apply_local_proxy_body_overrides(
+            &mut body,
+            overrides,
+            codex_route_owns_request_model(provider),
+        ) {
             body = canonicalize_value(filter_private_params_with_whitelist(body, &[]));
         }
     }
@@ -468,51 +472,6 @@ pub(crate) fn effective_third_party_user_agent(provider: &Provider) -> HeaderVal
         .as_ref()
         .and_then(|meta| meta.custom_user_agent_header().ok().flatten())
         .unwrap_or_else(|| HeaderValue::from_static(DEFAULT_THIRD_PARTY_USER_AGENT))
-}
-
-fn apply_provider_body_overrides(body: &mut Value, overrides: &LocalProxyRequestOverrides) -> bool {
-    let Some(override_body) = overrides.body.as_ref() else {
-        return false;
-    };
-    if !override_body.is_object() {
-        log::warn!("[LocalProxyOverrides] Ignoring body override because it is not an object");
-        return false;
-    }
-    merge_json_override_inner(body, override_body, true)
-}
-
-fn merge_json_override_inner(target: &mut Value, patch: &Value, is_top_level: bool) -> bool {
-    match (target, patch) {
-        (Value::Object(target_map), Value::Object(patch_map)) => {
-            let mut changed = false;
-            for (key, patch_value) in patch_map {
-                if is_top_level && key == "stream" {
-                    log::warn!(
-                        "[LocalProxyOverrides] Ignoring body override for protected field: stream"
-                    );
-                    continue;
-                }
-                match target_map.get_mut(key) {
-                    Some(target_value) => {
-                        changed |= merge_json_override_inner(target_value, patch_value, false);
-                    }
-                    None => {
-                        target_map.insert(key.clone(), patch_value.clone());
-                        changed = true;
-                    }
-                }
-            }
-            changed
-        }
-        (target_value, patch_value) => {
-            if target_value == patch_value {
-                false
-            } else {
-                *target_value = patch_value.clone();
-                true
-            }
-        }
-    }
 }
 
 fn apply_provider_header_overrides(

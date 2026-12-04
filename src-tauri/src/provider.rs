@@ -1137,7 +1137,6 @@ impl UniversalProvider {
             r#"model_provider = "custom"
 model = "{model}"
 model_reasoning_effort = "{reasoning_effort}"
-disable_response_storage = true
 
 [model_providers.custom]
 name = "NewAPI"
@@ -1663,6 +1662,8 @@ mod tests {
             .and_then(|item| item.as_str())
             .expect("config toml");
 
+        let parsed: toml::Value = toml::from_str(config).expect("valid Codex config");
+        assert!(parsed.get("disable_response_storage").is_none());
         assert!(config.contains("base_url = \"https://api.example.com/v1\""));
         assert!(
             !config.contains("requires_openai_auth"),

@@ -8,6 +8,7 @@ use crate::database::{Database, ProviderRevision};
 use crate::error::AppError;
 use crate::provider::Provider;
 use crate::proxy::json_canonical::short_value_hash;
+use crate::services::provider::CodexCommonConfigEdit;
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -235,6 +236,22 @@ pub(crate) fn ensure_codex_multirouter_projection_with_provider_config(
     force: bool,
     provider_config: Option<&str>,
 ) -> Result<CodexRoutingProjectionStatus, AppError> {
+    ensure_codex_multirouter_projection_with_provider_config_edit(
+        db,
+        router_provider_id,
+        force,
+        provider_config,
+        None,
+    )
+}
+
+pub(crate) fn ensure_codex_multirouter_projection_with_provider_config_edit(
+    db: &Database,
+    router_provider_id: &str,
+    force: bool,
+    provider_config: Option<&str>,
+    common_edit: Option<&CodexCommonConfigEdit>,
+) -> Result<CodexRoutingProjectionStatus, AppError> {
     let _publish_guard = lock_projection_publication();
     let provider_revision = db.provider_revision()?;
     require_active_codex_router(db, router_provider_id)?;
@@ -257,12 +274,12 @@ pub(crate) fn ensure_codex_multirouter_projection_with_provider_config(
     ensure_compiled_projection(
         db,
         &artifact,
-        ProjectionRefresh::for_ensure(force),
+        ProjectionRefresh::for_ensure(force || common_edit.is_some()),
         |_| {
             projection_inputs
                 .as_ref()
                 .map_err(ToString::to_string)?
-                .publish_with_provider_config(provider_config)
+                .publish_with_provider_config(provider_config, common_edit)
                 .map_err(|error| error.to_string())
         },
         |_| {
@@ -839,6 +856,12 @@ fn projection_settings(
     dependency_fingerprint: &str,
 ) -> Value {
     let mut settings = router.settings_config.clone();
+    // The canonical catalog owns this projection. Never carry a stale legacy
+    // `model_catalog` alongside it, even when this direct effective-settings
+    // path is called before mutation cleanup runs.
+    if let Some(object) = settings.as_object_mut() {
+        object.remove("model_catalog");
+    }
     settings["modelCatalog"] = projection_model_catalog(router, compiled, plan);
     settings["codexRoutingProjection"] = json!({
         "dependencyFingerprint": dependency_fingerprint,
@@ -1088,6 +1111,28 @@ mod tests {
         )
     }
 
+    #[test]
+    fn effective_candidate_settings_removes_stale_legacy_catalog_when_projecting() {
+        let db = Database::memory().expect("memory db");
+        db.save_provider("codex", &target("openai_responses"))
+            .expect("save target");
+        let mut router = router();
+        router.settings_config["model_catalog"] = json!({
+            "models": [{"model": "stale-legacy-model"}]
+        });
+
+        let effective = effective_settings_for_candidate(&db, &router, true)
+            .expect("compile effective settings");
+
+        assert!(
+            effective.get("model_catalog").is_none(),
+            "canonical projection must remove the stale legacy catalog"
+        );
+        assert_eq!(
+            effective.pointer("/modelCatalog/models/0/model"),
+            Some(&json!("qwen3.8"))
+        );
+    }
     #[test]
     fn effective_candidate_settings_compile_provider_catalog_without_router_snapshot() {
         let db = Database::memory().expect("memory db");
@@ -1861,6 +1906,114 @@ wire_api = "responses"
         std::fs::remove_file(get_codex_model_catalog_path()).expect("simulate catalog deletion");
         retry(1);
         assert!(get_codex_model_catalog_path().is_file());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn common_config_edit_republishes_ready_router_without_provider_overlay() {
+        use crate::codex_config::{
+            get_codex_models_cache_path, read_codex_config_text, write_codex_live_config_atomic,
+            CC_SWITCH_CODEX_ROUTER_MODEL_PROVIDER_ID,
+        };
+        use toml_edit::{DocumentMut, Item};
+
+        let _home = crate::config::TestHomeGuard::new();
+        let db = Database::memory().expect("memory db");
+        save_fixture(&db, "openai_responses");
+        db.set_current_provider("codex", "router")
+            .expect("activate router");
+        write_codex_live_config_atomic(Some(
+            r#"model = "qwen3.8"
+model_provider = "codex_model_router_v2"
+
+[features]
+goal = false
+memories = true
+removed_flag = true
+
+[mcp_servers.user]
+command = "unchanged"
+
+[model_providers.codex_model_router_v2]
+base_url = "http://127.0.0.1:15721/v1"
+wire_api = "responses"
+"#,
+        ))
+        .expect("seed existing Router takeover config");
+        crate::config::write_json_file(
+            &get_codex_models_cache_path(),
+            &json!({
+                "fetched_at": "2026-06-01T00:00:00.000000000Z",
+                "etag": "official-cache",
+                "client_version": "0.140.0",
+                "models": [],
+            }),
+        )
+        .expect("seed models cache");
+        let initial = ensure_codex_multirouter_projection(&db, "router", true)
+            .expect("publish initial projection");
+        assert_eq!(initial.state, ProjectionState::Ready);
+        let read_config = || {
+            read_codex_config_text()
+                .expect("read live config")
+                .parse::<DocumentMut>()
+                .expect("parse live config")
+        };
+        let before = read_config();
+        assert_eq!(before["features"]["goal"].as_bool(), Some(false));
+        let edit = CodexCommonConfigEdit::new(
+            Some("[features]\ngoal = false\nmemories = false\nremoved_flag = true\n"),
+            Some(
+                r#"model = "do_not_apply"
+model_provider = "do_not_apply"
+model_catalog_json = "do_not_apply.json"
+model_context_window = 1024
+
+[features]
+goal = true
+memories = false
+
+[mcp_servers.user]
+command = "do_not_apply"
+"#,
+            ),
+        )
+        .expect("parse Common Config edit");
+
+        let status = ensure_codex_multirouter_projection_with_provider_config_edit(
+            &db,
+            "router",
+            false,
+            None,
+            Some(&edit),
+        )
+        .expect("publish Common Config edit on Ready projection");
+        assert_eq!(status.state, ProjectionState::Ready);
+        assert_eq!(
+            status.dependency_fingerprint,
+            initial.dependency_fingerprint
+        );
+        let after = read_config();
+        assert_eq!(after["features"]["goal"].as_bool(), Some(true));
+        assert_eq!(after["features"]["memories"].as_bool(), Some(true));
+        assert!(after["features"].get("removed_flag").is_none());
+        assert_eq!(
+            after["mcp_servers"]["user"]["command"].as_str(),
+            Some("unchanged")
+        );
+        assert_eq!(
+            after["model_provider"].as_str(),
+            Some(CC_SWITCH_CODEX_ROUTER_MODEL_PROVIDER_ID)
+        );
+        for key in ["model", "model_catalog_json"] {
+            let expected = before.get(key).and_then(Item::as_str);
+            assert!(
+                expected.is_some(),
+                "expected compiled {key} in initial config"
+            );
+            assert_eq!(after.get(key).and_then(Item::as_str), expected);
+        }
+        assert!(after.get("model_context_window").is_none());
     }
 
     #[test]

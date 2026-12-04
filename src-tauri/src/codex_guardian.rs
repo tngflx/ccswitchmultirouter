@@ -8,17 +8,17 @@ use tokio::sync::{watch, Mutex};
 use uuid::Uuid;
 
 use crate::codex_desktop::{
-    candidate_debug_ports, codex_renderer_compatibility_probe_script,
-    collect_native_usage_limit_candidates, deactivate_codex_model_picker,
-    detect_running_codex_main_process_for_guardian, discover_codex_page_targets_for_guardian,
-    inspect_codex_renderer_compatibility, launch_codex_with_debug_port,
-    load_cc_switch_model_catalog_projection_outcome, resolve_codex_executable,
-    try_inject_on_guardian_targets, CdpTarget, CodexComposerEffortOptions,
-    CodexModelCatalogLoadOutcome, CodexModelPickerDiagnosticsCounts, CodexModelPickerReadiness,
-    CodexRendererCompatibilityObservation, NativeUsageLimitSnapshot, DEFAULT_CODEX_DEBUG_PORT,
+    codex_renderer_compatibility_probe_script, collect_native_usage_limit_candidates,
+    deactivate_codex_model_picker, detect_running_codex_main_process_for_guardian,
+    discover_codex_page_targets, inspect_codex_renderer_compatibility,
+    launch_codex_with_debug_port, load_cc_switch_model_catalog_projection_outcome,
+    resolve_codex_executable, try_inject_on_guardian_targets, CdpTarget,
+    CodexComposerEffortOptions, CodexModelCatalogLoadOutcome, CodexModelPickerDiagnosticsCounts,
+    CodexModelPickerReadiness, CodexRendererCompatibilityObservation, NativeUsageLimitSnapshot,
+    DEFAULT_CODEX_DEBUG_PORT,
 };
 use crate::proxy::codex_turn_recovery::{
-    clear_native_usage_limit_candidates, proxy_usage_limit_turns,
+    clear_native_usage_limit_candidates, proxy_recovery_scan_turns,
     replace_native_usage_limit_candidates, ProxyUsageLimitTurn,
 };
 
@@ -38,6 +38,7 @@ enum GuardianCycleState {
     DesktopMissing,
     DesktopLaunched,
     VerifiedRendererUnavailable,
+    WaitingForRenderer,
     WatchingRenderer,
 }
 
@@ -82,6 +83,34 @@ impl GuardianCadence {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CodexDesktopConnectionState {
+    Closed,
+    Connecting,
+    Connected,
+    Unconfirmed,
+    NoListener,
+}
+
+impl CodexDesktopConnectionState {
+    pub(crate) fn from_discovery(
+        has_renderer: bool,
+        pending_port: Option<u16>,
+        complete: bool,
+    ) -> Self {
+        if has_renderer {
+            Self::Connected
+        } else if pending_port.is_some() {
+            Self::Connecting
+        } else if complete {
+            Self::NoListener
+        } else {
+            Self::Unconfirmed
+        }
+    }
+}
+
 /// 守护上报给前端的即时状态。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -89,6 +118,7 @@ pub struct CodexGuardianStatus {
     pub active: bool,
     pub codex_running: bool,
     pub cdp_available: bool,
+    pub desktop_connection_state: CodexDesktopConnectionState,
     pub injected_target_count: usize,
     pub injected: bool,
     pub picker_ready_target_count: usize,
@@ -136,7 +166,9 @@ impl NativeUsageScanCadence {
     ) -> NativeUsageScan {
         if sources.is_empty() {
             if !source_enumeration_complete {
-                return if force {
+                // No known source could be verified this cycle. Withdraw coverage
+                // without resetting the last inventory or the scan cadence.
+                return if force || !self.source_signature.is_empty() {
                     NativeUsageScan::Incomplete
                 } else {
                     NativeUsageScan::Skip
@@ -267,6 +299,7 @@ pub enum NativeUsageRefreshError {
     ObserverUnavailable,
     DesktopNotRunning,
     DesktopNotLinked,
+    DesktopConnecting,
 }
 
 fn take_native_usage_refresh(
@@ -348,6 +381,7 @@ impl GuardianHandle {
             active: true,
             codex_running: false,
             cdp_available: false,
+            desktop_connection_state: CodexDesktopConnectionState::Unconfirmed,
             injected_target_count: 0,
             injected: false,
             picker_ready_target_count: 0,
@@ -467,6 +501,7 @@ async fn guardian_loop(
 
     let mut s = status.lock().await;
     s.active = false;
+    s.desktop_connection_state = CodexDesktopConnectionState::Unconfirmed;
     s.picker_ready_target_count = 0;
     s.picker_status = CodexModelPickerReadiness::Unverified;
     s.picker_diagnostics = None;
@@ -550,12 +585,18 @@ fn publish_native_usage_limit_candidates(
                 clear_native_usage_limit_candidates();
                 Err(error)
             }
-            // A renderer can be temporarily unavailable while discovery is
-            // still converging. Keep the last verified receipt until a later
-            // scan replaces it or the desktop is explicitly confirmed gone.
             Err(
                 error @ (NativeUsageRefreshError::ObserverUnavailable
-                | NativeUsageRefreshError::ScanTimedOut
+                | NativeUsageRefreshError::DesktopConnecting),
+            ) => {
+                // No current coverage was verified. Keep independently confirmed
+                // turns only through their original expiration.
+                replace_native_usage_limit_candidates(None);
+                Err(error)
+            }
+            // A refresh waiter timing out or stopping is not a scan result.
+            Err(
+                error @ (NativeUsageRefreshError::ScanTimedOut
                 | NativeUsageRefreshError::ObserverStopped),
             ) => Err(error),
         };
@@ -570,6 +611,7 @@ async fn scan_native_usage_limit_sources(
     shutdown: &watch::Receiver<bool>,
     sources: &[&str],
     source_enumeration_complete: bool,
+    desktop_connection_state: CodexDesktopConnectionState,
     force: bool,
     refresh: Option<&NativeUsageRefresh>,
 ) {
@@ -586,11 +628,13 @@ async fn scan_native_usage_limit_sources(
     let result = match scan {
         NativeUsageScan::Skip => return,
         NativeUsageScan::Clear => Err(NativeUsageRefreshError::DesktopNotLinked),
-        NativeUsageScan::Incomplete => Err(NativeUsageRefreshError::ObserverUnavailable),
+        NativeUsageScan::Incomplete => Err(match desktop_connection_state {
+            CodexDesktopConnectionState::Connecting => NativeUsageRefreshError::DesktopConnecting,
+            _ => NativeUsageRefreshError::ObserverUnavailable,
+        }),
         NativeUsageScan::Scan => {
-            let proxy_turns_json = serde_json::to_string(&proxy_usage_limit_turns()).expect(
-                "serializing proxy usage limit turn identifiers and timestamps cannot fail",
-            );
+            let proxy_turns_json = serde_json::to_string(&proxy_recovery_scan_turns())
+                .expect("serializing proxy recovery scan tickets cannot fail");
             let authorize = |_| !*shutdown.borrow();
             let snapshots = join_all(sources.iter().copied().map(|source| {
                 collect_native_usage_limit_candidates(
@@ -631,9 +675,28 @@ fn combine_native_usage_limit_snapshots(
     } else {
         Vec::new()
     };
+    // A fresh completed head vetoes the exact ticket now, even if other
+    // renderers still report a failure or could not complete their scans.
+    // Only all-source agreement above can retire the ticket durably.
+    let blocked_proxy_turns = {
+        let mut seen = HashSet::new();
+        snapshots
+            .iter()
+            .flatten()
+            .flat_map(|snapshot| {
+                snapshot
+                    .completed_proxy_turns
+                    .iter()
+                    .chain(&snapshot.blocked_proxy_turns)
+            })
+            .filter(|&turn| seen.insert(proxy_turn_key(turn)))
+            .cloned()
+            .collect()
+    };
     let mut snapshots = snapshots.into_iter().flatten();
     let mut combined = snapshots.next()?;
     combined.complete = complete;
+    combined.blocked_proxy_turns = blocked_proxy_turns;
     combined.completed_proxy_turns.clear();
     combined.unlisted_proxy_turns.clear();
     for snapshot in snapshots {
@@ -689,6 +752,10 @@ fn agreed_completed_proxy_turns(
                 .iter()
                 .map(|turn| turn.thread_id.as_str()),
         );
+        // Exact blockers cannot carry over to another turn or observation.
+        for turn in &snapshot.blocked_proxy_turns {
+            agreements.remove(&proxy_turn_key(turn));
+        }
 
         for turn in snapshot
             .completed_proxy_turns
@@ -745,16 +812,20 @@ async fn run_guardian_cycle(
     let picker_repair_requested = take_picker_repair_request(picker_repair);
     if !matches!(running, Ok(Some(_))) {
         let confirmed_missing = matches!(running, Ok(None));
-        if confirmed_missing {
-            publish_native_usage_limit_candidates(
-                shutdown,
-                Err(NativeUsageRefreshError::DesktopNotRunning),
-                refresh,
-            );
+        let (desktop_connection_state, refresh_error) = if confirmed_missing {
+            (
+                CodexDesktopConnectionState::Closed,
+                NativeUsageRefreshError::DesktopNotRunning,
+            )
         } else {
-            scan_native_usage_limit_sources(inner, shutdown, &[], false, false, refresh).await;
-        }
+            (
+                CodexDesktopConnectionState::Unconfirmed,
+                NativeUsageRefreshError::ObserverUnavailable,
+            )
+        };
+        publish_native_usage_limit_candidates(shutdown, Err(refresh_error), refresh);
         let mut s = status.lock().await;
+        s.desktop_connection_state = desktop_connection_state;
         if confirmed_missing {
             s.codex_running = false;
         }
@@ -800,36 +871,42 @@ async fn run_guardian_cycle(
     }
 
     // 2. 保留 websocket 地址，以便同一 target 重载后核验 renderer 状态。
-    let ports = candidate_debug_ports(DEFAULT_CODEX_DEBUG_PORT);
-    let discovery = discover_codex_page_targets_for_guardian(&ports).await;
+    let discovery = discover_codex_page_targets().await;
+    let desktop_connection_state = CodexDesktopConnectionState::from_discovery(
+        !discovery.pages_by_port.is_empty(),
+        discovery.pending_port,
+        discovery.complete,
+    );
     let mut verified_pages = Vec::new();
     let mut target_ports = Vec::new();
     for (port, pages) in discovery.pages_by_port {
         target_ports.push(port);
         verified_pages.extend(pages);
     }
-    let cdp_available = !target_ports.is_empty();
 
     // The continuation runtime also serves native providers. Its candidates
     // are independent of the model picker catalog's availability or ownership.
     // This observer enumerates every loaded thread, so it has its own bounded
     // cadence; renderer/picker checks below still run on every guardian cycle.
     let destinations = collect_guardian_target_destinations(&verified_pages);
-    let native_usage_enumeration_complete =
-        discovery.complete && destinations.native_usage_enumeration_complete;
+    let native_usage_enumeration_complete = discovery.complete
+        && discovery.pending_port.is_none()
+        && destinations.native_usage_enumeration_complete;
     let current_targets = destinations.websocket_urls;
     scan_native_usage_limit_sources(
         inner,
         shutdown,
         &current_targets,
         native_usage_enumeration_complete,
+        desktop_connection_state,
         false,
         refresh,
     )
     .await;
 
-    if !cdp_available {
+    if desktop_connection_state != CodexDesktopConnectionState::Connected {
         let mut s = status.lock().await;
+        s.desktop_connection_state = desktop_connection_state;
         s.codex_running = true;
         s.cdp_available = false;
         s.injected = false;
@@ -839,7 +916,10 @@ async fn run_guardian_cycle(
         s.picker_diagnostics = None;
         s.composer_effort_options = None;
         s.picker_verification_issues.clear();
-        if discovery.complete {
+        if desktop_connection_state == CodexDesktopConnectionState::Connecting {
+            s.last_event = "等待 Codex Desktop 渲染器".into();
+            s.message = "已核验 Codex Desktop 调试连接，正在等待渲染器就绪。".into();
+        } else if desktop_connection_state == CodexDesktopConnectionState::NoListener {
             s.last_event = "Codex 运行中但无 CDP".into();
             s.message = "Codex Desktop 正在运行但未开放 CDP 调试端口；CCSM 不会静默终止 Codex，请退出后从 CCSM 启动或等待下次 CCSM 启动 Codex 时自动注入。".into();
         } else {
@@ -850,7 +930,17 @@ async fn run_guardian_cycle(
         guard.injected_target_urls.clear();
         guard.injected_catalog_fingerprint = None;
         guard.last_picker_readiness_signature = None;
-        return GuardianCycleState::VerifiedRendererUnavailable;
+        return if desktop_connection_state == CodexDesktopConnectionState::Connecting {
+            GuardianCycleState::WaitingForRenderer
+        } else {
+            GuardianCycleState::VerifiedRendererUnavailable
+        };
+    }
+    {
+        let mut s = status.lock().await;
+        s.desktop_connection_state = desktop_connection_state;
+        s.codex_running = true;
+        s.cdp_available = true;
     }
 
     // A retained observer reconciles the restored picker configuration before
@@ -1061,6 +1151,7 @@ async fn run_guardian_cycle(
             shutdown,
             &current_targets,
             native_usage_enumeration_complete,
+            desktop_connection_state,
             true,
             None,
         )
@@ -1621,24 +1712,34 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn transient_native_usage_refresh_failure_preserves_the_last_verified_receipt() {
+    fn transient_native_usage_refresh_failure_withdraws_the_complete_scan_receipt() {
         clear_native_usage_limit_candidates();
-        replace_native_usage_limit_candidates(Some(NativeUsageLimitSnapshot {
-            complete: true,
-            ..Default::default()
-        }));
+        let count = || {
+            serde_json::to_value(codex_usage_limit_resume_count().expect("read recovery scan"))
+                .expect("serialize recovery scan")
+        };
         let (_shutdown, shutdown) = watch::channel(false);
+        for error in [
+            NativeUsageRefreshError::ObserverUnavailable,
+            NativeUsageRefreshError::DesktopConnecting,
+        ] {
+            replace_native_usage_limit_candidates(Some(NativeUsageLimitSnapshot {
+                complete: true,
+                ..Default::default()
+            }));
+            let previous = count();
+            assert_eq!(previous["scanState"], "complete");
+            assert!(previous["scanVerifiedAtMs"].is_number());
 
-        publish_native_usage_limit_candidates(
-            &shutdown,
-            Err(NativeUsageRefreshError::ObserverUnavailable),
-            None,
-        );
+            let (refresh, result) = watch::channel(None);
+            publish_native_usage_limit_candidates(&shutdown, Err(error), Some(&refresh));
 
-        let count = codex_usage_limit_resume_count().expect("read recovery scan receipt");
-        let count = serde_json::to_value(count).expect("serialize recovery scan receipt");
-        assert_eq!(count["scanState"], "complete");
-        assert!(count["scanVerifiedAtMs"].is_number());
+            assert_eq!(*result.borrow(), Some(Err(error)));
+            let current = count();
+            assert_eq!(current["scanState"], "unverified");
+            assert_eq!(current["complete"], false);
+            assert!(current.get("scanVerifiedAtMs").is_none());
+        }
         clear_native_usage_limit_candidates();
     }
 
@@ -1699,22 +1800,36 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_empty_native_inventory_preserves_the_previous_scan_state() {
+    fn incomplete_empty_native_inventory_marks_coverage_unverified_without_resetting_cadence() {
         let now = Instant::now();
         let sources = ["ws://127.0.0.1:9229/devtools/page/1"];
         let mut cadence = NativeUsageScanCadence::default();
 
+        // Nothing to invalidate before the first verified destination.
+        assert_eq!(
+            cadence.next_scan(&[], false, false, now),
+            NativeUsageScan::Skip
+        );
         assert_eq!(
             cadence.next_scan(&sources, true, false, now),
             NativeUsageScan::Scan
         );
         cadence.finish_scan(true);
+        let due = cadence.next_due_at;
+        let scan_id = cadence.shared_scan_id;
 
+        let before_due = now + Duration::from_secs(1);
         assert_eq!(
-            cadence.next_scan(&[], false, false, now + Duration::from_secs(1)),
-            NativeUsageScan::Skip
+            cadence.next_scan(&[], false, false, before_due),
+            NativeUsageScan::Incomplete
         );
         assert_eq!(cadence.source_signature, vec![sources[0].to_string()]);
+        assert_eq!(cadence.next_due_at, due);
+        assert_eq!(cadence.shared_scan_id, scan_id);
+        assert_eq!(
+            cadence.next_scan(&sources, true, false, before_due),
+            NativeUsageScan::Skip
+        );
 
         assert_eq!(
             cadence.next_scan(&[], true, false, now + Duration::from_secs(1)),
@@ -2161,6 +2276,7 @@ mod tests {
                     .unwrap();
             assert!(combined.complete);
             assert_eq!(combined.stale_proxy_turns, vec![ticket.clone()]);
+            assert_eq!(combined.blocked_proxy_turns, vec![ticket.clone()]);
         }
 
         let combined = combine_native_usage_limit_snapshots(
@@ -2171,6 +2287,7 @@ mod tests {
         .unwrap();
         assert!(combined.complete);
         assert!(combined.stale_proxy_turns.is_empty());
+        assert!(combined.blocked_proxy_turns.is_empty());
     }
 
     #[test]
@@ -2304,6 +2421,77 @@ mod tests {
                 vec![direct.clone()],
                 "{scenario}"
             );
+            assert_eq!(
+                combined
+                    .blocked_proxy_turns
+                    .iter()
+                    .filter(|blocked| *blocked == &ticket)
+                    .count(),
+                1,
+                "completion must still veto the exact ticket once: {scenario}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_usage_scan_preserves_exact_blockers_from_partial_renderers() {
+        let ticket = proxy_completion_ticket();
+        let newer_ticket = ProxyUsageLimitTurn {
+            observed_at_ms: ticket.observed_at_ms + 1,
+            ..ticket.clone()
+        };
+        let combined = combine_native_usage_limit_snapshots(
+            vec![
+                Some(NativeUsageLimitSnapshot {
+                    blocked_proxy_turns: vec![ticket.clone(), ticket.clone()],
+                    complete: false,
+                    scan_in_progress: true,
+                    ..Default::default()
+                }),
+                None,
+                Some(NativeUsageLimitSnapshot {
+                    blocked_proxy_turns: vec![ticket.clone(), newer_ticket.clone()],
+                    complete: true,
+                    ..Default::default()
+                }),
+            ],
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(!combined.complete);
+        assert!(combined.stale_proxy_turns.is_empty());
+        assert_eq!(combined.blocked_proxy_turns, vec![ticket, newer_ticket]);
+    }
+
+    #[test]
+    fn native_usage_scan_exact_blocker_does_not_dispute_another_observation() {
+        let ticket = proxy_completion_ticket();
+        let newer_ticket = ProxyUsageLimitTurn {
+            observed_at_ms: ticket.observed_at_ms + 1,
+            ..ticket.clone()
+        };
+        let completion = || NativeUsageLimitSnapshot {
+            completed_proxy_turns: vec![ticket.clone(), newer_ticket.clone()],
+            complete: true,
+            ..Default::default()
+        };
+        let dissent = || NativeUsageLimitSnapshot {
+            blocked_proxy_turns: vec![ticket.clone()],
+            unlisted_proxy_turns: vec![ticket.clone(), newer_ticket.clone()],
+            complete: true,
+            ..Default::default()
+        };
+        for (first, second) in [(completion(), dissent()), (dissent(), completion())] {
+            let combined =
+                combine_native_usage_limit_snapshots(vec![Some(first), Some(second)], true, true)
+                    .unwrap();
+            assert!(combined.complete);
+            assert_eq!(combined.stale_proxy_turns, vec![newer_ticket.clone()]);
+            assert_eq!(
+                combined.blocked_proxy_turns,
+                vec![ticket.clone(), newer_ticket.clone()]
+            );
         }
     }
 
@@ -2380,6 +2568,7 @@ mod tests {
             VerifiedRendererUnavailable,
             VerifiedRendererUnavailable,
             VerifiedRendererUnavailable,
+            WaitingForRenderer,
             WatchingRenderer,
             WatchingRenderer,
             WatchingRenderer,
@@ -2393,7 +2582,7 @@ mod tests {
         });
 
         // No unbounded idle wait or inherited delay after a state transition.
-        assert_eq!(seconds, [3, 6, 12, 12, 3, 6, 12, 12, 3, 3, 3, 3, 3]);
+        assert_eq!(seconds, [3, 6, 12, 12, 3, 6, 12, 12, 3, 3, 3, 3, 3, 3]);
     }
 
     #[test]
@@ -2482,6 +2671,7 @@ mod tests {
             active: true,
             codex_running: true,
             cdp_available: true,
+            desktop_connection_state: CodexDesktopConnectionState::Connected,
             injected_target_count: 1,
             injected: true,
             picker_ready_target_count: 1,
@@ -2521,6 +2711,7 @@ mod tests {
             active: true,
             codex_running: true,
             cdp_available: true,
+            desktop_connection_state: CodexDesktopConnectionState::Connected,
             injected_target_count: 1,
             injected: true,
             picker_ready_target_count: 1,
@@ -2615,6 +2806,66 @@ mod tests {
         assert_eq!(retry.await, Ok(()));
     }
 
+    #[tokio::test]
+    async fn native_usage_refresh_reports_connecting_and_retains_the_last_verified_sources() {
+        let now = Instant::now();
+        let sources = ["ws://127.0.0.1:15731/devtools/page/1"];
+        let mut native_usage_scan = NativeUsageScanCadence::default();
+        assert_eq!(
+            native_usage_scan.next_scan(&sources, true, false, now),
+            NativeUsageScan::Scan
+        );
+        native_usage_scan.finish_scan(true);
+        let inner = Arc::new(Mutex::new(GuardianInner {
+            injected_target_urls: Vec::new(),
+            injected_catalog_fingerprint: None,
+            inject_generation: 0,
+            last_picker_readiness_signature: None,
+            native_usage_scan,
+        }));
+        let (_stop, shutdown) = watch::channel(false);
+        let (refresh, result) = watch::channel(None);
+        let state = CodexDesktopConnectionState::from_discovery(false, Some(15731), false);
+
+        scan_native_usage_limit_sources(
+            &inner,
+            &shutdown,
+            &[],
+            false,
+            state,
+            false,
+            Some(&refresh),
+        )
+        .await;
+
+        assert_eq!(
+            *result.borrow(),
+            Some(Err(NativeUsageRefreshError::DesktopConnecting))
+        );
+        assert_eq!(
+            inner.lock().await.native_usage_scan.source_signature,
+            vec![sources[0].to_string()]
+        );
+    }
+
+    #[test]
+    fn desktop_connection_requires_complete_discovery_before_reporting_no_listener() {
+        use CodexDesktopConnectionState::*;
+
+        for (has_renderer, pending_port, complete, expected, serialized) in [
+            (false, None, false, Unconfirmed, "unconfirmed"),
+            (false, None, true, NoListener, "noListener"),
+            (false, Some(15731), false, Connecting, "connecting"),
+            (true, Some(15731), false, Connected, "connected"),
+        ] {
+            let state =
+                CodexDesktopConnectionState::from_discovery(has_renderer, pending_port, complete);
+            assert_eq!(state, expected);
+            assert_eq!(serde_json::to_value(state).unwrap(), json!(serialized));
+        }
+        assert_eq!(serde_json::to_value(Closed).unwrap(), json!("closed"));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn native_usage_refresh_reports_a_distinct_timeout() {
         let (handle, _shutdown) = GuardianHandle::new(false);
@@ -2642,6 +2893,10 @@ mod tests {
             (
                 NativeUsageRefreshError::DesktopNotLinked,
                 "desktopNotLinked",
+            ),
+            (
+                NativeUsageRefreshError::DesktopConnecting,
+                "desktopConnecting",
             ),
         ] {
             assert_eq!(serde_json::to_value(error).unwrap(), json!(code));
@@ -3090,9 +3345,8 @@ mod tests {
         );
     }
 
-    /// One CDP websocket connection per probe. `None` answers the
-    /// Runtime.evaluate with a protocol error, as a closed or timed-out
-    /// renderer session does.
+    /// One CDP websocket connection per probe. Each entry supplies the raw
+    /// Runtime.evaluate result envelope, or `None` for a protocol error.
     async fn spawn_renderer_probe_server(
         probes: Vec<Option<serde_json::Value>>,
     ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
@@ -3116,9 +3370,9 @@ mod tests {
                         // Borrow: the same probe serves the preceding
                         // Runtime.enable round trip without being consumed.
                         match &probe {
-                            Some(value) => json!({
+                            Some(result) => json!({
                                 "id": request["id"],
-                                "result": {"result": {"type": "object", "value": value}}
+                                "result": result
                             }),
                             None => json!({
                                 "id": request["id"],
@@ -3141,16 +3395,29 @@ mod tests {
         (address, server)
     }
 
-    fn pending_probe(current: bool) -> serde_json::Value {
-        json!({
-            "current": current,
+    fn probe_result(value: serde_json::Value) -> serde_json::Value {
+        json!({"result": {"type": "object", "value": value}})
+    }
+
+    fn pending_probe() -> serde_json::Value {
+        probe_result(json!({
+            "current": true,
             "pickerStatus": "pending",
             "appServerReady": false
-        })
+        }))
+    }
+
+    fn stale_probe() -> serde_json::Value {
+        probe_result(json!({
+            "current": false,
+            "pickerStatus": "unverified",
+            "appServerReady": false,
+            "pickerVerificationIssues": ["runtime_not_current"]
+        }))
     }
 
     fn ready_probe() -> serde_json::Value {
-        json!({
+        probe_result(json!({
             "current": true,
             "pickerStatus": "ready",
             "appServerReady": true,
@@ -3169,7 +3436,7 @@ mod tests {
                 "selectedMaxModelCount": 0,
                 "selectedUltraModelCount": 0
             }
-        })
+        }))
     }
 
     fn renderer_targets(address: std::net::SocketAddr, ids: &[&str]) -> Vec<String> {
@@ -3180,12 +3447,9 @@ mod tests {
 
     #[tokio::test]
     async fn guardian_selects_only_the_stale_renderer_on_a_shared_port() {
-        let (address, server) = spawn_renderer_probe_server(vec![
-            Some(pending_probe(true)),
-            Some(pending_probe(false)),
-            None,
-        ])
-        .await;
+        let (address, server) =
+            spawn_renderer_probe_server(vec![Some(pending_probe()), Some(stale_probe()), None])
+                .await;
         let targets = renderer_targets(address, &["current", "reloaded", "unreachable"]);
         let catalog = CodexModelCatalogProjection::empty();
 
@@ -3210,9 +3474,27 @@ mod tests {
 
     #[tokio::test]
     async fn guardian_does_not_reinstall_the_runtime_when_only_a_probe_failed() {
-        let (address, server) =
-            spawn_renderer_probe_server(vec![Some(pending_probe(true)), None]).await;
-        let targets = renderer_targets(address, &["current", "unreachable"]);
+        let (address, server) = spawn_renderer_probe_server(vec![
+            Some(pending_probe()),
+            None,
+            Some(json!({
+                "result": {"type": "object", "subtype": "error"},
+                "exceptionDetails": {"text": "redacted fixture exception"}
+            })),
+            Some(json!({"result": {"type": "undefined"}})),
+            Some(probe_result(json!({"current": true}))),
+        ])
+        .await;
+        let targets = renderer_targets(
+            address,
+            &[
+                "current",
+                "unreachable",
+                "exception",
+                "no-value",
+                "malformed",
+            ],
+        );
         let catalog = CodexModelCatalogProjection::empty();
 
         let urls: Vec<_> = targets.iter().map(String::as_str).collect();
@@ -3224,9 +3506,12 @@ mod tests {
             .expect("complete fake CDP server");
 
         assert!(renderer_install_targets(&probes, &targets).is_empty());
+        // The caller supplies no previous installations after a revision
+        // change; unreadable probes cannot confirm that revision is installed.
+        assert_eq!(renderer_install_targets(&probes, &[]), urls[1..]);
         let observations = summarize_renderer_probes(probes);
         assert_eq!(observations.installed_target_urls, [urls[0]]);
-        assert_eq!(observations.unverified_target_urls, [urls[1]]);
+        assert_eq!(observations.unverified_target_urls, urls[1..]);
         assert!(
             !observations
                 .picker_verification_issues

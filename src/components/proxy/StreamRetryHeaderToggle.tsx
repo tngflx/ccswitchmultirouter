@@ -37,7 +37,7 @@ interface StreamRetryHeaderToggleProps {
 const modes = ["off", "safe", "aggressive"] as const;
 type Mode = (typeof modes)[number];
 
-interface CodexUsageLimitResumeCount {
+interface CodexSessionRecoveryCount {
   count: number;
   complete: boolean;
   /**
@@ -48,7 +48,7 @@ interface CodexUsageLimitResumeCount {
   scanVerifiedAtMs?: number;
 }
 
-interface CodexUsageLimitResumeResult {
+interface CodexSessionRecoveryResult {
   candidateCount: number;
   submitted: number;
   deferred: number;
@@ -57,17 +57,17 @@ interface CodexUsageLimitResumeResult {
   desktopUnavailable?: number;
 }
 
-interface CodexUsageLimitResumeButtonProps {
+interface CodexSessionRecoveryButtonProps {
   className?: string;
   visible?: boolean;
 }
 
-const codexUsageLimitResumeCountKey = ["codexUsageLimitResumeCount"] as const;
-const codexUsageLimitResumeCountFilter = {
-  queryKey: codexUsageLimitResumeCountKey,
+const codexSessionRecoveryCountKey = ["codexUsageLimitResumeCount"] as const;
+const codexSessionRecoveryCountFilter = {
+  queryKey: codexSessionRecoveryCountKey,
   exact: true,
 };
-const refreshCodexUsageLimitCommand = "refresh_codex_usage_limit_resume_count";
+const refreshCodexRecoveryCommand = "refresh_codex_usage_limit_resume_count";
 const recoveryEvidenceStorageError =
   "Codex continuation evidence storage is unavailable";
 
@@ -75,6 +75,7 @@ type RecoveryRefreshFailure =
   | "scanTimedOut"
   | "observerStopped"
   | "observerUnavailable"
+  | "desktopConnecting"
   | "desktopNotLinked"
   | "desktopNotRunning"
   | "refreshUnsupported"
@@ -99,21 +100,23 @@ function getRecoveryRefreshFailure(error: unknown): RecoveryRefreshFailure {
     case "observerUnavailable":
     case "Codex recovery observer is unavailable":
       return "observerUnavailable";
+    case "desktopConnecting":
+      return "desktopConnecting";
     case "desktopNotLinked":
       return "desktopNotLinked";
     case "desktopNotRunning":
       return "desktopNotRunning";
-    case `Command ${refreshCodexUsageLimitCommand} not found`:
+    case `Command ${refreshCodexRecoveryCommand} not found`:
       return "refreshUnsupported";
     default:
       return "failed";
   }
 }
 
-export function CodexUsageLimitResumeButton({
+export function CodexSessionRecoveryButton({
   className,
   visible = true,
-}: CodexUsageLimitResumeButtonProps) {
+}: CodexSessionRecoveryButtonProps) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const activeAction = useRef<"resume" | "refresh" | null>(null);
@@ -122,25 +125,28 @@ export function CodexUsageLimitResumeButton({
   >("idle");
   const [manualScanSupported, setManualScanSupported] = useState(true);
   const isManuallyRefreshing = manualRefresh === "pending";
+  // Manual actions refresh the backend projection once they finish. Avoid
+  // redundant reads in the meantime, and retain the submitted count.
+  const [pendingCount, setPendingCount] =
+    useState<CodexSessionRecoveryCount | null>(null);
+  const [isSending, setIsSending] = useState(false);
+  const canPoll = !isManuallyRefreshing && pendingCount === null;
   const countQuery = useQuery({
-    queryKey: codexUsageLimitResumeCountKey,
+    queryKey: codexSessionRecoveryCountKey,
     queryFn: () =>
-      invoke<CodexUsageLimitResumeCount>("get_codex_usage_limit_resume_count"),
+      invoke<CodexSessionRecoveryCount>("get_codex_usage_limit_resume_count"),
     enabled: visible,
     // Local IPC is available offline. The next poll can retry a failed read.
     networkMode: "always",
     retry: false,
-    refetchInterval: isManuallyRefreshing ? false : 5_000,
+    refetchInterval: canPoll ? 5_000 : false,
     refetchIntervalInBackground: true,
     refetchOnMount: "always",
-    refetchOnWindowFocus: !isManuallyRefreshing,
-    refetchOnReconnect: !isManuallyRefreshing,
+    refetchOnWindowFocus: canPoll,
+    refetchOnReconnect: canPoll,
   });
-  const [pendingCount, setPendingCount] =
-    useState<CodexUsageLimitResumeCount | null>(null);
-  const [isSending, setIsSending] = useState(false);
   const [lastSubmission, setLastSubmission] = useState<
-    CodexUsageLimitResumeResult | "failed" | null
+    CodexSessionRecoveryResult | "failed" | null
   >(null);
   const refreshFailure =
     typeof manualRefresh === "object" ? manualRefresh : null;
@@ -162,18 +168,30 @@ export function CodexUsageLimitResumeButton({
 
   const manualFailure = recoveredFromRefreshFailure
     ? null
-    : refreshFailure?.reason;
+    : (refreshFailure?.reason ?? null);
   const countFailure = countQuery.isError
     ? recoveryErrorMessage(countQuery.error) === recoveryEvidenceStorageError
       ? "evidenceStorageUnavailable"
       : "countReadFailed"
     : null;
-  const recoveryFailure = manualFailure ?? countFailure;
+  const recoveryFailure = countFailure ?? manualFailure;
   const isChecking =
     isManuallyRefreshing ||
     (countQuery.isFetching && !countQuery.data && !manualFailure);
+  // A failed scan does not revoke tickets verified independently by the
+  // backend. Ask the current projection, not the cache from before the error.
+  // Only a new scan receipt clears the scan warning itself.
+  const hasFreshReadyChatsAfterRefreshFailure =
+    refreshFailure !== null &&
+    countQuery.isSuccess &&
+    countQuery.dataUpdatedAt > refreshFailure.failedAtMs &&
+    countQuery.data.count > 0;
   const availableCount =
-    recoveryFailure || isChecking ? null : (countQuery.data ?? null);
+    isChecking ||
+    !countQuery.isSuccess ||
+    (manualFailure && !hasFreshReadyChatsAfterRefreshFailure)
+      ? null
+      : countQuery.data;
   const hasReadyChats = availableCount !== null && availableCount.count > 0;
   const canResume = hasReadyChats && !countQuery.isFetching;
   const displayedCount = pendingCount ?? availableCount;
@@ -187,7 +205,7 @@ export function CodexUsageLimitResumeButton({
   const busy = pendingCount !== null || isChecking;
   const lastResult = lastSubmission === "failed" ? null : lastSubmission;
   const desktopUnavailable = lastResult?.desktopUnavailable ?? 0;
-  const submissionSummary = (result: CodexUsageLimitResumeResult) =>
+  const submissionSummary = (result: CodexSessionRecoveryResult) =>
     t("streamRetry.usageLimitResume.result", { ...result });
   const desktopUnavailableDetails = (count: number) =>
     t("streamRetry.usageLimitResume.desktopUnavailableDetails", { count });
@@ -204,7 +222,9 @@ export function CodexUsageLimitResumeButton({
         : "streamRetry.usageLimitResume.checkingStatus",
     );
   } else if (recoveryFailure) {
-    label = t("streamRetry.usageLimitResume.unavailable");
+    label = hasReadyChats
+      ? t("streamRetry.usageLimitResume.action")
+      : t("streamRetry.usageLimitResume.unavailable");
     if (recoveryFailure === "failed") {
       description = t("streamRetry.usageLimitResume.unavailableDescription");
       status = t("streamRetry.usageLimitResume.unavailableStatus");
@@ -264,7 +284,7 @@ export function CodexUsageLimitResumeButton({
     setPendingCount(availableCount);
     setIsSending(true);
     try {
-      const result = await invoke<CodexUsageLimitResumeResult>(
+      const result = await invoke<CodexSessionRecoveryResult>(
         "resume_codex_usage_limited_turns",
       );
       setLastSubmission(result);
@@ -298,7 +318,7 @@ export function CodexUsageLimitResumeButton({
     setManualRefresh("pending");
     try {
       if (manualScanSupported) {
-        await invoke<void>(refreshCodexUsageLimitCommand).catch((error) => {
+        await invoke<void>(refreshCodexRecoveryCommand).catch((error) => {
           if (getRecoveryRefreshFailure(error) !== "refreshUnsupported") {
             throw error;
           }
@@ -306,21 +326,26 @@ export function CodexUsageLimitResumeButton({
         });
       }
       // A read that started before the scan could still be in flight.
-      await queryClient.cancelQueries(codexUsageLimitResumeCountFilter);
+      await queryClient.cancelQueries(codexSessionRecoveryCountFilter);
       await countQuery.refetch();
       setManualRefresh("idle");
     } catch (error) {
       const reason = getRecoveryRefreshFailure(error);
       const failedAtMs = Date.now();
       // A pre-failure read must not clear this failure, even if it resolves late.
-      await queryClient.cancelQueries(codexUsageLimitResumeCountFilter);
+      await queryClient.cancelQueries(codexSessionRecoveryCountFilter);
       setManualRefresh({ reason, failedAtMs });
     } finally {
       activeAction.current = null;
     }
   };
 
-  const unavailable = busy || (!recoveryFailure && !canResume);
+  const shouldRecheck = recoveryFailure !== null && !hasReadyChats;
+  const unavailable = busy || (!shouldRecheck && !canResume);
+  const actionDescription =
+    recoveryFailure && hasReadyChats
+      ? t("streamRetry.usageLimitResume.description")
+      : description;
   const countValue = isIncompleteEmpty ? null : (displayedCount?.count ?? null);
   const countLabel =
     countValue !== null
@@ -340,15 +365,18 @@ export function CodexUsageLimitResumeButton({
           : scanIncomplete
             ? t("streamRetry.usageLimitResume.scanIncomplete")
             : t("streamRetry.usageLimitResume.scanPartial");
-  const details = observerUnverified
-    ? t("streamRetry.usageLimitResume.observerWaitingDetails")
-    : isIncompleteEmpty && !scanIncomplete
-      ? t("streamRetry.usageLimitResume.partialZeroDetails")
-      : countValue === 0
-        ? t("streamRetry.usageLimitResume.zeroDetails")
-        : description;
+  const details =
+    recoveryFailure && !isChecking
+      ? description
+      : observerUnverified
+        ? t("streamRetry.usageLimitResume.observerWaitingDetails")
+        : isIncompleteEmpty && !scanIncomplete
+          ? t("streamRetry.usageLimitResume.partialZeroDetails")
+          : countValue === 0
+            ? t("streamRetry.usageLimitResume.zeroDetails")
+            : description;
   const statusIcon =
-    isSending || isChecking ? (
+    isSending || isChecking || recoveryFailure === "desktopConnecting" ? (
       <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
     ) : recoveryFailure ? (
       <CircleAlert className="h-3.5 w-3.5 text-amber-500" aria-hidden="true" />
@@ -399,9 +427,9 @@ export function CodexUsageLimitResumeButton({
         </span>
         <span
           className="inline-flex"
-          title={description}
+          title={actionDescription}
           tabIndex={unavailable ? 0 : undefined}
-          aria-label={unavailable ? description : undefined}
+          aria-label={unavailable ? actionDescription : undefined}
         >
           <Button
             type="button"
@@ -411,10 +439,10 @@ export function CodexUsageLimitResumeButton({
               "h-7 shrink-0 gap-1 px-2 text-xs",
               hasReadyChats && "bg-primary text-primary-foreground shadow-sm",
             )}
-            title={description}
+            title={actionDescription}
             aria-busy={busy}
             disabled={unavailable}
-            onClick={() => void (recoveryFailure ? refresh() : resume())}
+            onClick={() => void (shouldRecheck ? refresh() : resume())}
           >
             {busy && <Loader2 className="h-3 w-3 animate-spin" />}
             {label}
