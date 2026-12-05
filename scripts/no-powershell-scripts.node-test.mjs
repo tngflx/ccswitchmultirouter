@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -22,16 +22,17 @@ test("repository ships no tracked PowerShell script files", () => {
 
 test("package and CI lifecycle commands do not invoke PowerShell script files", () => {
   const packageJson = readFileSync(path.join(repoRoot, "package.json"), "utf8");
-  const workflow = readFileSync(
-    path.join(repoRoot, ".github", "workflows", "check-upstream-updates.yml"),
-    "utf8",
-  );
+  const workflowsDir = path.join(repoRoot, ".github", "workflows");
+  const workflows = readdirSync(workflowsDir)
+    .filter((name) => /\.ya?ml$/iu.test(name))
+    .map((name) => readFileSync(path.join(workflowsDir, name), "utf8"))
+    .join("\n");
   assert.doesNotMatch(
-    `${packageJson}\n${workflow}`,
+    `${packageJson}\n${workflows}`,
     /(?:pwsh|powershell)\b[^\r\n]*-File\b/iu,
   );
   assert.doesNotMatch(
-    `${packageJson}\n${workflow}`,
+    `${packageJson}\n${workflows}`,
     /scripts\/[^\r\n"']+\.ps1\b/iu,
   );
 });
