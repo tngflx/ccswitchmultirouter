@@ -57,6 +57,14 @@ class WorkflowTests(unittest.TestCase):
     def setUpClass(cls):
         cls.source = WORKFLOW.read_text(encoding="utf-8")
 
+    def test_release_has_one_publishing_workflow(self):
+        workflows = {
+            path.name
+            for path in (ROOT / ".github/workflows").iterdir()
+            if path.is_file()
+        }
+        self.assertEqual(workflows, {"ci.yml", "release.yml"})
+
     def test_scope_fetches_complete_history_and_tests_classifier(self):
         scope = job_block(self.source, "scope")
         self.assertIn("fetch-depth: 0", scope)

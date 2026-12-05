@@ -208,9 +208,7 @@ creates the tag on the selected commit after the packages pass validation, then
 uploads them to a draft. If the upload or publication fails, rerun the failed
 jobs in the original workflow to reuse the same commit and draft. If GitHub
 reports unexpected draft assets, review the draft and remove those assets before
-retrying. The fork's updater reads from GitHub Releases. If Cloudflare R2 is
-configured, you can manually run the separate mirror workflow for a published
-release.
+retrying. The fork's updater reads from GitHub Releases.
 
 ### Useful Commands
 
@@ -476,7 +474,7 @@ pnpm build
 工作流会为该提交创建标签，然后上传到发布草稿。如果上传或发布失败，请在原工作流中
 重新运行失败的任务，以继续使用同一提交和已有草稿。若 GitHub 提示草稿有额外的文件，
 请检查草稿并移除这些文件，再重试。
-此分支从 GitHub Releases 获取自动更新。若已配置 Cloudflare R2，可单独手动运行工作流来同步已发布的版本。
+此分支从 GitHub Releases 获取自动更新。
 
 ### 常用命令
 
