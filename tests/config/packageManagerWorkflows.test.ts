@@ -5,16 +5,10 @@ const manifest = JSON.parse(readFileSync("package.json", "utf8")) as {
   packageManager: string;
 };
 const ciWorkflow = "ci.yml";
-const releaseWorkflows = [
-  "release.yml",
-  "supplemental-linux-release.yml",
-  "supplemental-macos-release.yml",
-];
+const releaseWorkflows = ["release.yml"];
 const pnpmInstallJobs: Record<string, Record<string, string>> = {
   [ciWorkflow]: { frontend: "", backend: "" },
   "release.yml": { preflight: " --ignore-scripts", release: "" },
-  "supplemental-linux-release.yml": { "linux-x86_64": "" },
-  "supplemental-macos-release.yml": { "macos-universal": "" },
 };
 
 function readWorkflow(name: string) {
