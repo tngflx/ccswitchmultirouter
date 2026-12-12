@@ -28,6 +28,8 @@ const terminalErrorCases = JSON.parse(
   event: string;
   error: unknown;
   expectedCode: string | null;
+  expectedDeferredUsageLimit?: boolean;
+  expectedPeriod?: string;
 }>;
 
 type Job = {
@@ -62,6 +64,14 @@ type ContinuationState = {
     requireNativeObservation?: boolean,
     allowMissingProxyModel?: boolean,
   ) => unknown;
+  startCodexInterruptedContinuation?: (
+    thread: string,
+    recovery: string,
+    observedAt: number,
+    turn: string,
+  ) => unknown;
+  collectCodexNativeUsageLimitCandidates?: () => Promise<unknown>;
+  getCodexNativeInterruptedTurnReceipt?: (...args: unknown[]) => unknown;
   getCodexNativeUsageLimitCandidate?: (
     thread: string,
     turn: string,
@@ -225,7 +235,7 @@ const createHarness = (
     "codexOwnerRemoteViewReferenceIsCurrent",
     "crypto",
     "captureCodexNativeUsageLimitAcknowledgement",
-    `${discovery}\n${continuation}\nreturn { rememberCodexUserTurnAction, readCodexContinuationMarkers, codexContinuationTerminalErrorCode, classifyCodexContinuationThread, captureCodexOwnerUserActionEvidence, codexOwnerUserActionEvidenceIsCurrent };`,
+    `${discovery}\n${continuation}\nreturn { rememberCodexUserTurnAction, readCodexContinuationMarkers, codexContinuationTerminalErrorCode, classifyCodexBlockingTurn, classifyCodexContinuationThread, captureCodexOwnerUserActionEvidence, codexOwnerUserActionEvidenceIsCurrent };`,
   )(
     state,
     {
@@ -272,6 +282,7 @@ const createHarness = (
       evidence: object | null,
     ) => boolean;
     readCodexContinuationMarkers: () => object;
+    classifyCodexBlockingTurn: (turn: object) => string | null;
     classifyCodexContinuationThread: (
       thread: object,
       threadId: string,
@@ -403,6 +414,111 @@ describe("Codex Desktop continuation authorization", () => {
       expectNoAutomaticSend(harness);
     },
   );
+
+  it("waits for the post-restart native scan before preparing an interrupted continuation", async () => {
+    const harness = createHarness(false, null, "interrupted");
+    harness.failedThread.modelProvider = "owned-provider";
+    harness.failedThread.turns[0].error = null;
+    let receiptReady = false;
+    let resolveScan!: () => void;
+    const scan = new Promise<void>((resolve) => {
+      resolveScan = () => {
+        receiptReady = true;
+        resolve();
+      };
+    });
+    harness.state.getCodexNativeInterruptedTurnReceipt = () =>
+      receiptReady
+        ? {
+            threadId: "exact-thread",
+            turnId: "failed-turn",
+            readAtMs: Date.now() - 500,
+            verifiedAtMs: Date.now(),
+            model: "request-model",
+            modelProvider: "owned-provider",
+          }
+        : null;
+    harness.state.collectCodexNativeUsageLimitCandidates = () => scan;
+
+    expect(
+      harness.state.startCodexInterruptedContinuation!(
+        "exact-thread",
+        "post-restart-interrupted",
+        Date.now() - 1_000,
+        "failed-turn",
+      ),
+    ).toMatchObject({ started: true });
+    await flushJobs();
+    expect(
+      harness.state.readCodexContinuationJob("post-restart-interrupted"),
+    ).toMatchObject({ status: "pending" });
+
+    resolveScan();
+    await flushJobs();
+    expect(
+      harness.state.readCodexContinuationJob("post-restart-interrupted"),
+    ).toMatchObject({ status: "prepared", baseTurnId: "failed-turn" });
+    expect(
+      harness.state.confirmCodexContinuation("post-restart-interrupted"),
+    ).toMatchObject({ started: true });
+    await flushJobs();
+    expect(
+      harness.state.readCodexContinuationJob("post-restart-interrupted"),
+    ).toMatchObject({ status: "confirmed" });
+    expect(
+      harness.state.commitCodexContinuation("post-restart-interrupted"),
+    ).toMatchObject({ started: true });
+    await flushJobs();
+    expect(harness.startTurn).toHaveBeenCalledOnce();
+  });
+
+  it("uses an already-current interrupted receipt without starting a second scan", async () => {
+    const harness = createHarness(false, null, "interrupted");
+    harness.failedThread.modelProvider = "owned-provider";
+    harness.failedThread.turns[0].error = null;
+    const collect = vi.fn(async () => {
+      throw new Error("A current receipt must not trigger another scan");
+    });
+    harness.state.collectCodexNativeUsageLimitCandidates = collect;
+    harness.state.getCodexNativeInterruptedTurnReceipt = (
+      threadId,
+      turnId,
+      readAtMs,
+    ) => ({
+      threadId,
+      turnId,
+      readAtMs: Math.max(Number(readAtMs), Date.now() - 500),
+      verifiedAtMs: Date.now(),
+      model: "request-model",
+      modelProvider: "owned-provider",
+    });
+
+    expect(
+      harness.state.startCodexInterruptedContinuation!(
+        "exact-thread",
+        "current-interrupted",
+        Date.now() - 1_000,
+        "failed-turn",
+      ),
+    ).toMatchObject({ started: true });
+    await flushJobs();
+    expect(collect).not.toHaveBeenCalled();
+    expect(
+      harness.state.readCodexContinuationJob("current-interrupted"),
+    ).toMatchObject({
+      status: "prepared",
+      baseTurnId: "failed-turn",
+    });
+    expect(
+      harness.state.confirmCodexContinuation("current-interrupted"),
+    ).toMatchObject({ started: true });
+    await flushJobs();
+    expect(
+      harness.state.commitCodexContinuation("current-interrupted"),
+    ).toMatchObject({ started: true });
+    await flushJobs();
+    expect(harness.startTurn).toHaveBeenCalledOnce();
+  });
 
   it.each([
     ["confirmCodexContinuation", { threadSource: "subagent" }],
@@ -934,11 +1050,15 @@ describe("Codex Desktop continuation authorization", () => {
 
   it.each(terminalErrorCases)(
     "applies the shared terminal-error contract: $name",
-    async ({ event, error, expectedCode }) => {
+    async ({ event, error, expectedCode, expectedDeferredUsageLimit }) => {
       const harness = createHarness(false, error);
       expect(
         harness.api.codexContinuationTerminalErrorCode(event, { error }),
       ).toBe(expectedCode);
+      if (expectedDeferredUsageLimit !== undefined)
+        expect(
+          harness.api.classifyCodexBlockingTurn({ status: "failed", error }),
+        ).toBe(expectedDeferredUsageLimit ? "usageLimit" : null);
       harness.start();
       await flushJobs();
       expect(harness.job().status).toBe(
@@ -2647,6 +2767,49 @@ describe("Codex usage-limit continuation", () => {
   const dailyUsageMessage =
     "Daily usage limit exceeded. The upstream provider's daily Codex allowance is exhausted.";
 
+  it.each([
+    {
+      codexErrorInfo: "usageLimitExceeded",
+      message: "You've hit your usage limit again later.",
+    },
+    {
+      codexErrorInfo: "usageLimitExceeded",
+      message: "You've hit your usage limit.",
+    },
+  ])(
+    "defers a native usage-limit failure without a reset hint: %j",
+    (error) => {
+      const harness = createHarness(false, error);
+      expect(
+        harness.api.classifyCodexBlockingTurn({ status: "failed", error }),
+      ).toBe("usageLimit");
+    },
+  );
+
+  it.each([
+    {
+      codexErrorInfo: "usageLimitExceeded",
+      message: "You've hit your usage limit. Insufficient credits.",
+    },
+    {
+      codexErrorInfo: "usageLimitExceeded",
+      message: "Usage limit reached. Update your billing information.",
+    },
+    {
+      codexErrorInfo: "usageLimitExceeded",
+      message: "You've hit your usage limit.",
+      retryable: false,
+    },
+  ])(
+    "keeps hard quota, billing, and retry-denied limits blocked: %j",
+    (error) => {
+      const harness = createHarness(false, error);
+      expect(
+        harness.api.classifyCodexBlockingTurn({ status: "failed", error }),
+      ).toBeNull();
+    },
+  );
+
   it("reports a missing preparation when a confirmed ribbon job disappears", async () => {
     const harness = createHarness(false, usageError);
     prepareUsageLimit(harness);
@@ -3241,8 +3404,14 @@ describe("Codex usage-limit continuation", () => {
       },
     ],
     [
-      "a limit with no retry wording",
-      { error: { ...usageError, message: "You've hit your usage limit." } },
+      "a limit with no retry wording and an explicit retry denial",
+      {
+        error: {
+          ...usageError,
+          message: "You've hit your usage limit.",
+          retryable: false,
+        },
+      },
     ],
     [
       "a plan limit with explicit retry denial",
@@ -3344,6 +3513,21 @@ describe("Codex usage-limit continuation", () => {
       mutationAttempted: false,
     });
     expect(harness.job().usageLimitDeferred).not.toBe(true);
+    expect(harness.startTurn).not.toHaveBeenCalled();
+  });
+
+  // A native typed code is authoritative even without a reset hint: the
+  // session stays discoverable and the user can resume it once the window
+  // resets. Hard quota, billing, and retry-denied limits remain skipped above.
+  it("defers a native typed limit without a reset hint instead of hiding it", async () => {
+    const harness = createHarness(false, {
+      ...usageError,
+      message: "You've hit your usage limit.",
+    });
+    harness.failedThread.status = { type: "idle" };
+    prepareUsageLimit(harness);
+    await flushJobs();
+    expect(harness.job().status).toBe("prepared");
     expect(harness.startTurn).not.toHaveBeenCalled();
   });
 

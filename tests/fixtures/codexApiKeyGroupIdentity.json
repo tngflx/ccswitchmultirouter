@@ -49,6 +49,16 @@
       "generated": true
     },
     {
+      "name": "current alias marker",
+      "row": { "model": "new-model--codex-key-group" },
+      "generated": true
+    },
+    {
+      "name": "case-insensitive current alias marker",
+      "row": { "model": "new-model--CODEX-KEY-group" },
+      "generated": true
+    },
+    {
       "name": "group id despite false generated flag",
       "row": {
         "model": "new-model-generated",

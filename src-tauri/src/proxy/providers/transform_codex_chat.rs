@@ -3171,18 +3171,28 @@ pub(crate) fn chat_usage_to_responses_usage(usage: Option<&Value>) -> Value {
         result["input_tokens_details"] = json!({ "cached_tokens": 0 });
     }
 
-    if let Some(details) = usage
+    let mut output_details = usage
         .get("completion_tokens_details")
-        .filter(|v| v.is_object())
-    {
-        let mut details = details.clone();
-        if details.get("reasoning_tokens").is_none() {
-            details["reasoning_tokens"] = json!(0);
-        }
-        result["output_tokens_details"] = details;
-    } else {
-        result["output_tokens_details"] = json!({ "reasoning_tokens": 0 });
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    output_details
+        .entry("reasoning_tokens")
+        .or_insert_with(|| json!(0));
+    let reported_text_tokens = output_details
+        .remove("text_tokens")
+        .as_ref()
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            usage
+                .pointer("/output_tokens_details/text_tokens")
+                .and_then(Value::as_u64)
+        })
+        .or_else(|| usage.get("visible_output_tokens").and_then(Value::as_u64));
+    if let Some(text_tokens) = reported_text_tokens {
+        output_details.insert("text_tokens".to_owned(), json!(text_tokens));
     }
+    result["output_tokens_details"] = Value::Object(output_details);
 
     if let Some(cache_read) = direct_cache_read {
         result["cache_read_input_tokens"] = json!(cache_read);
@@ -8539,6 +8549,46 @@ mod tests {
             "tools should be present from tool_search_output"
         );
         assert_eq!(result["tools"][0]["function"]["name"], "search_docs");
+    }
+
+    #[test]
+    fn visible_token_count_chat_response_requires_a_reported_unsigned_integer() {
+        for (fields, expected) in [
+            (json!({"visible_output_tokens": 7}), Some(7)),
+            (
+                json!({"completion_tokens_details": {"text_tokens": 0}}),
+                Some(0),
+            ),
+            (
+                json!({"completion_tokens_details": {"text_tokens": "7"}}),
+                None,
+            ),
+            (
+                json!({"completion_tokens_details": {"reasoning_tokens": 3}}),
+                None,
+            ),
+        ] {
+            let mut usage = json!({"prompt_tokens": 4, "completion_tokens": 10});
+            usage
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let response = chat_completion_to_response(json!({
+                "id": "chatcmpl_usage", "model": "fixture-model", "usage": usage,
+                "choices": [{"message": {"role": "assistant", "content": "hello"}, "finish_reason": "stop"}]
+            })).unwrap();
+            assert_eq!(
+                response
+                    .pointer("/usage/output_tokens_details/text_tokens")
+                    .and_then(Value::as_u64),
+                expected,
+            );
+            if expected.is_none() {
+                assert!(response
+                    .pointer("/usage/output_tokens_details/text_tokens")
+                    .is_none());
+            }
+        }
     }
 
     #[test]

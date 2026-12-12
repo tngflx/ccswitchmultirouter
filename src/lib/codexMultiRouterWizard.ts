@@ -28,12 +28,17 @@ import {
 } from "@/utils/codexPlanModelFetch";
 import { normalizeCodexSubagentVersion } from "@/utils/codexSubagentVersion";
 import { modelBindingIdentityValues } from "@/lib/modelIdentities";
+import { buildCodexApiKeyGroupCatalog } from "@/components/providers/forms/codexApiKeyGroupRouting";
 import {
   isCompleteCodexCatalogFetch,
   reconcileFetchedCodexCatalogRows,
 } from "@/lib/codexCatalogReconciliation";
 import { readCodexCatalogSettings } from "@/lib/codexCatalogSchema";
-import { isGeneratedCodexApiKeyGroupModel } from "@/lib/codexApiKeyGroup";
+import {
+  isGeneratedCodexApiKeyGroupModel,
+  readCodexApiKeyGroupMode,
+  readCodexApiKeyGroups,
+} from "@/lib/codexApiKeyGroup";
 import {
   buildCodexModelReferenceIndex,
   canonicalizeCodexModelReferences,
@@ -391,6 +396,45 @@ export interface MergeFetchedWizardModelsOptions {
   completeRemoteCatalog?: boolean;
 }
 
+export function projectWizardCredentialAliases(
+  provider: Provider,
+  models: CodexCatalogModel[],
+): CodexCatalogModel[] {
+  const groups = readCodexApiKeyGroups(provider.settingsConfig);
+  const mode = readCodexApiKeyGroupMode(provider.settingsConfig);
+  const generated = (model: CodexCatalogModel) =>
+    isGeneratedCodexApiKeyGroupModel(model);
+  const baseModels = models.filter((model) => !generated(model));
+  if (groups.length === 0 || mode !== "isolated") return baseModels;
+
+  const projected = buildCodexApiKeyGroupCatalog(
+    models,
+    groups,
+    mode,
+    provider.name,
+  );
+  const projectedIds = new Set(
+    projected
+      .filter(generated)
+      .map((model) => model.model.trim().toLowerCase()),
+  );
+  const existingIds = new Set(
+    models.filter(generated).map((model) => model.model.trim().toLowerCase()),
+  );
+  const retained = models.filter(
+    (model) =>
+      !generated(model) || projectedIds.has(model.model.trim().toLowerCase()),
+  );
+  const newAliases = projected
+    .filter(
+      (model) =>
+        generated(model) && !existingIds.has(model.model.trim().toLowerCase()),
+    )
+    // A protocol probe on the base credential does not verify the group key.
+    .map(({ protocolCapability: _protocolCapability, ...model }) => model);
+  return [...retained, ...newAliases];
+}
+
 // 把 /models 返回值合并进 provider modelCatalog；可选择把已有目录当作用户保留列表，只刷新元数据不追加已删除模型。
 export function mergeFetchedModelsIntoWizardProvider(
   provider: Provider,
@@ -398,8 +442,11 @@ export function mergeFetchedModelsIntoWizardProvider(
   options: MergeFetchedWizardModelsOptions = {},
 ): Provider {
   const existingModels = readWizardModelCatalog(provider);
+  const baseModels = existingModels.filter(
+    (model) => !isGeneratedCodexApiKeyGroupModel(model),
+  );
   const result = reconcileFetchedCodexCatalogRows(
-    existingModels,
+    baseModels,
     fetchedModels,
     {
       providerId: provider.id,
@@ -422,7 +469,9 @@ export function mergeFetchedModelsIntoWizardProvider(
       // Only a complete response from this provider can disable missing rows.
       removeMissingRemote:
         options.completeRemoteCatalog !== false &&
-        isCompleteCodexCatalogFetch(provider.settingsConfig?.codexApiKeyGroups),
+        isCompleteCodexCatalogFetch(
+          readCodexApiKeyGroups(provider.settingsConfig),
+        ),
       includeUnboundRemoteRows: true,
       markMissingRemoteDisabled: true,
       newRowEnabled: existingModels.length === 0,
@@ -430,7 +479,17 @@ export function mergeFetchedModelsIntoWizardProvider(
       inferContextWindow: false,
     },
   );
-  const models = result.rows;
+  // Keep alias-specific options and exclusions. A base-key refresh supplies
+  // metadata for the base rows and may discover additional group bindings.
+  let baseIndex = 0;
+  const models = projectWizardCredentialAliases(provider, [
+    ...existingModels.map((model) =>
+      isGeneratedCodexApiKeyGroupModel(model)
+        ? model
+        : result.rows[baseIndex++],
+    ),
+    ...result.rows.slice(baseIndex),
+  ]);
   const catalog = { ...readWizardModelCatalogConfig(provider) };
   const rawSpawnAgentModels =
     catalog.spawnAgentModels ?? catalog.spawn_agent_models;
@@ -525,17 +584,26 @@ const defaultWizardSourceModelId: WizardSourceModelId = (_provider, model) =>
 function buildWizardRouteModelMap(
   provider: Provider,
   sourceModelId: WizardSourceModelId,
+  savedAliasRows?: ReadonlySet<CodexCatalogModel>,
 ): Record<string, string> | undefined {
-  const entries = readIncludedWizardModelCatalog(provider)
-    .map((model) => {
-      const visibleModel = model.model?.trim();
-      const canonicalModel = sourceModelId(provider, model);
-      return visibleModel && canonicalModel && visibleModel !== canonicalModel
-        ? [visibleModel, canonicalModel]
-        : null;
-    })
-    .filter((entry): entry is [string, string] => Boolean(entry));
-  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+  const models = readIncludedWizardModelCatalog(provider);
+  const entries = models.map((model) => ({
+    visible: model.model.trim(),
+    canonical: sourceModelId(provider, model),
+    saved: savedAliasRows?.has(model),
+  }));
+  const aliasedTargets = new Set(
+    entries
+      .filter(({ visible, canonical, saved }) => saved || visible !== canonical)
+      .map(({ canonical }) => canonical),
+  );
+  const aliasEntries = entries
+    .filter(
+      ({ visible, canonical }) =>
+        visible && canonical && aliasedTargets.has(canonical),
+    )
+    .map(({ visible, canonical }) => [visible, canonical]);
+  return aliasEntries.length > 0 ? Object.fromEntries(aliasEntries) : undefined;
 }
 
 // 判断模型目录是否主要是 OpenAI 官方 GPT/O 系列；这些模型应优先保持 Responses 原生链路。
@@ -575,33 +643,74 @@ export function resolveWizardModelNameCollisions(
     }
   }
 
-  return providers.map((provider) => {
-    const nextModels = readWizardModelCatalog(provider).map((model) => {
-      if (model.enabled === false) return model;
+  const directNames = new Set<string>();
+  const reservedNames = new Set<string>();
+  const candidates = providers.map((provider) => {
+    const models = readWizardModelCatalog(provider);
+    const canonicalNames = new Set(
+      models.map((model) => model.model.trim().toLowerCase()),
+    );
+    const rows = models.map((model) => {
       const upstream =
         model.upstreamModel ?? model.upstream_model ?? model.model;
       const generated = isGeneratedCodexApiKeyGroupModel(model);
       const owners = ownersByCollisionKey.get(collisionKeyFor(model)) ?? [];
-      if (generated) {
-        if (owners.length <= 1) return { ...model, upstreamModel: upstream };
-        const visible = aliasModelName(provider, model.model);
+      const needsAlias =
+        model.enabled !== false &&
+        owners.length > 1 &&
+        (generated || !isCanonicalModelSource(provider));
+      const preferred = needsAlias
+        ? aliasModelName(provider, generated ? model.model : upstream)
+        : model.model;
+      if (model.enabled !== false) {
+        const key = preferred.trim().toLowerCase();
+        reservedNames.add(key);
+        if (!needsAlias) directNames.add(key);
+      }
+      return { model, upstream, preferred, needsAlias };
+    });
+    return { rows, canonicalNames };
+  });
+
+  const usedNames = new Set<string>();
+  const nextSuffixByName = new Map<string, number>();
+  return providers.map((provider, providerIndex) => {
+    const { rows, canonicalNames } = candidates[providerIndex];
+    const nextModels = rows.map(
+      ({ model, upstream, preferred, needsAlias }) => {
+        if (model.enabled === false) return model;
+        const key = preferred.trim().toLowerCase();
+        let visible = preferred;
+        // Provider display names can repeat. Reserve preferred IDs before
+        // assigning suffixes, and respect public IDs in the target catalog,
+        // including excluded rows that still own their exact identity.
+        if (
+          usedNames.has(key) ||
+          (needsAlias && (directNames.has(key) || canonicalNames.has(key)))
+        ) {
+          let suffix = nextSuffixByName.get(key) ?? 2;
+          let visibleKey: string;
+          do {
+            visible = `${preferred.trim()}-${suffix++}`;
+            visibleKey = visible.toLowerCase();
+          } while (
+            reservedNames.has(visibleKey) ||
+            canonicalNames.has(visibleKey)
+          );
+          nextSuffixByName.set(key, suffix);
+          reservedNames.add(visibleKey);
+        }
+        usedNames.add(visible.trim().toLowerCase());
         return {
           ...model,
           model: visible,
-          displayName: model.displayName ?? visible,
+          ...(visible === model.model
+            ? {}
+            : { displayName: model.displayName ?? visible }),
           upstreamModel: upstream,
         };
-      }
-      if (owners.length <= 1 || isCanonicalModelSource(provider)) {
-        return { ...model, upstreamModel: upstream };
-      }
-      return {
-        ...model,
-        model: aliasModelName(provider, upstream),
-        displayName: model.displayName ?? aliasModelName(provider, upstream),
-        upstreamModel: upstream,
-      };
-    });
+      },
+    );
     return {
       ...provider,
       settingsConfig: {
@@ -615,12 +724,29 @@ export function resolveWizardModelNameCollisions(
   });
 }
 
-function resolveWizardSourceModelContext(sourceProviders: Provider[]): {
+export function resolveWizardSourceModelContext(
+  sourceProviders: Provider[],
+  existingRoutes: CodexRoutingRouteV2[] = [],
+): {
   sources: Provider[];
   sourceModelId: WizardSourceModelId;
   sourceCatalogByProviderId: Map<string, CodexCatalogModel[]>;
+  savedAliasRows: ReadonlySet<CodexCatalogModel>;
 } {
-  const sources = resolveWizardModelNameCollisions(sourceProviders);
+  const routeIndexByProvider = new Map<string, number>();
+  existingRoutes.forEach((route, index) => {
+    if (!routeIndexByProvider.has(route.targetProviderId)) {
+      routeIndexByProvider.set(route.targetProviderId, index);
+    }
+  });
+  // Older plans can contain overlapping custom aliases. Keep the existing
+  // route's precedence even if the provider list arrives in a different order.
+  const orderedSources = [...sourceProviders].sort(
+    (left, right) =>
+      (routeIndexByProvider.get(left.id) ?? existingRoutes.length) -
+      (routeIndexByProvider.get(right.id) ?? existingRoutes.length),
+  );
+  const sources = resolveWizardModelNameCollisions(orderedSources);
   // Collision resolution changes draft picker names only. Keep the original
   // provider row ID as the persisted selection/alias target, never its shared
   // upstream wire name. This map is transient and cannot become another source
@@ -632,18 +758,157 @@ function resolveWizardSourceModelContext(sourceProviders: Provider[]): {
       readWizardModelCatalog(provider),
     ]),
   );
-  sources.forEach((provider, providerIndex) => {
-    const originals = sourceCatalogByProviderId.get(
-      sourceProviders[providerIndex].id,
-    )!;
-    readWizardModelCatalog(provider).forEach((model, modelIndex) => {
-      sourceIdByResolvedModel.set(model, originals[modelIndex].model.trim());
+  const normalize = (name: string) => name.trim().toLowerCase();
+  const canonicalCounts = new Map<string, number>();
+  for (const catalog of sourceCatalogByProviderId.values()) {
+    for (const { model, enabled } of catalog) {
+      if (enabled === false) continue;
+      const key = normalize(model);
+      canonicalCounts.set(key, (canonicalCounts.get(key) ?? 0) + 1);
+    }
+  }
+  const candidates = sources.map((provider) => {
+    const originals = sourceCatalogByProviderId.get(provider.id)!;
+    const publicIds = new Set(originals.map((row) => normalize(row.model)));
+    const aliases = new Map<string, string[]>();
+    const routeIndex = routeIndexByProvider.get(provider.id);
+    const saved =
+      routeIndex === undefined ? undefined : existingRoutes[routeIndex].aliases;
+    if (saved && Object.keys(saved).length > 0) {
+      // Use public and wire identities here. Metadata left behind by a
+      // deleted or renamed row cannot keep its old route alias alive.
+      const sourceIndex = buildCodexModelReferenceIndex(
+        originals.map((row) => ({
+          model: row.model,
+          upstreamModel: row.upstreamModel ?? row.upstream_model,
+          enabled: row.enabled,
+          apiKeyGroupGenerated: isGeneratedCodexApiKeyGroupModel(row),
+        })),
+      );
+      for (const alias of Object.keys(saved).sort()) {
+        const visible = alias.trim();
+        const reference = saved[alias];
+        if (!visible || typeof reference !== "string") continue;
+        const exactVisible = publicIds.has(normalize(visible))
+          ? sourceIndex.resolve(visible)
+          : undefined;
+        // Older routes could save a public group alias pointing to its wire
+        // name. A canonical target in newer routes identifies the exact row.
+        const legacyOwner =
+          exactVisible &&
+          normalize(sourceIndex.upstreamFor(exactVisible) ?? "") ===
+            normalize(reference)
+            ? exactVisible
+            : undefined;
+        const target = legacyOwner ?? sourceIndex.resolve(reference);
+        if (!target) continue;
+        const names = aliases.get(target) ?? [];
+        names.push(visible);
+        aliases.set(target, names);
+      }
+    }
+    const rows = readWizardModelCatalog(provider).map((model, index) => {
+      const original = originals[index];
+      const canonical = original.model.trim();
+      return {
+        model,
+        original,
+        canonical,
+        savedNames: aliases.get(canonical) ?? [],
+      };
     });
+    return { provider, rows, publicIds };
+  });
+
+  const usedNames = new Set<string>();
+  const allocate = (
+    name: string,
+    canonical: string,
+    provider: Provider,
+    publicIds: Set<string>,
+  ) => {
+    const available = (candidate: string) => {
+      const key = normalize(candidate);
+      return (
+        !usedNames.has(key) &&
+        (key === normalize(canonical) || !publicIds.has(key))
+      );
+    };
+    let visible = name;
+    if (!available(visible)) {
+      const base = aliasModelName(provider, name);
+      visible = base;
+      for (let suffix = 2; !available(visible); suffix += 1) {
+        visible = `${base}-${suffix}`;
+      }
+    }
+    usedNames.add(normalize(visible));
+    return visible;
+  };
+  const projectedAliases = new Map<CodexCatalogModel, string[]>();
+  for (const { provider, rows, publicIds } of candidates) {
+    for (const { model, canonical, savedNames } of rows) {
+      if (model.enabled !== false && savedNames.length > 0) {
+        projectedAliases.set(
+          model,
+          savedNames.map((name) => {
+            const key = normalize(name);
+            // Existing selections of this name belong to the old alias. Give
+            // the new exact row its own visible name as well.
+            if (key !== normalize(canonical) && publicIds.has(key)) {
+              usedNames.add(key);
+            }
+            return allocate(name, canonical, provider, publicIds);
+          }),
+        );
+      }
+    }
+  }
+  const savedAliasRows = new Set<CodexCatalogModel>();
+  const projectedSources = candidates.map(({ provider, rows, publicIds }) => {
+    const models = rows.flatMap(({ model, original, canonical }) => {
+      const names =
+        model.enabled === false
+          ? [model.model]
+          : (projectedAliases.get(model) ?? [
+              allocate(model.model, canonical, provider, publicIds),
+            ]);
+      return names.map((visible) => {
+        const projected =
+          visible === model.model
+            ? model
+            : {
+                ...model,
+                model: visible,
+                displayName: original.displayName ?? visible,
+              };
+        sourceIdByResolvedModel.set(projected, canonical);
+        if (
+          projectedAliases.has(model) &&
+          (canonicalCounts.get(normalize(canonical)) ?? 0) > 1
+        ) {
+          savedAliasRows.add(projected);
+        }
+        return projected;
+      });
+    });
+    return {
+      ...provider,
+      settingsConfig: {
+        ...provider.settingsConfig,
+        modelCatalog: { ...readWizardModelCatalogConfig(provider), models },
+      },
+    };
   });
   const sourceModelId: WizardSourceModelId = (provider, model) =>
     sourceIdByResolvedModel.get(model) ??
     defaultWizardSourceModelId(provider, model);
-  return { sources, sourceModelId, sourceCatalogByProviderId };
+  return {
+    sources: projectedSources,
+    sourceModelId,
+    sourceCatalogByProviderId,
+    savedAliasRows,
+  };
 }
 
 // 按 provider 名称和模型名推断默认前缀；这些前缀只作为向导初始规则，后续可在工作台细调。
@@ -1088,10 +1353,14 @@ export function buildWizardRoutesFromSources(
   providers: Provider[],
   existingRoutes: CodexRoutingRouteV2[] = [],
   sourceModelId: WizardSourceModelId = defaultWizardSourceModelId,
-  sourceCatalogByProviderId?: ReadonlyMap<string, CodexCatalogModel[]>,
+  savedAliasRows?: ReadonlySet<CodexCatalogModel>,
 ): CodexRoutingRouteV2[] {
   return providers.filter(hasWizardModelCatalog).map((provider) => {
-    const modelMap = buildWizardRouteModelMap(provider, sourceModelId);
+    const modelMap = buildWizardRouteModelMap(
+      provider,
+      sourceModelId,
+      savedAliasRows,
+    );
     const existingRoute = existingRoutes.find(
       (route) => route.targetProviderId === provider.id,
     );
@@ -1099,12 +1368,11 @@ export function buildWizardRoutesFromSources(
       canonicalWizardModelIds(provider, sourceModelId),
     );
     const sourceModels = readWizardModelCatalog(provider);
-    const originalCatalog = sourceCatalogByProviderId?.get(provider.id);
     // Current public IDs own references before any visible/wire projection.
     // This boundary intentionally accepts public and wire IDs only: historical
     // metadata aliases cannot carry a saved route name into a renamed row.
     const sourceIndex = buildCodexModelReferenceIndex(
-      (originalCatalog ?? sourceModels).map((model) => ({
+      sourceModels.map((model) => ({
         model: model.model,
         upstreamModel: model.upstreamModel ?? model.upstream_model,
         enabled: model.enabled,
@@ -1116,9 +1384,7 @@ export function buildWizardRoutesFromSources(
     const sourceIdByCanonical = new Map(
       sourceModels.map((model) => {
         const projected = sourceModelId(provider, model);
-        // In a collision context, sourceModelId is the original public row ID.
-        // Otherwise this direct helper's legacy projection may use wire IDs.
-        return [originalCatalog ? projected : model.model.trim(), projected];
+        return [model.model.trim(), projected];
       }),
     );
     const aliases = { ...(modelMap ?? {}) };
@@ -1145,10 +1411,8 @@ export function buildWizardRoutesFromSources(
       modelSelection: { mode: "all" },
       matchPrefixes: inferWizardRoutePrefixes(provider),
       aliases: Object.fromEntries(
-        Object.entries(aliases).filter(
-          ([visible, canonical]) =>
-            visible.trim() !== canonical.trim() &&
-            canonicalModels.has(canonical.trim()),
+        Object.entries(aliases).filter(([, canonical]) =>
+          canonicalModels.has(canonical.trim()),
         ),
       ),
       ...(provider.id === "codex-official" && provider.category === "official"
@@ -1172,15 +1436,17 @@ export function buildWizardModelCatalog(
       ? readWizardModelCatalog(provider)
       : readIncludedWizardModelCatalog(provider);
     for (const model of sourceModels) {
-      if (!byModel.has(model.model)) {
-        byModel.set(model.model, model);
+      const key = model.model.trim().toLowerCase();
+      const current = byModel.get(key);
+      if (!current || (current.enabled === false && model.enabled !== false)) {
+        byModel.set(key, model);
       }
     }
   }
   const baseModels = Array.from(byModel.values());
   const models = options.catalogModelOrder
     ? options.catalogModelOrder
-        .map((model) => byModel.get(model))
+        .map((model) => byModel.get(model.trim().toLowerCase()))
         .filter((model): model is CodexCatalogModel => Boolean(model))
     : baseModels;
   const modelSet = new Set(models.map((model) => model.model));
@@ -1271,6 +1537,13 @@ export function initialWizardSelectedSourceIds(
   return availableIds.filter((providerId) => routedProviderIds.has(providerId));
 }
 
+export function readWizardPlanRoutes(
+  plan: Provider | null | undefined,
+): CodexRoutingRouteV2[] {
+  const routing = plan?.settingsConfig?.codexRouting;
+  return routing?.schemaVersion === 2 ? (routing.routes ?? []) : [];
+}
+
 export function initialWizardSpawnAgentModels(
   existingPlan: Provider | null | undefined,
 ): string[] {
@@ -1320,7 +1593,7 @@ export function initialWizardCatalogModelOrder(
     selectedSourceIds.has(source.id),
   );
   const { sources, sourceModelId, sourceCatalogByProviderId } =
-    resolveWizardSourceModelContext(selectedSources);
+    resolveWizardSourceModelContext(selectedSources, routing.routes ?? []);
   const sourceById = new Map(
     sources.map((provider) => [provider.id, provider]),
   );
@@ -1585,11 +1858,12 @@ export function buildCodexMultiRouterWizardPlan(
   existingPlan?: Provider | null,
   options: WizardPlanBuildOptions = {},
 ): WizardPlanBuildResult {
+  const existingRoutes = readWizardPlanRoutes(existingPlan);
   const {
     sources: collisionResolvedSources,
     sourceModelId,
-    sourceCatalogByProviderId,
-  } = resolveWizardSourceModelContext(sourceProviders);
+    savedAliasRows,
+  } = resolveWizardSourceModelContext(sourceProviders, existingRoutes);
   const resolvedSources = filterWizardProvidersByModelOrder(
     collisionResolvedSources,
     options.catalogModelOrder,
@@ -1633,9 +1907,9 @@ export function buildCodexMultiRouterWizardPlan(
     normalizeHostedToolsConfig(existingPlan?.settingsConfig?.hostedTools);
   const routes: CodexRoutingRouteV2[] = buildWizardRoutesFromSources(
     resolvedSources,
-    existingRoutingV2?.routes ?? [],
+    [],
     sourceModelId,
-    sourceCatalogByProviderId,
+    savedAliasRows,
   ).map((route) => {
     if (!options.catalogModelOrder) return route;
     const selectedSource = resolvedSources.find(
@@ -1649,14 +1923,15 @@ export function buildCodexMultiRouterWizardPlan(
       selectedSource,
       sourceModelId,
     );
-    const fullModels = canonicalWizardModelIds(fullSource, sourceModelId);
-    const selectedSet = new Set(selectedModels);
-    const includesEveryProviderModel =
-      selectedSet.size === fullModels.length &&
-      fullModels.every((model) => selectedSet.has(model));
+    const followsCatalog =
+      existingRoutes.find(
+        (saved) => saved.targetProviderId === route.targetProviderId,
+      )?.modelSelection?.mode !== "include" &&
+      readIncludedWizardModelCatalog(selectedSource).length ===
+        readIncludedWizardModelCatalog(fullSource).length;
     return {
       ...route,
-      modelSelection: includesEveryProviderModel
+      modelSelection: followsCatalog
         ? ({ mode: "all" } as const)
         : ({ mode: "include", models: selectedModels } as const),
     };

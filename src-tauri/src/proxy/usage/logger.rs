@@ -4,6 +4,7 @@ use super::calculator::{CostBreakdown, CostCalculator, ModelPricing};
 use super::parser::TokenUsage;
 use crate::database::{Database, PRICING_SOURCE_REQUEST, PRICING_SOURCE_RESPONSE};
 use crate::error::AppError;
+use crate::proxy::cockpit_effort::CodexEffortTelemetry;
 use crate::services::sql_helpers::{INPUT_TOKEN_SEMANTICS_FRESH, INPUT_TOKEN_SEMANTICS_TOTAL};
 use crate::services::usage_stats::{find_model_pricing_row, is_placeholder_pricing_model};
 use once_cell::sync::Lazy;
@@ -55,33 +56,54 @@ struct UsageSemantic {
     cache_read_tokens: u32,
     cache_creation_tokens: u32,
     status_code: u16,
+    usage_unavailable: bool,
 }
 
 impl UsageSemantic {
-    fn from_log(log: &RequestLog, input_token_semantics: i64) -> Self {
+    fn from_log(log: &RequestLog, usage: &TokenUsage, input_token_semantics: i64) -> Self {
         Self {
             app_type: log.app_type.clone(),
             provider_id: log.provider_id.clone(),
             model: log.model.clone(),
             input_token_semantics,
-            input_tokens: log.usage.input_tokens,
-            output_tokens: log.usage.output_tokens,
-            cache_read_tokens: log.usage.cache_read_tokens,
-            cache_creation_tokens: log.usage.cache_creation_tokens,
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            cache_read_tokens: usage.cache_read_tokens,
+            cache_creation_tokens: usage.cache_creation_tokens,
             status_code: log.status_code,
+            usage_unavailable: log.usage_unavailable,
         }
     }
 
-    fn sha256(&self) -> String {
+    fn same_response(&self, other: &Self) -> bool {
+        self.app_type == other.app_type
+            && self.provider_id == other.provider_id
+            && self.model == other.model
+            && self.status_code == other.status_code
+    }
+
+    fn sha256(&self, ignore_counts: bool) -> String {
+        // Keep the original tuple for known usage so legacy collision IDs still replay.
+        let (input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens) =
+            if ignore_counts {
+                (0, 0, 0, 0)
+            } else {
+                (
+                    self.input_tokens,
+                    self.output_tokens,
+                    self.cache_read_tokens,
+                    self.cache_creation_tokens,
+                )
+            };
         let encoded = serde_json::to_vec(&(
             &self.app_type,
             &self.provider_id,
             &self.model,
             self.input_token_semantics,
-            self.input_tokens,
-            self.output_tokens,
-            self.cache_read_tokens,
-            self.cache_creation_tokens,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_creation_tokens,
             self.status_code,
         ))
         .expect("usage semantic tuple is serializable");
@@ -89,6 +111,18 @@ impl UsageSemantic {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect()
+    }
+}
+
+struct ExistingUsage {
+    data_source: Option<String>,
+    semantic: UsageSemantic,
+    created_at: i64,
+}
+
+impl ExistingUsage {
+    fn is_proxy(&self) -> bool {
+        self.data_source.as_deref().unwrap_or("proxy") == "proxy"
     }
 }
 
@@ -106,9 +140,16 @@ pub struct RequestLog {
     /// 错误行（未计价）为空字符串。
     pub pricing_model: String,
     pub usage: TokenUsage,
+    /// A completed response whose upstream token counts could not be read.
+    pub usage_unavailable: bool,
     pub cost: Option<CostBreakdown>,
+    pub(crate) codex_effort: Option<CodexEffortTelemetry>,
     pub latency_ms: u64,
     pub first_token_ms: Option<u64>,
+    /// Output-generation window in milliseconds (end of stream minus the first
+    /// collected event). Saved separately from `latency_ms - first_token_ms` so
+    /// throughput can use a real measured duration when the producer provides it.
+    pub duration_ms: Option<u64>,
     pub status_code: u16,
     pub error_message: Option<String>,
     pub session_id: Option<String>,
@@ -134,8 +175,15 @@ impl<'a> UsageLogger<'a> {
     pub fn log_request(&self, log: &RequestLog) -> Result<(), AppError> {
         let conn = crate::database::lock_conn!(self.db.conn);
 
+        let empty_usage = TokenUsage::default();
+        let usage = if log.usage_unavailable {
+            &empty_usage
+        } else {
+            &log.usage
+        };
+        let cost = log.cost.as_ref().filter(|_| !log.usage_unavailable);
         let (input_cost, output_cost, cache_read_cost, cache_creation_cost, total_cost) =
-            if let Some(cost) = &log.cost {
+            if let Some(cost) = cost {
                 (
                     cost.input_cost.to_string(),
                     cost.output_cost.to_string(),
@@ -160,54 +208,80 @@ impl<'a> UsageLogger<'a> {
             } else {
                 INPUT_TOKEN_SEMANTICS_FRESH
             };
-        let semantic = UsageSemantic::from_log(log, input_token_semantics);
+        let semantic = UsageSemantic::from_log(log, usage, input_token_semantics);
         let existing = Self::load_existing_semantic(&conn, &log.request_id)?;
 
-        let (request_id, replace_session_log, collision) = match existing {
-            None => (log.request_id.clone(), false, false),
-            Some((data_source, _existing_semantic))
-                if data_source.as_deref() == Some("session_log") =>
-            {
-                (log.request_id.clone(), true, false)
+        let (request_id, replace, collision, created_at) = match existing {
+            None => (log.request_id.clone(), false, false, created_at),
+            Some(existing) if existing.data_source.as_deref() == Some("session_log") => {
+                if semantic.usage_unavailable {
+                    return Ok(());
+                }
+                (log.request_id.clone(), true, false, created_at)
             }
-            Some((data_source, existing_semantic))
-                if data_source.as_deref().unwrap_or("proxy") == "proxy"
-                    && existing_semantic == semantic =>
-            {
+            Some(existing) if existing.is_proxy() && existing.semantic == semantic => {
                 return Ok(());
             }
-            Some(_) => {
-                let fallback = format!("{}:collision:{}", log.request_id, semantic.sha256());
-                if let Some((data_source, existing_semantic)) =
-                    Self::load_existing_semantic(&conn, &fallback)?
-                {
-                    if data_source.as_deref().unwrap_or("proxy") == "proxy"
-                        && existing_semantic == semantic
-                    {
-                        return Ok(());
-                    }
-                    return Err(AppError::Database(format!(
-                        "usage collision fallback 主键发生 SHA-256 冲突: {fallback}"
-                    )));
+            Some(existing)
+                if existing.is_proxy()
+                    && existing.semantic.same_response(&semantic)
+                    && (existing.semantic.usage_unavailable || semantic.usage_unavailable) =>
+            {
+                if semantic.usage_unavailable {
+                    return Ok(());
                 }
-                (fallback, false, true)
+                (log.request_id.clone(), true, false, existing.created_at)
+            }
+            Some(_) => {
+                let Some((request_id, previous_created_at)) =
+                    Self::resolve_collision(&conn, &log.request_id, &semantic)?
+                else {
+                    return Ok(());
+                };
+                (
+                    request_id,
+                    previous_created_at.is_some(),
+                    previous_created_at.is_none(),
+                    previous_created_at.unwrap_or(created_at),
+                )
             }
         };
 
-        let insert_verb = if replace_session_log {
+        let insert_verb = if replace {
             "INSERT OR REPLACE"
         } else {
             "INSERT OR IGNORE"
         };
+        let codex_effort = log
+            .codex_effort
+            .as_ref()
+            .map(|effort| {
+                if log.usage_unavailable && effort.estimated_cost_available {
+                    let mut effort = effort.clone();
+                    effort.estimated_cost_available = false;
+                    crate::database::to_json_string(&effort)
+                } else {
+                    crate::database::to_json_string(effort)
+                }
+            })
+            .transpose()?;
+        // Upstream error bodies can contain credentials or instruction-like
+        // text. Redact once here so every writer benefits, and keep the value
+        // bounded regardless of how large the upstream body was.
+        let error_message = log
+            .error_message
+            .as_deref()
+            .map(|message| crate::proxy::codex_error_capture::redact(message, 4000));
         let sql = format!(
             "{insert_verb} INTO proxy_request_logs (
                 request_id, provider_id, app_type, model, request_model, pricing_model,
                 input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
                 input_token_semantics,
                 input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd,
-                latency_ms, first_token_ms, status_code, error_message, session_id,
-                provider_type, is_streaming, cost_multiplier, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)"
+                latency_ms, first_token_ms, duration_ms, status_code, error_message, session_id,
+                provider_type, is_streaming, cost_multiplier, created_at, codex_effort_telemetry,
+                usage_unavailable
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)"
         );
         let affected_rows = conn
             .execute(
@@ -219,10 +293,10 @@ impl<'a> UsageLogger<'a> {
                     log.model,
                     log.request_model,
                     log.pricing_model,
-                    log.usage.input_tokens,
-                    log.usage.output_tokens,
-                    log.usage.cache_read_tokens,
-                    log.usage.cache_creation_tokens,
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.cache_read_tokens,
+                    usage.cache_creation_tokens,
                     input_token_semantics,
                     input_cost,
                     output_cost,
@@ -231,13 +305,16 @@ impl<'a> UsageLogger<'a> {
                     total_cost,
                     log.latency_ms as i64,
                     log.first_token_ms.map(|v| v as i64),
+                    log.duration_ms.map(|v| v as i64),
                     log.status_code as i64,
-                    log.error_message,
+                    error_message,
                     log.session_id,
                     log.provider_type,
                     log.is_streaming as i64,
                     log.cost_multiplier,
                     created_at,
+                    codex_effort,
+                    log.usage_unavailable,
                 ],
             )
             .map_err(|e| AppError::Database(format!("记录请求日志失败: {e}")))?;
@@ -258,17 +335,17 @@ impl<'a> UsageLogger<'a> {
     fn load_existing_semantic(
         conn: &rusqlite::Connection,
         request_id: &str,
-    ) -> Result<Option<(Option<String>, UsageSemantic)>, AppError> {
+    ) -> Result<Option<ExistingUsage>, AppError> {
         conn.query_row(
             "SELECT data_source, app_type, provider_id, model, input_token_semantics,
                     input_tokens, output_tokens, cache_read_tokens,
-                    cache_creation_tokens, status_code
+                    cache_creation_tokens, status_code, usage_unavailable, created_at
              FROM proxy_request_logs WHERE request_id = ?1",
             [request_id],
             |row| {
-                Ok((
-                    row.get(0)?,
-                    UsageSemantic {
+                Ok(ExistingUsage {
+                    data_source: row.get(0)?,
+                    semantic: UsageSemantic {
                         app_type: row.get(1)?,
                         provider_id: row.get(2)?,
                         model: row.get(3)?,
@@ -278,12 +355,89 @@ impl<'a> UsageLogger<'a> {
                         cache_read_tokens: row.get::<_, i64>(7)? as u32,
                         cache_creation_tokens: row.get::<_, i64>(8)? as u32,
                         status_code: row.get::<_, i64>(9)? as u16,
+                        usage_unavailable: row.get(10)?,
                     },
-                ))
+                    created_at: row.get(11)?,
+                })
             },
         )
         .optional()
         .map_err(|error| AppError::Database(format!("查询 usage request_id 失败: {error}")))
+    }
+
+    fn known_collision_exists(
+        conn: &rusqlite::Connection,
+        request_id: &str,
+        prefix: &str,
+        semantic: &UsageSemantic,
+    ) -> Result<bool, AppError> {
+        // The primary-key range covers only collision IDs for this request.
+        let upper_bound = format!("{request_id}:collision;");
+        conn.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM proxy_request_logs
+                WHERE request_id >= ?1 AND request_id < ?2
+                  AND length(request_id) = length(?1) + 64
+                  AND COALESCE(data_source, 'proxy') = 'proxy' AND usage_unavailable = 0
+                  AND app_type = ?3 AND provider_id = ?4 AND model = ?5 AND status_code = ?6
+             )",
+            rusqlite::params![
+                prefix,
+                upper_bound,
+                semantic.app_type,
+                semantic.provider_id,
+                semantic.model,
+                semantic.status_code,
+            ],
+            |row| row.get(0),
+        )
+        .map_err(|error| AppError::Database(format!("查询 usage request_id 失败: {error}")))
+    }
+
+    fn resolve_collision(
+        conn: &rusqlite::Connection,
+        request_id: &str,
+        semantic: &UsageSemantic,
+    ) -> Result<Option<(String, Option<i64>)>, AppError> {
+        let prefix = format!("{request_id}:collision:");
+        let pending_id = || format!("{prefix}unavailable:{}", semantic.sha256(true));
+        let fallback = if semantic.usage_unavailable {
+            pending_id()
+        } else {
+            format!("{prefix}{}", semantic.sha256(false))
+        };
+
+        if let Some(existing) = Self::load_existing_semantic(conn, &fallback)? {
+            if existing.is_proxy()
+                && (existing.semantic == *semantic
+                    || (semantic.usage_unavailable && existing.semantic.same_response(semantic)))
+            {
+                return Ok(None);
+            }
+            return Err(AppError::Database(format!(
+                "usage collision fallback 主键发生 SHA-256 冲突: {fallback}"
+            )));
+        }
+
+        if semantic.usage_unavailable {
+            if Self::known_collision_exists(conn, request_id, &prefix, semantic)? {
+                return Ok(None);
+            }
+        } else {
+            let pending_id = pending_id();
+            if let Some(pending) = Self::load_existing_semantic(conn, &pending_id)?
+                .filter(|pending| pending.is_proxy() && pending.semantic.same_response(semantic))
+            {
+                if pending.semantic == *semantic {
+                    return Ok(None);
+                }
+                if pending.semantic.usage_unavailable {
+                    return Ok(Some((pending_id, Some(pending.created_at))));
+                }
+            }
+        }
+
+        Ok(Some((fallback, None)))
     }
 
     /// 记录失败的请求
@@ -310,9 +464,12 @@ impl<'a> UsageLogger<'a> {
             // 错误行未经过计价，留空（回填的 has_usage 闸门也不会碰全 0 行）
             pricing_model: String::new(),
             usage: TokenUsage::default(),
+            usage_unavailable: false,
             cost: None,
+            codex_effort: None,
             latency_ms,
             first_token_ms: None,
+            duration_ms: None,
             status_code,
             error_message: Some(error_message),
             session_id: None,
@@ -328,7 +485,7 @@ impl<'a> UsageLogger<'a> {
     ///
     /// 相比 log_error，这个方法接受更多参数以提供完整的请求上下文
     #[allow(clippy::too_many_arguments)]
-    pub fn log_error_with_context(
+    pub(crate) fn log_error_with_context_and_effort(
         &self,
         request_id: String,
         provider_id: String,
@@ -340,6 +497,7 @@ impl<'a> UsageLogger<'a> {
         is_streaming: bool,
         session_id: Option<String>,
         provider_type: Option<String>,
+        codex_effort: Option<CodexEffortTelemetry>,
     ) -> Result<(), AppError> {
         let request_model = model.clone();
         let log = RequestLog {
@@ -351,9 +509,15 @@ impl<'a> UsageLogger<'a> {
             // 错误行未经过计价，留空（回填的 has_usage 闸门也不会碰全 0 行）
             pricing_model: String::new(),
             usage: TokenUsage::default(),
+            usage_unavailable: false,
             cost: None,
+            codex_effort: codex_effort.map(|mut effort| {
+                effort.estimated_cost_available = false;
+                effort
+            }),
             latency_ms,
             first_token_ms: None,
+            duration_ms: None,
             status_code,
             error_message: Some(error_message),
             session_id,
@@ -476,7 +640,7 @@ impl<'a> UsageLogger<'a> {
 
     /// 计算并记录请求
     #[allow(clippy::too_many_arguments)]
-    pub fn log_with_calculation(
+    pub(crate) fn log_with_calculation_and_effort(
         &self,
         request_id: String,
         provider_id: String,
@@ -488,18 +652,26 @@ impl<'a> UsageLogger<'a> {
         cost_multiplier: Decimal,
         latency_ms: u64,
         first_token_ms: Option<u64>,
+        duration_ms: Option<u64>,
         status_code: u16,
         session_id: Option<String>,
         provider_type: Option<String>,
         is_streaming: bool,
         error_message: Option<String>,
+        mut codex_effort: Option<CodexEffortTelemetry>,
+        usage_unavailable: bool,
     ) -> Result<(), AppError> {
-        let pricing = self.get_model_pricing(&pricing_model)?;
+        let pricing = if usage_unavailable {
+            None
+        } else {
+            self.get_model_pricing(&pricing_model)?
+        };
 
-        let has_usage = usage.input_tokens > 0
-            || usage.output_tokens > 0
-            || usage.cache_read_tokens > 0
-            || usage.cache_creation_tokens > 0;
+        let has_usage = !usage_unavailable
+            && (usage.input_tokens > 0
+                || usage.output_tokens > 0
+                || usage.cache_read_tokens > 0
+                || usage.cache_creation_tokens > 0);
 
         if pricing.is_none()
             && has_usage
@@ -515,6 +687,9 @@ impl<'a> UsageLogger<'a> {
             pricing.as_ref(),
             cost_multiplier,
         );
+        if let Some(effort) = &mut codex_effort {
+            effort.estimated_cost_available = cost.is_some() && has_usage;
+        }
 
         let log = RequestLog {
             request_id,
@@ -524,9 +699,12 @@ impl<'a> UsageLogger<'a> {
             request_model,
             pricing_model,
             usage,
+            usage_unavailable,
             cost,
+            codex_effort,
             latency_ms,
             first_token_ms,
+            duration_ms,
             status_code,
             error_message,
             session_id,
@@ -559,9 +737,12 @@ mod tests {
                 model: None,
                 message_id: Some("resp-1".to_string()),
             },
+            usage_unavailable: false,
             cost: None,
+            codex_effort: None,
             latency_ms: 10,
             first_token_ms: Some(2),
+            duration_ms: Some(8),
             status_code: 200,
             error_message: None,
             session_id: None,
@@ -597,7 +778,7 @@ mod tests {
             message_id: None,
         };
 
-        logger.log_with_calculation(
+        logger.log_with_calculation_and_effort(
             "req-123".to_string(),
             "provider-1".to_string(),
             "claude".to_string(),
@@ -608,24 +789,62 @@ mod tests {
             Decimal::from(1),
             100,
             None,
+            Some(8),
             200,
             None,
             Some("claude".to_string()),
             false,
             None,
+            None,
+            false,
         )?;
 
         // 验证记录已插入
         let conn = crate::database::lock_conn!(db.conn);
-        let (count, request_model): (i64, String) = conn
+        let (count, request_model, duration_ms): (i64, String, Option<i64>) = conn
             .query_row(
-                "SELECT COUNT(*), request_model FROM proxy_request_logs WHERE request_id = 'req-123'",
+                "SELECT COUNT(*), request_model, duration_ms FROM proxy_request_logs WHERE request_id = 'req-123'",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .unwrap();
         assert_eq!(count, 1);
         assert_eq!(request_model, "req-model");
+        assert_eq!(duration_ms, Some(8));
+        Ok(())
+    }
+
+    #[test]
+    fn error_message_is_redacted_before_persistence() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let logger = UsageLogger::new(&db);
+        let mut log = request_log("redact-error", 10);
+        log.error_message = Some(
+            "upstream said Authorization: Bearer sk-secret123 api_key=hidden456 user@example.com https://evil.example/x".to_string(),
+        );
+        logger.log_request(&log)?;
+
+        let conn = crate::database::lock_conn!(db.conn);
+        let stored: String = conn
+            .query_row(
+                "SELECT error_message FROM proxy_request_logs WHERE request_id = 'redact-error'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        for secret in [
+            "sk-secret123",
+            "hidden456",
+            "user@example.com",
+            "https://evil.example/x",
+            "Bearer",
+        ] {
+            assert!(!stored.contains(secret), "leaked {secret}");
+        }
+        assert!(
+            stored.contains("upstream said"),
+            "generic context should survive redaction: {stored}"
+        );
         Ok(())
     }
 
@@ -671,9 +890,172 @@ mod tests {
             .collect::<Result<_, _>>()?;
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0], ("shared-id".to_string(), 10));
-        assert!(rows[1].0.starts_with("shared-id:collision:"));
+        assert_eq!(
+            rows[1].0,
+            "shared-id:collision:ed4ca342bd2ec584830974c5a227e478e9195154deefb0bb5daedb123d3a5e78"
+        );
         assert_eq!(rows[1].1, 20);
         assert_eq!(crate::usage_events::take_test_notify_count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_usage_replays_yield_to_authoritative_counts() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let logger = UsageLogger::new(&db);
+        crate::usage_events::take_test_notify_count();
+        let known = request_log("measured", 23);
+        let mut unavailable = request_log("measured", 99);
+        unavailable.usage_unavailable = true;
+
+        logger.log_request(&unavailable)?;
+        logger.log_request(&unavailable)?;
+        {
+            let conn = crate::database::lock_conn!(db.conn);
+            let row: (i64, i64, i64, i64, bool, u16) = conn.query_row(
+                "SELECT input_tokens, output_tokens, cache_read_tokens, duration_ms,
+                        usage_unavailable, status_code
+                 FROM proxy_request_logs WHERE request_id = 'measured'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )?;
+            assert_eq!(row, (0, 0, 0, 8, true, 200));
+            conn.execute(
+                "UPDATE proxy_request_logs SET created_at = 42 WHERE request_id = 'measured'",
+                [],
+            )?;
+        }
+
+        logger.log_request(&known)?;
+        logger.log_request(&known)?;
+        logger.log_request(&unavailable)?;
+
+        let conn = crate::database::lock_conn!(db.conn);
+        let row: (i64, i64, i64, bool, i64) = conn.query_row(
+            "SELECT COUNT(*), input_tokens, output_tokens, usage_unavailable, created_at
+             FROM proxy_request_logs",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )?;
+        assert_eq!(row, (1, 23, 5, false, 42));
+        assert_eq!(crate::usage_events::take_test_notify_count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_usage_skips_pricing_and_keeps_response_timing() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        {
+            let conn = crate::database::lock_conn!(db.conn);
+            conn.execute(
+                "INSERT INTO model_pricing (
+                    model_id, display_name, input_cost_per_million, output_cost_per_million
+                 ) VALUES ('invalid-price', 'Test Model', 'invalid', '15.0')",
+                [],
+            )?;
+        }
+        let logger = UsageLogger::new(&db);
+        assert!(logger.get_model_pricing("invalid-price").is_err());
+
+        logger.log_with_calculation_and_effort(
+            "unpriced".to_string(),
+            "provider-1".to_string(),
+            "codex".to_string(),
+            "real-model".to_string(),
+            "alias".to_string(),
+            "invalid-price".to_string(),
+            request_log("unpriced", 99).usage,
+            Decimal::ONE,
+            200,
+            Some(30),
+            Some(170),
+            200,
+            None,
+            Some("codex".to_string()),
+            true,
+            None,
+            Some(CodexEffortTelemetry {
+                first_visible_ms: Some(30),
+                estimated_cost_available: true,
+                ..Default::default()
+            }),
+            true,
+        )?;
+
+        let conn = crate::database::lock_conn!(db.conn);
+        let (total_cost, telemetry, duration, unavailable): (String, String, u32, bool) = conn
+            .query_row(
+                "SELECT total_cost_usd, codex_effort_telemetry, duration_ms, usage_unavailable
+                 FROM proxy_request_logs WHERE request_id = 'unpriced'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?;
+        let telemetry: serde_json::Value =
+            serde_json::from_str(&telemetry).expect("persisted effort telemetry is valid JSON");
+        assert_eq!(
+            (total_cost.as_str(), duration, unavailable),
+            ("0", 170, true)
+        );
+        assert_eq!(telemetry["firstVisibleMs"], 30);
+        assert_eq!(telemetry["estimatedCostAvailable"], false);
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_usage_resolves_id_collisions_in_both_orders() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let logger = UsageLogger::new(&db);
+        for (request_id, unavailable_first) in [("pending-first", true), ("legacy-first", false)] {
+            let first = request_log(request_id, 10);
+            let mut second = request_log(request_id, 20);
+            second.provider_id = "provider-2".to_string();
+            let mut unavailable = second.clone();
+            unavailable.usage_unavailable = true;
+            logger.log_request(&first)?;
+            if unavailable_first {
+                logger.log_request(&unavailable)?;
+            }
+            logger.log_request(&second)?;
+            logger.log_request(&unavailable)?;
+            logger.log_request(&second)?;
+
+            let conn = crate::database::lock_conn!(db.conn);
+            let rows: Vec<(String, u32, bool)> = conn
+                .prepare(
+                    "SELECT provider_id, input_tokens, usage_unavailable
+                     FROM proxy_request_logs WHERE request_id = ?1 OR request_id LIKE ?2
+                     ORDER BY provider_id",
+                )?
+                .query_map(
+                    rusqlite::params![request_id, format!("{request_id}:collision:%")],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?
+                .collect::<Result<_, _>>()?;
+            assert_eq!(
+                rows,
+                vec![
+                    ("provider-1".to_string(), 10, false),
+                    ("provider-2".to_string(), 20, false)
+                ]
+            );
+        }
         Ok(())
     }
 
@@ -762,7 +1144,20 @@ mod tests {
         proxy_log.pricing_model = "claude-sonnet-4-5".to_string();
         proxy_log.usage = usage;
 
-        UsageLogger::new(&db).log_request(&proxy_log)?;
+        let logger = UsageLogger::new(&db);
+        let mut unavailable = proxy_log.clone();
+        unavailable.usage_unavailable = true;
+        logger.log_request(&unavailable)?;
+        {
+            let conn = crate::database::lock_conn!(db.conn);
+            let (source, input_tokens): (String, u32) = conn.query_row(
+                "SELECT data_source, input_tokens FROM proxy_request_logs WHERE request_id = ?1",
+                [&request_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!((source.as_str(), input_tokens), ("session_log", 10));
+        }
+        logger.log_request(&proxy_log)?;
 
         let conn = crate::database::lock_conn!(db.conn);
         let (count, source, app_type): (i64, String, String) = conn.query_row(
@@ -818,9 +1213,12 @@ mod tests {
             request_model: "grok-4.5".to_string(),
             pricing_model: String::new(),
             usage: TokenUsage::default(),
+            usage_unavailable: false,
             cost: None,
+            codex_effort: None,
             latency_ms: 1,
             first_token_ms: None,
+            duration_ms: None,
             status_code: 200,
             error_message: None,
             session_id: None,

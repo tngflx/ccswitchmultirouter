@@ -137,6 +137,34 @@ describe("Sublyx maintained reasoning TS/Rust contract parity", () => {
     ).toBe(legacyCapability);
   });
 
+  it("gives Sublyx Gemini models the maintained effort ladder without native Max", () => {
+    const gemini = normalizeCodexReasoningCapabilityForProvider(
+      "gemini-4-argon",
+      legacyCapability,
+      identity,
+    );
+    expect(gemini.supportedEfforts).toEqual(nativeBaseEfforts);
+    expect(gemini.supportedEfforts).not.toContain("max");
+    expect(gemini.defaultEffort).toBe("medium");
+    expect(gemini.upstream.effortMap).toEqual(
+      Object.fromEntries(nativeBaseEfforts.map((effort) => [effort, effort])),
+    );
+    const geminiVariant = normalizeCodexReasoningCapabilityForProvider(
+      "gemini-4-hydrogen-xhigh-sublyx",
+      legacyCapability,
+      identity,
+    );
+    expect(geminiVariant.supportedEfforts).toEqual(nativeBaseEfforts);
+    // GPT native Max is untouched by the Gemini branch.
+    expect(
+      normalizeCodexReasoningCapabilityForProvider(
+        "gpt-6.2-sol",
+        legacyCapability,
+        identity,
+      ).supportedEfforts,
+    ).toEqual([...nativeBaseEfforts, "max"]);
+  });
+
   it.each(rustMaxFamilies)(
     "retargets the saved maintained Ultra default for %s without changing native Max",
     (model) => {

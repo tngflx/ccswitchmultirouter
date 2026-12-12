@@ -21,6 +21,7 @@ const REQUIRED_ADDED_WORK_TESTS = Object.freeze([
   "responses_stream_priming_fragmented_work_is_linear",
   "responses_stream_priming_many_lifecycle_frames_are_inspected_once",
   "responses_stream_priming_wrapper_work_is_linear",
+  "reasoning_effort_visible_text_decodes_each_fragmented_event_once",
   "native_usage_scan_cadence_skips_unchanged_sources_until_due",
   "repeated_incomplete_usage_scans_keep_the_normal_work_bound",
   "native_usage_sources_keep_shared_target_ids_and_dedupe_websocket_aliases",
@@ -153,8 +154,8 @@ test("runs one fixed Cargo process with bounded capture and concurrency", () => 
   assert.doesNotMatch(logs.join(""), /CPU|percent|hang-proof/i);
 });
 
-test("configuration selects all 93 unique explicit regression names", () => {
-  assert.equal(PERFORMANCE_TEST_FILTERS.length, 93);
+test("configuration selects all 94 unique explicit regression names", () => {
+  assert.equal(PERFORMANCE_TEST_FILTERS.length, 94);
   assert.ok(
     PERFORMANCE_TEST_FILTERS.includes(
       "retryable_child_snapshot_reuse_bounds_parsing_and_retained_records",

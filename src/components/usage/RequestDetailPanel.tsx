@@ -58,6 +58,15 @@ export function RequestDetailPanel({
   const freshInput = getFreshInputTokens(request);
   const isCacheInclusive = request.inputTokens !== freshInput;
   const unpriced = isUnpricedUsage(request);
+  const usageUnavailable = request.usageUnavailable === true;
+  const showMultiplier =
+    !usageUnavailable &&
+    Boolean(request.costMultiplier) &&
+    parseFloat(request.costMultiplier) !== 1;
+  const formatTokens = (value: number) =>
+    usageUnavailable ? "—" : value.toLocaleString();
+  const formatCost = (value: string) =>
+    usageUnavailable ? "—" : `$${parseFloat(value).toFixed(6)}`;
 
   return (
     <Dialog open onOpenChange={onClose}>
@@ -163,14 +172,19 @@ export function RequestDetailPanel({
             <h3 className="mb-3 font-semibold">
               {t("usage.tokenUsage", "Token usage")}
             </h3>
+            {usageUnavailable && (
+              <p className="mb-3 text-sm text-muted-foreground">
+                {t("usage.unavailable")}
+              </p>
+            )}
             <dl className="grid grid-cols-2 gap-3 text-sm">
               <div>
                 <dt className="text-muted-foreground">
                   {t("usage.inputTokens", "Input tokens")}
                 </dt>
                 <dd className="font-mono">
-                  {freshInput.toLocaleString()}
-                  {isCacheInclusive && (
+                  {formatTokens(freshInput)}
+                  {!usageUnavailable && isCacheInclusive && (
                     <span className="ml-2 text-xs text-muted-foreground/70 font-normal">
                       ({t("usage.rawInputLabel", "raw")}:{" "}
                       {request.inputTokens.toLocaleString()})
@@ -183,7 +197,7 @@ export function RequestDetailPanel({
                   {t("usage.outputTokens", "Output tokens")}
                 </dt>
                 <dd className="font-mono">
-                  {request.outputTokens.toLocaleString()}
+                  {formatTokens(request.outputTokens)}
                 </dd>
               </div>
               <div>
@@ -191,7 +205,7 @@ export function RequestDetailPanel({
                   {t("usage.cacheReadTokens", "Cache read")}
                 </dt>
                 <dd className="font-mono">
-                  {request.cacheReadTokens.toLocaleString()}
+                  {formatTokens(request.cacheReadTokens)}
                 </dd>
               </div>
               <div>
@@ -199,7 +213,7 @@ export function RequestDetailPanel({
                   {t("usage.cacheCreationTokens", "Cache creation")}
                 </dt>
                 <dd className="font-mono">
-                  {request.cacheCreationTokens.toLocaleString()}
+                  {formatTokens(request.cacheCreationTokens)}
                 </dd>
               </div>
               <div className="col-span-2">
@@ -207,7 +221,7 @@ export function RequestDetailPanel({
                   {t("usage.totalTokens", "Total")}
                 </dt>
                 <dd className="text-lg font-semibold">
-                  {(freshInput + request.outputTokens).toLocaleString()}
+                  {formatTokens(freshInput + request.outputTokens)}
                 </dd>
               </div>
             </dl>
@@ -227,7 +241,7 @@ export function RequestDetailPanel({
                   </span>
                 </dt>
                 <dd className="font-mono">
-                  ${parseFloat(request.inputCostUsd).toFixed(6)}
+                  {formatCost(request.inputCostUsd)}
                 </dd>
               </div>
               <div>
@@ -238,7 +252,7 @@ export function RequestDetailPanel({
                   </span>
                 </dt>
                 <dd className="font-mono">
-                  ${parseFloat(request.outputCostUsd).toFixed(6)}
+                  {formatCost(request.outputCostUsd)}
                 </dd>
               </div>
               <div>
@@ -249,7 +263,7 @@ export function RequestDetailPanel({
                   </span>
                 </dt>
                 <dd className="font-mono">
-                  ${parseFloat(request.cacheReadCostUsd).toFixed(6)}
+                  {formatCost(request.cacheReadCostUsd)}
                 </dd>
               </div>
               <div>
@@ -260,39 +274,39 @@ export function RequestDetailPanel({
                   </span>
                 </dt>
                 <dd className="font-mono">
-                  ${parseFloat(request.cacheCreationCostUsd).toFixed(6)}
+                  {formatCost(request.cacheCreationCostUsd)}
                 </dd>
               </div>
               {/* Show the cost multiplier when it is not 1 */}
-              {request.costMultiplier &&
-                parseFloat(request.costMultiplier) !== 1 && (
-                  <div className="col-span-2 border-t pt-3">
-                    <dt className="text-muted-foreground">
-                      {t("usage.costMultiplier", "Cost multiplier")}
-                    </dt>
-                    <dd className="font-mono">×{request.costMultiplier}</dd>
-                  </div>
-                )}
+              {showMultiplier && (
+                <div className="col-span-2 border-t pt-3">
+                  <dt className="text-muted-foreground">
+                    {t("usage.costMultiplier", "Cost multiplier")}
+                  </dt>
+                  <dd className="font-mono">×{request.costMultiplier}</dd>
+                </div>
+              )}
               <div
-                className={`col-span-2 ${request.costMultiplier && parseFloat(request.costMultiplier) !== 1 ? "" : "border-t"} pt-3`}
+                className={`col-span-2 ${showMultiplier ? "" : "border-t"} pt-3`}
               >
                 <dt className="text-muted-foreground">
                   {t("usage.totalCost", "Total cost")}
-                  {request.costMultiplier &&
-                    parseFloat(request.costMultiplier) !== 1 && (
-                      <span className="ml-1 text-xs">
-                        ({t("usage.withMultiplier", "with multiplier")})
-                      </span>
-                    )}
+                  {showMultiplier && (
+                    <span className="ml-1 text-xs">
+                      ({t("usage.withMultiplier", "with multiplier")})
+                    </span>
+                  )}
                 </dt>
                 <dd
                   className={`text-lg font-semibold ${
-                    unpriced ? "text-muted-foreground" : "text-primary"
+                    usageUnavailable || unpriced
+                      ? "text-muted-foreground"
+                      : "text-primary"
                   }`}
                 >
-                  {unpriced
+                  {!usageUnavailable && unpriced
                     ? t("usage.unpriced", "Unpriced")
-                    : `$${parseFloat(request.totalCostUsd).toFixed(6)}`}
+                    : formatCost(request.totalCostUsd)}
                 </dd>
               </div>
             </dl>

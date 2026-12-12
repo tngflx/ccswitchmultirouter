@@ -11,6 +11,7 @@ import {
   extractCodexCatalogModels,
   useCodexConfigState,
 } from "@/components/providers/forms/hooks/useCodexConfigState";
+import { buildCodexApiKeyGroupCatalog } from "@/components/providers/forms/codexApiKeyGroupRouting";
 import {
   codexModelProtocolDeclarationStatus,
   readCodexModelProtocolCapability,
@@ -45,6 +46,44 @@ const providerWithCatalog = (models: CodexCatalogModel[]): Provider => ({
 });
 
 describe("ProviderForm Codex catalog helpers", () => {
+  it("keeps saved old and new alias identities through the provider edit boundary", () => {
+    const oldAlias = "gpt-6.1-sol--ccg-astra";
+    const newAlias = "gpt-6.1-sol--codex-key-sublyx-nova";
+    const models = extractCodexCatalogModels({
+      models: [
+        { model: "gpt-6.1-sol" },
+        {
+          model: oldAlias,
+          upstreamModel: "gpt-6.1-sol",
+          api_key_group_id: "astra",
+        },
+        {
+          model: newAlias,
+          upstreamModel: "gpt-6.1-sol",
+          apiKeyGroupId: "nova",
+        },
+      ],
+    });
+    const groups = ["astra", "nova"].map((id) => ({
+      id,
+      apiKeys: ["fixture"],
+      models: ["gpt-6.1-sol"],
+    }));
+
+    expect(
+      buildCodexApiKeyGroupCatalog(
+        normalizeCodexCatalogModelsForSave(models),
+        groups,
+        "isolated",
+        "Sublyx Renamed",
+      ),
+    ).toMatchObject([
+      { model: "gpt-6.1-sol" },
+      { model: oldAlias, apiKeyGroupId: "astra" },
+      { model: newAlias, apiKeyGroupId: "nova" },
+    ]);
+  });
+
   it("keeps an OpenRouter graded model's reasoning contract through fetch, save, reopen, and picker projection", () => {
     const reasoning = {
       schemaVersion: 2,

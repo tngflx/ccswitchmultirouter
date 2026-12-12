@@ -181,8 +181,12 @@ describe("UsageHero cache-write availability", () => {
 
     renderHero("all");
 
-    expect(screen.getByText("Last 5 min input rate")).toBeInTheDocument();
-    expect(screen.getByText("Last 5 min output rate")).toBeInTheDocument();
+    expect(
+      screen.getByText("Last 5 min input traffic rate"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Last 5 min output traffic rate"),
+    ).toBeInTheDocument();
     expect(screen.queryByText(/tok\/s/)).not.toBeInTheDocument();
     expect(screen.getAllByText("--").length).toBeGreaterThanOrEqual(2);
   });

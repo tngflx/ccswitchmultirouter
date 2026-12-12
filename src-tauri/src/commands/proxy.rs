@@ -286,9 +286,42 @@ pub async fn get_proxy_status(state: tauri::State<'_, AppState>) -> Result<Proxy
 #[tauri::command]
 pub async fn get_request_health_diagnostics(
 ) -> Result<crate::proxy::request_health::RequestHealthSnapshot, String> {
-    Ok(crate::proxy::request_health::snapshot(
-        crate::settings::get_settings().request_health,
-    ))
+    super::run_command_blocking(|| {
+        Ok(crate::proxy::request_health::snapshot(
+            crate::settings::get_settings().request_health,
+        ))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_request_health_overview(
+    state: tauri::State<'_, AppState>,
+    throughput_minutes: Option<u16>,
+) -> Result<crate::proxy::request_health::overview::RequestHealthOverview, String> {
+    let db = state.db.clone();
+    super::run_command_blocking(move || {
+        crate::proxy::request_health::overview::snapshot(&db, throughput_minutes)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn get_cockpit_reasoning_effort(
+    state: tauri::State<'_, AppState>,
+    window_hours: u16,
+) -> Result<crate::proxy::cockpit_effort::CockpitReasoningEffort, String> {
+    let db = state.db.clone();
+    super::run_command_blocking(move || {
+        crate::proxy::cockpit_effort::snapshot(&db, window_hours).map_err(|error| error.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn get_request_health_openai_status(
+) -> crate::proxy::request_health::openai_status::OpenAiStatusSnapshot {
+    crate::proxy::request_health::openai_status::check().await
 }
 
 /// Compare the embedded Responses contract with the current official OpenAI
@@ -296,7 +329,7 @@ pub async fn get_request_health_diagnostics(
 #[tauri::command]
 pub async fn check_openai_responses_contract(
 ) -> Result<crate::proxy::openai_contract::OpenAIResponsesContractStatus, String> {
-    Ok(crate::proxy::openai_contract::check().await)
+    crate::proxy::openai_contract::check().await
 }
 
 /// 运行 Codex MultiRouter 一键诊断。
@@ -690,7 +723,11 @@ pub(crate) async fn relaunch_codex_desktop_for_takeover_state(
             ))
         }
     } else {
-        crate::codex_desktop::relaunch_codex_desktop_after_takeover(recovery_debug_port)
+        tokio::task::spawn_blocking(move || {
+            crate::codex_desktop::relaunch_codex_desktop_after_takeover(recovery_debug_port)
+        })
+        .await
+        .map_err(|_| "Codex Desktop relaunch task failed".to_string())?
     }
 }
 

@@ -79,6 +79,7 @@ function renderWizard(
     newlyCreatedProviderIds?: string[];
     onEnablePlan?: (provider: Provider) => Promise<void>;
     onOpenChange?: (open: boolean) => void;
+    onOpenProviderConfig?: (provider: Provider) => void;
     onOpenWorkspace?: ComponentProps<
       typeof CodexMultiRouterWizard
     >["onOpenWorkspace"];
@@ -101,7 +102,7 @@ function renderWizard(
         newlyCreatedProviderIds={nextOptions?.newlyCreatedProviderIds}
         onOpenChange={nextOptions?.onOpenChange ?? vi.fn()}
         onCreateProvider={vi.fn()}
-        onOpenProviderConfig={vi.fn()}
+        onOpenProviderConfig={nextOptions?.onOpenProviderConfig ?? vi.fn()}
         onOpenWorkspace={nextOptions?.onOpenWorkspace ?? vi.fn()}
         onEnablePlan={nextOptions?.onEnablePlan ?? vi.fn()}
       />
@@ -1964,10 +1965,195 @@ describe("CodexMultiRouterWizard", () => {
       expect(screen.getByRole("button", { name: pageName })).toBeVisible();
     }
     expect(
+      screen.queryByRole("button", { name: "Credential routing" }),
+    ).not.toBeInTheDocument();
+    expect(
       screen.getByText(
         /Current Codex configuration is not enabled or overwritten before final confirmation./,
       ),
     ).toBeVisible();
+  });
+
+  it("reviews provider-owned API-key groups before catalogs and refreshes them after editing", async () => {
+    const provider: Provider = {
+      id: "sublyx",
+      name: "Sublyx",
+      category: "custom",
+      settingsConfig: {
+        baseUrl: "https://api.sublyx.org/v1",
+        auth: { OPENAI_API_KEY: "test-only" },
+        codexApiKeyGroupMode: "isolated",
+        codexApiKeyGroups: [
+          {
+            id: "astra",
+            label: "Astra",
+            apiKeys: ["group-test-only"],
+            models: ["gpt-6.1-sol"],
+            enabled: true,
+            strategy: "fixed",
+          },
+        ],
+        modelCatalog: {
+          models: [
+            { model: "gpt-6.1-sol" },
+            {
+              model: "gpt-6.1-sol--ccg-astra",
+              upstreamModel: "gpt-6.1-sol",
+              apiKeyGroupId: "astra",
+              apiKeyGroupGenerated: true,
+            },
+          ],
+        },
+      },
+    };
+    const onOpenProviderConfig = vi.fn();
+    const { rerenderWizard } = renderWizard([provider], {
+      onOpenProviderConfig,
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Choose model sources" }),
+    );
+    expect(
+      screen.getByRole("button", { name: "Credential routing" }),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(
+      screen.getByRole("heading", { name: "Credential routing" }),
+    ).toBeVisible();
+    expect(screen.getByText("Astra")).toBeVisible();
+    expect(screen.getByText("Isolated aliases")).toBeVisible();
+    expect(
+      screen.getByText("Provider-key models 1 · Group aliases 1"),
+    ).toBeVisible();
+    expect(screen.queryByText("group-test-only")).not.toBeInTheDocument();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Configure API-key groups" }),
+    );
+    expect(onOpenProviderConfig).toHaveBeenCalledWith(provider);
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(
+      screen.getByRole("heading", { name: "Review source catalogs" }),
+    ).toBeVisible();
+    const fetchSpy = vi
+      .spyOn(modelFetchApi, "fetchModelsForConfig")
+      .mockResolvedValueOnce([{ id: "gpt-fresh-draft", ownedBy: null }]);
+    try {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Refresh draft model lists" }),
+      );
+      await screen.findByText("3 models");
+    } finally {
+      fetchSpy.mockRestore();
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+
+    const editedProvider = {
+      ...provider,
+      settingsConfig: {
+        ...provider.settingsConfig,
+        codexApiKeyGroups: [
+          {
+            ...provider.settingsConfig.codexApiKeyGroups[0],
+            label: "Astra work",
+            models: ["gpt-6.1-sol", "gpt-fresh-draft"],
+          },
+        ],
+      },
+    };
+    rerenderWizard(true, [editedProvider]);
+    expect(screen.getByText("Astra work")).toBeVisible();
+    expect(
+      screen.getByRole("heading", { name: "Credential routing" }),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    fireEvent.click(screen.getByRole("button", { name: "Choose models" }));
+    expect(
+      screen.getByRole("checkbox", {
+        name: "Keep gpt-fresh-draft--codex-key-sublyx-astra",
+      }),
+    ).not.toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: "Credential routing" }));
+
+    rerenderWizard(true, [
+      {
+        ...provider,
+        settingsConfig: {
+          ...provider.settingsConfig,
+          codexApiKeyGroups: [],
+          modelCatalog: { models: [{ model: "gpt-6.1-sol" }] },
+        },
+      },
+    ]);
+    expect(
+      screen.queryByRole("button", { name: "Credential routing" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { name: "Review source catalogs" }),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Choose models" }));
+    expect(
+      screen.getByRole("checkbox", { name: "Keep gpt-fresh-draft" }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("checkbox", { name: "Keep gpt-6.1-sol--ccg-astra" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("checkbox", {
+        name: "Keep gpt-fresh-draft--codex-key-sublyx-astra",
+      }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("labels key-group aliases whose draft names were renamed for collisions", () => {
+    const groupedProvider = (
+      id: string,
+      name: string,
+      label: string,
+    ): Provider => ({
+      id,
+      name,
+      category: "custom",
+      settingsConfig: {
+        baseUrl: "https://example.invalid/v1",
+        auth: { OPENAI_API_KEY: "test-only" },
+        codexApiKeyGroupMode: "isolated",
+        codexApiKeyGroups: [
+          {
+            id: "shared",
+            label,
+            apiKeys: ["group-test-only"],
+            models: ["gpt-6.1-sol"],
+            enabled: true,
+            strategy: "fixed",
+          },
+        ],
+        modelCatalog: {
+          models: [
+            { model: "gpt-6.1-sol" },
+            {
+              model: "gpt-6.1-sol--codex-key-shared",
+              upstreamModel: "gpt-6.1-sol",
+              apiKeyGroupId: "shared",
+              apiKeyGroupGenerated: true,
+              enabled: true,
+            },
+          ],
+        },
+      },
+    });
+
+    renderWizard([
+      groupedProvider("source-a", "Source A", "Astra"),
+      groupedProvider("source-b", "Source B", "Orion"),
+    ]);
+    fireEvent.click(screen.getByRole("button", { name: "Choose models" }));
+
+    expect(
+      screen.getByRole("heading", { name: "Choose models" }),
+    ).toBeVisible();
+    expect(screen.getByText("API-key group Astra")).toBeVisible();
+    expect(screen.getByText("API-key group Orion")).toBeVisible();
   });
 
   it("explains the production-equivalent deep-probe contract without legacy shallow-probe limits", () => {

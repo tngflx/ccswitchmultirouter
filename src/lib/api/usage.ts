@@ -20,6 +20,7 @@ import type {
   QuotaCollaborationOverview,
 } from "@/types/usage";
 import type { UsageResult } from "@/types";
+import type { CockpitEffortReport, CockpitEffortWindow } from "@/types/proxy";
 import type { AppId } from "./types";
 import type { TemplateType } from "@/config/constants";
 
@@ -54,6 +55,12 @@ export const usageApi = {
   },
 
   // Proxy usage statistics methods
+  getCockpitReasoningEffort: (
+    windowHours: CockpitEffortWindow,
+  ): Promise<CockpitEffortReport> => {
+    return invoke("get_cockpit_reasoning_effort", { windowHours });
+  },
+
   getUsageSummary: async (
     startDate?: number,
     endDate?: number,

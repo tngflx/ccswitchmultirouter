@@ -278,7 +278,21 @@ impl ChatToResponsesState {
         self.response_identity_locked = true;
 
         if let Some(usage) = chunk.get("usage").filter(|v| !v.is_null()) {
-            self.latest_usage = Some(chat_usage_to_responses_usage(Some(usage)));
+            let mut normalized = chat_usage_to_responses_usage(Some(usage));
+            if let Some(text_tokens) = self
+                .latest_usage
+                .as_ref()
+                .and_then(|usage| usage.pointer("/output_tokens_details/text_tokens"))
+                .and_then(Value::as_u64)
+                .filter(|_| {
+                    normalized["output_tokens_details"]
+                        .get("text_tokens")
+                        .is_none()
+                })
+            {
+                normalized["output_tokens_details"]["text_tokens"] = json!(text_tokens);
+            }
+            self.latest_usage = Some(normalized);
         }
 
         let Some(choice) = chunk
@@ -1390,6 +1404,9 @@ where
 }
 
 fn extract_chat_sse_error(event_name: &str, value: &Value) -> Value {
+    if let Some(error) = super::streaming_retry::ambiguous_chat_capacity_error(value) {
+        return error;
+    }
     let error = value.get("error").unwrap_or(value);
     let message = error
         .as_str()
@@ -2777,6 +2794,26 @@ mod tests {
             "provider_capacity_rejected"
         );
         assert!(!output.contains("must-not-be-copied"));
+    }
+
+    #[tokio::test]
+    async fn visible_token_count_chat_stream_retains_last_reported_value() {
+        let output = collect(vec![
+            concat!(r#"data: {"id":"chatcmpl_usage","model":"fixture-model","choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#, "\n\n"),
+            concat!(r#"data: {"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":10,"visible_output_tokens":7}}"#, "\n\n"),
+            concat!(r#"data: {"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":10,"completion_tokens_details":{"text_tokens":0}}}"#, "\n\n"),
+            concat!(r#"data: {"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":11,"completion_tokens_details":{"reasoning_tokens":8}}}"#, "\n\n"),
+            "data: [DONE]\n\n",
+        ]).await;
+        let completed = parse_sse_events(&output)
+            .into_iter()
+            .find(|event| event["type"] == "response.completed")
+            .expect("terminal usage");
+        assert_eq!(completed["response"]["usage"]["output_tokens"], 11);
+        assert_eq!(
+            completed["response"]["usage"]["output_tokens_details"],
+            json!({"reasoning_tokens": 8, "text_tokens": 0}),
+        );
     }
 
     #[tokio::test]

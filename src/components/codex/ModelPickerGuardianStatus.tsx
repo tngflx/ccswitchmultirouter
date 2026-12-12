@@ -69,6 +69,10 @@ export function ModelPickerGuardianStatus({
   const needsLaunchHelp =
     connectionIssue === "desktopNotRunning" ||
     connectionIssue === "desktopNotLinked";
+  const showConnectionHelp =
+    needsLaunchHelp ||
+    connectionIssue === "desktopConnecting" ||
+    connectionIssue === "observerUnavailable";
   const ready =
     current &&
     installed > 0 &&
@@ -150,7 +154,7 @@ export function ModelPickerGuardianStatus({
       </div>
       {rendererConnected ? (
         <div className="mt-1">{status.message}</div>
-      ) : needsLaunchHelp ? (
+      ) : showConnectionHelp ? (
         <div className="mt-1">
           {t(
             `streamRetry.usageLimitResume.errors.${connectionIssue}.description`,

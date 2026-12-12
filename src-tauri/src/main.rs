@@ -2,6 +2,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
+    if let Some(code) = cc_switch_lib::codex_agent_activity::headless(std::env::args_os().skip(1)) {
+        std::process::exit(code);
+    }
     // 看门狗模式：同一个二进制被应用自己以 --ccsm-supervise 拉起，只负责盯着主进程，
     // 不初始化 Tauri、不创建窗口。Windows/macOS/Linux 共用这一条路径。
     let args = std::env::args().collect::<Vec<String>>();

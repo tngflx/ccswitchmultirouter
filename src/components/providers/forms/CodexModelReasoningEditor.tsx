@@ -8,7 +8,7 @@ import {
   hasExplicitSublyxNativeEvidence,
   isOpenRouterReasoningTransport,
   normalizeCodexReasoningCapabilityForProvider,
-  usesSublyxGptReasoningContract,
+  usesSublyxReasoningContract,
   type CodexReasoningProviderIdentity,
 } from "@/lib/codexReasoningProviderIdentity";
 
@@ -64,7 +64,7 @@ export function CodexModelReasoningEditor({
   const isGraded =
     (capability.controlKind ??
       (capability.supportedEfforts.length ? "graded" : "unknown")) === "graded";
-  const isSublyx = usesSublyxGptReasoningContract(
+  const isSublyx = usesSublyxReasoningContract(
     contractModel,
     providerIdentity,
     capability,

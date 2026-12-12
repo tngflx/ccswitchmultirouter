@@ -709,7 +709,28 @@ fn normalize_codex_oauth_input_item(item: Value) -> Value {
         object.remove("content");
     }
 
+    if let Some(Value::String(name)) = object.get("name") {
+        let sanitized = sanitize_codex_oauth_item_name(name);
+        if sanitized.is_empty() {
+            object.remove("name");
+        } else if sanitized != *name {
+            object.insert("name".to_string(), Value::String(sanitized));
+        }
+    }
+
     Value::Object(object)
+}
+
+fn sanitize_codex_oauth_item_name(name: &str) -> String {
+    name.chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '_' | '.' | '-') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 /// Official OpenAI replay can only decrypt its own opaque reasoning payloads.
@@ -1117,6 +1138,9 @@ pub fn codex_responses_to_chat_completion(
 
     if let Some(output) = response.get("output").and_then(|value| value.as_array()) {
         for item in output {
+            if let Some(item_type) = unsupported_responses_client_action_type(item) {
+                return Err(unsupported_responses_client_action_error(item_type));
+            }
             collect_response_output_item(
                 item,
                 &mut content_parts,
@@ -1226,7 +1250,7 @@ pub fn create_chat_sse_stream_from_codex_responses<E: std::error::Error + Send +
         let mut failed = false;
 
         tokio::pin!(stream);
-        while let Some(chunk) = stream.next().await {
+        'stream: while let Some(chunk) = stream.next().await {
             match chunk {
                 Ok(bytes) => {
                     frames.push(&bytes);
@@ -1247,7 +1271,7 @@ pub fn create_chat_sse_stream_from_codex_responses<E: std::error::Error + Send +
                                         "param": null
                                     }
                                 })));
-                                break;
+                                break 'stream;
                             }
                         }
                     }
@@ -1336,6 +1360,9 @@ impl ResponsesToChatSseState {
                 let Some(item) = data.get("item") else {
                     return Ok(Vec::new());
                 };
+                if let Some(item_type) = unsupported_responses_client_action_type(item) {
+                    return Err(unsupported_responses_client_action_error(item_type));
+                }
                 let mut events = self.ensure_role_chunk();
                 if let Some(tool_call) = self.tool_call_delta_from_item(item) {
                     events.push(self.delta_chunk(json!({ "tool_calls": [tool_call] }), None, None));
@@ -1344,6 +1371,17 @@ impl ResponsesToChatSseState {
             }
             Some("response.completed") => {
                 if let Some(response) = data.get("response") {
+                    if let Some(item_type) = response
+                        .get("output")
+                        .and_then(Value::as_array)
+                        .and_then(|output| {
+                            output
+                                .iter()
+                                .find_map(unsupported_responses_client_action_type)
+                        })
+                    {
+                        return Err(unsupported_responses_client_action_error(item_type));
+                    }
                     self.apply_response_metadata(response);
                     self.usage = Some(responses_usage_to_chat_usage(response.get("usage")));
                 }
@@ -1709,6 +1747,36 @@ fn collect_response_output_item(
         }
         _ => {}
     }
+}
+
+fn unsupported_responses_client_action_type(item: &Value) -> Option<&str> {
+    let item_type = item.get("type").and_then(Value::as_str)?;
+    let unsupported = match item_type {
+        "apply_patch_call"
+        | "apply_patch_call_output"
+        | "computer_call"
+        | "computer_call_output"
+        | "mcp_approval_request"
+        | "mcp_approval_response"
+        | "program"
+        | "program_output"
+        | "shell_call"
+        | "shell_call_output" => true,
+        "video_metadata_call"
+        | "video_metadata_call_output"
+        | "video_read_call"
+        | "video_read_call_output" => {
+            item.get("execution").and_then(Value::as_str) == Some("client")
+        }
+        _ => false,
+    };
+    unsupported.then_some(item_type)
+}
+
+fn unsupported_responses_client_action_error(item_type: &str) -> ProxyError {
+    ProxyError::TransformError(format!(
+        "Unsupported Responses client action output item type `{item_type}` cannot be represented as Chat Completions"
+    ))
 }
 
 /// 收集 Responses message item 内的 content 文本。
@@ -2484,6 +2552,24 @@ mod tests {
     }
 
     #[test]
+    fn codex_oauth_responses_normalizer_sanitizes_item_names_for_official_backend() {
+        let normalized = normalize_codex_oauth_responses_request(
+            json!({
+                "model": "gpt-6.2-sol",
+                "input": [
+                    {"type": "function_call", "name": "mcp__node_repl::js", "call_id": "c1", "arguments": "{}"},
+                    {"type": "custom_tool_call", "name": "02-本机实测.md", "call_id": "c2", "input": "x"},
+                    {"type": "function_call", "name": "exec_command", "call_id": "c3", "arguments": "{}"}
+                ]
+            }),
+            false,
+        );
+        assert_eq!(normalized["input"][0]["name"], "mcp__node_repl__js");
+        assert_eq!(normalized["input"][1]["name"], "02-____.md");
+        assert_eq!(normalized["input"][2]["name"], "exec_command");
+    }
+
+    #[test]
     fn codex_oauth_responses_lite_preserves_input_encoded_instructions_and_tools() {
         // Responses-Lite 把 tools 和 instructions 编码进 input。代理必须保持该结构，
         // 不能按标准 Responses 规则提升 developer message 或补顶层空 tools。
@@ -3219,6 +3305,56 @@ mod tests {
         );
     }
 
+    #[test]
+    fn responses_non_function_client_actions_return_structured_transform_errors() {
+        for item_type in [
+            "apply_patch_call",
+            "apply_patch_call_output",
+            "computer_call",
+            "computer_call_output",
+            "mcp_approval_request",
+            "mcp_approval_response",
+            "program",
+            "program_output",
+            "shell_call",
+            "shell_call_output",
+        ] {
+            let response = json!({
+                "id": "resp_action",
+                "status": "completed",
+                "output": [{"type": item_type}]
+            });
+
+            let error = codex_responses_to_chat_completion(response, "fallback")
+                .expect_err("unsupported client action must not become a Chat stop");
+            match error {
+                ProxyError::TransformError(message) => {
+                    assert!(message.contains(item_type), "{message}");
+                    assert!(message.contains("cannot be represented"), "{message}");
+                }
+                other => panic!("unexpected error for {item_type}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn responses_hosted_items_can_coexist_with_chat_text() {
+        let response = json!({
+            "id": "resp_hosted_items",
+            "output": [
+                {"type": "clock_call", "id": "clock-1", "call_id": "clock-call-1"},
+                {"type": "mcp_call", "id": "mcp-1", "name": "lookup", "server_label": "tools", "arguments": "{}"},
+                {"type": "video_read_call", "id": "video-1", "call_id": "video-call-1", "execution": "server"},
+                {"type": "message", "content": [{"type": "output_text", "text": "done"}]}
+            ]
+        });
+
+        let result = codex_responses_to_chat_completion(response, "fallback").unwrap();
+
+        assert_eq!(result["choices"][0]["message"]["content"], "done");
+        assert_eq!(result["choices"][0]["finish_reason"], "stop");
+    }
+
     #[tokio::test]
     async fn responses_sse_maps_to_chat_sse() {
         let upstream = stream::iter(vec![
@@ -3230,6 +3366,9 @@ mod tests {
             )),
             Ok::<_, std::io::Error>(Bytes::from_static(
                 b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"lo\"}\n\n",
+            )),
+            Ok::<_, std::io::Error>(Bytes::from_static(
+                b"event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"clock_call\",\"id\":\"clock-1\",\"call_id\":\"clock-call-1\"}}\n\n",
             )),
             Ok::<_, std::io::Error>(Bytes::from_static(
                 b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_stream\",\"model\":\"gpt-5.4-mini\",\"created_at\":123,\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n",
@@ -3250,6 +3389,28 @@ mod tests {
         assert!(output.contains("\"completion_tokens\":2"));
         assert!(output.contains("\"prompt_tokens\":1"));
         assert!(output.contains("data: [DONE]"));
+    }
+
+    #[tokio::test]
+    async fn responses_sse_client_action_emits_error_without_normal_stop() {
+        let upstream = stream::iter(vec![Ok::<_, std::io::Error>(Bytes::from_static(
+            b"event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"computer_call\",\"call_id\":\"computer-1\",\"action\":{\"type\":\"click\",\"x\":1,\"y\":2}}}\n\n",
+        )), Ok::<_, std::io::Error>(Bytes::from_static(
+            b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+        ))]);
+
+        let output = create_chat_sse_stream_from_codex_responses(upstream, "fallback".to_string())
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .map(|chunk| String::from_utf8(chunk.unwrap().to_vec()).unwrap())
+            .collect::<String>();
+
+        assert!(output.contains("Unsupported Responses client action output item type"));
+        assert!(output.contains("computer_call"));
+        assert!(!output.contains("\"finish_reason\":\"stop\""));
+        assert!(!output.contains("\"finish_reason\":\"tool_calls\""));
+        assert!(output.ends_with("data: [DONE]\n\n"));
     }
 
     #[tokio::test]

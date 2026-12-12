@@ -79,6 +79,16 @@ function CodexSessionBackupContent({
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
+  const compressedSessionCount = useMemo(
+    () =>
+      sessions.filter(
+        (session) =>
+          session.providerId === "codex" &&
+          session.sourcePath?.toLowerCase().endsWith(".jsonl.zst") &&
+          !isArchivedCodexSession(session),
+      ).length,
+    [sessions],
+  );
   const eligible = useMemo(
     () =>
       sessions
@@ -86,6 +96,7 @@ function CodexSessionBackupContent({
           (session): session is SessionMeta & { sourcePath: string } =>
             session.providerId === "codex" &&
             !!session.sourcePath &&
+            session.sourcePath.toLowerCase().endsWith(".jsonl") &&
             !isArchivedCodexSession(session),
         )
         .sort((left, right) => sessionActivity(right) - sessionActivity(left)),
@@ -242,6 +253,15 @@ function CodexSessionBackupContent({
           <p className="text-sm text-muted-foreground">
             {t("sessionManager.backup.exportHint")}
           </p>
+          {compressedSessionCount > 0 && (
+            <p className="text-xs text-amber-700 dark:text-amber-300">
+              {t("sessionManager.backup.compressedUnsupported", {
+                defaultValue:
+                  "{{count}} compressed Codex session(s) are visible in Session Manager but are not yet exportable by Backup & Restore.",
+                count: compressedSessionCount,
+              })}
+            </p>
+          )}
           {isLoading ? (
             <p role="status" className="text-sm">
               {t("common.loading")}

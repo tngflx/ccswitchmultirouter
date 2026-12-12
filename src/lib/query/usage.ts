@@ -173,7 +173,7 @@ export const usageKeys = {
   limits: (providerId: string, appType: string) =>
     [...usageKeys.all, "limits", providerId, appType] as const,
   script: (providerId: string, appType: string) =>
-    [...usageKeys.all, providerId, appType] as const,
+    ["provider-usage-script", providerId, appType] as const,
 };
 
 const usageCostQueryNames = new Set<unknown>([
@@ -190,6 +190,14 @@ const usageCostQueryNames = new Set<unknown>([
 export function isUsageCostQuery(queryKey: readonly unknown[]): boolean {
   return (
     queryKey[0] === usageKeys.all[0] && usageCostQueryNames.has(queryKey[1])
+  );
+}
+
+export function isUsageLogQuery(queryKey: readonly unknown[]): boolean {
+  return (
+    isUsageCostQuery(queryKey) ||
+    (queryKey[0] === usageKeys.all[0] &&
+      (queryKey[1] === "recent-rate" || queryKey[1] === "limits"))
   );
 }
 

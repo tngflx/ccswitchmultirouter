@@ -2,7 +2,7 @@
 //!
 //! 应用自身以 `--ccsm-supervise <parent_pid>` 方式再拉起一个同二进制进程；该进程
 //! 只做一件事：盯着主进程。主进程异常退出（运行标记仍指向它、但进程已经不在了）时，
-//! 它把安装态可执行文件重新拉起，等到本地代理端口重新可用后自行退出。
+//! 它把安装态可执行文件重新拉起，等到该进程的应用运行标记确认就绪后自行退出。
 //!
 //! 为什么不是进程内线程：线程会随主进程一起消失，无法实现“进程死了再拉起来”。
 //! 为什么不用 PowerShell/计划任务/systemd/launchd：那是各平台各写一套的运维方案，
@@ -450,11 +450,6 @@ fn process_identity_from_marker(
     })
 }
 
-/// Diagnostic projection only; a status-read failure is not launch authority.
-fn read_recent_restarts(config_dir: &Path) -> Vec<u64> {
-    read_restart_budget_state(config_dir).unwrap_or_default()
-}
-
 fn read_restart_budget_state(config_dir: &Path) -> Result<Vec<u64>, String> {
     let path = log_dir(config_dir).join(WATCHDOG_STATE_FILE);
     let text = match std::fs::read_to_string(&path) {
@@ -462,11 +457,15 @@ fn read_restart_budget_state(config_dir: &Path) -> Result<Vec<u64>, String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(format!("读取看门狗重启预算失败: {error}")),
     };
+    parse_restart_budget_state(&text)
+}
+
+fn parse_restart_budget_state(text: &str) -> Result<Vec<u64>, String> {
     #[derive(serde::Deserialize)]
     struct RestartBudgetState {
         restarts: Vec<u64>,
     }
-    serde_json::from_str::<RestartBudgetState>(&text)
+    serde_json::from_str::<RestartBudgetState>(text)
         .map(|state| state.restarts)
         .map_err(|_| "看门狗重启预算格式无效；已拒绝重置历史".to_string())
 }
@@ -547,6 +546,19 @@ fn listener_is_ready(
         .is_some_and(|observed| expected.matches(&observed))
 }
 
+fn replacement_is_ready(
+    marker_json: Option<&str>,
+    expected: &crate::process_identity::ProcessIdentity,
+    config_scope: &str,
+) -> bool {
+    marker_json
+        .and_then(|text| serde_json::from_str::<crate::app_exit_monitor::RunMarker>(text).ok())
+        .is_some_and(|marker| {
+            marker.runtime_ready
+                && crate::app_exit_monitor::marker_matches_owner(&marker, expected, config_scope)
+        })
+}
+
 /// Project the current app's retained native child receipt for the status UI.
 /// Diagnostic event history is never lifecycle authority.
 pub(crate) fn live_supervisor_identity(
@@ -583,6 +595,10 @@ pub fn ensure_supervisor(config_dir: &Path, port: u16) {
     }
     // Startup and save_settings may race. Serialize check, spawn and receipt.
     let mut receipt = supervisor_spawn_guard();
+    if !crate::app_exit_monitor::current_process_owns_run_marker(config_dir) {
+        log::debug!("当前进程未持有运行 marker，跳过 supervisor 启动");
+        return;
+    }
     let parent_pid = std::process::id();
     if let Some(tracked) = receipt.as_mut() {
         match tracked.child.try_wait() {
@@ -887,10 +903,13 @@ pub fn run_supervisor(args: SuperviseArgs) -> ! {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             command.creation_flags(CREATE_NO_WINDOW);
         }
-        // Repeat the native absence check at the accounting/launch boundary. A
-        // failed identity or liveness probe must not spend the budget or relaunch.
+        // Recheck absence and the marker at the launch boundary. A different app
+        // may have claimed the config scope during crash classification.
         if watched_parent_state(&expected) != WatchedParentState::Exited {
             std::thread::sleep(POLL_INTERVAL);
+            continue 'watch_parent;
+        }
+        if read_run_marker(&config_dir) != marker {
             continue 'watch_parent;
         }
         match authorize_restart_attempt(&config_dir, now_secs()) {
@@ -940,16 +959,29 @@ pub fn run_supervisor(args: SuperviseArgs) -> ! {
             }),
         );
 
-        let restarted_identity =
-            crate::process_identity::process_identity(child.id()).filter(|identity| {
-                crate::process_identity::executable_matches_current(&identity.executable_path)
-            });
-        let deadline = SystemTime::now() + READY_TIMEOUT;
-        while SystemTime::now() < deadline {
+        let config_scope = crate::process_identity::config_scope_fingerprint_for(&config_dir);
+        let mut restarted_identity = None;
+        let deadline = Instant::now() + READY_TIMEOUT;
+        while Instant::now() < deadline {
             if !matches!(child.try_wait(), Ok(None)) {
                 break;
             }
-            if listener_is_ready(args.port, restarted_identity.as_ref()) {
+            if restarted_identity.is_none() {
+                restarted_identity =
+                    crate::process_identity::process_identity(child.id()).filter(|identity| {
+                        crate::process_identity::executable_matches_current(
+                            &identity.executable_path,
+                        )
+                    });
+            }
+            let ready = restarted_identity.as_ref().is_some_and(|expected| {
+                replacement_is_ready(
+                    read_run_marker(&config_dir).as_deref(),
+                    expected,
+                    &config_scope,
+                )
+            });
+            if ready && matches!(child.try_wait(), Ok(None)) {
                 append_event(
                     &config_dir,
                     "info",
@@ -1051,13 +1083,72 @@ pub fn last_supervisor_pid(config_dir: &Path, parent_pid: u32) -> Option<u32> {
 }
 
 /// 当前重启窗口内已经发生的自动拉起次数。
-pub fn recent_restart_count(config_dir: &Path) -> usize {
-    let now = now_secs();
-    let window_start = now.saturating_sub(RESTART_WINDOW_SECS);
-    read_recent_restarts(config_dir)
-        .into_iter()
-        .filter(|value| *value >= window_start)
+pub(crate) fn recent_restart_count(config_dir: &Path) -> Option<usize> {
+    native_restart_count(&log_dir(config_dir).join(WATCHDOG_STATE_FILE), now_secs())
+}
+
+fn native_restart_count(path: &Path, now: u64) -> Option<usize> {
+    let text = match read_status_ledger(path) {
+        Ok(text) => text,
+        // The native budget is created on the first authorized restart.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(0),
+        Err(_) => return None,
+    };
+    let restarts = parse_restart_budget_state(&text).ok()?;
+    Some(restart_attempt_count(&restarts, now))
+}
+
+fn restart_attempt_count(restarts: &[u64], now_secs: u64) -> usize {
+    let window_start = now_secs.saturating_sub(RESTART_WINDOW_SECS);
+    restarts
+        .iter()
+        .filter(|value| **value >= window_start)
         .count()
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CockpitRecoveryStatus {
+    owner: &'static str,
+    enabled: bool,
+    restart_attempts: Option<usize>,
+    window_minutes: u64,
+}
+
+pub(crate) fn cockpit_recovery_status() -> CockpitRecoveryStatus {
+    let persisted = crate::settings::get_settings().watchdog_enabled;
+    let (owner, enabled, restart_attempts) = if dev_supervisor_owned() {
+        let session = read_dev_session(&dev_session_path(&dev_session_status_dir()));
+        (
+            "pnpm-dev",
+            dev_watchdog_enabled_override().unwrap_or(persisted),
+            session
+                .as_ref()
+                .and_then(|session| dev_restart_count(session, now_secs().saturating_mul(1000))),
+        )
+    } else {
+        let config_dir = crate::config::get_app_config_dir();
+        ("rust", persisted, recent_restart_count(&config_dir))
+    };
+    CockpitRecoveryStatus {
+        owner,
+        enabled,
+        restart_attempts,
+        window_minutes: RESTART_WINDOW_SECS / 60,
+    }
+}
+
+fn read_status_ledger(path: &Path) -> io::Result<String> {
+    use std::io::Read;
+
+    const MAX_LEDGER_BYTES: u64 = 64 * 1024;
+    let file = std::fs::File::open(path)?;
+    let mut text = String::new();
+    file.take(MAX_LEDGER_BYTES + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_LEDGER_BYTES {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(text)
 }
 
 /// Status projects the authoritative Node dev ledger, never Rust's ledger.
@@ -1065,7 +1156,7 @@ pub(crate) struct DevWatchdogStatus {
     pub enabled: bool,
     pub enabled_override: Option<bool>,
     pub supervisor_identity: Option<crate::process_identity::ProcessIdentity>,
-    pub restarts_in_window: usize,
+    pub restarts_in_window: Option<usize>,
 }
 
 pub(crate) fn parse_dev_watchdog_override(value: Option<&str>) -> Option<bool> {
@@ -1077,19 +1168,16 @@ pub(crate) fn parse_dev_watchdog_override(value: Option<&str>) -> Option<bool> {
     })
 }
 
-fn dev_restart_count(session: &serde_json::Value, now_ms: u64) -> usize {
-    session
+fn dev_restart_count(session: &serde_json::Value, now_ms: u64) -> Option<usize> {
+    let history = session
         .get("restartTimesMs")
         .filter(|value| value.is_array())
         .or_else(|| session.get("supervisorRestartTimesMs"))
-        .and_then(serde_json::Value::as_array)
-        .map_or(0, |history| {
-            let start = now_ms.saturating_sub(RESTART_WINDOW_SECS * 1000);
-            history
-                .iter()
-                .filter(|value| value.as_u64().is_some_and(|value| value >= start))
-                .count()
-        })
+        .and_then(serde_json::Value::as_array)?;
+    let start = now_ms.saturating_sub(RESTART_WINDOW_SECS * 1000);
+    history.iter().try_fold(0, |count, value| {
+        Some(count + usize::from(value.as_u64()? >= start))
+    })
 }
 
 /// Device-local dev markers follow settings.json, not the optionally moved
@@ -1116,18 +1204,28 @@ fn dev_supervisor_start_matches(recorded: &str, observed_filetime_ticks: u64) ->
     recorded_filetime_ms == i128::from(observed_filetime_ticks / 10_000)
 }
 
-pub(crate) fn dev_watchdog_status(config_dir: &Path, persisted: bool) -> DevWatchdogStatus {
-    let session = std::fs::read(config_dir.join("logs").join("dev-session.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .filter(|session| {
-            session
-                .get("schemaVersion")
-                .and_then(serde_json::Value::as_u64)
-                == Some(1)
-        });
+fn dev_session_path(config_dir: &Path) -> PathBuf {
+    config_dir.join("logs").join("dev-session.json")
+}
+
+fn read_dev_session(path: &Path) -> Option<serde_json::Value> {
+    let session =
+        serde_json::from_str::<serde_json::Value>(&read_status_ledger(path).ok()?).ok()?;
+    (session
+        .get("schemaVersion")
+        .and_then(serde_json::Value::as_u64)
+        == Some(1))
+    .then_some(session)
+}
+
+fn dev_watchdog_enabled_override() -> Option<bool> {
     let environment_override = std::env::var("CC_SWITCH_DEV_WATCHDOG_ENABLED").ok();
-    let enabled_override = parse_dev_watchdog_override(environment_override.as_deref());
+    parse_dev_watchdog_override(environment_override.as_deref())
+}
+
+pub(crate) fn dev_watchdog_status(config_dir: &Path, persisted: bool) -> DevWatchdogStatus {
+    let session = read_dev_session(&dev_session_path(config_dir));
+    let enabled_override = dev_watchdog_enabled_override();
     let enabled = enabled_override.unwrap_or(persisted);
     let supervisor_identity = session.as_ref().and_then(|session| {
         if session.get("state").and_then(serde_json::Value::as_str) != Some("running") {
@@ -1151,9 +1249,9 @@ pub(crate) fn dev_watchdog_status(config_dir: &Path, persisted: bool) -> DevWatc
         }
         Some(observed)
     });
-    let restarts_in_window = session.as_ref().map_or(0, |session| {
-        dev_restart_count(session, now_secs().saturating_mul(1000))
-    });
+    let restarts_in_window = session
+        .as_ref()
+        .and_then(|session| dev_restart_count(session, now_secs().saturating_mul(1000)));
     DevWatchdogStatus {
         enabled,
         enabled_override,
@@ -1165,6 +1263,71 @@ pub(crate) fn dev_watchdog_status(config_dir: &Path, persisted: bool) -> DevWatc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cockpit_restart_counts_keep_unavailable_ledgers_distinct_from_empty_budgets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixture.json");
+        let now = RESTART_WINDOW_SECS + 100;
+        let dev_count =
+            || read_dev_session(&path).and_then(|session| dev_restart_count(&session, now * 1000));
+        assert_eq!(native_restart_count(&path, now), Some(0));
+        assert_eq!(dev_count(), None);
+
+        std::fs::write(&path, r#"{"restarts":[99,100,101]}"#).unwrap();
+        assert_eq!(native_restart_count(&path, now), Some(2));
+        std::fs::write(&path, r#"{"restarts":[100,"corrupt"]}"#).unwrap();
+        assert_eq!(native_restart_count(&path, now), None);
+
+        std::fs::write(
+            &path,
+            r#"{"schemaVersion":1,"restartTimesMs":[],"supervisorRestartTimesMs":[100000]}"#,
+        )
+        .unwrap();
+        assert_eq!(dev_count(), Some(0));
+        std::fs::write(
+            &path,
+            r#"{"schemaVersion":1,"supervisorRestartTimesMs":[99999,100000]}"#,
+        )
+        .unwrap();
+        assert_eq!(dev_count(), Some(1));
+        std::fs::write(
+            &path,
+            r#"{"schemaVersion":1,"restartTimesMs":[100000,"corrupt"]}"#,
+        )
+        .unwrap();
+        assert_eq!(dev_count(), None);
+        std::fs::write(&path, vec![b' '; 65 * 1024]).unwrap();
+        assert_eq!(dev_count(), None);
+        assert_eq!(native_restart_count(&path, now), None);
+    }
+
+    #[test]
+    fn watchdog_status_reports_unknown_for_unreadable_or_invalid_restart_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let dev_path = dev_session_path(dir.path());
+        std::fs::create_dir_all(dev_path.parent().unwrap()).unwrap();
+        let dev_count = || dev_watchdog_status(dir.path(), true).restarts_in_window;
+        assert_eq!(dev_count(), None);
+        for malformed in [
+            "{",
+            r#"{"schemaVersion":2,"restartTimesMs":[]}"#,
+            r#"{"schemaVersion":1}"#,
+            r#"{"schemaVersion":1,"restartTimesMs":["invalid"]}"#,
+        ] {
+            std::fs::write(&dev_path, malformed).unwrap();
+            assert_eq!(dev_count(), None);
+        }
+        std::fs::write(&dev_path, r#"{"schemaVersion":1,"restartTimesMs":[]}"#).unwrap();
+        assert_eq!(dev_count(), Some(0));
+        let native_path = log_dir(dir.path()).join(WATCHDOG_STATE_FILE);
+        assert_eq!(recent_restart_count(dir.path()), Some(0));
+        std::fs::write(&native_path, r#"{"restarts":[]}"#).unwrap();
+        assert_eq!(recent_restart_count(dir.path()), Some(0));
+        std::fs::write(&native_path, r#"{"restarts":["invalid"]}"#).unwrap();
+        assert_eq!(recent_restart_count(dir.path()), None);
+        assert_eq!(native_restart_count(dir.path(), now_secs()), None);
+    }
 
     #[test]
     fn supervisor_spawn_guard_serializes_check_then_spawn() {
@@ -1643,17 +1806,17 @@ mod tests {
             "restartTimesMs": [200_001, 1_999_999],
             "supervisorRestartTimesMs": [1_999_998, 1_999_999, 2_000_000]
         });
-        assert_eq!(dev_restart_count(&session, now), 2);
+        assert_eq!(dev_restart_count(&session, now), Some(2));
         assert_eq!(
             dev_restart_count(
                 &serde_json::json!({"restartTimesMs": [] , "supervisorRestartTimesMs": [now]}),
                 now
             ),
-            0
+            Some(0)
         );
         assert_eq!(
             dev_restart_count(&serde_json::json!({"supervisorRestartTimesMs": [now]}), now),
-            1
+            Some(1)
         );
     }
 
@@ -1782,6 +1945,58 @@ mod tests {
     #[test]
     fn listener_readiness_without_port_does_not_require_identity() {
         assert!(listener_is_ready(0, None));
+    }
+
+    #[test]
+    fn replacement_readiness_requires_the_exact_runtime_ready_marker() {
+        let child = crate::process_identity::ProcessIdentity {
+            pid: 42,
+            executable_path: "C:/Apps/cc-switch.exe".to_string(),
+            started_at_ticks: 100,
+        };
+        let scope = "fixture-scope";
+        let mut marker = serde_json::json!({
+            "pid": child.pid,
+            "executablePath": child.executable_path,
+            "processStartedAtTicks": child.started_at_ticks,
+            "startedAt": "2026-08-25 10:00:00.000",
+            "version": "fixture",
+            "os": "windows",
+            "arch": "x86_64",
+            "cwd": "C:/Apps",
+            "configScope": scope,
+        });
+        assert!(!replacement_is_ready(None, &child, scope));
+        assert!(!replacement_is_ready(Some("{"), &child, scope));
+        assert!(!replacement_is_ready(
+            Some(&marker.to_string()),
+            &child,
+            scope
+        ));
+        marker["runtimeReady"] = serde_json::json!(true);
+        assert!(replacement_is_ready(
+            Some(&marker.to_string()),
+            &child,
+            scope
+        ));
+        for (field, value) in [
+            ("runtimeReady", serde_json::json!(false)),
+            ("pid", serde_json::json!(43)),
+            ("processStartedAtTicks", serde_json::json!(101)),
+            (
+                "executablePath",
+                serde_json::json!("C:/Other/cc-switch.exe"),
+            ),
+            ("configScope", serde_json::json!("different-scope")),
+        ] {
+            let mut wrong = marker.clone();
+            wrong[field] = value;
+            assert!(!replacement_is_ready(
+                Some(&wrong.to_string()),
+                &child,
+                scope
+            ));
+        }
     }
 
     #[test]

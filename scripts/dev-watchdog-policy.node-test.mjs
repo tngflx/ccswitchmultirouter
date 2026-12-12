@@ -5,6 +5,7 @@ import { parseGuardianJson } from "./ccswitchmulti-guardian-core.mjs";
 import {
   createDevReconnectTracker,
   createDevWatchdogOutputReader,
+  DEV_RECOVERY_POLICY,
   devBuildCircuitBreakerDecision,
   devRestartDecision,
 } from "./dev-watchdog-policy.mjs";
@@ -15,8 +16,17 @@ const verifiedCrash = {
   kind: "native-crash",
   ownershipVerified: true,
   verifiedBuildFingerprint: "inputs-a",
-  nativeStatus: stackOverflow,
+  nativeStatus: 0xc0000005,
 };
+
+test("automatic development recovery has a single restart budget", () => {
+  assert.equal(DEV_RECOVERY_POLICY.maxAutomaticDevRestarts, 1);
+  assert.equal(
+    DEV_RECOVERY_POLICY.maxAutomaticDevRestarts <=
+      DEV_RECOVERY_POLICY.maxRestarts,
+    true,
+  );
+});
 
 function decideBuild(outcome, overrides = {}) {
   return devBuildCircuitBreakerDecision({
@@ -28,46 +38,64 @@ function decideBuild(outcome, overrides = {}) {
   });
 }
 
-test("a verified native crash can retry once and then pauses the same build", () => {
-  const first = decideBuild({ ...verifiedCrash, nativeStatus: -1073741571 });
+test("a stack overflow pauses immediately for a verified build", () => {
+  const first = decideBuild({
+    ...verifiedCrash,
+    nativeStatus: -1073741571,
+  });
   assert.deepEqual(first, {
-    restart: true,
-    reason: "native-crash-retry",
-    state: {
-      buildFingerprint: "inputs-a",
-      pauseReason: null,
-      lastNativeStatus: stackOverflow,
-    },
-    manualRetryAvailable: false,
-  });
-  Object.freeze(first.state);
-  const second = decideBuild(verifiedCrash, {
-    state: first.state,
-    restartTimesMs: Object.freeze([nowMs]),
-  });
-  assert.deepEqual(second, {
     restart: false,
-    reason: "repeated-native-crash",
+    reason: "native-stack-overflow",
     state: {
       buildFingerprint: "inputs-a",
-      pauseReason: "repeated-native-crash",
+      pauseReason: "native-stack-overflow",
       lastNativeStatus: stackOverflow,
     },
     manualRetryAvailable: false,
   });
-  assert.deepEqual(decideBuild(verifiedCrash, { state: second.state }), second);
-  assert.equal(first.state.pauseReason, null);
+  assert.deepEqual(
+    decideBuild(
+      { ...verifiedCrash, nativeStatus: stackOverflow },
+      {
+        state: first.state,
+      },
+    ),
+    {
+      restart: false,
+      reason: "native-stack-overflow",
+      state: first.state,
+      manualRetryAvailable: false,
+    },
+  );
+});
+
+test("a stack overflow without a build fingerprint also pauses immediately", () => {
+  const decision = decideBuild({
+    ...verifiedCrash,
+    verifiedBuildFingerprint: null,
+    nativeStatus: stackOverflow,
+  });
+  assert.deepEqual(decision, {
+    restart: false,
+    reason: "native-stack-overflow",
+    state: {
+      buildFingerprint: null,
+      pauseReason: "native-stack-overflow",
+      lastNativeStatus: stackOverflow,
+    },
+    manualRetryAvailable: false,
+  });
 });
 
 test("a different native status does not grant another retry for the same inputs", () => {
   const { state } = decideBuild(verifiedCrash);
   const decision = decideBuild(
-    { ...verifiedCrash, nativeStatus: 0xc0000005 },
+    { ...verifiedCrash, nativeStatus: 0xc0000006 },
     { state },
   );
   assert.equal(decision.restart, false);
   assert.equal(decision.reason, "repeated-native-crash");
-  assert.equal(decision.state.lastNativeStatus, 0xc0000005);
+  assert.equal(decision.state.lastNativeStatus, 0xc0000006);
 });
 
 test("an owned, confirmed compile failure pauses even with global budget available", () => {

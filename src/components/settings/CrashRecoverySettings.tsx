@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { Loader2, ShieldCheck } from "lucide-react";
+import { Activity, Loader2, ShieldCheck } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { Button } from "@/components/ui/button";
 import type { SettingsFormState } from "@/hooks/useSettings";
 import { ToggleRow } from "@/components/ui/toggle-row";
-import { WatchdogStatusPanel } from "./WatchdogStatusPanel";
 
 type SaveCrashRecoverySetting = (
   updates: Partial<SettingsFormState>,
@@ -12,7 +12,6 @@ type SaveCrashRecoverySetting = (
 export interface CrashRecoveryController {
   saving: boolean;
   saveFailed: boolean;
-  refreshVersion: number;
   changeEnabled: (watchdogEnabled: boolean) => Promise<void>;
 }
 
@@ -22,7 +21,6 @@ export function useCrashRecoveryController(
 ): CrashRecoveryController {
   const [saving, setSaving] = useState(false);
   const [saveFailed, setSaveFailed] = useState(false);
-  const [refreshVersion, setRefreshVersion] = useState(0);
   const savingRef = useRef(false);
   const mountedRef = useRef(true);
 
@@ -41,13 +39,7 @@ export function useCrashRecoveryController(
     setSaveFailed(false);
     try {
       const saved = await onChange({ watchdogEnabled });
-      if (!mountedRef.current) return;
-      if (saved === true) {
-        // Do not fetch on the optimistic form change: it may precede persistence.
-        setRefreshVersion((version) => version + 1);
-      } else {
-        setSaveFailed(true);
-      }
+      if (mountedRef.current && saved !== true) setSaveFailed(true);
     } catch {
       // A native exception may carry sensitive data. Show only localized copy.
       if (mountedRef.current) setSaveFailed(true);
@@ -57,21 +49,23 @@ export function useCrashRecoveryController(
     }
   };
 
-  return { saving, saveFailed, refreshVersion, changeEnabled };
+  return { saving, saveFailed, changeEnabled };
 }
 
 interface CrashRecoverySettingsProps {
   settings: SettingsFormState;
   controller: CrashRecoveryController;
+  onOpenWatchdog?: () => void;
 }
 
 /** The switch uses the existing settings store; status remains native evidence. */
 export function CrashRecoverySettings({
   settings,
   controller,
+  onOpenWatchdog,
 }: CrashRecoverySettingsProps) {
   const { t } = useTranslation();
-  const { saving, saveFailed, refreshVersion, changeEnabled } = controller;
+  const { saving, saveFailed, changeEnabled } = controller;
 
   return (
     <section className="space-y-4 rounded-lg border border-border p-4">
@@ -103,18 +97,18 @@ export function CrashRecoverySettings({
           {t("settings.crashRecoverySaveFailed")}
         </p>
       ) : null}
-      <details className="rounded-md border border-border/40 px-3 py-2 text-xs">
-        <summary className="cursor-pointer select-none text-muted-foreground">
-          {t("settings.crashRecoveryWhenTitle")}
-        </summary>
-        <ul className="mt-2 list-disc space-y-1 pl-4 text-muted-foreground">
-          <li>{t("settings.crashRecoveryUnexpected")}</li>
-          <li>{t("settings.crashRecoveryManualQuit")}</li>
-          <li>{t("settings.crashRecoveryRateLimit")}</li>
-          <li>{t("settings.crashRecoveryDevOutput")}</li>
-        </ul>
-      </details>
-      <WatchdogStatusPanel refreshVersion={refreshVersion} />
+      {onOpenWatchdog ? (
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          onClick={onOpenWatchdog}
+          disabled={saving}
+        >
+          <Activity className="mr-2 h-4 w-4" aria-hidden="true" />
+          {t("cockpitDashboard.openWatchdog")}
+        </Button>
+      ) : null}
     </section>
   );
 }

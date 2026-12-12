@@ -630,6 +630,106 @@ fn unprobed_sublyx_requests_use_medium_when_the_client_omits_effort() {
 }
 
 #[test]
+fn active_model_provider_group_owns_sublyx_default_without_inactive_group_leakage() {
+    let mut provider = third_party_provider("openai_responses");
+    provider.settings_config["modelCatalog"] = json!({
+        "models": [{
+            "model": "fresh-gpt",
+            "upstreamModel": "gpt-fresh-import"
+        }]
+    });
+    provider
+        .settings_config
+        .as_object_mut()
+        .expect("provider settings object")
+        .remove("base_url");
+
+    for (active, active_url, inactive, inactive_url, expected_effort) in [
+        (
+            "openrouter",
+            "https://openrouter.ai/api/v1",
+            "sublyx",
+            "https://api.sublyx.org/v1",
+            None,
+        ),
+        (
+            "sublyx",
+            "https://api.sublyx.org/v1",
+            "openrouter",
+            "https://openrouter.ai/api/v1",
+            Some("medium"),
+        ),
+    ] {
+        provider.settings_config["config"] = json!(format!(
+            "model = \"fresh-gpt\"\nmodel_provider = \"{active}\"\n\n[model_providers.{active}]\nbase_url = \"{active_url}\"\nwire_api = \"responses\"\n\n[model_providers.{inactive}]\nbase_url = \"{inactive_url}\"\nwire_api = \"responses\"\n"
+        ));
+        let policy = CodexThirdPartyRequestPolicy::compile(&provider)
+            .expect("active model-provider group compiles");
+        let prepared = policy
+            .prepare_body(
+                CodexRequestTransport::Responses,
+                json!({"model": "fresh-gpt", "input": "group selection"}),
+                &CodexRequestOptions::default(),
+            )
+            .expect("active group request prepares");
+
+        match expected_effort {
+            Some(effort) => assert_eq!(prepared["reasoning"]["effort"], effort),
+            None => assert!(prepared.get("reasoning").is_none()),
+        }
+    }
+}
+
+#[test]
+fn sublyx_default_follows_each_isolated_api_key_group_alias() {
+    let mut provider = third_party_provider("openai_responses");
+    provider.settings_config["base_url"] = json!("https://api.sublyx.org/v1");
+    provider.settings_config["codexApiKeyGroupMode"] = json!("isolated");
+    provider.settings_config["codexApiKeyGroups"] = json!([
+        {"id": "astra", "apiKeys": ["GROUP_A"]},
+        {"id": "nova", "apiKeys": ["GROUP_B"]}
+    ]);
+    provider.settings_config["modelCatalog"] = json!({"models": [
+        {
+            "model": "fresh-gpt--ccg-astra",
+            "upstreamModel": "gpt-fresh-import",
+            "apiKeyGroupId": "astra",
+            "apiKeyGroupGenerated": true
+        },
+        {
+            "model": "fresh-gpt--ccg-nova",
+            "upstreamModel": "gpt-fresh-import",
+            "apiKeyGroupId": "nova",
+            "apiKeyGroupGenerated": true
+        }
+    ]});
+
+    for (alias, expected_key) in [
+        ("fresh-gpt--ccg-astra", "GROUP_A"),
+        ("fresh-gpt--ccg-nova", "GROUP_B"),
+    ] {
+        let policy = CodexThirdPartyRequestPolicy::compile_for_model(
+            &provider,
+            Some(alias),
+            Some("gpt-fresh-import"),
+        )
+        .expect("isolated Sublyx alias compiles");
+        let prepared = policy
+            .prepare_body(
+                CodexRequestTransport::Responses,
+                json!({"model": alias, "input": "group selection"}),
+                &CodexRequestOptions::default(),
+            )
+            .expect("isolated Sublyx alias prepares");
+
+        assert_eq!(prepared["reasoning"]["effort"], "medium");
+        assert!(policy.auth_header_pairs().iter().any(
+            |(name, value)| name == AUTHORIZATION && value == &format!("Bearer {expected_key}")
+        ));
+    }
+}
+
+#[test]
 fn final_body_policy_preserves_matched_route_model_over_provider_override() {
     for (api_format, transport) in [
         ("openai_responses", CodexRequestTransport::Responses),
@@ -2215,4 +2315,89 @@ fn grouped_credential_selection_survives_full_url_recompile() {
         .expect("full URL policy compiles")
         .auth_header_pairs();
     assert_eq!(before, after);
+}
+
+#[test]
+fn grouped_protocol_lookups_and_full_url_projections_do_not_advance_rotation() {
+    for mode in ["isolated", "round_robin"] {
+        let mut provider = grouped_provider();
+        provider.id = format!("grouped-protocol-lookups-{mode}");
+        provider.settings_config["codexApiKeyGroupMode"] = json!(mode);
+        provider.settings_config["codexApiKeyGroups"] = json!([
+            {"id":"astra","apiKeys":["fixture-a","fixture-b"],"models":["upstream/model-v2"]}
+        ]);
+        if mode == "round_robin" {
+            provider.settings_config["modelCatalog"]["models"] = json!([
+                {"model":"visible-model", "upstreamModel":"upstream/model-v2"}
+            ]);
+            provider.settings_config["auth"] = json!({});
+        }
+        let model = if mode == "isolated" {
+            "visible-model--ccg-astra"
+        } else {
+            "visible-model"
+        };
+        let wire = "upstream/model-v2";
+        let compile = || {
+            CodexThirdPartyRequestPolicy::compile_for_model(&provider, Some(model), Some(wire))
+                .unwrap()
+        };
+        let first = compile();
+        for _ in 0..8 {
+            assert!(CodexThirdPartyRequestPolicy::compile_for_protocol_lookup(
+                &provider, model, wire
+            )
+            .is_err());
+            assert_eq!(
+                first
+                    .clone()
+                    .with_full_url(true)
+                    .unwrap()
+                    .auth_header_pairs(),
+                first.auth_header_pairs()
+            );
+        }
+        assert_ne!(
+            compile().credential_fingerprint(),
+            first.credential_fingerprint()
+        );
+        assert_eq!(
+            compile().credential_fingerprint(),
+            first.credential_fingerprint()
+        );
+    }
+}
+
+#[test]
+fn selected_auth_request_policy_keeps_the_exact_credential_without_advancing_rotation() {
+    let mut provider = grouped_provider();
+    provider.id = "selected-auth-request-policy".to_string();
+    provider.settings_config["codexApiKeyGroups"][0]["strategy"] = json!("round_robin");
+    provider.settings_config["codexApiKeyGroups"][0]["apiKeys"] = json!(["fixture-a", "fixture-b"]);
+    let model = "visible-model--ccg-astra";
+    let wire = "upstream/model-v2";
+    let candidates = super::CodexAdapter::new()
+        .resolve_auth_candidates_for_request_model(&provider, Some(model), Some(wire))
+        .unwrap();
+    let mut policies = candidates.into_iter().map(|auth| {
+        CodexThirdPartyRequestPolicy::compile_for_selected_auth(&provider, Some(model), auth)
+            .unwrap()
+    });
+    let first = policies.next().unwrap();
+    let second = policies.next().unwrap();
+    assert!(policies.next().is_none());
+    assert_ne!(
+        first.credential_fingerprint(),
+        second.credential_fingerprint()
+    );
+    assert_ne!(first.fingerprint(), second.fingerprint());
+    assert_ne!(first.auth_header_pairs(), second.auth_header_pairs());
+    let next_live =
+        CodexThirdPartyRequestPolicy::compile_for_model(&provider, Some(model), Some(wire))
+            .unwrap();
+    assert_eq!(
+        second.credential_fingerprint(),
+        next_live.credential_fingerprint()
+    );
+    assert_eq!(second.auth_header_pairs(), next_live.auth_header_pairs());
 }

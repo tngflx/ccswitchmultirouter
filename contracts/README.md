@@ -3,18 +3,15 @@
 The reviewed fixture `openai-responses.v1.json` is embedded in the existing
 Request Health checker. Checks run on the final outgoing Responses create body
 after provider transformations and overrides, including Lite fallback.
-Enable Request Health in CC Switch to see redacted findings in its existing
-panel and router logs. Retry attempts replace the same trace's diagnostic.
+Enable Request Health in CC Switch to see redacted findings in Cockpit Dashboard
+and router logs. Retry attempts replace the same trace's diagnostic.
 
-The same panel includes an **OpenAI Responses contract** section. It displays
-the embedded snapshot, coverage, verification date, and last comparison result.
-Use **Check official contract** there to fetch the current public reference and
-show whether typed declarations or reviewed invariant evidence have drifted.
-This action is user-triggered; normal proxy traffic never fetches documentation.
-The panel is available directly in CC Switch under **Settings → Request Health**;
-the Codex router status view also keeps a shortcut to the same diagnostics.
-No terminal command is required for normal use. The pnpm commands below are
-optional maintainer/CI gates only.
+The **OpenAI Responses contract** card in Cockpit Dashboard shows the last
+successful comparison against the embedded snapshot and any more recent check
+failure. Restarting CC Switch keeps the result for that snapshot. When an app
+update includes a revised snapshot, select **Check official contract** to check
+the new baseline. The check fetches the public reference on demand. Proxy
+requests use only the embedded rules.
 
 This is a conservative checker, not the entire OpenAI schema. It covers known
 top-level types, selected nested types, conversation/previous-response conflicts,
@@ -25,6 +22,23 @@ Unknown extensions are informational and are not removed or blocked.
 Live traffic remains diagnostic-only; synthetic protocol probes reject known
 local contract errors before dispatch.
 
+## Response accounting
+
+The request checker and the response logger answer different questions. A
+validated Codex Responses completion is recorded in Request Logs even when the
+provider omits or changes token usage fields. The row keeps its HTTP status and
+timings and labels its tokens and cost as **Usage unavailable**. Those rows are
+excluded from token, cost, cache-hit, and throughput totals until a later
+authoritative record supplies usage. A partial stream, transport failure, or
+completion without substantive output is still handled as a failure or omitted
+according to its existing error path.
+
+This gives a contract change a visible accounting signal without inventing zero
+usage or charging an estimate. When the provider changes response event names,
+terminal status, text deltas, or tool-argument deltas, the existing protocol
+compatibility probes and terminal errors remain the compatibility evidence to
+review.
+
 ## Documentation Drift
 
 ```powershell
@@ -33,12 +47,11 @@ pnpm contract:test
 pnpm contract:drift
 ```
 
-The first two commands are offline CI gates. The third fetches only the public
-official Responses create reference and compares typed declarations and selected
-invariant evidence. Production requests never fetch documentation. A weekly,
-read-only GitHub workflow and manual dispatch run the drift check once this code
-is on the default branch. A failed workflow is a maintenance signal, not an
-automatic runtime update.
+CI runs the first two commands against the checked-in snapshot. Run
+`pnpm contract:drift` to compare against current public Responses create
+declarations and review the evidence for the replay rules. Treat confirmed drift
+as a request for maintainer review. Provider compatibility is verified through
+protocol probes and focused replay tests.
 
 Review changed official declarations and runtime rules before explicitly running:
 
@@ -46,10 +59,11 @@ Review changed official declarations and runtime rules before explicitly running
 pnpm contract:refresh
 ```
 
-Refresh updates reference signatures, item/tool kinds, digest, and verification
-date. It does not invent new field-type rules or rewrite runtime invariants.
-Evidence changes require manual review. Review the diff, update conservative
-rules and regression tests as needed, then run contract and Rust tests.
+Refresh updates reference signatures, item and tool kinds, the digest, and the
+verification date. Review any changed invariant evidence before refreshing.
+Update the conservative runtime rules and regression tests for changes that
+affect request handling. Run the offline checks, the focused Rust tests, and
+`pnpm contract:drift` again before distributing the updated app.
 
 ## Selected-Provider Canary
 

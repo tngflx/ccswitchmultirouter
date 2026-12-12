@@ -298,6 +298,7 @@ enum CatalogRowOwner {
 #[derive(Clone, Debug, Default)]
 struct CatalogIdentityIndex {
     exact: HashMap<String, CatalogRowOwner>,
+    generated_ids: HashMap<String, CatalogRowOwner>,
     fallback: HashMap<String, CatalogRowOwner>,
     public_models: HashSet<String>,
 }
@@ -347,15 +348,22 @@ impl CatalogIdentityIndex {
         for (position, row) in rows.iter().enumerate() {
             #[cfg(test)]
             track_catalog_row_visit();
-            for identity in model_identities(row, &["model", "id"]) {
-                Self::insert(&mut index.exact, identity, position);
-            }
             if let Some(model) = row.get("model").and_then(Value::as_str) {
+                Self::insert(&mut index.exact, model, position);
                 index
                     .public_models
                     .insert(model.trim().to_ascii_lowercase());
             }
-            if !is_generated_api_key_group_model(row) {
+            let generated = is_generated_api_key_group_model(row);
+            if let Some(id) = row.get("id").and_then(Value::as_str) {
+                let tier = if generated {
+                    &mut index.generated_ids
+                } else {
+                    &mut index.exact
+                };
+                Self::insert(tier, id, position);
+            }
+            if !generated {
                 for identity in fallback_model_identities(row) {
                     Self::insert(&mut index.fallback, identity, position);
                 }
@@ -379,7 +387,12 @@ impl CatalogIdentityIndex {
 
     fn lookup<'a>(&self, rows: &'a [Value], model: &str) -> CatalogModelLookup<'a> {
         let key = model.trim().to_ascii_lowercase();
-        match self.exact.get(&key).or_else(|| self.fallback.get(&key)) {
+        let owner = self
+            .exact
+            .get(&key)
+            .or_else(|| self.generated_ids.get(&key))
+            .or_else(|| self.fallback.get(&key));
+        match owner {
             Some(CatalogRowOwner::Unique(position)) => CatalogModelLookup::Found(&rows[*position]),
             Some(CatalogRowOwner::Ambiguous) => CatalogModelLookup::Ambiguous,
             None => CatalogModelLookup::Missing,
@@ -403,8 +416,9 @@ pub(crate) fn take_catalog_row_visits() -> usize {
 }
 
 /// Select the same catalog row for exclusion, capability, and product settings.
-/// Public model/id matches outrank aliases; either tier must identify one row.
-/// Generated key-group rows own only their public identities, not inherited base aliases.
+/// Public model IDs and ordinary secondary IDs come first. Legacy generated
+/// rows can carry a copied secondary ID, so their IDs have lower priority.
+/// Generated rows never claim their inherited wire or alias identities.
 pub(crate) fn lookup_catalog_model<'a>(settings: &'a Value, model: &str) -> CatalogModelLookup<'a> {
     let model = model.trim();
     if model.is_empty() {
@@ -416,19 +430,44 @@ pub(crate) fn lookup_catalog_model<'a>(settings: &'a Value, model: &str) -> Cata
     let exact = unique_model_match(models.iter().filter(|entry| {
         #[cfg(test)]
         track_catalog_row_visit();
-        model_identities(entry, &["model", "id"])
-            .any(|identity| identity.trim().eq_ignore_ascii_case(model))
+        matching_model_identity(entry, "model", model)
+            || (matching_model_identity(entry, "id", model)
+                && !is_generated_api_key_group_model(entry))
     }));
     if !matches!(exact, CatalogModelLookup::Missing) {
         return exact;
     }
-    unique_model_match(models.iter().filter(|entry| {
+    let mut generated_id = CatalogModelLookup::Missing;
+    let mut fallback = CatalogModelLookup::Missing;
+    for entry in models {
         #[cfg(test)]
         track_catalog_row_visit();
-        !is_generated_api_key_group_model(entry)
-            && fallback_model_identities(entry)
+        let owner = if is_generated_api_key_group_model(entry) {
+            matching_model_identity(entry, "id", model).then_some(&mut generated_id)
+        } else {
+            fallback_model_identities(entry)
                 .any(|identity| identity.trim().eq_ignore_ascii_case(model))
-    }))
+                .then_some(&mut fallback)
+        };
+        if let Some(owner) = owner {
+            *owner = match owner {
+                CatalogModelLookup::Missing => CatalogModelLookup::Found(entry),
+                _ => CatalogModelLookup::Ambiguous,
+            };
+        }
+    }
+    if matches!(generated_id, CatalogModelLookup::Missing) {
+        fallback
+    } else {
+        generated_id
+    }
+}
+
+fn matching_model_identity(entry: &Value, field: &str, model: &str) -> bool {
+    entry
+        .get(field)
+        .and_then(Value::as_str)
+        .is_some_and(|identity| identity.trim().eq_ignore_ascii_case(model))
 }
 
 fn unique_model_match<'a>(mut entries: impl Iterator<Item = &'a Value>) -> CatalogModelLookup<'a> {
@@ -451,10 +490,15 @@ fn model_identities<'a>(
         .filter_map(move |field| entry.get(*field).and_then(Value::as_str))
 }
 
+pub(crate) fn has_api_key_group_alias_marker(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    model.contains("--codex-key-") || model.contains("--ccg-")
+}
+
 /// Generated picker rows inherit their base model's metadata but cannot claim
 /// those fallback identities. Keep recognition aligned with the frontend's
 /// shared key-group predicate, including marker-only legacy rows.
-fn is_generated_api_key_group_model(entry: &Value) -> bool {
+pub(crate) fn is_generated_api_key_group_model(entry: &Value) -> bool {
     ["apiKeyGroupGenerated", "api_key_group_generated"]
         .iter()
         .any(|field| entry.get(*field).and_then(Value::as_bool) == Some(true))
@@ -465,7 +509,7 @@ fn is_generated_api_key_group_model(entry: &Value) -> bool {
         || entry
             .get("model")
             .and_then(Value::as_str)
-            .is_some_and(|model| model.to_ascii_lowercase().contains("--ccg-"))
+            .is_some_and(has_api_key_group_alias_marker)
 }
 fn fallback_model_identities(entry: &Value) -> impl Iterator<Item = &str> {
     model_identities(
@@ -728,6 +772,31 @@ mod tests {
             "../../../tests/fixtures/codexApiKeyGroupIdentity.json"
         ))
         .expect("shared generated key-group identity fixture")
+    }
+
+    #[test]
+    fn generated_rows_with_a_copied_id_leave_the_base_id_unambiguous() {
+        let ordinary = json!({"model": "wire", "id": "base-id"});
+        let legacy = json!({"model": "wire--ccg-a", "id": "base-id", "upstreamModel": "wire"});
+        let current =
+            json!({"model": "wire--codex-key-b", "id": "base-id", "upstreamModel": "wire"});
+        for rows in [
+            [&ordinary, &legacy, &current],
+            [&current, &legacy, &ordinary],
+        ] {
+            let settings = json!({"modelCatalog": {"models": rows}});
+            let index = CatalogModelIndex::new(&settings);
+            for (name, expected) in [
+                ("base-id", &ordinary),
+                ("wire", &ordinary),
+                ("wire--ccg-a", &legacy),
+                ("wire--codex-key-b", &current),
+            ] {
+                let scanned = lookup_catalog_model(&settings, name);
+                assert_eq!(scanned, CatalogModelLookup::Found(expected));
+                assert_eq!(index.lookup(name), scanned);
+            }
+        }
     }
 
     #[test]

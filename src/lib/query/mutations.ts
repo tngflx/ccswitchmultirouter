@@ -641,7 +641,14 @@ export const useDeleteSessionMutation = () => {
 
   return useMutation({
     mutationFn: async (input: DeleteSessionOptions) => {
-      await sessionsApi.delete(input);
+      const deleted = await sessionsApi.delete(input);
+      if (!deleted) {
+        throw new Error(
+          t("sessionManager.deleteNotConfirmed", {
+            defaultValue: "The session was not deleted.",
+          }),
+        );
+      }
       return input;
     },
     onSuccess: async (input) => {

@@ -109,6 +109,7 @@ function devFixture(t) {
         events.push(event);
       },
       nowMs: NOW_MS,
+      withLaunchLock: async (_options, action) => action(() => {}),
       ...options,
     });
   return {
@@ -291,40 +292,98 @@ test("unavailable watcher inspection fails closed and suppresses installed fallb
   assert.equal(malformed.Recoverable, false);
 });
 
-test("dev fallback persists canonical budget before launch and preserves exact identities", async (t) => {
+test("a failed supervisor probe cannot prove the previous owner is absent", async (t) => {
+  const f = devFixture(t);
+  const plan = await f.getPlan({
+    getProcessIdentity: async () => {
+      throw new Error("fixture supervisor probe failed");
+    },
+  });
+  assert.equal(plan.Active, false);
+  assert.equal(plan.Recoverable, false);
+  await f.recover({ plan });
+  assert.equal(f.launches.length, 0);
+});
+
+test("a malformed build ledger prevents guardian recovery without exposing its contents", async (t) => {
+  const f = devFixture(t);
+  f.session.buildRecovery = { unsupported: "fixture redaction sentinel" };
+  f.save();
+  const plan = await f.getPlan();
+  assert.equal(plan.Recoverable, false);
+  await f.recover({ plan });
+  assert.equal(f.launches.length, 0);
+  assert.deepEqual(f.events, [
+    ["error", "dev-session-recovery-invalid-build-ledger", null],
+  ]);
+  assert.deepEqual(
+    JSON.parse(readFileSync(plan.SessionPath, "utf8")).restartTimesMs,
+    [],
+  );
+});
+
+for (const [pauseReason, buildFingerprint, lastNativeStatus, expected] of [
+  [
+    "repeated-native-crash",
+    "a".repeat(64),
+    0xc00000fd,
+    "repeated-native-crash",
+  ],
+  ["native-stack-overflow", null, 0xc00000fd, "native-stack-overflow"],
+  ["compile-failure", null, null, "compile-failure"],
+  [null, "a".repeat(64), 0xc00000fd, "native-crash-retry-reserved"],
+]) {
+  test(`guardian rechecks ${expected} after waiting for the launch lock`, async (t) => {
+    const f = devFixture(t);
+    const plan = await f.getPlan();
+    assert.equal(plan.Recoverable, true);
+    await f.recover({
+      plan,
+      withLaunchLock: async (_options, action) => {
+        f.session.buildRecovery = {
+          schemaVersion: 1,
+          lastAttemptId: "00000000-0000-4000-8000-000000000001",
+          state: { buildFingerprint, pauseReason, lastNativeStatus },
+        };
+        f.save();
+        return action(() => {});
+      },
+      persistBudget: () => assert.fail("blocked launch must not charge"),
+    });
+    assert.equal(f.launches.length, 0);
+    assert.deepEqual(f.events, [
+      ["warning", "dev-session-restart-paused", { Reason: expected }],
+    ]);
+    const paused = await f.getPlan();
+    assert.equal(paused.Recoverable, false);
+    assert.equal(paused.PreventInstalledFallback, true);
+    assert.deepEqual(
+      JSON.parse(readFileSync(paused.SessionPath, "utf8")).restartTimesMs,
+      [],
+    );
+  });
+}
+
+test("dev fallback stops when one automatic restart is already recorded", async (t) => {
   const f = devFixture(t);
   f.session.supervisorRestartTimesMs = [NOW_MS - 100];
   delete f.session.restartTimesMs;
   f.session.workerIdentity = { CreationDate: "2026-10-21T11:00:02.1234567Z" };
   f.save();
-  await f.recover({
-    startDevSession: async (plan) => {
-      const current = JSON.parse(readFileSync(plan.SessionPath, "utf8"));
-      assert.deepEqual(current.restartTimesMs, [NOW_MS - 100, NOW_MS]);
-      assert.equal(Object.hasOwn(current, "supervisorRestartTimesMs"), false);
-      assert.equal(
-        current.workerIdentity.CreationDate,
-        "2026-10-21T11:00:02.1234567Z",
-      );
-      assert.deepEqual(plan.Args, f.session.args);
-      f.launches.push(plan);
-      return 99;
-    },
-  });
-  assert.equal(f.launches.length, 1);
+  await f.recover();
+  assert.equal(f.launches.length, 0);
   assert.deepEqual(
     f.events.map((e) => e[1]),
-    ["dev-session-started", "dev-session-rebuild-pending"],
+    ["dev-session-restart-rate-limited"],
   );
 });
 
-test("fifth canonical charge is allowed, next attempt is rate limited", async (t) => {
+test("the automatic restart limit blocks a session with prior restart history", async (t) => {
   const f = devFixture(t);
   f.session.restartTimesMs = Array(4).fill(NOW_MS - 100);
   f.save();
   await f.recover();
-  await f.recover();
-  assert.equal(f.launches.length, 1);
+  assert.equal(f.launches.length, 0);
   assert.equal(f.events.at(-1)[1], "dev-session-restart-rate-limited");
 });
 
@@ -338,6 +397,36 @@ test("stale dev plan cannot overwrite a newer stopping marker", async (t) => {
   assert.equal(
     JSON.parse(readFileSync(plan.SessionPath, "utf8")).state,
     "stopping",
+  );
+});
+
+test("only one guardian may charge a launch from the same observed record", async (t) => {
+  const f = devFixture(t);
+  const plan = await f.getPlan();
+  let held = false;
+  const lock = async ({ markerPath }, action) => {
+    assert.equal(markerPath, plan.SessionPath);
+    assert.equal(held, false);
+    held = true;
+    try {
+      return await action(() => assert.equal(held, true));
+    } finally {
+      held = false;
+    }
+  };
+  const startDevSession = (current) => {
+    assert.equal(held, true);
+    f.launches.push(current);
+    return 99;
+  };
+  await f.recover({ plan, withLaunchLock: lock, startDevSession });
+  await f.recover({ plan, withLaunchLock: lock, startDevSession });
+  assert.equal(held, false);
+  assert.equal(f.launches.length, 1);
+  assert.equal(f.events.at(-1)[1], "dev-session-recovery-deferred");
+  assert.deepEqual(
+    JSON.parse(readFileSync(plan.SessionPath, "utf8")).restartTimesMs,
+    [NOW_MS],
   );
 });
 

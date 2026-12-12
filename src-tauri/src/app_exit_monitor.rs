@@ -7,14 +7,24 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+mod cockpit;
+pub(crate) use cockpit::{cockpit_lifecycle_snapshot, CockpitLifecycleSnapshot};
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const RUN_MARKER_FILE: &str = "app-run-marker.json";
 const EXIT_EVENTS_FILE: &str = "app-exit-events.jsonl";
 
 static APP_CONFIG_DIR: OnceLock<PathBuf> = OnceLock::new();
+static RUN_MARKER_MUTATION_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_run_marker() -> std::sync::MutexGuard<'static, ()> {
+    RUN_MARKER_MUTATION_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// 初始化退出监控使用的配置目录。
 ///
@@ -69,7 +79,7 @@ pub fn record_startup_report() -> StartupRecoveryReport {
     let observed_process = previous
         .as_ref()
         .and_then(|report| crate::process_identity::process_identity(report.marker.pid));
-    let config_scope = crate::process_identity::config_scope_fingerprint();
+    let config_scope = crate::process_identity::config_scope_fingerprint_for(&get_app_config_dir());
     let classification = classify_previous_run(
         previous.as_ref().map(|report| &report.marker),
         &events,
@@ -106,12 +116,22 @@ pub fn record_startup_report() -> StartupRecoveryReport {
             .map(|identity| identity.executable_path.clone()),
         process_started_at_ticks: identity.as_ref().map(|identity| identity.started_at_ticks),
         config_scope: Some(config_scope),
+        runtime_ready: false,
     };
 
     if classification != PreviousRunClassification::ActivePreviousInstance {
-        if let Err(err) = write_run_marker(&marker) {
+        let write_result = {
+            let _marker_lock = lock_run_marker();
+            write_run_marker(&run_marker_path(), &marker)
+        };
+        if let Err(err) = write_result {
             log::warn!("写入应用运行 marker 失败: {err}");
         }
+        cockpit::record_startup(
+            &marker,
+            previous.as_ref().map(|report| &report.marker),
+            classification,
+        );
     }
 
     StartupRecoveryReport {
@@ -150,7 +170,21 @@ pub fn record_forced_exit(reason: &str, exit_code: i32, detail: impl Into<Option
         Some(exit_code),
         detail.into().map(|detail| json!({ "detail": detail })),
     );
+    cockpit::record_forced_exit();
     let _ = remove_run_marker_if_owned();
+}
+
+/// Publish the runtime-ready boundary for the exact process that owns the
+/// current run marker. The watchdog uses this marker as readiness authority
+/// when a replacement has no proxy listener to inspect.
+pub(crate) fn record_runtime_ready() {
+    if let Some(current) = crate::process_identity::current_process_identity() {
+        let scope = crate::process_identity::config_scope_fingerprint_for(&get_app_config_dir());
+        if let Err(error) = mark_runtime_ready(&run_marker_path(), &current, &scope) {
+            log::warn!("写入应用 runtime-ready marker 失败: {error}");
+        }
+    }
+    cockpit::record_runtime_ready();
 }
 
 /// 记录 panic hook 捕获到的崩溃摘要。
@@ -167,6 +201,7 @@ pub fn record_panic(message: &str, location: Option<String>, thread: Option<Stri
             "thread": thread,
         })),
     );
+    cockpit::record_panic();
 }
 
 /// 打开日志目录。
@@ -204,6 +239,8 @@ pub struct RunMarker {
     pub process_started_at_ticks: Option<u64>,
     #[serde(default)]
     pub config_scope: Option<String>,
+    #[serde(default)]
+    pub runtime_ready: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -426,17 +463,49 @@ fn append_event(kind: &str, reason: &str, exit_code: Option<i32>, details: Optio
 }
 
 fn read_run_marker() -> Option<RunMarker> {
-    let text = fs::read_to_string(run_marker_path()).ok()?;
+    read_run_marker_at(&run_marker_path())
+}
+
+fn read_run_marker_at(path: &Path) -> Option<RunMarker> {
+    let text = fs::read_to_string(path).ok()?;
     serde_json::from_str(&text).ok()
 }
 
-fn write_run_marker(marker: &RunMarker) -> std::io::Result<()> {
-    let path = run_marker_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+pub(crate) fn current_process_owns_run_marker(config_dir: &Path) -> bool {
+    let Some(current) = crate::process_identity::current_process_identity() else {
+        return false;
+    };
+    let scope = crate::process_identity::config_scope_fingerprint_for(config_dir);
+    read_run_marker_at(&config_dir.join("logs").join(RUN_MARKER_FILE))
+        .is_some_and(|marker| marker_matches_owner(&marker, &current, &scope))
+}
+
+fn write_run_marker(path: &Path, marker: &RunMarker) -> std::io::Result<()> {
     let text = serde_json::to_string_pretty(marker).map_err(std::io::Error::other)?;
-    fs::write(path, text)
+    crate::config::atomic_write_private(path, text.as_bytes()).map_err(std::io::Error::other)
+}
+
+fn mark_runtime_ready(
+    path: &Path,
+    current: &crate::process_identity::ProcessIdentity,
+    scope: &str,
+) -> std::io::Result<()> {
+    let _marker_lock = lock_run_marker();
+    if let Some(mut marker) = read_run_marker_at(path)
+        .filter(|marker| !marker.runtime_ready && marker_matches_owner(marker, current, scope))
+    {
+        marker.runtime_ready = true;
+        write_run_marker(path, &marker)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn marker_matches_owner(
+    marker: &RunMarker,
+    process: &crate::process_identity::ProcessIdentity,
+    scope: &str,
+) -> bool {
+    marker.config_scope.as_deref() == Some(scope) && marker_matches_process(marker, process)
 }
 
 fn marker_matches_process(
@@ -458,6 +527,7 @@ fn marker_matches_process(
 }
 
 fn remove_run_marker_if_owned() -> std::io::Result<()> {
+    let _marker_lock = lock_run_marker();
     let Some(marker) = read_run_marker() else {
         return Ok(());
     };
@@ -548,7 +618,39 @@ mod tests {
             executable_path: Some(r"C:\Apps\cc-switch.exe".to_string()),
             process_started_at_ticks: Some(100),
             config_scope: Some(crate::process_identity::config_scope_fingerprint()),
+            runtime_ready: false,
         }
+    }
+
+    #[test]
+    fn runtime_ready_updates_only_the_existing_owned_marker() {
+        let dir = tempfile::tempdir().expect("fixture directory");
+        let path = dir.path().join(RUN_MARKER_FILE);
+        let marker = marker_with_identity();
+        let scope = marker.config_scope.as_deref().expect("fixture scope");
+        let mut process = crate::process_identity::ProcessIdentity {
+            pid: marker.pid,
+            executable_path: marker.executable_path.clone().expect("fixture executable"),
+            started_at_ticks: marker.process_started_at_ticks.expect("fixture start"),
+        };
+        write_run_marker(&path, &marker).expect("startup marker");
+        let startup_bytes = fs::read(&path).expect("startup marker bytes");
+
+        process.started_at_ticks += 1;
+        mark_runtime_ready(&path, &process, scope).expect("reused PID refused");
+        process.started_at_ticks -= 1;
+        mark_runtime_ready(&path, &process, "other-scope").expect("foreign scope refused");
+        assert_eq!(fs::read(&path).expect("untouched marker"), startup_bytes);
+
+        mark_runtime_ready(&path, &process, scope).expect("publish readiness");
+        let ready = read_run_marker_at(&path).expect("ready marker");
+        assert!(ready.runtime_ready);
+        assert!(marker_matches_owner(&ready, &process, scope));
+        assert_eq!(ready.started_at, marker.started_at);
+
+        fs::remove_file(&path).expect("simulate completed clean exit");
+        mark_runtime_ready(&path, &process, scope).expect("missing marker refused");
+        assert!(!path.exists());
     }
 
     #[test]

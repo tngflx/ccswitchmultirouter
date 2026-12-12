@@ -1114,7 +1114,9 @@ pub fn normalize_sublyx_reasoning_capability_for_model(
         // Automatic detections still require the scoped verified branch above.
         return capability;
     }
-    let Some(mut maintained) = sublyx_reasoning_capability_for_model(model) else {
+    let Some(mut maintained) = sublyx_reasoning_capability_for_model(model)
+        .or_else(|| sublyx_gemini_reasoning_capability_for_model(model))
+    else {
         return capability;
     };
     let ultra_enabled = capability
@@ -1194,6 +1196,60 @@ pub fn normalize_sublyx_reasoning_capability_for_model(
     } else {
         capability
     }
+}
+
+/// Maintained Sublyx Gemini contract, scoped to the Gemini model family.
+///
+/// Sublyx's `/v1/models` directory does not carry reasoning metadata for
+/// Gemini rows, but it publishes explicit effort variants such as
+/// `gemini-4-argon-low`, `-medium`, `-high` and `-xhigh`. This helper derives
+/// the ladder from that provider-owned inventory. It is deliberately separate
+/// from the GPT contract: the GPT gate, its native-`max` allowlist and Ultra
+/// target above are unchanged, and Gemini never claims native `max`.
+pub fn sublyx_gemini_reasoning_capability_for_model(
+    model: &str,
+) -> Option<CodexModelReasoningCapability> {
+    let normalized = model.trim().to_ascii_lowercase();
+    let upstream = normalized.strip_suffix("-sublyx").unwrap_or(&normalized);
+    if !upstream.starts_with("gemini-") {
+        return None;
+    }
+
+    let supported_efforts = ["low", "medium", "high", "xhigh"]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    let effort_map = ["low", "medium", "high", "xhigh"]
+        .into_iter()
+        .map(|effort| (effort.to_string(), effort.to_string()))
+        .collect::<HashMap<_, _>>();
+    let capability = CodexModelReasoningCapability {
+        schema_version: Some(2),
+        support_status: Some(ReasoningSupportStatus::ConfirmedSupported),
+        control_kind: Some(ReasoningControlKind::Graded),
+        supported: None,
+        supported_efforts,
+        default_effort: Some("medium".to_string()),
+        disable_allowed: false,
+        upstream: CodexModelReasoningUpstream {
+            format: "reasoning_object".to_string(),
+            parameter: "reasoning.effort".to_string(),
+            effort_map,
+        },
+        output_format: None,
+        source: Some("sublyx".to_string()),
+        confidence: Some(CapabilityConfidence::Maintained),
+        fetched_at: None,
+        provider_key: None,
+        evidence_scope: None,
+        model_revision: None,
+        codex_ultra_orchestration: Some(CodexUltraOrchestrationCapability {
+            enabled: true,
+            // No Gemini variant advertises native max; Ultra targets xhigh.
+            provider_effort: Some("xhigh".to_string()),
+        }),
+    };
+    capability.validate().ok().map(|_| capability)
 }
 
 pub fn reasoning_capability_from_model_entry(
@@ -2460,6 +2516,27 @@ mod tests {
         // The platform resolver supplies the provider scope; the helper may
         // therefore accept the canonical GPT id without the display suffix.
         assert!(sublyx_reasoning_capability_for_model("gpt-6.1-sol").is_some());
+    }
+
+    #[test]
+    fn sublyx_gemini_helper_adds_efforts_without_touching_gpt_contract() {
+        let capability = sublyx_gemini_reasoning_capability_for_model("gemini-4-argon")
+            .expect("maintained Gemini contract");
+        assert_eq!(
+            capability.supported_efforts,
+            vec!["low", "medium", "high", "xhigh"]
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        );
+        assert!(!capability
+            .supported_efforts
+            .iter()
+            .any(|effort| effort == "max"));
+        assert!(sublyx_gemini_reasoning_capability_for_model("gemini-4-argon-sublyx").is_some());
+        assert!(sublyx_gemini_reasoning_capability_for_model("gpt-6.1-sol").is_none());
+        // The GPT helper itself must remain GPT-only.
+        assert!(sublyx_reasoning_capability_for_model("gemini-4-argon").is_none());
     }
 
     #[test]

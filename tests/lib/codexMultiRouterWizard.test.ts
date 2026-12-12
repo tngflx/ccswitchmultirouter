@@ -27,8 +27,10 @@ import {
   mergeFetchedModelsIntoWizardProvider,
   readWizardModelCatalog,
   readIncludedWizardModelCatalog,
+  readWizardPlanRoutes,
   readWizardProviderBaseUrl,
   resolveWizardModelNameCollisions,
+  resolveWizardSourceModelContext,
 } from "@/lib/codexMultiRouterWizard";
 
 // 构造最小 Codex provider，测试只关注向导 helper 写入的私有字段。
@@ -53,6 +55,148 @@ function projectedWizardModels(
 }
 
 describe("codexMultiRouterWizard helpers", () => {
+  it("keeps the saved owner of overlapping aliases when source inventory order changes", () => {
+    const firstRow = "wire--codex-key-first-group";
+    const secondRow = "wire--codex-key-second-group";
+    const makeSource = (id: string, name: string, model: string) =>
+      provider({
+        id,
+        name,
+        settingsConfig: {
+          modelCatalog: {
+            models: [
+              { model, upstreamModel: "wire", apiKeyGroupGenerated: true },
+            ],
+          },
+        },
+      });
+    const first = makeSource("first", "First", firstRow);
+    const second = makeSource("second", "Second", secondRow);
+    const sources = [second, first];
+    const router = provider({
+      id: "router",
+      settingsConfig: {
+        codexRouting: {
+          schemaVersion: 2,
+          enabled: true,
+          routes: [
+            {
+              id: "router-first",
+              targetProviderId: first.id,
+              modelSelection: { mode: "include", models: [firstRow] },
+              aliases: { Shared: firstRow },
+            },
+            {
+              id: "router-second",
+              targetProviderId: second.id,
+              modelSelection: { mode: "include", models: [secondRow] },
+              aliases: { shared: secondRow },
+            },
+          ],
+          spawnAgentModels: ["Shared", "shared-second"],
+        },
+      },
+    });
+
+    const draft = resolveWizardSourceModelContext(
+      sources,
+      readWizardPlanRoutes(router),
+    );
+    const catalogModelOrder = initialWizardCatalogModelOrder(router, sources);
+    expect(catalogModelOrder).toEqual(["Shared", "shared-second"]);
+    expect(
+      draft.sources.flatMap((source) =>
+        readWizardModelCatalog(source).map((row) => [
+          row.model,
+          draft.sourceModelId(source, row),
+        ]),
+      ),
+    ).toEqual([
+      ["Shared", firstRow],
+      ["shared-second", secondRow],
+    ]);
+
+    const saved = buildCodexMultiRouterWizardPlan(sources, sources, router, {
+      catalogModelOrder: catalogModelOrder!,
+    }).plan;
+    expect(readWizardPlanRoutes(saved)).toMatchObject([
+      {
+        targetProviderId: first.id,
+        aliases: { Shared: firstRow },
+        modelSelection: { mode: "include", models: [firstRow] },
+      },
+      {
+        targetProviderId: second.id,
+        aliases: { "shared-second": secondRow },
+        modelSelection: { mode: "include", models: [secondRow] },
+      },
+    ]);
+    expect(saved.settingsConfig.codexRouting.spawnAgentModels).toEqual([
+      "Shared",
+      "shared-second",
+    ]);
+    expect(initialWizardCatalogModelOrder(saved, sources)).toEqual(
+      catalogModelOrder,
+    );
+  });
+
+  it.each([true, false])(
+    "keeps a saved alias with its original group when a public row claims its name (enabled=%s)",
+    (enabled) => {
+      const group = "wire--codex-key-relay-keys";
+      const source = provider({
+        id: "relay",
+        name: "Relay",
+        settingsConfig: {
+          modelCatalog: {
+            models: [
+              {
+                model: group,
+                upstreamModel: "wire",
+                apiKeyGroupGenerated: true,
+              },
+              { model: "Shared", upstreamModel: "other-wire", enabled },
+            ],
+          },
+        },
+      });
+      const router = provider({
+        id: "router",
+        settingsConfig: {
+          codexRouting: {
+            schemaVersion: 2,
+            enabled: true,
+            routes: [
+              {
+                id: "router-relay",
+                targetProviderId: source.id,
+                modelSelection: { mode: "all" },
+                aliases: { shared: group },
+              },
+            ],
+            spawnAgentModels: ["shared"],
+          },
+        },
+      });
+      const result = buildCodexMultiRouterWizardPlan(
+        [source],
+        [source],
+        router,
+      );
+      const [route] = readWizardPlanRoutes(result.plan);
+      expect(route.aliases).toEqual({
+        "shared-relay": group,
+        ...(enabled ? { "Shared-relay-2": "Shared" } : {}),
+      });
+      expect(result.plan.settingsConfig.codexRouting.spawnAgentModels).toEqual([
+        "shared-relay",
+      ]);
+      expect(collectWizardRouteAliasSelectionIssues([route], [source])).toEqual(
+        [],
+      );
+    },
+  );
+
   describe("persisted provider format compatibility", () => {
     const endpoint = "https://router.example/v1";
     const secret = "sk-format-matrix";
@@ -319,6 +463,31 @@ wire_api = "responses"
     ).toEqual([]);
   });
 
+  it("keeps an active credential alias visible when another source excludes the same name", () => {
+    const model = {
+      model: "sol--codex-key-relay-astra",
+      upstreamModel: "sol",
+      apiKeyGroupId: "astra",
+    };
+    const sources = [
+      provider({
+        id: "excluded",
+        settingsConfig: {
+          modelCatalog: { models: [{ ...model, enabled: false }] },
+        },
+      }),
+      provider({
+        id: "active",
+        settingsConfig: { modelCatalog: { models: [model] } },
+      }),
+    ];
+    expect(
+      buildWizardModelCatalog(resolveWizardModelNameCollisions(sources), {
+        includeDisabled: true,
+      }).models,
+    ).toEqual([model]);
+  });
+
   it("keeps exclusions and leaves newly discovered models excluded on a curated refresh", () => {
     const source = provider({
       id: "official",
@@ -528,6 +697,91 @@ wire_api = "responses"
         (model: { model: string }) => model.model,
       ),
     ).toEqual(["first-model", "second-model"]);
+  });
+
+  it("projects an unprobed Sublyx model into matching isolated groups", () => {
+    const source = provider({
+      id: "sublyx",
+      name: "Sublyx",
+      settingsConfig: {
+        modelCatalog: { models: [] },
+        codexApiKeyGroupMode: "isolated",
+        codexApiKeyGroups: [
+          { id: "astra", apiKeys: ["fixture"], prefixes: ["gpt-"] },
+          { id: "nova", apiKeys: ["fixture"], models: ["different-model"] },
+        ],
+      },
+    });
+
+    const refreshed = mergeFetchedModelsIntoWizardProvider(source, [
+      {
+        id: "gpt-fresh",
+        ownedBy: null,
+        protocolCapability: {
+          schemaVersion: 1,
+          source: "provider_api",
+          baseUrl: "https://relay.example/v1",
+          upstreamModel: "gpt-fresh",
+          supportedEndpoints: ["openai_responses"],
+        },
+      },
+    ]);
+    const models = readIncludedWizardModelCatalog(refreshed);
+
+    expect(models.map((row) => row.model)).toEqual([
+      "gpt-fresh",
+      "gpt-fresh--codex-key-sublyx-astra",
+    ]);
+    expect(models[1]).toMatchObject({
+      upstreamModel: "gpt-fresh",
+      apiKeyGroupId: "astra",
+    });
+    expect(models[1]).not.toHaveProperty("reasoning");
+    expect(models[0]).toHaveProperty("protocolCapability");
+    expect(models[1]).not.toHaveProperty("protocolCapability");
+  });
+
+  it("treats a refresh through the provider key as partial for legacy groups", () => {
+    const oldAlias = {
+      model: "gpt-old--ccg-astra",
+      upstreamModel: "gpt-old",
+      contextWindow: 64000,
+      enabled: false,
+    };
+    const source = provider({
+      name: "Renamed Relay",
+      settingsConfig: {
+        modelCatalog: {
+          models: [{ model: "gpt-old" }, oldAlias, { model: "gpt-group-only" }],
+        },
+        codex_api_key_group_mode: "isolated",
+        codex_api_key_groups: [
+          { id: "astra", api_keys: ["fixture"], prefixes: ["gpt-"] },
+        ],
+      },
+    });
+
+    const refreshed = mergeFetchedModelsIntoWizardProvider(source, [
+      { id: "gpt-old", ownedBy: null, contextWindow: 128000 },
+      { id: "gpt-fresh", ownedBy: null },
+    ]);
+
+    expect(readWizardModelCatalog(refreshed)).toEqual([
+      expect.objectContaining({ model: "gpt-old", contextWindow: 128000 }),
+      oldAlias,
+      { model: "gpt-group-only" },
+      expect.objectContaining({ model: "gpt-fresh", enabled: false }),
+      expect.objectContaining({
+        model: "gpt-group-only--codex-key-renamed-relay-astra",
+        upstreamModel: "gpt-group-only",
+        apiKeyGroupId: "astra",
+      }),
+      expect.objectContaining({
+        model: "gpt-fresh--codex-key-renamed-relay-astra",
+        apiKeyGroupId: "astra",
+        enabled: false,
+      }),
+    ]);
   });
 
   it("preserves fetched official image capability in provider catalog", () => {
@@ -792,6 +1046,115 @@ wire_api = "responses"
       selected,
     );
   });
+
+  it.each(["wire--codex-key-shared-relay-astra", "wire--ccg-astra"])(
+    "keeps colliding %s aliases attached to their own provider rows on save and reopen",
+    (publicId) => {
+      const preferred = `${publicId}-shared-relay`;
+      const first = {
+        model: publicId,
+        upstreamModel: "wire",
+        apiKeyGroupId: "astra",
+        apiKeyGroupGenerated: true,
+      };
+      const second = {
+        ...first,
+        model: publicId.toUpperCase(),
+        apiKeyGroupId: "nova",
+      };
+      const reserved = [
+        { ...first, model: preferred, apiKeyGroupId: "astra-shared-relay" },
+        { ...first, model: `${preferred}-2`, apiKeyGroupId: "astra-extra" },
+      ];
+      const sources = [
+        provider({
+          id: "first",
+          name: "Shared Relay",
+          settingsConfig: {
+            modelCatalog: {
+              models: [
+                first,
+                { model: "unselected" },
+                { model: `${preferred}-3`, enabled: false },
+              ],
+            },
+          },
+        }),
+        provider({
+          id: "second",
+          name: "Shared Relay",
+          settingsConfig: { modelCatalog: { models: [second] } },
+        }),
+        provider({
+          id: "reserved",
+          name: "Other Relay",
+          settingsConfig: { modelCatalog: { models: reserved } },
+        }),
+      ];
+      const firstAlias = `${preferred}-4`;
+      const secondAlias = `${second.model}-shared-relay-5`;
+      const selected = [
+        firstAlias,
+        secondAlias,
+        ...reserved.map((row) => row.model),
+      ];
+      expect(
+        buildWizardModelCatalog(
+          resolveWizardModelNameCollisions(sources),
+        ).models.map((row) => row.model),
+      ).toEqual([
+        firstAlias,
+        "unselected",
+        secondAlias,
+        ...reserved.map((row) => row.model),
+      ]);
+
+      const saved = buildCodexMultiRouterWizardPlan(sources, sources, null, {
+        catalogModelOrder: selected,
+        spawnAgentModels: selected,
+      });
+      const routes = saved.plan.settingsConfig.codexRouting.routes;
+      expect(routes).toEqual([
+        expect.objectContaining({
+          targetProviderId: "first",
+          modelSelection: { mode: "include", models: [first.model] },
+          aliases: { [firstAlias]: first.model },
+        }),
+        expect.objectContaining({
+          targetProviderId: "second",
+          aliases: { [secondAlias]: second.model },
+        }),
+        expect.objectContaining({ targetProviderId: "reserved", aliases: {} }),
+      ]);
+      expect(
+        collectWizardRouteAliasSelectionIssues(routes, saved.sourceProviders),
+      ).toEqual([]);
+      expect(saved.sourceProviders.map(readWizardModelCatalog)).toEqual([
+        [first],
+        [second],
+        reserved,
+      ]);
+
+      const restored = initialWizardCatalogModelOrder(saved.plan, sources);
+      expect(restored).toEqual(selected);
+      const reopened = buildCodexMultiRouterWizardPlan(
+        [...sources, saved.plan],
+        sources,
+        saved.plan,
+        { catalogModelOrder: restored ?? undefined },
+      );
+      expect(reopened.plan.settingsConfig.codexRouting.routes).toEqual(routes);
+      expect(projectedWizardModels(reopened)).toEqual(
+        [first, second, ...reserved].map((row, index) =>
+          expect.objectContaining({
+            model: selected[index],
+            upstreamModel: "wire",
+            apiKeyGroupId: row.apiKeyGroupId,
+          }),
+        ),
+      );
+    },
+  );
 
   it("writes only the canonical catalog and keeps ordinary shared-wire public row selections closed", () => {
     const first = { model: "public-a", upstreamModel: "wire" };

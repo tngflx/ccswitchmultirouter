@@ -1,5 +1,92 @@
 [
   {
+    "name": "typed provider 429 without a reset hint",
+    "event": "response.failed",
+    "error": {
+      "type": "usage_limit_reached",
+      "code": "usage_limit_reached",
+      "message": "You've hit your usage limit again later."
+    },
+    "expectedCode": "insufficient_quota",
+    "expectedDeferredUsageLimit": true
+  },
+  {
+    "name": "typed daily provider 429",
+    "event": "response.failed",
+    "error": {
+      "type": "usage_limit_reached",
+      "code": "usage_limit_reached",
+      "message": "Daily usage limit exceeded. The upstream provider's daily Codex allowance is exhausted."
+    },
+    "expectedCode": "insufficient_quota",
+    "expectedDeferredUsageLimit": true,
+    "expectedPeriod": "Daily"
+  },
+  {
+    "name": "daily provider 403 with billing label",
+    "event": "response.failed",
+    "error": {
+      "type": "billing_error",
+      "message": "daily usage limit exceeded"
+    },
+    "expectedCode": "insufficient_quota",
+    "expectedDeferredUsageLimit": true,
+    "expectedPeriod": "Daily"
+  },
+  {
+    "name": "actual billing failure even with a daily limit notice",
+    "event": "response.failed",
+    "error": {
+      "type": "billing_error",
+      "message": "daily usage limit exceeded",
+      "additionalDetails": "Insufficient account balance"
+    },
+    "expectedCode": "insufficient_quota",
+    "expectedDeferredUsageLimit": false
+  },
+  {
+    "name": "daily provider 403 with explicit retry denial",
+    "event": "response.failed",
+    "error": {
+      "type": "billing_error",
+      "message": "daily usage limit exceeded",
+      "retryable": false
+    },
+    "expectedCode": "insufficient_quota",
+    "expectedDeferredUsageLimit": false
+  },
+  {
+    "name": "weekly provider 429 with a reset hint",
+    "event": "response.failed",
+    "error": {
+      "type": "usage_limit_reached",
+      "code": "usage_limit_reached",
+      "message": "Weekly usage limit reached. Please retry later."
+    },
+    "expectedCode": "insufficient_quota",
+    "expectedDeferredUsageLimit": true,
+    "expectedPeriod": "Weekly"
+  },
+  {
+    "name": "monthly provider 429 with a reset hint",
+    "event": "response.failed",
+    "error": {
+      "type": "usage_limit_reached",
+      "code": "usage_limit_reached",
+      "message": "Monthly usage limit reached. Please retry later."
+    },
+    "expectedCode": "insufficient_quota",
+    "expectedDeferredUsageLimit": true,
+    "expectedPeriod": "Monthly"
+  },
+  {
+    "name": "ambiguous SSE quota failure",
+    "event": "response.failed",
+    "error": { "code": "insufficient_quota", "message": "Quota exhausted." },
+    "expectedCode": "insufficient_quota",
+    "expectedDeferredUsageLimit": false
+  },
+  {
     "name": "ambiguous pending operation with dotted code",
     "event": "response.failed",
     "error": {

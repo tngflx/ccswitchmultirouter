@@ -4709,6 +4709,90 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
     expect(savedRoute).not.toHaveProperty("capabilities");
   });
 
+  it("saves collision-renamed credential aliases against their original provider rows", async () => {
+    const credentialRows = [
+      {
+        model: "wire--ccg-a",
+        upstreamModel: "wire",
+        apiKeyGroupId: "a",
+        apiKeyGroupGenerated: true,
+      },
+      {
+        model: "wire--codex-key-south-relay-b",
+        upstreamModel: "wire",
+        apiKeyGroupId: "b",
+        apiKeyGroupGenerated: true,
+      },
+    ];
+    const north: Provider = {
+      id: "north-relay",
+      name: "North Relay",
+      category: "custom",
+      settingsConfig: { modelCatalog: { models: credentialRows } },
+    };
+    const south: Provider = {
+      id: "south-relay",
+      name: "South Relay",
+      category: "custom",
+      settingsConfig: { modelCatalog: { models: credentialRows } },
+    };
+    const sources = [north, south];
+    const plan = withEnabledProviderRoute(
+      createDraftRoutingPlan(sources, sources),
+      north,
+    );
+
+    renderWorkspace(
+      React.createElement(CodexRouterWorkspacePage, {
+        providers: [north, south, plan],
+        isProxyRunning: true,
+        isCodexTakeoverActive: true,
+        activeProviderId: plan.id,
+        initialProviderId: plan.id,
+        initialTab: "routes",
+        onEditProvider: vi.fn(),
+        onDeletePlan: vi.fn(),
+        onCreateProvider: vi.fn(),
+      }),
+    );
+
+    const user = userEvent.setup();
+    await user.click(
+      screen.getByRole("button", { name: "Edit matching rules" }),
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Select all and enable" }),
+    );
+    await user.click(screen.getByRole("button", { name: "Save rules" }));
+
+    await waitFor(() => expect(providersApi.update).toHaveBeenCalledOnce());
+    const savedPlan = vi.mocked(providersApi.update).mock.calls[0][0];
+    const southRoute = readCodexRouting(savedPlan)?.routes?.find(
+      (route) => route.targetProviderId === south.id,
+    );
+    expect(southRoute).toMatchObject({
+      modelSelection: { mode: "all" },
+      aliases: {
+        "wire--ccg-a-south-relay": "wire--ccg-a",
+        "wire--codex-key-south-relay-b-south-relay":
+          "wire--codex-key-south-relay-b",
+      },
+    });
+    expect(
+      buildModelCatalogForRoutes(
+        savedPlan,
+        [southRoute!],
+        new Map([[south.id, south]]),
+      ).models.map(({ model, apiKeyGroupId }) => ({ model, apiKeyGroupId })),
+    ).toEqual([
+      { model: "wire--ccg-a-south-relay", apiKeyGroupId: "a" },
+      {
+        model: "wire--codex-key-south-relay-b-south-relay",
+        apiKeyGroupId: "b",
+      },
+    ]);
+  });
+
   it("keeps official route matching editable while authentication is inherited", async () => {
     const official: Provider = {
       id: "codex-official",
@@ -10864,6 +10948,49 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
     ).toEqual(["unique-model"]);
   });
 
+  it.each(["enabled", "excluded", "removed"])(
+    "keeps the saved group as owner when a new public row claims its name (%s target)",
+    (state) => {
+      const group = "wire--codex-key-sublyx-first";
+      const source: Provider = {
+        id: "sublyx",
+        name: "Sublyx",
+        settingsConfig: {
+          modelCatalog: {
+            models: [
+              { model: "Shared", upstreamModel: "other-wire" },
+              ...(state === "removed"
+                ? []
+                : [
+                    {
+                      model: group,
+                      upstreamModel: "wire",
+                      apiKeyGroupId: "first",
+                      enabled: state === "enabled",
+                    },
+                  ]),
+            ],
+          },
+        },
+      };
+      const route = {
+        id: "sublyx-route",
+        targetProviderId: source.id,
+        modelSelection: { mode: "all" as const },
+        aliases: { shared: group },
+      };
+      const models = buildModelCatalogForRoutes(
+        createDraftRoutingPlan([], []),
+        [route],
+        new Map([[source.id, source]]),
+      ).models;
+      expect(models.map((row) => [row.model, row.upstreamModel])).toEqual([
+        ["Shared-sublyx", "other-wire"],
+        ...(state === "enabled" ? [["shared", "wire"]] : []),
+      ]);
+    },
+  );
+
   it("rejects a v2 projection with an ambiguous include or selected alias owner", () => {
     const source: Provider = {
       id: "shared-wire-source",
@@ -12025,7 +12152,7 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
     });
   });
 
-  it("keeps request health and stream retry activity in dedicated status views", async () => {
+  it("links from Codex Status to the main Cockpit Dashboard", async () => {
     const source: Provider = {
       id: "status-observability-source",
       name: "Status observability source",
@@ -12038,6 +12165,7 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
       createDraftRoutingPlan([source], [source]),
       source,
     );
+    const onOpenCockpitDashboard = vi.fn();
 
     renderWorkspace(
       React.createElement(CodexRouterWorkspacePage, {
@@ -12047,42 +12175,30 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
         activeProviderId: plan.id,
         initialProviderId: plan.id,
         initialTab: "status",
+        onOpenCockpitDashboard,
         onEditProvider: vi.fn(),
         onDeletePlan: vi.fn(),
         onCreateProvider: vi.fn(),
       }),
     );
 
-    expect(
-      screen.queryByText("Live stream retry activity"),
-    ).not.toBeInTheDocument();
+    const user = userEvent.setup();
+    expect(screen.queryByTestId("stream-retry-activity-panel")).toBeNull();
     expect(
       screen.queryByTestId("stream-retry-header-toggle"),
     ).not.toBeInTheDocument();
+    expect(screen.queryByText("Total proxy requests")).not.toBeInTheDocument();
+    expect(screen.queryByText("Latest error")).not.toBeInTheDocument();
 
-    await userEvent.setup().click(
+    await user.click(
       screen.getByRole("button", {
-        name: /request health|settings\.requestHealth\.title/i,
+        name: /cockpit dashboard|cockpitDashboard\.title/i,
       }),
     );
 
-    await waitFor(() =>
-      expect(proxyApi.getRequestHealthDiagnostics).toHaveBeenCalledOnce(),
-    );
-    expect(
-      screen.getByText(
-        /request size and history|settings\.requestHealth\.monitoring/i,
-      ),
-    ).toBeInTheDocument();
-
-    await userEvent
-      .setup()
-      .click(screen.getByRole("button", { name: /Live reconnect activity/i }));
-
-    expect(screen.getAllByText("Live stream retry activity")).toHaveLength(1);
-    expect(screen.getAllByTestId("stream-retry-activity-panel")).toHaveLength(
-      1,
-    );
+    expect(onOpenCockpitDashboard).toHaveBeenCalledOnce();
+    expect(proxyApi.getRequestHealthDiagnostics).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("stream-retry-activity-panel")).toBeNull();
   });
 
   // 当本地代理、Codex 接管、当前方案路由和最新真实转发都成功时，
@@ -12712,7 +12828,7 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
         }),
       );
     expectLogsEnabled(true);
-    await user.click(screen.getByRole("button", { name: /Stream retry/i }));
+    await user.click(screen.getByRole("button", { name: /^Routing/ }));
     expectLogsEnabled(false);
     await user.click(screen.getByRole("button", { name: /^Protocol/ }));
     expectLogsEnabled(true);

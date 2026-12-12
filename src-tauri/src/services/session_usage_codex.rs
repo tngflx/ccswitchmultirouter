@@ -1231,6 +1231,57 @@ fn token_snapshot_source(payload: &serde_json::Value) -> Option<String> {
         .and_then(serde_json::Value::as_str)
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
+        .or_else(|| {
+            payload
+                .get("response_id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        })
+}
+
+/// Normalize current per-response records to the legacy token_count shape.
+/// `usage` is the exact response increment and `thread_token_usage` is the
+/// cumulative thread baseline used for duplicate and reset handling.
+fn normalize_token_usage_record(value: serde_json::Value) -> serde_json::Value {
+    if value.get("type").and_then(serde_json::Value::as_str) != Some("token_usage_record") {
+        return value;
+    }
+    let Some(payload) = value
+        .get("payload")
+        .and_then(serde_json::Value::as_object)
+        .cloned()
+    else {
+        return value;
+    };
+    let mut normalized = value;
+    normalized["type"] = serde_json::Value::String("event_msg".to_string());
+    let Some(normalized_payload) = normalized
+        .get_mut("payload")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return normalized;
+    };
+    let usage = payload
+        .get("usage")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let thread_usage = payload
+        .get("thread_token_usage")
+        .cloned()
+        .unwrap_or_else(|| usage.clone());
+    let mut info = serde_json::Map::new();
+    info.insert("total_token_usage".to_string(), thread_usage);
+    info.insert("last_token_usage".to_string(), usage);
+    if let Some(model) = payload.get("model") {
+        info.insert("model".to_string(), model.clone());
+    }
+    normalized_payload.insert(
+        "type".to_string(),
+        serde_json::Value::String("token_count".to_string()),
+    );
+    normalized_payload.insert("info".to_string(), serde_json::Value::Object(info));
+    normalized
 }
 
 /// A derived lookup snapshot, never a second persisted source of truth. Load
@@ -1874,9 +1925,10 @@ fn parse_codex_file(
         }
 
         let is_event_msg = line.contains("\"event_msg\"");
+        let is_token_usage_record = line.contains("\"token_usage_record\"");
         let is_turn_context = line.contains("\"turn_context\"");
         let is_session_meta = line.contains("\"session_meta\"");
-        if !is_event_msg && !is_turn_context && !is_session_meta {
+        if !is_event_msg && !is_token_usage_record && !is_turn_context && !is_session_meta {
             continue;
         }
         if is_event_msg
@@ -1890,6 +1942,7 @@ fn parse_codex_file(
             Ok(value) => value,
             Err(_) => continue,
         };
+        let value = normalize_token_usage_record(value);
         let Some(event_type) = value.get("type").and_then(serde_json::Value::as_str) else {
             continue;
         };
@@ -2116,18 +2169,20 @@ fn parse_codex_incremental_line(
         return None;
     }
     let is_event_msg = line.contains("\"event_msg\"");
+    let is_token_usage_record = line.contains("\"token_usage_record\"");
     let is_turn_context = line.contains("\"turn_context\"");
     let is_session_meta = line.contains("\"session_meta\"");
-    let skips_literal_types = (!is_event_msg && !is_turn_context && !is_session_meta)
-        || (is_event_msg
-            && !line.contains("\"token_count\"")
-            && !line.contains("\"thread_settings_applied\""));
+    let skips_literal_types =
+        (!is_event_msg && !is_token_usage_record && !is_turn_context && !is_session_meta)
+            || (is_event_msg
+                && !line.contains("\"token_count\"")
+                && !line.contains("\"thread_settings_applied\""));
     // JSON may escape letters inside a discriminator. A raw miss cannot
     // exclude those records from continuation accounting.
     if skips_literal_types && !line.contains("\\u") {
         return None;
     }
-    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    let value = normalize_token_usage_record(serde_json::from_str(line).ok()?);
     let event_type = value.get("type")?.as_str()?;
     match event_type {
         "session_meta" if !state.root_meta_seen => {
@@ -3577,6 +3632,58 @@ fn sync_codex_append(
     Ok(result)
 }
 
+/// Compressed rollouts are immutable snapshots. Decode them into an OS
+/// temporary file for the existing parser, then remove byte checkpoints so a
+/// future pass cannot treat compressed-byte offsets as JSONL offsets.
+fn sync_compressed_codex_file(
+    db: &Database,
+    file_path: &Path,
+    rollout_index: &RolloutIndex,
+    pass: &mut CodexSyncPass,
+) -> Result<CodexFileSyncResult, AppError> {
+    let source = fs::File::open(file_path)
+        .map_err(|e| AppError::Config(format!("无法打开压缩 Codex rollout: {e}")))?;
+    let mut decoder = zstd::stream::read::Decoder::new(source)
+        .map_err(|e| AppError::Config(format!("无法解压 Codex rollout: {e}")))?;
+    let temp_dir = tempfile::tempdir()
+        .map_err(|e| AppError::Config(format!("无法创建 Codex rollout 临时目录: {e}")))?;
+    let name = file_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("rollout.jsonl.zst")
+        .strip_suffix(".zst")
+        .unwrap_or("rollout.jsonl");
+    let decoded = temp_dir.path().join(name);
+    let mut output = fs::File::create(&decoded)
+        .map_err(|e| AppError::Config(format!("无法创建解压 Codex rollout: {e}")))?;
+    std::io::copy(&mut decoder, &mut output)
+        .map_err(|e| AppError::Config(format!("无法读取压缩 Codex rollout: {e}")))?;
+    drop(output);
+
+    let result = sync_single_codex_file(db, &decoded, rollout_index, pass)?;
+    let source_path = file_path.to_string_lossy().to_string();
+    let decoded_path = decoded.to_string_lossy().to_string();
+    let conn = lock_conn!(db.conn);
+    conn.execute(
+        "UPDATE codex_usage_sessions SET file_path=?1 WHERE file_path=?2",
+        rusqlite::params![source_path, decoded_path],
+    )
+    .map_err(|e| AppError::Database(format!("更新压缩 Codex 会话路径失败: {e}")))?;
+    conn.execute(
+        "DELETE FROM codex_usage_file_checkpoints WHERE file_path=?1",
+        [&decoded_path],
+    )
+    .map_err(|e| AppError::Database(format!("清理压缩 Codex checkpoint 失败: {e}")))?;
+    conn.execute(
+        "DELETE FROM session_log_sync WHERE file_path=?1",
+        [&decoded_path],
+    )
+    .map_err(|e| AppError::Database(format!("清理压缩 Codex cursor 失败: {e}")))?;
+    pass.remove_checkpoint(&decoded_path);
+    pass.remove_cursor(&decoded_path);
+    Ok(result)
+}
+
 /// Only the first accepted session_meta can classify a rollout as paginated.
 /// Inspect that record with the same parser and complete-line boundary as
 /// import. A migrated checkpoint can describe an ordinary resumed rollout.
@@ -3641,6 +3748,9 @@ fn sync_single_codex_file(
     rollout_index: &RolloutIndex,
     pass: &mut CodexSyncPass,
 ) -> Result<CodexFileSyncResult, AppError> {
+    if file_path.to_string_lossy().ends_with(".jsonl.zst") {
+        return sync_compressed_codex_file(db, file_path, rollout_index, pass);
+    }
     let file_path_str = file_path.to_string_lossy().to_string();
 
     // 获取文件元数据
@@ -9340,5 +9450,29 @@ mod tests {
             None => std::env::remove_var("CC_SWITCH_TEST_HOME"),
         }
         Ok(())
+    }
+
+    #[test]
+    fn current_token_usage_record_is_counted_once_and_repeated_snapshots_are_deduped() {
+        let path = PathBuf::from("rollout-019cc369-bd7c-7891-b371-7b20b4fe0b18.jsonl");
+        let mut state = CodexParserState::initial(thread_id_from_filename(&path));
+        let first = serde_json::json!({
+            "timestamp": "2026-07-10T03:00:01Z",
+            "type": "token_usage_record",
+            "payload": {
+                "usage": {"input_tokens": 100, "cached_input_tokens": 20, "output_tokens": 10, "total_tokens": 110},
+                "thread_token_usage": {"input_tokens": 100, "cached_input_tokens": 20, "output_tokens": 10, "total_tokens": 110},
+                "response_id": "resp-1",
+                "model": "gpt-5-codex"
+            }
+        }).to_string();
+        let first_event =
+            parse_codex_incremental_line(&path, &mut state, &first, 1).expect("first usage");
+        let second_event =
+            parse_codex_incremental_line(&path, &mut state, &first, 2).expect("repeat usage");
+        assert_eq!(first_event.delta.input, 100);
+        assert_eq!(first_event.delta.cached_input, 20);
+        assert_eq!(first_event.delta.output, 10);
+        assert!(second_event.delta.is_zero());
     }
 }

@@ -8,7 +8,10 @@
 
 use super::{
     handler_context::RequestContext,
-    providers::{codex_terminal, streaming_retry},
+    providers::{
+        codex_terminal::{self, usage_limit_facts, UsageLimitPeriod},
+        streaming_retry,
+    },
     response_processor::read_decoded_body,
     server::ProxyState,
     sse::{strip_sse_field, SseBlocks},
@@ -171,13 +174,13 @@ pub(crate) async fn run_profile(
     let cancellation = ActiveRunCancellation::register(&run.id);
     persist_run(&state.db, &run)?;
     let response = cancellation
-        .wait_for(execute_profile_request(
+        .wait_for(Box::pin(execute_profile_request(
             state,
             &profile,
             request,
             outer_protocol,
             &mut run,
-        ))
+        )))
         .await;
     finish_profile_run(&state.db, &mut run, response)
 }
@@ -201,12 +204,12 @@ async fn execute_profile_request(
     let same_protocol_worker = profile.worker.app_type == outer_protocol;
     if has_tools && !same_protocol_worker {
         record_stage(state, run, "tool_request_fallback", Some("worker"))?;
-        let fallback = bounded_fallback(
+        let fallback = Box::pin(bounded_fallback(
             state,
             profile,
             request,
             "Tool-bearing orchestration requests require the worker and client to use the same protocol",
-        )
+        ))
         .await;
         run.status = if fallback.is_ok() {
             "fallback".to_string()
@@ -216,10 +219,10 @@ async fn execute_profile_request(
         return fallback;
     }
 
-    let result = tokio::time::timeout(
+    let result = Box::pin(tokio::time::timeout(
         Duration::from_secs(profile.budget.timeout_seconds),
         execute_profile(state, profile, original_body, headers, outer_protocol, run),
-    )
+    ))
     .await;
 
     match result {
@@ -248,16 +251,20 @@ async fn execute_profile_request(
             response
         }
         Ok(Err(failure)) => {
-            let response = finish_profile_failure(failure, &profile.failure_fallback, || async {
-                record_stage(state, run, "direct_fallback_started", Some("worker"))?;
-                bounded_fallback(
-                    state,
-                    profile,
-                    request,
-                    "A bounded orchestration stage did not finish",
-                )
-                .await
-            })
+            let response = Box::pin(finish_profile_failure(
+                failure,
+                &profile.failure_fallback,
+                || async {
+                    record_stage(state, run, "direct_fallback_started", Some("worker"))?;
+                    bounded_fallback(
+                        state,
+                        profile,
+                        request,
+                        "A bounded orchestration stage did not finish",
+                    )
+                    .await
+                },
+            ))
             .await;
             run.status = if response.is_ok() {
                 "fallback"
@@ -862,53 +869,52 @@ fn role_failure_error(event: &str, payload: &Value) -> ProxyError {
     let code = codex_terminal::terminal_error_code(event, payload);
     // Preserve only normalized evidence: the provider's message and response
     // body may contain sensitive role content and are never needed by fallback.
-    let (status, code, message, retryable) =
-        if let Some(period) = codex_terminal::deferred_usage_limit_period(event, payload) {
-            let code = match period {
-                "daily" => "daily_usage_limit_exceeded",
-                "weekly" => "weekly_usage_limit_exceeded",
-                "monthly" => "monthly_usage_limit_exceeded",
-                _ => "usage_limit_reached",
-            };
-            (429, code, "Upstream role reached its usage limit", false)
-        } else if code.is_none() && codex_terminal::is_retryable_usage_limit_payload(payload) {
-            (
-                429,
-                "usage_limit_reached",
-                "Upstream role reached its usage limit. Try again later.",
-                true,
-            )
-        } else if codex_terminal::is_deferred_usage_limit(event, payload) {
-            (
-                429,
-                "usage_limit_reached",
-                "Upstream role reached its usage limit",
-                false,
-            )
-        } else if let Some(code) = code {
-            let status = match code {
-                "authentication_error" => 401,
-                "permission_denied" => 403,
-                _ => 422,
-            };
-            (status, code, "Upstream role did not complete", false)
-        } else if codex_terminal::explicit_retry_decision(payload) == Some(true)
-            || streaming_retry::is_capacity_error_payload(payload, None)
-        {
-            (
-                503,
-                "role_retryable_error",
-                "Upstream role did not complete",
-                true,
-            )
-        } else {
-            (
-                422,
-                "role_terminal_error",
-                "Upstream role did not complete",
-                false,
-            )
+    let facts = usage_limit_facts(event, payload);
+    let (status, code, message, retryable) = if let Some(period) = facts.period {
+        let code = match period {
+            UsageLimitPeriod::Daily => "daily_usage_limit_exceeded",
+            UsageLimitPeriod::Weekly => "weekly_usage_limit_exceeded",
+            UsageLimitPeriod::Monthly => "monthly_usage_limit_exceeded",
         };
+        (429, code, "Upstream role reached its usage limit", false)
+    } else if code.is_none() && facts.temporary {
+        (
+            429,
+            "usage_limit_reached",
+            "Upstream role reached its usage limit. Try again later.",
+            true,
+        )
+    } else if facts.deferred_typed {
+        (
+            429,
+            "usage_limit_reached",
+            "Upstream role reached its usage limit",
+            false,
+        )
+    } else if let Some(code) = code {
+        let status = match code {
+            "authentication_error" => 401,
+            "permission_denied" => 403,
+            _ => 422,
+        };
+        (status, code, "Upstream role did not complete", false)
+    } else if facts.retry_decision == Some(true)
+        || streaming_retry::is_capacity_error_payload(payload, None)
+    {
+        (
+            503,
+            "role_retryable_error",
+            "Upstream role did not complete",
+            true,
+        )
+    } else {
+        (
+            422,
+            "role_terminal_error",
+            "Upstream role did not complete",
+            false,
+        )
+    };
     // Only include a positive retry flag. Synthesizing `false` for a known
     // usage-limit response would block manual recovery in the shared policy.
     let mut error = json!({"code": code, "message": message});
@@ -1798,6 +1804,39 @@ data: {"error":{"type":"permission_denied","message":"sensitive placeholder"}}"#
             parse_role_value(ModelApp::Codex, &headers, &pending),
             Err(ProxyError::ResponsePending(_))
         ));
+    }
+
+    #[test]
+    fn profile_role_period_failures_keep_the_canonical_period_code() {
+        let headers = HeaderMap::new();
+        for (message, expected) in [
+            ("Daily usage limit exceeded.", "daily_usage_limit_exceeded"),
+            ("Weekly usage limit reached.", "weekly_usage_limit_exceeded"),
+            (
+                "Monthly usage limit reached.",
+                "monthly_usage_limit_exceeded",
+            ),
+        ] {
+            let raw = format!(r#"{{"status":"failed","error":{{"message":"{message}"}}}}"#);
+            let error = parse_role_value(
+                ModelApp::Codex,
+                &headers,
+                &Bytes::from(raw.as_bytes().to_vec()),
+            )
+            .unwrap_err();
+            let ProxyError::UpstreamError {
+                status,
+                body: Some(body),
+            } = error
+            else {
+                panic!("period failure must be an upstream error: {error:?}");
+            };
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+            assert!(
+                body.contains(&format!("\"code\":\"{expected}\"")),
+                "lost the period code in {body}"
+            );
+        }
     }
 
     #[tokio::test]

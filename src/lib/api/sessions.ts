@@ -16,6 +16,7 @@ export interface PurgeArchivedSessionsResult {
   attempted: number;
   deleted: number;
   failed: number;
+  /** Kept for compatibility with older native responses. Native failures are in errors. */
   indexCleanupWarnings: number;
   errors: string[];
 }
@@ -35,9 +36,22 @@ export interface CodexBackupPreview {
   }[];
 }
 
+export interface CodexSessionHandoverResult {
+  newThreadId: string;
+  handoffTurnId: string;
+  debugPort: number;
+  targetId: string;
+}
+
 export const sessionsApi = {
   async list(): Promise<SessionMeta[]> {
     return await invoke("list_sessions");
+  },
+
+  async createCodexSessionHandover(
+    threadId: string,
+  ): Promise<CodexSessionHandoverResult> {
+    return await invoke("create_codex_session_handover", { threadId });
   },
 
   async getMessages(

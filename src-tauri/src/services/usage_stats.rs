@@ -266,6 +266,8 @@ pub struct RequestLogDetail {
     pub output_tokens: u32,
     pub cache_read_tokens: u32,
     pub cache_creation_tokens: u32,
+    #[serde(default)]
+    pub usage_unavailable: bool,
     /// Internal storage semantics; omitted from the UI/API payload.
     #[serde(skip)]
     pub input_token_semantics: i64,
@@ -288,15 +290,15 @@ pub struct RequestLogDetail {
     pub pricing_model: Option<String>,
 }
 
-/// 把 26 列的查询结果映射为 `RequestLogDetail`。
+/// 把 27 列的查询结果映射为 `RequestLogDetail`。
 ///
-/// 调用方的 SELECT **必须**按以下顺序返回 26 列：
+/// 调用方的 SELECT **必须**按以下顺序返回 27 列：
 /// `request_id, provider_id, provider_name, app_type, model, request_model,
 ///  cost_multiplier, input_tokens, output_tokens, cache_read_tokens,
 ///  cache_creation_tokens, input_cost_usd, output_cost_usd, cache_read_cost_usd,
 ///  cache_creation_cost_usd, total_cost_usd, is_streaming, latency_ms,
 ///  first_token_ms, duration_ms, status_code, error_message, created_at,
-///  data_source, pricing_model, input_token_semantics`
+///  data_source, pricing_model, input_token_semantics, usage_unavailable`
 ///
 /// 不需要 provider_name 时（如 backfill）SELECT `NULL AS provider_name` 占位即可。
 fn row_to_request_log_detail(row: &rusqlite::Row<'_>) -> rusqlite::Result<RequestLogDetail> {
@@ -329,6 +331,7 @@ fn row_to_request_log_detail(row: &rusqlite::Row<'_>) -> rusqlite::Result<Reques
         data_source: row.get(23)?,
         pricing_model: row.get(24)?,
         input_token_semantics: row.get::<_, i64>(25)?,
+        usage_unavailable: row.get(26)?,
     })
 }
 
@@ -533,6 +536,13 @@ fn dedup_model_match_sql(proxy_alias: &str, session_model: &str) -> String {
 }
 
 pub(crate) fn effective_usage_log_filter(log_alias: &str) -> String {
+    // Keep proven requests with unreadable usage visible in Request Logs. They
+    // cannot supply tokens or a cost, and may have an imported accounting row.
+    let request_filter = effective_request_log_filter(log_alias);
+    format!("{log_alias}.usage_unavailable = 0 AND {request_filter}")
+}
+
+fn effective_request_log_filter(log_alias: &str) -> String {
     let data_source = data_source_expr(log_alias);
     let proxy_data_source = data_source_expr("proxy_dedup");
     let app_type_match =
@@ -546,6 +556,7 @@ pub(crate) fn effective_usage_log_filter(log_alias: &str) -> String {
                 FROM proxy_request_logs proxy_dedup
                 WHERE {proxy_data_source} = 'proxy'
                   AND {app_type_match}
+                  AND proxy_dedup.usage_unavailable = 0
                   AND proxy_dedup.status_code >= 200
                   AND proxy_dedup.status_code < 300
                   AND proxy_dedup.input_tokens = {log_alias}.input_tokens
@@ -615,6 +626,7 @@ static MATCHING_PROXY_USAGE_LOG_SQL: LazyLock<String> = LazyLock::new(|| {
             FROM proxy_request_logs l
             WHERE {l_data_source} = 'proxy'
               AND {app_type_match}
+              AND l.usage_unavailable = 0
               AND l.status_code >= 200
               AND l.status_code < 300
               AND l.input_tokens = ?3
@@ -3040,7 +3052,7 @@ impl Database {
     ) -> Result<PaginatedLogs, AppError> {
         let conn = lock_conn!(self.conn);
 
-        let mut conditions = vec![effective_usage_log_filter("l")];
+        let mut conditions = vec![effective_request_log_filter("l")];
         let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
 
         if let Some(ref app_type) = filters.app_type {
@@ -3105,7 +3117,7 @@ impl Database {
                     l.input_cost_usd, l.output_cost_usd, l.cache_read_cost_usd, l.cache_creation_cost_usd, l.total_cost_usd,
                     l.is_streaming, l.latency_ms, l.first_token_ms, l.duration_ms,
                     l.status_code, l.error_message, l.created_at, l.data_source, l.pricing_model,
-                    l.input_token_semantics
+                    l.input_token_semantics, l.usage_unavailable
              FROM proxy_request_logs l
              LEFT JOIN providers p ON l.provider_id = p.id AND l.app_type = p.app_type
              {where_clause}
@@ -3145,11 +3157,11 @@ impl Database {
         let detail_sql = format!(
             "SELECT l.request_id, l.provider_id, {detail_pname} as provider_name, l.app_type, l.model,
                     l.request_model, l.cost_multiplier,
-                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
-                    input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd,
-                    is_streaming, latency_ms, first_token_ms, duration_ms,
-                    status_code, error_message, created_at, l.data_source, l.pricing_model,
-                    l.input_token_semantics
+                    l.input_tokens, l.output_tokens, l.cache_read_tokens, l.cache_creation_tokens,
+                    l.input_cost_usd, l.output_cost_usd, l.cache_read_cost_usd, l.cache_creation_cost_usd, l.total_cost_usd,
+                    l.is_streaming, l.latency_ms, l.first_token_ms, l.duration_ms,
+                    l.status_code, l.error_message, l.created_at, l.data_source, l.pricing_model,
+                    l.input_token_semantics, l.usage_unavailable
              FROM proxy_request_logs l
              LEFT JOIN providers p ON l.provider_id = p.id AND l.app_type = p.app_type
              WHERE l.request_id = ?"
@@ -3337,9 +3349,10 @@ impl Database {
                         input_cost_usd, output_cost_usd, cache_read_cost_usd,
                         cache_creation_cost_usd, total_cost_usd, is_streaming, latency_ms,
                         first_token_ms, duration_ms, status_code, error_message, created_at,
-                        data_source, pricing_model, input_token_semantics
+                        data_source, pricing_model, input_token_semantics, usage_unavailable
              FROM proxy_request_logs
              WHERE CAST(total_cost_usd AS REAL) <= 0
+                AND usage_unavailable = 0
                AND (input_tokens > 0 OR output_tokens > 0
                     OR cache_read_tokens > 0 OR cache_creation_tokens > 0)";
 
@@ -3397,7 +3410,7 @@ impl Database {
             || log.cache_read_tokens > 0
             || log.cache_creation_tokens > 0;
 
-        if has_cost || !has_usage {
+        if log.usage_unavailable || has_cost || !has_usage {
             return Ok(false);
         }
 
@@ -3471,7 +3484,15 @@ impl Database {
                  output_cost_usd = ?2,
                  cache_read_cost_usd = ?3,
                  cache_creation_cost_usd = ?4,
-                 total_cost_usd = ?5
+                 total_cost_usd = ?5,
+                 codex_effort_telemetry = CASE
+                     WHEN json_valid(codex_effort_telemetry) THEN
+                         CASE WHEN json_type(codex_effort_telemetry) = 'object'
+                             THEN json_set(codex_effort_telemetry, '$.estimatedCostAvailable', json('true'))
+                             ELSE codex_effort_telemetry
+                         END
+                     ELSE codex_effort_telemetry
+                 END
              WHERE request_id = ?6",
             params![
                 input_cost,
@@ -3961,10 +3982,67 @@ mod tests {
                 cache_creation_tokens INTEGER NOT NULL,
                 status_code INTEGER NOT NULL,
                 created_at INTEGER NOT NULL,
-                data_source TEXT
+                data_source TEXT,
+                usage_unavailable INTEGER NOT NULL DEFAULT 0
             )",
             [],
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn completed_requests_with_unavailable_usage_remain_visible_without_polluting_totals(
+    ) -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let now = chrono::Utc::now().timestamp();
+        {
+            let conn = lock_conn!(db.conn);
+            for (id, source, input_tokens, output_tokens, unavailable) in [
+                ("unavailable", "proxy", 0, 0, true),
+                ("reported", "proxy", 10, 5, false),
+                ("imported", "codex_session", 0, 0, false),
+            ] {
+                conn.execute(
+                    "INSERT INTO proxy_request_logs (
+                        request_id, provider_id, app_type, model, data_source, created_at,
+                        status_code, input_tokens, output_tokens, latency_ms, usage_unavailable
+                     ) VALUES (?1, 'provider', 'codex', 'model', ?2, ?3, 200, ?4, ?5, 12, ?6)",
+                    params![id, source, now, input_tokens, output_tokens, unavailable],
+                )?;
+            }
+            assert!(!has_matching_proxy_usage_log(
+                &conn,
+                &DedupKey {
+                    app_type: "codex",
+                    model: "model",
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0,
+                    created_at: now,
+                }
+            )?);
+        }
+
+        let page = db.get_request_logs(&LogFilters::default(), 0, 10)?;
+        assert_eq!(page.total, 3);
+        let unavailable = page
+            .data
+            .iter()
+            .find(|row| row.request_id == "unavailable")
+            .unwrap();
+        assert!(unavailable.usage_unavailable);
+        assert_eq!(unavailable.status_code, 200);
+        let detail = db.get_request_detail("unavailable")?.unwrap();
+        assert!(detail.usage_unavailable);
+        assert_eq!(detail.latency_ms, 12);
+        let reported = db.get_request_detail("reported")?.unwrap();
+        assert!(!reported.usage_unavailable);
+        assert_eq!(reported.output_tokens, 5);
+
+        let summary = db.get_usage_summary(None, None, Some("codex"), None, None)?;
+        assert_eq!(summary.total_requests, 2);
+        assert_eq!(summary.total_output_tokens, 5);
         Ok(())
     }
 
@@ -5153,6 +5231,76 @@ mod tests {
         assert_eq!(output_cost, "30.000000");
         assert_eq!(total_cost, "35.000000");
 
+        Ok(())
+    }
+
+    #[test]
+    fn backfill_marks_known_zero_cockpit_cost_without_replacing_telemetry() -> Result<(), AppError>
+    {
+        let db = Database::memory()?;
+        {
+            let conn = lock_conn!(db.conn);
+            for (request_id, telemetry) in [
+                (
+                    "measured",
+                    Some(
+                        r#"{"protocol":"responses","requestedEffort":"high","estimatedCostAvailable":false}"#,
+                    ),
+                ),
+                ("malformed", Some("invalid telemetry")),
+                ("old", None),
+            ] {
+                insert_usage_log(
+                    &conn,
+                    request_id,
+                    "codex",
+                    "provider",
+                    "zero-cost-model",
+                    "proxy",
+                    1000,
+                    1,
+                    1,
+                    0,
+                    0,
+                    200,
+                    "0",
+                )?;
+                conn.execute(
+                    "UPDATE proxy_request_logs SET codex_effort_telemetry = ?1 WHERE request_id = ?2",
+                    params![telemetry, request_id],
+                )?;
+            }
+        }
+        assert_eq!(db.backfill_missing_usage_costs()?, 0);
+        {
+            let conn = lock_conn!(db.conn);
+            conn.execute(
+                "INSERT INTO model_pricing (model_id, display_name, input_cost_per_million, output_cost_per_million)
+                 VALUES ('zero-cost-model', 'Zero cost model', '0', '0')",
+                [],
+            )?;
+        }
+        assert_eq!(db.backfill_missing_usage_costs()?, 3);
+        assert_eq!(db.backfill_missing_usage_costs()?, 0);
+        let conn = lock_conn!(db.conn);
+        let (cost, measured): (String, String) = conn.query_row(
+            "SELECT total_cost_usd, codex_effort_telemetry FROM proxy_request_logs WHERE request_id = 'measured'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(cost, "0.000000");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&measured).unwrap(),
+            serde_json::json!({"protocol": "responses", "requestedEffort": "high", "estimatedCostAvailable": true}),
+        );
+        for (request_id, expected) in [("malformed", Some("invalid telemetry")), ("old", None)] {
+            let telemetry: Option<String> = conn.query_row(
+                "SELECT codex_effort_telemetry FROM proxy_request_logs WHERE request_id = ?1",
+                [request_id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(telemetry.as_deref(), expected);
+        }
         Ok(())
     }
 

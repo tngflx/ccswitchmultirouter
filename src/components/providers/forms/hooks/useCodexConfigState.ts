@@ -16,6 +16,10 @@ import {
 import { normalizeTomlText } from "@/utils/textNormalization";
 import { normalizeModelIdentityMetadata } from "@/lib/modelIdentities";
 import {
+  codexApiKeyGroupBinding,
+  readCodexApiKeyGroups,
+} from "@/lib/codexApiKeyGroup";
+import {
   normalizeCodexReasoning,
   readCodexCatalogSettings,
 } from "@/lib/codexCatalogSchema";
@@ -170,6 +174,7 @@ export function extractCodexCatalogModels(
 
   return rawCatalogModels
     .map((item: any) => {
+      const model = typeof item?.model === "string" ? item.model : "";
       // 原生 Responses profile 的隐藏字段不在行 UI 暴露，但必须 load -> save
       // 原样保留，避免编辑 MiniMax/MiMo 等 preset 后丢失官方 catalog 能力。
       const supportsParallelToolCalls =
@@ -282,8 +287,9 @@ export function extractCodexCatalogModels(
             : undefined;
 
       return {
-        model: typeof item?.model === "string" ? item.model : "",
+        model,
         ...normalizeModelIdentityMetadata(item ?? {}),
+        ...codexApiKeyGroupBinding({ ...item, model }),
         ...(enabled !== undefined ? { enabled } : {}),
         ...(upstreamModel ? { upstreamModel } : {}),
         ...(displayName ? { displayName } : {}),
@@ -355,16 +361,7 @@ function readInitialCodexState(
   const configString =
     typeof settingsConfig.config === "string" ? settingsConfig.config : "";
   const modelCatalog = readCodexCatalogSettings(settingsConfig);
-  const apiKeyGroups = Array.isArray(settingsConfig.codexApiKeyGroups)
-    ? settingsConfig.codexApiKeyGroups.filter(
-        (group): group is CodexApiKeyGroup =>
-          Boolean(
-            group &&
-            typeof group === "object" &&
-            Array.isArray((group as { apiKeys?: unknown }).apiKeys),
-          ),
-      )
-    : [];
+  const apiKeyGroups = readCodexApiKeyGroups(settingsConfig);
 
   return {
     authString: JSON.stringify(auth, null, 2),

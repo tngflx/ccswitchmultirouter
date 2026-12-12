@@ -82,14 +82,13 @@ function emptyRuntimeRefresh(): CodexRuntimeRefreshWorkflow {
 function attentionKeyForReport(
   next: CodexConfigConsistencyReport,
 ): string | null {
-  return next.state === "external_drift" && next.actualFingerprint
-    ? `drift:${next.actualFingerprint}`
-    : next.runtimeActivation?.state === "restart_required"
-      ? `runtime:${next.runtimeActivation.appServerStartedAt ?? "unknown"}:${next.runtimeActivation.configModifiedAt ?? "unknown"}`
-      : null;
+  const needsAttention =
+    (next.state === "external_drift" && Boolean(next.actualFingerprint)) ||
+    next.runtimeActivation?.state === "restart_required";
+  return needsAttention ? reportEvidenceKey(next) : null;
 }
 
-function historyEvidenceKey(report: CodexConfigConsistencyReport): string {
+function reportEvidenceKey(report: CodexConfigConsistencyReport): string {
   return JSON.stringify([
     report.state,
     report.reason,
@@ -99,6 +98,7 @@ function historyEvidenceKey(report: CodexConfigConsistencyReport): string {
     report.runtimeActivation?.state,
     report.runtimeActivation?.appServerStartedAt,
     report.runtimeActivation?.configModifiedAt,
+    report.runtimeActivation?.reason,
   ]);
 }
 
@@ -110,7 +110,9 @@ export function useCodexConfigConsistency(): CodexConfigConsistencyState {
   const [error, setError] = useState<string | null>(null);
   const [refresh, setRefresh] =
     useState<CodexRuntimeRefreshWorkflow>(emptyRuntimeRefresh);
-  const seenFingerprintsRef = useRef(new Set<string>());
+  const reportRevisionRef = useRef(0);
+  const pendingConfigActionRef = useRef<number | null>(null);
+  const lastAttentionRef = useRef<string | null>(null);
   const seenHistoryDamageRef = useRef(new Set<string>());
   const dismissedAttentionRef = useRef<string | null>(null);
   const runtimeRefreshActiveRef = useRef(false);
@@ -122,6 +124,8 @@ export function useCodexConfigConsistency(): CodexConfigConsistencyState {
     if (runtimeRefreshActiveRef.current) return;
     const attentionKey = attentionKeyForReport(next);
     if (!attentionKey) {
+      reportRevisionRef.current += 1;
+      lastAttentionRef.current = null;
       dismissedAttentionRef.current = null;
       setReport(null);
       setError(null);
@@ -134,8 +138,9 @@ export function useCodexConfigConsistency(): CodexConfigConsistencyState {
     ) {
       dismissedAttentionRef.current = null;
     }
-    if (seenFingerprintsRef.current.has(attentionKey)) return;
-    seenFingerprintsRef.current.add(attentionKey);
+    if (lastAttentionRef.current === attentionKey) return;
+    reportRevisionRef.current += 1;
+    lastAttentionRef.current = attentionKey;
     setError(null);
     setReport(next);
   }, []);
@@ -225,11 +230,18 @@ export function useCodexConfigConsistency(): CodexConfigConsistencyState {
       null;
     const inspect = async () => {
       if (runtimeRefreshActiveRef.current) return;
-      if (requestPending) return;
+      if (requestPending || pendingConfigActionRef.current !== null) return;
       requestPending = true;
+      const revision = reportRevisionRef.current;
       try {
         const next = await codexConfigConsistencyApi.inspect();
-        if (!active) return;
+        if (
+          !active ||
+          runtimeRefreshActiveRef.current ||
+          reportRevisionRef.current !== revision
+        ) {
+          return;
+        }
         acceptReport(next);
         const configNeedsAttention =
           next.state === "external_drift" ||
@@ -242,7 +254,7 @@ export function useCodexConfigConsistency(): CodexConfigConsistencyState {
 
         // The full preflight walks Codex history. Reuse cheap config/runtime
         // evidence to schedule it, but still look for history-only changes.
-        const evidence = historyEvidenceKey(next);
+        const evidence = reportEvidenceKey(next);
         if (
           lastHistoryPreflight?.evidence === evidence &&
           performance.now() - lastHistoryPreflight.completedAt <
@@ -250,6 +262,7 @@ export function useCodexConfigConsistency(): CodexConfigConsistencyState {
         ) {
           return;
         }
+        const preflightRevision = reportRevisionRef.current;
         let preflight: CodexRuntimeRefreshPreflight;
         try {
           preflight = await codexConfigConsistencyApi.inspectRuntimeRefresh();
@@ -257,7 +270,13 @@ export function useCodexConfigConsistency(): CodexConfigConsistencyState {
           // Failed scans must not restart on every unchanged config poll.
           lastHistoryPreflight = { evidence, completedAt: performance.now() };
         }
-        if (!active || runtimeRefreshActiveRef.current) return;
+        if (
+          !active ||
+          runtimeRefreshActiveRef.current ||
+          reportRevisionRef.current !== preflightRevision
+        ) {
+          return;
+        }
         const history = preflight.paginatedHistory;
         // 只有“存在可安全修复项”时才自动弹出状态面板。被保护性跳过
         // （保持原样）的文件不是待办项：把它当作需要处理会导致每次开机都
@@ -297,11 +316,15 @@ export function useCodexConfigConsistency(): CodexConfigConsistencyState {
     );
     return () => {
       active = false;
+      reportRevisionRef.current += 1;
+      refreshRunIdRef.current += 1;
+      runtimeRefreshActiveRef.current = false;
       window.clearInterval(interval);
     };
   }, [acceptReport]);
 
   const close = useCallback(() => {
+    reportRevisionRef.current += 1;
     refreshRunIdRef.current += 1;
     runtimeRefreshActiveRef.current = false;
     setRefresh(emptyRuntimeRefresh());
@@ -317,6 +340,46 @@ export function useCodexConfigConsistency(): CodexConfigConsistencyState {
     close();
   }, [close, report]);
 
+  const beginConfigAction = useCallback(() => {
+    const revision = ++reportRevisionRef.current;
+    pendingConfigActionRef.current = revision;
+    setPending(true);
+    setError(null);
+    return revision;
+  }, []);
+
+  const finishConfigAction = useCallback((revision: number) => {
+    if (pendingConfigActionRef.current !== revision) return;
+    pendingConfigActionRef.current = null;
+    setPending(false);
+  }, []);
+
+  const recheck = useCallback(async () => {
+    const revision = beginConfigAction();
+    try {
+      const next = await codexConfigConsistencyApi.inspect(true);
+      if (reportRevisionRef.current !== revision) return;
+      if (
+        next.state === "external_drift" ||
+        next.runtimeActivation?.state === "restart_required"
+      ) {
+        setReport(next);
+      } else {
+        close();
+      }
+    } catch (cause) {
+      if (reportRevisionRef.current !== revision) return;
+      setError(
+        extractErrorMessage(cause) ||
+          i18n.t("codexRuntimeUi.configCheckFailed", {
+            defaultValue: "Codex configuration check failed",
+          }),
+      );
+    } finally {
+      finishConfigAction(revision);
+    }
+  }, [beginConfigAction, close, finishConfigAction]);
+
   const resolve = useCallback(
     async (action: CodexConfigConsistencyAction) => {
       if (!report) return;
@@ -329,28 +392,21 @@ export function useCodexConfigConsistency(): CodexConfigConsistencyState {
         if (attentionKey) dismissedAttentionRef.current = attentionKey;
         close();
         if (!currentReport.actualFingerprint) return;
-        setPending(true);
-        setError(null);
+        const revision = beginConfigAction();
         try {
-          await codexConfigConsistencyApi.resolve(
-            currentReport.actualFingerprint,
-            action,
-          );
+          await codexConfigConsistencyApi.resolve(currentReport, action);
         } catch (cause) {
           console.debug("[CodexConsistency] defer failed", cause);
         } finally {
-          setPending(false);
+          finishConfigAction(revision);
         }
         return;
       }
       if (!report.actualFingerprint) return;
-      setPending(true);
-      setError(null);
+      const revision = beginConfigAction();
       try {
-        const next = await codexConfigConsistencyApi.resolve(
-          report.actualFingerprint,
-          action,
-        );
+        const next = await codexConfigConsistencyApi.resolve(report, action);
+        if (reportRevisionRef.current !== revision) return;
         if (
           next.state === "external_drift" ||
           next.runtimeActivation?.state === "restart_required"
@@ -360,45 +416,27 @@ export function useCodexConfigConsistency(): CodexConfigConsistencyState {
           close();
         }
       } catch (cause) {
+        if (reportRevisionRef.current !== revision) return;
+        const message = extractErrorMessage(cause);
+        if (message.endsWith("codex_config_consistency_stale_fingerprint")) {
+          await recheck();
+          return;
+        }
         setError(
-          extractErrorMessage(cause) ||
+          message ||
             i18n.t("codexRuntimeUi.configFailed", {
               defaultValue: "Codex configuration processing failed",
             }),
         );
       } finally {
-        setPending(false);
+        finishConfigAction(revision);
       }
     },
-    [close, report],
+    [beginConfigAction, close, finishConfigAction, recheck, report],
   );
 
-  const recheck = useCallback(async () => {
-    setPending(true);
-    setError(null);
-    try {
-      const next = await codexConfigConsistencyApi.inspect(true);
-      if (
-        next.state === "external_drift" ||
-        next.runtimeActivation?.state === "restart_required"
-      ) {
-        setReport(next);
-      } else {
-        close();
-      }
-    } catch (cause) {
-      setError(
-        extractErrorMessage(cause) ||
-          i18n.t("codexRuntimeUi.configCheckFailed", {
-            defaultValue: "Codex configuration check failed",
-          }),
-      );
-    } finally {
-      setPending(false);
-    }
-  }, [close]);
-
   const inspectRuntimeRefresh = useCallback(async () => {
+    const runId = ++refreshRunIdRef.current;
     runtimeRefreshActiveRef.current = true;
     setRefresh({
       phase: "inspecting",
@@ -412,6 +450,7 @@ export function useCodexConfigConsistency(): CodexConfigConsistencyState {
     });
     try {
       const preflight = await codexConfigConsistencyApi.inspectRuntimeRefresh();
+      if (refreshRunIdRef.current !== runId) return;
       if (!preflight.supported || !preflight.canRefresh) {
         setRefresh({
           phase: "failed",
@@ -443,6 +482,7 @@ export function useCodexConfigConsistency(): CodexConfigConsistencyState {
         stageStartedAt: null,
       });
     } catch (cause) {
+      if (refreshRunIdRef.current !== runId) return;
       setRefresh({
         phase: "failed",
         preflight: null,
@@ -564,12 +604,14 @@ export function useCodexConfigConsistency(): CodexConfigConsistencyState {
 
   const retryRendererCompatibility = useCallback(async () => {
     if (!refresh.result) return;
+    const runId = ++refreshRunIdRef.current;
     setRefresh((current) => ({
       ...current,
       rendererRetryPending: true,
     }));
     try {
       const retry = await proxyApi.unlockCodexModelPicker();
+      if (refreshRunIdRef.current !== runId) return;
       const ready = Boolean(
         retry.injected &&
         retry.allProviderHistoryPatched &&
@@ -588,6 +630,7 @@ export function useCodexConfigConsistency(): CodexConfigConsistencyState {
           : null,
       }));
     } catch (cause) {
+      if (refreshRunIdRef.current !== runId) return;
       setRefresh((current) => ({
         ...current,
         rendererRetryPending: false,

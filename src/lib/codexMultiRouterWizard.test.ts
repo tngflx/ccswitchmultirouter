@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import type { CodexModelReasoningCapability, Provider } from "@/types";
+import type {
+  CodexCatalogModel,
+  CodexModelReasoningCapability,
+  Provider,
+} from "@/types";
 import {
   buildCodexMultiRouterWizardPlan,
   buildWizardRoutesFromSources,
@@ -558,7 +562,60 @@ describe("buildCodexMultiRouterWizardPlan subagent version", () => {
     expect(refreshed.settingsConfig.modelCatalog.models).toEqual([
       { model: "deepseek-v4-flash" },
       { model: "deepseek-v4-pro" },
+      expect.objectContaining({
+        model: "deepseek-v4-pro--codex-key-deepseek-pro-key",
+        upstreamModel: "deepseek-v4-pro",
+        apiKeyGroupId: "pro-key",
+      }),
     ]);
+  });
+
+  it("removes generated aliases whose key groups are no longer configured", () => {
+    const source: Provider = {
+      ...deepseekSource,
+      settingsConfig: {
+        ...deepseekSource.settingsConfig,
+        modelCatalog: {
+          models: [
+            { model: "deepseek-v4-flash" },
+            { model: "deepseek-v4-pro" },
+            {
+              model: "deepseek-v4-pro--codex-key-deepseek-old-key",
+              upstreamModel: "deepseek-v4-pro",
+              apiKeyGroupId: "old-key",
+              apiKeyGroupGenerated: true,
+              enabled: false,
+            },
+          ],
+        },
+        codexApiKeyGroups: [
+          {
+            id: "pro-key",
+            apiKeys: ["current-key"],
+            models: ["deepseek-v4-pro"],
+          },
+        ],
+      },
+    };
+
+    const refreshed = mergeFetchedModelsIntoWizardProvider(source, [
+      { id: "deepseek-v4-flash", ownedBy: null },
+      { id: "deepseek-v4-pro", ownedBy: null },
+    ]);
+    const models = refreshed.settingsConfig.modelCatalog
+      .models as CodexCatalogModel[];
+
+    expect(models.map((model) => model.model)).not.toContain(
+      "deepseek-v4-pro--codex-key-deepseek-old-key",
+    );
+    expect(models).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          model: "deepseek-v4-pro--codex-key-deepseek-pro-key",
+          apiKeyGroupId: "pro-key",
+        }),
+      ]),
+    );
   });
 
   it("preserves account reasoning on matching rows during a public fallback", () => {

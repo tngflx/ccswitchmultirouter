@@ -8,8 +8,8 @@
 
 use super::codex_responses_sse as sse;
 use super::transform_codex_anthropic::{
-    build_responses_usage_from_anthropic, map_anthropic_stop_reason_to_status,
-    responses_reasoning_item_from_anthropic_block,
+    anthropic_reported_text_tokens, build_responses_usage_from_anthropic,
+    map_anthropic_stop_reason_to_status, responses_reasoning_item_from_anthropic_block,
 };
 #[cfg(test)]
 use super::transform_codex_anthropic::{
@@ -124,11 +124,15 @@ impl AnthropicToResponsesState {
     fn merge_usage(&mut self, usage: &Value) {
         if let Some(obj) = usage.as_object() {
             for (key, value) in obj {
-                if value.is_null() {
+                if value.is_null() || key == "visible_output_tokens" {
                     continue;
                 }
                 self.anthropic_usage.insert(key.clone(), value.clone());
             }
+        }
+        if let Some(text_tokens) = anthropic_reported_text_tokens(usage) {
+            self.anthropic_usage
+                .insert("visible_output_tokens".to_owned(), json!(text_tokens));
         }
     }
 
@@ -449,16 +453,18 @@ impl AnthropicToResponsesState {
         Vec::new()
     }
 
-    /// Whether any partial output was produced (completed items, buffered text, or a
-    /// started tool call). Used to distinguish a truncated-with-output stream (report
-    /// incomplete) from one that produced nothing (report failed).
+    /// Whether any assistant text or tool call was produced before EOF.
+    /// Closed blocks retain their state, so they are covered by the same check.
     fn has_substantive_output(&self) -> bool {
-        !self.output_items.is_empty()
-            || self.blocks.values().any(|b| {
-                !b.accum.trim().is_empty()
-                    || !b.call_id.trim().is_empty()
-                    || !b.name.trim().is_empty()
-            })
+        self.blocks.values().any(|block| match block.kind {
+            BlockKind::Text => !block.accum.trim().is_empty(),
+            BlockKind::Tool => {
+                !block.call_id.trim().is_empty()
+                    || !block.name.trim().is_empty()
+                    || !block.accum.trim().is_empty()
+            }
+            BlockKind::Thinking => false,
+        })
     }
 
     fn finalize(&mut self) -> Vec<Bytes> {
@@ -802,7 +808,7 @@ pub(crate) fn create_responses_sse_stream_from_anthropic_with_context<
                     yield Ok(event);
                 }
             } else {
-                // Stream ended before any terminal signal or output: surface a failure.
+                // A terminal signal, assistant text, or a tool call is still missing.
                 if let Some(event) = state.failed_event(
                     "Upstream Anthropic stream ended before message_stop".to_string(),
                     Some("stream_truncated".to_string()),
@@ -940,6 +946,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn visible_token_count_anthropic_stream_merges_cumulative_usage_fields() {
+        let output = run(concat!(
+            r#"data: {"type":"message_start","message":{"id":"msg_usage","model":"fixture-model","usage":{"input_tokens":4,"visible_output_tokens":7}}}"#, "\n\n",
+            r#"data: {"type":"message_delta","usage":{"output_tokens_details":{"text_tokens":0}}}"#, "\n\n",
+            r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":11,"output_tokens_details":{"thinking_tokens":8}}}"#, "\n\n",
+            r#"data: {"type":"message_stop"}"#, "\n\n",
+        )).await;
+        let completed: Value = output
+            .split("\n\n")
+            .find(|event| event.starts_with("event: response.completed\n"))
+            .and_then(|event| event.split_once("data: "))
+            .map(|(_, event)| serde_json::from_str(event).unwrap())
+            .expect("terminal usage");
+        assert_eq!(completed["response"]["usage"]["input_tokens"], 4);
+        assert_eq!(completed["response"]["usage"]["output_tokens"], 11);
+        assert_eq!(
+            completed["response"]["usage"]["output_tokens_details"],
+            json!({"reasoning_tokens": 8, "text_tokens": 0})
+        );
+    }
+
+    #[tokio::test]
     async fn test_raw_json_error_body_is_not_reported_as_truncated_sse() {
         let merged = run(concat!(
             "{\n",
@@ -1046,6 +1074,51 @@ mod tests {
         assert!(merged.contains("event: response.failed"));
         assert!(merged.contains("stream_truncated"));
         assert!(!merged.contains("event: response.completed"));
+    }
+
+    #[tokio::test]
+    async fn thinking_only_eof_reports_truncation_and_preserves_usage() {
+        let thinking = concat!(
+            r#"data: {"type":"message_start","message":{"id":"msg_truncated","model":"fixture-model","usage":{"input_tokens":19}}}"#,
+            "\n\n",
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}"#,
+            "\n\n",
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"fixture reasoning"}}"#,
+            "\n\n",
+        );
+        let closed_blocks = concat!(
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"fixture-signature"}}"#,
+            "\n\n",
+            r#"data: {"type":"content_block_stop","index":0}"#,
+            "\n\n",
+            r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":" "}}"#,
+            "\n\n",
+            r#"data: {"type":"content_block_stop","index":1}"#,
+            "\n\n",
+        );
+        let usage = concat!(
+            r#"data: {"type":"message_delta","delta":{},"usage":{"output_tokens":7}}"#,
+            "\n\n",
+        );
+
+        for blocks in ["", closed_blocks] {
+            let output = run(&[thinking, blocks, usage].concat()).await;
+            assert!(output.contains("event: response.reasoning_summary_text.delta"));
+            assert_eq!(output.matches("event: response.failed").count(), 1);
+            assert!(!output.contains("event: response.incomplete"));
+            assert!(!output.contains("event: response.completed"));
+            let terminal: Value = serde_json::from_str(
+                output
+                    .lines()
+                    .rev()
+                    .find_map(|line| strip_sse_field(line, "data"))
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(terminal["response"]["error"]["type"], "stream_truncated");
+            assert_eq!(terminal["response"]["usage"]["input_tokens"], 19);
+            assert_eq!(terminal["response"]["usage"]["output_tokens"], 7);
+        }
     }
 
     #[tokio::test]
@@ -1190,6 +1263,39 @@ mod tests {
         assert!(merged.contains("\"reason\":\"max_output_tokens\""));
         assert!(merged.contains("event: response.incomplete"));
         assert!(!merged.contains("event: response.completed"));
+    }
+
+    #[test]
+    fn thinking_with_explicit_max_tokens_reports_incomplete_and_records_usage() {
+        use crate::proxy::{
+            handler_config::codex_stream_usage_event_filter, usage::parser::TokenUsage,
+        };
+
+        let output = render_message_events(&json!({
+            "id": "msg_max_tokens",
+            "type": "message",
+            "model": "fixture-model",
+            "stop_reason": "max_tokens",
+            "content": [
+                {"type": "thinking", "thinking": "fixture reasoning", "signature": "fixture-signature"},
+                {"type": "text", "text": ""}
+            ],
+            "usage": { "input_tokens": 19, "output_tokens": 7 }
+        }));
+        assert_eq!(output.matches("event: response.incomplete").count(), 1);
+        assert!(output.contains("max_output_tokens"));
+        assert!(!output.contains("event: response.completed"));
+        assert!(!output.contains("event: response.failed"));
+
+        let usage_events: Vec<Value> = output
+            .lines()
+            .filter_map(|line| strip_sse_field(line, "data"))
+            .filter(|data| codex_stream_usage_event_filter(data))
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect();
+        let usage = TokenUsage::from_codex_stream_events_auto(&usage_events).unwrap();
+        assert_eq!(usage.input_tokens, 19);
+        assert_eq!(usage.output_tokens, 7);
     }
 
     #[tokio::test]

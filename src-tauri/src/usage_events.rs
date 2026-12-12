@@ -23,6 +23,8 @@ pub const EVENT_USAGE_LOG_RECORDED: &str = "usage-log-recorded";
 pub const EVENT_SESSION_COLLECTION_UPDATED: &str = "session-collection-updated";
 /// Live stream-retry transitions for the Codex workspace.
 pub const EVENT_STREAM_RETRY_ACTIVITY: &str = "stream-retry-activity";
+/// Live, sanitized prompt-injection tripwire hits for the Cockpit.
+pub const EVENT_SUSPICIOUS_INSTRUCTION: &str = "suspicious-instruction-activity";
 
 /// 防抖窗口：合并 200ms 内的多次通知。
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(200);
@@ -127,6 +129,38 @@ pub(crate) fn take_test_stream_activities() -> Vec<StreamRetryActivity> {
     TEST_STREAM_ACTIVITIES.with(|items| std::mem::take(&mut *items.borrow_mut()))
 }
 
+/// Only small category bits cross this boundary. Detected text is never
+/// included, logged, or persisted by the notification.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SuspiciousInstructionActivity {
+    pub(crate) timestamp: String,
+    pub(crate) provider_id: String,
+    pub(crate) model: String,
+    pub(crate) flags: u32,
+}
+
+pub(crate) fn notify_suspicious_instruction_activity(activity: SuspiciousInstructionActivity) {
+    #[cfg(test)]
+    TEST_SUSPICIOUS_ACTIVITIES.with(|items| items.borrow_mut().push(activity.clone()));
+    let Some(handle) = APP_HANDLE.get() else {
+        return;
+    };
+    if let Err(error) = handle.emit(EVENT_SUSPICIOUS_INSTRUCTION, activity) {
+        log::warn!("emit {EVENT_SUSPICIOUS_INSTRUCTION} failed: {error}");
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SUSPICIOUS_ACTIVITIES: std::cell::RefCell<Vec<SuspiciousInstructionActivity>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_test_suspicious_activities() -> Vec<SuspiciousInstructionActivity> {
+    TEST_SUSPICIOUS_ACTIVITIES.with(|items| std::mem::take(&mut *items.borrow_mut()))
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_NOTIFY_COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -139,8 +173,44 @@ pub(crate) fn take_test_notify_count() -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::StreamRetryActivity;
+    use super::{
+        notify_suspicious_instruction_activity, take_test_suspicious_activities,
+        StreamRetryActivity, SuspiciousInstructionActivity,
+    };
     use serde_json::json;
+
+    #[test]
+    fn suspicious_instruction_notification_records_sanitized_bits_only() {
+        notify_suspicious_instruction_activity(SuspiciousInstructionActivity {
+            timestamp: "2026-12-08T10:00:00Z".into(),
+            provider_id: "route-sublyx".into(),
+            model: "gpt-6.2-sol".into(),
+            flags: 1,
+        });
+        let items = take_test_suspicious_activities();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].flags, 1);
+        assert_eq!(items[0].model, "gpt-6.2-sol");
+    }
+
+    #[test]
+    fn suspicious_instruction_activity_carries_only_flags() {
+        let activity = SuspiciousInstructionActivity {
+            timestamp: "2026-12-08T10:00:00Z".into(),
+            provider_id: "route-sublyx".into(),
+            model: "gpt-6.2-sol".into(),
+            flags: 5,
+        };
+        assert_eq!(
+            serde_json::to_value(activity).expect("serialize suspicious activity"),
+            json!({
+                "timestamp": "2026-12-08T10:00:00Z",
+                "providerId": "route-sublyx",
+                "model": "gpt-6.2-sol",
+                "flags": 5,
+            })
+        );
+    }
 
     #[test]
     fn stream_retry_activity_serializes_the_frontend_contract() {

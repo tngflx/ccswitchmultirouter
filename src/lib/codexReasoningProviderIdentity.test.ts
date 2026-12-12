@@ -11,6 +11,7 @@ import {
   readCodexProviderBaseUrl,
   resolveCodexCatalogUltraDisplay,
   usesSublyxGptReasoningContract,
+  usesSublyxReasoningContract,
 } from "./codexReasoningProviderIdentity";
 
 const provider = (
@@ -298,6 +299,32 @@ base_url = "${baseUrl}"`,
         source: "sublyx",
         providerKey: "sublyx",
       }),
+    ).toBe(false);
+  });
+
+  it("accepts Gemini as a second Sublyx family without changing the GPT gate", () => {
+    const identity = codexReasoningProviderIdentity(
+      provider({ base_url: "https://api.sublyx.org/v1" }, "Sublyx"),
+    );
+    const scoped = { source: "sublyx" as const, providerKey: "sublyx" };
+    expect(
+      usesSublyxGptReasoningContract("gemini-4-argon", identity, scoped),
+    ).toBe(false);
+    expect(
+      usesSublyxReasoningContract("gemini-4-argon", identity, scoped),
+    ).toBe(true);
+    expect(
+      usesSublyxReasoningContract(
+        "gemini-4-hydrogen-xhigh-sublyx",
+        identity,
+        scoped,
+      ),
+    ).toBe(true);
+    expect(usesSublyxReasoningContract("gpt-6.2-sol", identity, scoped)).toBe(
+      true,
+    );
+    expect(
+      usesSublyxReasoningContract("claude-3.7-sonnet", identity, scoped),
     ).toBe(false);
   });
 

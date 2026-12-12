@@ -2,6 +2,7 @@
   "schemaVersion": 1,
   "restartWindowMs": 1800000,
   "maxRestarts": 5,
+  "maxAutomaticDevRestarts": 1,
   "recoveryLaunchFlag": "--ccsm-dev-recover",
   "watchdogSettingKeys": ["watchdogEnabled", "watchdog_enabled"],
   "watchdogOverrideKey": "CC_SWITCH_DEV_WATCHDOG_ENABLED",

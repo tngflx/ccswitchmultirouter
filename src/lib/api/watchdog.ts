@@ -8,7 +8,7 @@ export interface WatchdogEventRecord {
   detail?: unknown;
 }
 
-/** 设置页“看门狗与端口自检”面板的数据。 */
+/** Supervisor and proxy diagnostics for the Cockpit Dashboard. */
 export interface WatchdogStatus {
   /** Effective recovery policy for the current owner. */
   enabled: boolean;
@@ -21,7 +21,8 @@ export interface WatchdogStatus {
   supervisorPid?: number | null;
   supervisorAlive: boolean;
   supervisorPath?: string | null;
-  restartsInWindow: number;
+  /** Recorded attempts in the recovery window, or null if history is unavailable. */
+  restartsInWindow: number | null;
   port: number;
   listenerPid?: number | null;
   listenerPath?: string | null;

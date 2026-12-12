@@ -5,6 +5,11 @@
 //! Diagnostics contain only byte counts, item kinds, structural findings, and
 //! redacted routing identifiers.
 
+pub(crate) mod openai_status;
+pub(crate) mod overview;
+pub(super) mod retries;
+mod throughput;
+
 use super::forwarder::FinalizedRequestPayload;
 use crate::settings::{RequestHealthConfig, RequestHealthReviewMode, RequestOptimizationMode};
 use serde::ser::{SerializeMap, SerializeSeq};
@@ -1676,13 +1681,13 @@ fn analyze_conversation_items(
         };
         let item_type = object.get("type").and_then(Value::as_str).unwrap_or("");
         if is_call_type(item_type) {
-            if let Some(call_id) = tool_call_correlation_id(object) {
+            if let Some(call_id) = tool_call_correlation_id(item_type, object) {
                 if !analysis.calls.insert(call_id.to_string()) {
                     analysis.duplicate_calls += 1;
                 }
             }
         } else if is_output_type(item_type) {
-            if let Some(call_id) = tool_call_correlation_id(object) {
+            if let Some(call_id) = tool_call_correlation_id(item_type, object) {
                 analysis.outputs.push(call_id.to_string());
             }
         }
@@ -1736,8 +1741,19 @@ fn item_category(item: &Value) -> String {
         .unwrap_or_else(|| "object".to_string())
 }
 
-fn tool_call_correlation_id(object: &Map<String, Value>) -> Option<&str> {
-    ["call_id", "tool_call_id"].into_iter().find_map(|key| {
+fn tool_call_correlation_id<'a>(
+    item_type: &str,
+    object: &'a Map<String, Value>,
+) -> Option<&'a str> {
+    let keys = if item_type == "mcp_call" {
+        ["id", "call_id", "tool_call_id"]
+    } else {
+        ["call_id", "tool_call_id", ""]
+    };
+    keys.into_iter().find_map(|key| {
+        if key.is_empty() {
+            return None;
+        }
         object
             .get(key)
             .and_then(Value::as_str)
@@ -1752,7 +1768,14 @@ fn is_call_type(item_type: &str) -> bool {
             | "custom_tool_call"
             | "mcp_tool_call"
             | "tool_search_call"
+            | "apply_patch_call"
+            | "clock_call"
             | "local_shell_call"
+            | "shell_call"
+            | "program"
+            | "mcp_call"
+            | "video_metadata_call"
+            | "video_read_call"
             | "computer_call"
     )
 }
@@ -1764,6 +1787,13 @@ fn is_output_type(item_type: &str) -> bool {
             | "custom_tool_call_output"
             | "mcp_tool_call_output"
             | "tool_search_output"
+            | "apply_patch_call_output"
+            | "clock_call_output"
+            | "local_shell_call_output"
+            | "shell_call_output"
+            | "program_output"
+            | "video_metadata_call_output"
+            | "video_read_call_output"
             | "computer_call_output"
     )
 }
@@ -2238,6 +2268,98 @@ mod tests {
             .findings
             .iter()
             .any(|finding| finding.code == "duplicate_tool_call_id" && finding.count == 1));
+    }
+
+    #[test]
+    fn official_responses_client_actions_are_correlated() {
+        let mut body = json!({
+            "input": [
+                {"type": "apply_patch_call", "call_id": "patch-call"},
+                {"type": "apply_patch_call_output", "call_id": "patch-call", "output": "ok"},
+                {"type": "shell_call", "call_id": "shell-call"},
+                {"type": "shell_call_output", "call_id": "shell-call", "output": []},
+                {"type": "program", "call_id": "program-call"},
+                {"type": "program_output", "call_id": "program-call", "result": "ok"},
+                {"type": "computer_call", "call_id": "computer-call"},
+                {"type": "computer_call_output", "call_id": "computer-call", "output": []},
+                {"type": "mcp_call", "id": "mcp-call", "output": "ok"},
+                {"type": "mcp_call", "id": "mcp-call", "output": "ok"},
+                {"type": "clock_call", "call_id": "clock-call"},
+                {"type": "clock_call_output", "call_id": "clock-call", "output": "ok"},
+                {"type": "video_metadata_call", "call_id": "metadata-call"},
+                {"type": "video_metadata_call_output", "call_id": "metadata-call", "output": "ok"},
+                {"type": "video_read_call", "call_id": "video-call"},
+                {"type": "video_read_call_output", "call_id": "video-call", "output": "ok"},
+                {"type": "local_shell_call", "call_id": "legacy-shell-call"},
+                {"type": "local_shell_call_output", "call_id": "legacy-shell-call", "output": "ok"}
+            ]
+        });
+        let diagnostic = inspect_and_optimize(
+            &mut body,
+            &enabled_config(),
+            RequestHealthContext {
+                trace_id: Some("official-client-actions"),
+                session_id: "official-client-actions-session",
+                ..context()
+            },
+        )
+        .expect("diagnostic");
+
+        assert!(!diagnostic
+            .findings
+            .iter()
+            .any(|finding| finding.code == "orphaned_tool_output"));
+        assert!(diagnostic
+            .findings
+            .iter()
+            .any(|finding| finding.code == "duplicate_tool_call_id" && finding.count == 1));
+        for category in [
+            "apply_patch_call",
+            "apply_patch_call_output",
+            "shell_call",
+            "shell_call_output",
+            "program",
+            "program_output",
+            "computer_call",
+            "computer_call_output",
+            "mcp_call",
+            "clock_call",
+            "clock_call_output",
+            "video_metadata_call",
+            "video_metadata_call_output",
+            "video_read_call",
+            "video_read_call_output",
+        ] {
+            assert!(
+                diagnostic
+                    .breakdown
+                    .iter()
+                    .any(|row| row.category == category),
+                "missing category {category}"
+            );
+        }
+
+        let mut orphaned = json!({
+            "input": [{
+                "type": "shell_call_output",
+                "call_id": "missing-shell-call",
+                "output": []
+            }]
+        });
+        let diagnostic = inspect_and_optimize(
+            &mut orphaned,
+            &enabled_config(),
+            RequestHealthContext {
+                trace_id: Some("official-client-action-orphan"),
+                session_id: "official-client-action-orphan-session",
+                ..context()
+            },
+        )
+        .expect("orphan diagnostic");
+        assert!(diagnostic
+            .findings
+            .iter()
+            .any(|finding| finding.code == "orphaned_tool_output"));
     }
 
     #[test]

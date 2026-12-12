@@ -42,9 +42,7 @@ fn get_crash_log_path() -> PathBuf {
 }
 
 fn rotated_crash_log_path(path: &Path, index: usize) -> PathBuf {
-    let mut rotated = path.as_os_str().to_os_string();
-    rotated.push(format!(".{index}"));
-    PathBuf::from(rotated)
+    crate::rotation::suffixed_backup_path(path, index)
 }
 
 fn rotate_crash_log_if_needed_with_limit(
@@ -61,24 +59,7 @@ fn rotate_crash_log_if_needed_with_limit(
         return Ok(());
     }
 
-    for index in (1..=archives_to_keep).rev() {
-        let source = if index == 1 {
-            path.to_path_buf()
-        } else {
-            rotated_crash_log_path(path, index - 1)
-        };
-        if !source.exists() {
-            continue;
-        }
-
-        let destination = rotated_crash_log_path(path, index);
-        if destination.exists() {
-            fs::remove_file(&destination)?;
-        }
-        fs::rename(source, destination)?;
-    }
-
-    Ok(())
+    crate::rotation::rotate_with_backups(path, archives_to_keep, rotated_crash_log_path)
 }
 
 fn rotate_crash_log_if_needed(path: &Path) -> std::io::Result<()> {

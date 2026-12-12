@@ -80,16 +80,27 @@ import {
   inferWizardApiFormat,
   isCodexMultiRouterPlan,
   mergeFetchedModelsIntoWizardProvider,
+  projectWizardCredentialAliases,
   readWizardCodexOAuthAccountId,
   readWizardModelCatalog,
   readIncludedWizardModelCatalog,
   readWizardProviderBaseUrl,
-  resolveWizardModelNameCollisions,
+  readWizardPlanRoutes,
+  resolveWizardSourceModelContext,
   wizardRouteDisplayLabel,
   type WizardConnectivityResult,
   type WizardModelFetchConfig,
 } from "@/lib/codexMultiRouterWizard";
-import { readCodexCatalogSettings } from "@/lib/codexCatalogSchema";
+import {
+  readCodexCatalogSettings,
+  withoutCodexCatalogSettings,
+} from "@/lib/codexCatalogSchema";
+import {
+  isGeneratedCodexApiKeyGroupModel,
+  readCodexApiKeyGroupMode,
+  readCodexApiKeyGroups,
+  summarizeCodexApiKeyGroups,
+} from "@/lib/codexApiKeyGroup";
 import {
   codexModelProtocolDeclarationStatus,
   readCodexModelProtocolCapability,
@@ -202,6 +213,12 @@ const ALL_STEPS: WizardStep[] = [
     description:
       "Choose connected providers, or add a new Codex model source first.",
     icon: Server,
+  },
+  {
+    key: "credential-routing",
+    title: "Credential routing",
+    description: "Review the API-key groups used by your model sources.",
+    icon: SlidersHorizontal,
   },
   {
     key: "catalog",
@@ -428,6 +445,24 @@ function modelSourceSummary(provider: Provider): string {
   if (models.length === 0) return "No models fetched";
   return `${models.length} models`;
 }
+
+function credentialRoutingSummary(provider: Provider) {
+  if (isWizardCodexOAuthSource(provider)) return undefined;
+  const groups = readCodexApiKeyGroups(provider.settingsConfig);
+  const models = readWizardModelCatalog(provider);
+  if (groups.length === 0 && !models.some(isGeneratedCodexApiKeyGroupModel)) {
+    return undefined;
+  }
+  const mode = readCodexApiKeyGroupMode(provider.settingsConfig);
+  return { mode, ...summarizeCodexApiKeyGroups(models, groups, mode) };
+}
+
+type WizardCredentialSummary = NonNullable<
+  ReturnType<typeof credentialRoutingSummary>
+>;
+type WizardModelCredential = NonNullable<
+  ReturnType<WizardCredentialSummary["rows"]["get"]>
+>;
 
 function modelSourceStatusDetails(provider: Provider): string[] {
   const models = readIncludedWizardModelCatalog(provider);
@@ -719,6 +754,79 @@ function protocolProbeProviderSignature(provider: Provider): string {
     settingsConfig: provider.settingsConfig,
     meta: provider.meta ?? null,
   });
+}
+
+function wizardProviderFacts(provider: Provider) {
+  return [
+    provider.id,
+    { provider, signature: protocolProbeProviderSignature(provider) },
+  ] as const;
+}
+
+function refreshCredentialDraft(
+  previous: Provider,
+  latest: Provider,
+  draft: Provider,
+): Provider {
+  if (previous === draft) return latest;
+  const describeProvider = (provider: Provider) => {
+    const {
+      codexApiKeyGroups,
+      codex_api_key_groups,
+      codexApiKeyGroupMode,
+      codex_api_key_group_mode,
+      ...settings
+    } = withoutCodexCatalogSettings(provider.settingsConfig);
+    const catalog = readCodexCatalogSettings(provider.settingsConfig);
+    return {
+      credentials: JSON.stringify([
+        codexApiKeyGroups,
+        codex_api_key_groups,
+        codexApiKeyGroupMode,
+        codex_api_key_group_mode,
+      ]),
+      otherSettings: JSON.stringify({
+        category: provider.category,
+        settings,
+        meta: provider.meta,
+        catalog: catalog && {
+          ...catalog,
+          models: readWizardModelCatalog(provider).filter(
+            (model) => !isGeneratedCodexApiKeyGroupModel(model),
+          ),
+        },
+      }),
+    };
+  };
+  const before = describeProvider(previous);
+  const after = describeProvider(latest);
+  const draftCatalog = readCodexCatalogSettings(draft.settingsConfig);
+  if (
+    before.credentials === after.credentials ||
+    before.otherSettings !== after.otherSettings ||
+    !draftCatalog ||
+    !readCodexCatalogSettings(latest.settingsConfig)
+  ) {
+    return latest;
+  }
+  // Keep unsaved base rows and project them against the newly saved groups.
+  return {
+    ...latest,
+    settingsConfig: {
+      ...withoutCodexCatalogSettings(latest.settingsConfig),
+      modelCatalog: {
+        ...draftCatalog,
+        models: projectWizardCredentialAliases(latest, [
+          ...readWizardModelCatalog(draft).filter(
+            (model) => !isGeneratedCodexApiKeyGroupModel(model),
+          ),
+          ...readWizardModelCatalog(latest).filter(
+            isGeneratedCodexApiKeyGroupModel,
+          ),
+        ]),
+      },
+    },
+  };
 }
 
 function probeModelKey(providerId: string, model: string): string {
@@ -1125,7 +1233,9 @@ export function CodexMultiRouterWizard({
   const targetGenerationRef = useRef(0);
   const latestProvidersRef = useRef(providers);
   latestProvidersRef.current = providers;
-  const sourceFactsRef = useRef(new Map<string, string>());
+  const sourceFactsRef = useRef(
+    new Map<string, ReturnType<typeof wizardProviderFacts>[1]>(),
+  );
   const committedSourceFactsRef = useRef(new Map<string, string>());
   const handledCreatedProviderIdsRef = useRef(new Set<string>());
   const createPlanIdRef = useRef<string | null>(null);
@@ -1156,6 +1266,10 @@ export function CodexMultiRouterWizard({
       ? (migratedPlanOverride ?? storedExistingPlan)
       : storedExistingPlan;
   const activePlan = savedPlan ?? existingPlan;
+  const savedRoutes = useMemo(
+    () => readWizardPlanRoutes(activePlan),
+    [activePlan],
+  );
   const wizardSubagentVersion = normalizeCodexSubagentVersion(
     activePlan?.settingsConfig?.codexRouting?.subagentVersion,
   );
@@ -1182,6 +1296,16 @@ export function CodexMultiRouterWizard({
     hasCodexOAuthSources && !isCodexOauthStatusLoading && !hasCodexOauthAccount;
   const configIssues = useMemo(
     () => getWizardConfigIssues(activeDraftSources),
+    [activeDraftSources],
+  );
+  const credentialSummaries = useMemo(
+    () =>
+      new Map(
+        activeDraftSources.flatMap((provider) => {
+          const summary = credentialRoutingSummary(provider);
+          return summary ? [[provider.id, summary] as const] : [];
+        }),
+      ),
     [activeDraftSources],
   );
   const modelCollisions = useMemo(
@@ -1249,7 +1373,12 @@ export function CodexMultiRouterWizard({
   const retainedConnectivityResults = connectivityResults.filter(
     (result) => !isProbeModelExcluded(result.providerId, result.model),
   );
-  const { routeReadySources, availableCatalogModels } = useMemo(() => {
+  const {
+    routeReadySources,
+    availableCatalogModels,
+    catalogRowsByProvider,
+    sourceModelId,
+  } = useMemo(() => {
     const probeAdjustedSources = activeDraftSources
       .filter((provider) => !isProbeModelExcluded(provider.id, "*"))
       .map((provider) => {
@@ -1277,18 +1406,26 @@ export function CodexMultiRouterWizard({
           },
         };
       });
+    const { sources: catalogRowsByProvider, sourceModelId } =
+      resolveWizardSourceModelContext(probeAdjustedSources, savedRoutes);
     return {
       routeReadySources: probeAdjustedSources.filter((provider) =>
         readWizardModelCatalog(provider).some(
           (model) => model.enabled !== false,
         ),
       ),
-      availableCatalogModels: buildWizardModelCatalog(
-        resolveWizardModelNameCollisions(probeAdjustedSources),
-        { includeDisabled: true },
-      ).models,
+      availableCatalogModels: buildWizardModelCatalog(catalogRowsByProvider, {
+        includeDisabled: true,
+      }).models,
+      catalogRowsByProvider,
+      sourceModelId,
     };
-  }, [activeDraftSources, isProbeModelExcluded, protocolLabOutcomeById]);
+  }, [
+    activeDraftSources,
+    isProbeModelExcluded,
+    protocolLabOutcomeById,
+    savedRoutes,
+  ]);
   const activeCatalogModelOrder = useMemo(
     () =>
       resolveActiveCatalogModelOrder(availableCatalogModels, catalogModelOrder),
@@ -1306,6 +1443,7 @@ export function CodexMultiRouterWizard({
     selectedSourceCount: draftSources.length,
     allSelectedSourcesReady:
       draftSources.length > 0 && configIssues.length === 0,
+    hasCredentialRouting: credentialSummaries.size > 0,
     catalogPrepared:
       flowState.status === "modelsFetched" ||
       flowState.status === "modelFetchPartial" ||
@@ -1321,8 +1459,31 @@ export function CodexMultiRouterWizard({
     acceptanceStatus: "waiting",
   };
   const pageSequence = buildWizardPageSequence(flowContext);
-  const steps = ALL_STEPS.filter((step) => pageSequence.includes(step.key));
-  const stepIndex = steps.findIndex((step) => step.key === flowState.stepKey);
+  const steps = ALL_STEPS.filter((step) => pageSequence.includes(step.key)).map(
+    (step) =>
+      step.key === "credential-routing"
+        ? {
+            ...step,
+            title: t("codexWizardCredentialRouting.title", {
+              defaultValue: step.title,
+            }),
+            description: t("codexWizardCredentialRouting.description", {
+              defaultValue: step.description,
+            }),
+          }
+        : step,
+  );
+  const currentStepKey =
+    flowState.stepKey === "credential-routing" &&
+    !flowContext.hasCredentialRouting
+      ? flowContext.selectedSourceCount > 0
+        ? "catalog"
+        : "sources"
+      : flowState.stepKey;
+  const stepIndex = Math.max(
+    0,
+    steps.findIndex((step) => step.key === currentStepKey),
+  );
   // 防御旧状态或条件页消失后的异常跳转，确保向导始终有可渲染页面。
   const currentStep = steps[stepIndex] ?? steps[0];
   const CurrentStepIcon = currentStep.icon;
@@ -1340,6 +1501,16 @@ export function CodexMultiRouterWizard({
   const activeTargetKey = `${resolvedMode}:${planId ?? storedExistingPlan?.id ?? "new"}`;
   const reasoningPageActive = open && currentStep.key === "reasoning";
   const resolvedReasoningSources = reasoningResolutionState?.sources;
+
+  useEffect(() => {
+    if (
+      open &&
+      flowState.stepKey === "credential-routing" &&
+      currentStepKey !== flowState.stepKey
+    ) {
+      dispatchFlow({ type: "GOTO_STEP", stepKey: currentStepKey });
+    }
+  }, [open, flowState.stepKey, currentStepKey]);
 
   useEffect(() => {
     if (
@@ -1488,10 +1659,7 @@ export function CodexMultiRouterWizard({
     handledCreatedProviderIdsRef.current.clear();
     committedSourceFactsRef.current.clear();
     sourceFactsRef.current = new Map(
-      providerModelSources.map((provider) => [
-        provider.id,
-        protocolProbeProviderSignature(provider),
-      ]),
+      providerModelSources.map(wizardProviderFacts),
     );
     setExcludedProbeModels([]);
     if (existingPlan) {
@@ -1628,22 +1796,20 @@ export function CodexMultiRouterWizard({
   useEffect(() => {
     if (!open || !initializedOpenRef.current) return;
     setSavedPlan((currentPlan) => existingPlan ?? currentPlan);
+    const previousSourceFacts = sourceFactsRef.current;
     const newSourceFacts = new Map(
-      providerModelSources.map((provider) => [
-        provider.id,
-        protocolProbeProviderSignature(provider),
-      ]),
+      providerModelSources.map(wizardProviderFacts),
     );
     const changedIds = new Set(
       Array.from(newSourceFacts)
         .filter(([id, next]) => {
-          const previous = sourceFactsRef.current.get(id);
-          if (previous === next) return false;
+          const previous = previousSourceFacts.get(id);
+          if (previous?.signature === next.signature) return false;
           // Only the exact atomic-save response is an expected change. Keep the
           // observed baseline until refetch arrives so old query renders remain safe.
           const committed = committedSourceFactsRef.current.get(id);
           committedSourceFactsRef.current.delete(id);
-          return previous !== undefined && next !== committed;
+          return previous !== undefined && next.signature !== committed;
         })
         .map(([id]) => id),
     );
@@ -1695,13 +1861,13 @@ export function CodexMultiRouterWizard({
         .map((providerId) => {
           const latest = nextSourceById.get(providerId);
           const retained = retainedSourceById.get(providerId);
-          if (
-            !latest ||
-            !retained ||
-            latest === retained ||
-            changedIds.has(providerId)
-          )
-            return latest;
+          if (!latest || !retained || latest === retained) return latest;
+          if (changedIds.has(providerId)) {
+            const previous = previousSourceFacts.get(providerId)?.provider;
+            return previous
+              ? refreshCredentialDraft(previous, latest, retained)
+              : latest;
+          }
           return {
             ...latest,
             settingsConfig: retained.settingsConfig,
@@ -1983,7 +2149,9 @@ export function CodexMultiRouterWizard({
           type: "NEXT",
           nextStatus:
             configIssues.length > 0 ? "configIncomplete" : "readyToFetchModels",
-          nextStepKey: "catalog",
+          nextStepKey: flowContext.hasCredentialRouting
+            ? "credential-routing"
+            : "catalog",
         });
         if (hasUnauthenticatedCodexOAuthSources) {
           toast.warning(
@@ -2001,6 +2169,9 @@ export function CodexMultiRouterWizard({
             },
           );
         }
+        return;
+      case "credential-routing":
+        dispatchFlow({ type: "GOTO_STEP", stepKey: "catalog" });
         return;
       case "catalog":
         if (availableCatalogModels.length === 0) {
@@ -2366,7 +2537,7 @@ export function CodexMultiRouterWizard({
       }));
       setDraftSources(refreshedSources);
       const nextAvailableModels = buildWizardModelCatalog(
-        resolveWizardModelNameCollisions(refreshedSources),
+        resolveWizardSourceModelContext(refreshedSources, savedRoutes).sources,
         { includeDisabled: true },
       ).models.map((model) => model.model);
       setCatalogModelOrder((current) =>
@@ -2835,6 +3006,75 @@ export function CodexMultiRouterWizard({
 
   if (!open) return null;
 
+  const credentialModeLabel = (mode: "isolated" | "round_robin") =>
+    mode === "isolated"
+      ? t("codexWizardCredentialRouting.isolated", {
+          defaultValue: "Isolated aliases",
+        })
+      : t("codexWizardCredentialRouting.pool", {
+          defaultValue: "Shared round robin",
+        });
+  const credentialSummaryLabel = ({ mode, counts }: WizardCredentialSummary) =>
+    mode === "isolated"
+      ? t("codexWizardCredentialRouting.isolatedSummary", {
+          defaultValue:
+            "Provider-key models {{provider}} · Group aliases {{isolated}}",
+          provider: counts.provider,
+          isolated: counts.isolated,
+        })
+      : t("codexWizardCredentialRouting.poolSummary", {
+          defaultValue:
+            "Provider-key models {{provider}} · Pooled models {{pool}}",
+          provider: counts.provider,
+          pool: counts.pool,
+        });
+  const credentialGroupStrategyLabel = ({
+    enabled,
+    strategy,
+  }: WizardCredentialSummary["groups"][number]) => {
+    if (!enabled) {
+      return t("codexWizardCredentialRouting.disabled", {
+        defaultValue: "Disabled",
+      });
+    }
+    switch (strategy) {
+      case "fixed":
+        return t("codexWizardCredentialRouting.fixed", {
+          defaultValue: "Fixed",
+        });
+      case "random":
+        return t("codexWizardCredentialRouting.random", {
+          defaultValue: "Random",
+        });
+      case "round_robin":
+        return t("codexWizardCredentialRouting.roundRobin", {
+          defaultValue: "Round robin",
+        });
+    }
+  };
+  const modelCredentialLabel = ({ kind, groups }: WizardModelCredential) => {
+    switch (kind) {
+      case "provider":
+        return t("codexWizardCredentialRouting.providerKey", {
+          defaultValue: "Provider API key",
+        });
+      case "isolated":
+        return t("codexWizardCredentialRouting.groupKey", {
+          defaultValue: "API-key group {{groups}}",
+          groups: groups.join(", "),
+        });
+      case "pool":
+        return t("codexWizardCredentialRouting.groupPool", {
+          defaultValue: "API-key pool {{groups}}",
+          groups: groups.join(", "),
+        });
+      case "unavailable":
+        return t("codexWizardCredentialRouting.unavailable", {
+          defaultValue: "API-key group unavailable",
+        });
+    }
+  };
+
   const planPreviewResult = [
     "models",
     "routing-review",
@@ -2858,10 +3098,9 @@ export function CodexMultiRouterWizard({
   const previewRoutes = (planPreviewResult?.plan.settingsConfig.codexRouting
     ?.routes ?? []) as CodexRoutingRouteV2[];
   const previewModels = planPreviewResult
-    ? buildWizardModelCatalog(
-        resolveWizardModelNameCollisions(planPreviewResult.sourceProviders),
-        { catalogModelOrder: activeCatalogModelOrder },
-      ).models
+    ? buildWizardModelCatalog(catalogRowsByProvider, {
+        catalogModelOrder: activeCatalogModelOrder,
+      }).models
     : [];
   const aliasSelectionIssues = planPreviewResult
     ? collectWizardRouteAliasSelectionIssues(previewRoutes, routeReadySources)
@@ -2877,6 +3116,30 @@ export function CodexMultiRouterWizard({
   const previewProvidersById = new Map(
     routeReadySources.map((provider) => [provider.id, provider]),
   );
+  const modelCredentials = new Map<string, string>();
+  if (currentStep.key === "models") {
+    const seenModels = new Set<string>();
+    for (const provider of catalogRowsByProvider) {
+      const summary = credentialRoutingSummary(provider);
+      for (const model of readWizardModelCatalog(provider)) {
+        if (seenModels.has(model.model)) continue;
+        // Match the first row used by buildWizardModelCatalog, including
+        // ordinary model rows that have no credential labels to display.
+        seenModels.add(model.model);
+        // Collision resolution renames draft-visible rows but keeps the
+        // original public ID as the persisted selection target. The credential
+        // summary is keyed by the draft-visible name, so prefer that and keep
+        // the canonical ID as a fallback for unrenamed rows.
+        const credential =
+          summary?.rows.get(normalizeCodexPublicModelKey(model.model)) ??
+          summary?.rows.get(
+            normalizeCodexPublicModelKey(sourceModelId(provider, model)),
+          );
+        if (credential)
+          modelCredentials.set(model.model, modelCredentialLabel(credential));
+      }
+    }
+  }
   let selectModelRows: CodexCatalogModel[] = [];
   if (currentStep.key === "models" || currentStep.key === "model-order") {
     const activeOrder = new Set(activeCatalogModelOrder);
@@ -3581,6 +3844,97 @@ export function CodexMultiRouterWizard({
                 </div>
               )}
 
+              {currentStep.key === "credential-routing" && (
+                <div className="space-y-3">
+                  {draftSources.map((provider) => {
+                    const summary = credentialSummaries.get(provider.id);
+                    if (!summary) return null;
+                    return (
+                      <section
+                        key={provider.id}
+                        className="space-y-3 rounded-lg border p-4"
+                        aria-label={provider.name}
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-3">
+                          <div>
+                            <h3 className="font-medium">{provider.name}</h3>
+                            <p className="mt-1 text-xs text-muted-foreground">
+                              {credentialModeLabel(summary.mode)}
+                            </p>
+                          </div>
+                          {onOpenProviderConfig && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              onClick={() => onOpenProviderConfig(provider)}
+                            >
+                              {t("codexWizardCredentialRouting.configure", {
+                                defaultValue: "Configure API-key groups",
+                              })}
+                            </Button>
+                          )}
+                        </div>
+                        <p className="text-sm text-muted-foreground">
+                          {summary.mode === "isolated"
+                            ? t("codexWizardCredentialRouting.isolatedHint", {
+                                defaultValue:
+                                  "Each alias uses the assigned group’s key and keeps the original upstream model.",
+                              })
+                            : t("codexWizardCredentialRouting.poolHint", {
+                                defaultValue:
+                                  "Codex keeps one entry per model and rotates keys from the most specific matching groups, including the provider’s API key if configured.",
+                              })}
+                        </p>
+                        <p className="text-sm">
+                          {credentialSummaryLabel(summary)}
+                        </p>
+                        {summary.counts.unavailable > 0 && (
+                          <p className="text-sm text-destructive">
+                            {t("codexWizardCredentialRouting.incomplete", {
+                              defaultValue:
+                                "Unavailable group bindings {{count}}",
+                              count: summary.counts.unavailable,
+                            })}
+                          </p>
+                        )}
+                        {summary.groups.length > 0 && (
+                          <ul className="divide-y rounded-md border">
+                            {summary.groups.map((group, index) => (
+                              <li
+                                key={`${group.id}:${index}`}
+                                className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
+                              >
+                                <span className="font-medium">
+                                  {group.label}
+                                </span>
+                                <span className="text-muted-foreground">
+                                  {t(
+                                    "codexWizardCredentialRouting.groupCounts",
+                                    {
+                                      defaultValue:
+                                        "Keys {{keys}} · Models {{models}}",
+                                      keys: group.keyCount,
+                                      models: group.modelCount,
+                                    },
+                                  )}
+                                </span>
+                                {!group.enabled ||
+                                summary.mode === "isolated" ? (
+                                  <Badge variant="outline">
+                                    {credentialGroupStrategyLabel(group)}
+                                  </Badge>
+                                ) : null}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </section>
+                    );
+                  })}
+                </div>
+              )}
+
               {currentStep.key === "catalog" && (
                 <div className="space-y-4">
                   <div className="flex flex-wrap gap-3">
@@ -3604,6 +3958,7 @@ export function CodexMultiRouterWizard({
                   </div>
                   <div className="grid gap-3 md:grid-cols-2">
                     {draftSources.map((provider) => {
+                      const credentials = credentialSummaries.get(provider.id);
                       const cardState =
                         modelFetchCards[provider.id] ??
                         defaultModelFetchCardState(provider);
@@ -3624,6 +3979,11 @@ export function CodexMultiRouterWizard({
                               <div className="mt-2 text-sm text-muted-foreground">
                                 {cardState.modelCount} models
                               </div>
+                              {credentials && (
+                                <p className="mt-1 text-xs text-muted-foreground">
+                                  {credentialSummaryLabel(credentials)}
+                                </p>
+                              )}
                               <div className="mt-2 space-y-0.5 text-xs leading-5 text-muted-foreground">
                                 {modelSourceStatusDetails(provider).map(
                                   (detail) => (
@@ -3807,17 +4167,6 @@ export function CodexMultiRouterWizard({
 
               {currentStep.key === "models" && (
                 <div className="space-y-4">
-                  <Button
-                    variant="outline"
-                    onClick={() =>
-                      setDraftSources(
-                        resolveWizardModelNameCollisions(draftSources),
-                      )
-                    }
-                  >
-                    <ShieldAlert className="mr-2 h-4 w-4" />
-                    Recompute duplicate aliases
-                  </Button>
                   <div className="rounded-lg border p-4 text-sm text-muted-foreground">
                     Name policy: official/subscription models keep their names;
                     relay or third-party models use aliases such as
@@ -3945,6 +4294,11 @@ export function CodexMultiRouterWizard({
                                 ? `Upstream ${model.upstreamModel}`
                                 : model.displayName || "Original name"}
                             </div>
+                            {modelCredentials.has(model.model) && (
+                              <div className="text-xs text-muted-foreground">
+                                {modelCredentials.get(model.model)}
+                              </div>
+                            )}
                           </div>
                           <div className="text-xs text-muted-foreground">
                             {model.contextWindow
@@ -4013,51 +4367,63 @@ export function CodexMultiRouterWizard({
                       </div>
                     ) : null}
                   </div>
-                  {previewRoutes.map((route) => (
-                    <div key={route.id} className="rounded-lg border p-4">
-                      <div className="flex items-center justify-between gap-3">
-                        <div className="font-medium">
-                          {wizardRouteDisplayLabel(
-                            route,
-                            previewProvidersById.get(route.targetProviderId)
-                              ?.name,
-                          )}
+                  {previewRoutes.map((route) => {
+                    const credentials = credentialSummaries.get(
+                      route.targetProviderId,
+                    );
+                    return (
+                      <div key={route.id} className="rounded-lg border p-4">
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="font-medium">
+                            {wizardRouteDisplayLabel(
+                              route,
+                              previewProvidersById.get(route.targetProviderId)
+                                ?.name,
+                            )}
+                          </div>
+                          <Badge
+                            variant="outline"
+                            title={`Provider ID: ${route.targetProviderId}`}
+                          >
+                            {previewProvidersById.get(route.targetProviderId)
+                              ?.name ?? route.targetProviderId}
+                          </Badge>
                         </div>
-                        <Badge
-                          variant="outline"
-                          title={`Provider ID: ${route.targetProviderId}`}
-                        >
-                          {previewProvidersById.get(route.targetProviderId)
-                            ?.name ?? route.targetProviderId}
-                        </Badge>
+                        <div className="mt-2 text-sm text-muted-foreground">
+                          Model scope:
+                          {route.modelSelection?.mode === "all"
+                            ? "All models from the target provider"
+                            : `${(route.modelSelection?.models ?? []).length} canonical models`}
+                          ; prefixes{" "}
+                          {(route.matchPrefixes ?? []).join(", ") || "None"}
+                        </div>
+                        <div className="mt-2 text-xs leading-5 text-muted-foreground">
+                          Auth:
+                          {route.authPolicy?.source === "native_codex_auth"
+                            ? "Current Codex Desktop login"
+                            : route.authPolicy?.source === "account_pool"
+                              ? "OAuth account pool"
+                              : route.authPolicy?.source ===
+                                  "managed_codex_oauth"
+                                ? "CCSM OAuth"
+                                : "Model source credentials"}
+                          ; client transport: HTTP Responses
+                        </div>
+                        {route.authPolicy?.source === "provider_config" &&
+                          credentials && (
+                            <p className="mt-1 text-xs text-muted-foreground">
+                              {credentialModeLabel(credentials.mode)}
+                            </p>
+                          )}
+                        <div className="mt-2 rounded-md bg-muted px-3 py-2 text-xs leading-5 text-muted-foreground">
+                          Protocols, endpoints, credentials, and model
+                          capabilities are always read from the target
+                          provider/model configuration; routes do not store
+                          these fields.
+                        </div>
                       </div>
-                      <div className="mt-2 text-sm text-muted-foreground">
-                        Model scope:
-                        {route.modelSelection?.mode === "all"
-                          ? "All models from the target provider"
-                          : `${(route.modelSelection?.models ?? []).length} canonical models`}
-                        ; prefixes{" "}
-                        {(route.matchPrefixes ?? []).join(", ") || "None"}
-                      </div>
-                      <div className="mt-2 text-xs leading-5 text-muted-foreground">
-                        Auth:
-                        {route.authPolicy?.source === "native_codex_auth"
-                          ? "Current Codex Desktop login"
-                          : route.authPolicy?.source === "account_pool"
-                            ? "OAuth account pool"
-                            : route.authPolicy?.source === "managed_codex_oauth"
-                              ? "CCSM OAuth"
-                              : "Model source credentials"}
-                        ; client transport: HTTP Responses
-                      </div>
-                      <div className="mt-2 rounded-md bg-muted px-3 py-2 text-xs leading-5 text-muted-foreground">
-                        Protocols, endpoints, credentials, and model
-                        capabilities are always read from the target
-                        provider/model configuration; routes do not store these
-                        fields.
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                   {aliasSelectionIssues.length > 0 ? (
                     <div className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">
                       <div className="font-medium">Aliases need review</div>

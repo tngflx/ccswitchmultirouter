@@ -75,26 +75,15 @@ const runSummarizeSession = async (threadId) => {
     try {
       const idleDeadline = Date.now() + 30000;
       let before = null;
-      const interrupted = new Set();
       while (Date.now() < idleDeadline) {
         before = await readExactHandoffThread(client, normalizedThreadId, true);
         if (String(before?.status?.type || "") !== "active") break;
-        const active = [...(before?.turns || [])]
-          .reverse()
-          .find((turn) => String(turn?.status || "") === "inProgress");
-        const activeTurnId = String(active?.id || "").trim();
-        if (activeTurnId && !interrupted.has(activeTurnId)) {
-          interrupted.add(activeTurnId);
-          mutationAttempted = true;
-          await client.sendRequest("turn/interrupt", {
-            threadId: normalizedThreadId,
-            turnId: activeTurnId,
-          });
-        }
         await new Promise((resolve) => setTimeout(resolve, 250));
       }
       if (String(before?.status?.type || "") === "active")
-        throw new Error("Timed out interrupting the source turn");
+        throw new Error(
+          "The source Codex turn is still active. Wait for it to finish before creating a handover.",
+        );
       mutationAttempted = true;
       const started = await client.sendRequest("turn/start", {
         threadId: normalizedThreadId,

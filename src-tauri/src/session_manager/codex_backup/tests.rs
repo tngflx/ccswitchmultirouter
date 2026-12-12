@@ -89,6 +89,54 @@ fn legacy_backup_round_trip_preserves_rollout_and_skips_duplicate_restore() {
     assert_eq!(fs::read_to_string(&index_path).unwrap(), restored_index);
 }
 
+#[test]
+fn compressed_rollout_backup_is_exported_as_logical_jsonl() {
+    let root = tempdir().unwrap();
+    let source_home = root.path().join("source");
+    let source = profile(&source_home, &source_home);
+    let session_id = "01234567-89ab-cdef-0123-456789abcdef";
+    let rollout_name = format!("rollout-2026-03-07T12-00-00-{session_id}.jsonl");
+    let plain_path = source.destination_path(&rollout_name, true).unwrap();
+    let compressed_path = plain_path.with_file_name(format!("{rollout_name}.zst"));
+    let rollout = format!(
+        "{}\n",
+        json!({
+            "timestamp": "2026-03-07T12:00:00Z",
+            "type": "session_meta",
+            "payload": { "id": session_id, "cwd": "/projects/compressed" }
+        })
+    );
+    let compressed = zstd::stream::encode_all(std::io::Cursor::new(rollout.as_bytes()), 0).unwrap();
+    fs::write(&compressed_path, compressed).unwrap();
+    fs::write(
+        source.home.join("session_index.jsonl"),
+        format!(
+            "{}\n",
+            json!({ "id": session_id, "thread_name": "Compressed chat" })
+        ),
+    )
+    .unwrap();
+
+    let backup_path = root.path().join("compressed-backup.zip");
+    export_from(
+        &source,
+        &backup_path,
+        &[BackupItem {
+            session_id: session_id.to_owned(),
+            source_path: compressed_path,
+        }],
+    )
+    .unwrap();
+
+    let destination = profile(
+        &root.path().join("destination"),
+        &root.path().join("destination"),
+    );
+    let preview = inspect_for(&destination, &backup_path).unwrap();
+    assert_eq!(preview.sessions[0].title, "Compressed chat");
+    assert_eq!(preview.sessions[0].session_id, session_id);
+}
+
 fn initialize_catalog(sqlite_home: &Path) -> Connection {
     fs::create_dir_all(sqlite_home).unwrap();
     let connection = Connection::open(sqlite_home.join(CODEX_STATE_DB_FILENAME)).unwrap();

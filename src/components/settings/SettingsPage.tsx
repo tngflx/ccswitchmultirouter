@@ -80,6 +80,7 @@ import type { EnvInjectionSettings as EnvInjectionSettingsValue } from "@/types"
 interface SettingsDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  onOpenCockpitDashboard?: (section?: "watchdog") => void;
   defaultTab?: string;
   navigationRevision?: number;
 }
@@ -87,6 +88,7 @@ interface SettingsDialogProps {
 export function SettingsPage({
   open,
   onOpenChange,
+  onOpenCockpitDashboard,
   defaultTab = "general",
   navigationRevision = 0,
 }: SettingsDialogProps) {
@@ -245,7 +247,7 @@ export function SettingsPage({
     [autoSaveSettings, settings, t, updateSettings],
   );
 
-  // Keep pending operations, failures, and post-save refreshes across tab remounts.
+  // Keep pending saves and failures across tab remounts.
   const crashRecovery = useCrashRecoveryController(handleAutoSave);
 
   const handleEnvInjectionSave = useCallback(
@@ -417,6 +419,11 @@ export function SettingsPage({
                       <CrashRecoverySettings
                         settings={settings}
                         controller={crashRecovery}
+                        onOpenWatchdog={
+                          onOpenCockpitDashboard
+                            ? () => onOpenCockpitDashboard("watchdog")
+                            : undefined
+                        }
                       />
                     </div>
                     <section
@@ -732,6 +739,11 @@ export function SettingsPage({
                   isRefreshing={requestHealthLoading}
                   loadError={requestHealthError}
                   onRefresh={() => void refreshRequestHealth()}
+                  onOpenStatus={
+                    onOpenCockpitDashboard
+                      ? () => onOpenCockpitDashboard()
+                      : undefined
+                  }
                   onSaveConfig={saveRequestHealthSettings}
                   onSetEnabled={setRequestHealthEnabled}
                   onSaved={(config) => {

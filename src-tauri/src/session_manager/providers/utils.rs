@@ -65,6 +65,32 @@ impl<T: Clone> FileCache<T> {
         }
         Some(value)
     }
+
+    pub(super) fn read_path<E>(
+        &mut self,
+        path: &Path,
+        load: impl FnOnce(&Path) -> Result<T, E>,
+    ) -> Option<T> {
+        let revision = FileRevision::read(path)?;
+        if let Some((saved, value, scan)) = self.entries.get_mut(path) {
+            if revision == *saved {
+                *scan = self.scan;
+                return Some(value.clone());
+            }
+        }
+
+        #[cfg(test)]
+        {
+            self.loads += 1;
+        }
+        let value = load(path).ok()?;
+        let stable = FileRevision::read(path).filter(|current| current == &revision);
+        if let Some(revision) = stable {
+            self.entries
+                .insert(path.to_path_buf(), (revision, value.clone(), self.scan));
+        }
+        Some(value)
+    }
 }
 
 /// Read the first `head_n` lines and last `tail_n` lines from a file.

@@ -99,11 +99,11 @@ export const codexConfigConsistencyApi = {
     });
   },
   resolve(
-    expectedFingerprint: string,
+    observedReport: CodexConfigConsistencyReport,
     action: CodexConfigConsistencyAction,
   ): Promise<CodexConfigConsistencyReport> {
     return invoke("resolve_codex_config_consistency", {
-      expectedFingerprint,
+      observedReport,
       action,
     });
   },

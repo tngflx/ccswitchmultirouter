@@ -54,7 +54,6 @@ import {
   Star,
   Server,
   Settings2,
-  ShieldCheck,
   Trash2,
   Wand2,
   XCircle,
@@ -127,7 +126,9 @@ import {
   isWizardCodexOAuthSource,
   readWizardCodexOAuthAccountId,
   resolveWizardModelNameCollisions,
+  resolveWizardSourceModelContext,
 } from "@/lib/codexMultiRouterWizard";
+import { isGeneratedCodexApiKeyGroupModel } from "@/lib/codexApiKeyGroup";
 import {
   DEFAULT_HOSTED_TOOLS_CONFIG,
   readHostedToolsConfig,
@@ -198,9 +199,7 @@ import { HostedToolsSwitchPanel } from "./HostedToolsSwitchPanel";
 import { CodexSubagentProfileEditor } from "./CodexSubagentProfileEditor";
 import { CodexEgressTimezoneStatusCard } from "./CodexEgressTimezoneStatusCard";
 import { CodexSessionTrafficPanel } from "./CodexSessionTrafficPanel";
-import { StreamRetryActivityPanel } from "./StreamRetryActivityPanel";
-import { RequestHealthPanel } from "@/components/settings/RequestHealthPanel";
-import { useRequestHealthDiagnostics } from "@/hooks/useRequestHealthDiagnostics";
+import { CodexSubagentConcurrencyCard } from "./CodexSubagentConcurrencyCard";
 import type {
   CodexModelDisplayStyle,
   CodexOfficialAuthConfig,
@@ -238,14 +237,7 @@ export type WorkspaceTab =
   | "status"
   | "test";
 
-type StatusView =
-  | "link"
-  | "protocol"
-  | "debug"
-  | "providers"
-  | "traffic"
-  | "request-health"
-  | "stream-retry";
+type StatusView = "link" | "protocol" | "debug" | "providers" | "traffic";
 
 type SpawnAgentCandidateView = "selected" | "routed" | "priority" | "all";
 
@@ -1501,22 +1493,24 @@ function collectProviderModelIds(provider: Provider): string[] {
   return Array.from(new Set([...catalogModels, ...singleModelFields]));
 }
 
+type WorkspaceSourceModelId = ReturnType<
+  typeof resolveWizardSourceModelContext
+>["sourceModelId"];
+
 /// 从 provider 的 catalog 生成 route 级别模型映射；MultiRouter 后端只物化目标 provider，
 /// 因此可见别名必须随 route 保存，不能依赖未改写的源 provider catalog。
 function buildRouteModelMapFromProvider(
   provider: Provider,
+  sourceModelId: WorkspaceSourceModelId,
 ): Record<string, string> | undefined {
   const entries = readIncludedCodexModelCatalog(provider)
     .models.map((model) => {
       const visibleModel = model.model?.trim();
-      const upstreamModel = (
-        model.upstreamModel ??
-        model.upstream_model ??
-        model.model ??
-        ""
-      ).trim();
-      return visibleModel && upstreamModel && visibleModel !== upstreamModel
-        ? [visibleModel, upstreamModel]
+      const target = isGeneratedCodexApiKeyGroupModel(model)
+        ? sourceModelId(provider, model)
+        : (model.upstreamModel ?? model.upstream_model ?? model.model).trim();
+      return visibleModel && target && visibleModel !== target
+        ? [visibleModel, target]
         : null;
     })
     .filter((entry): entry is [string, string] => Boolean(entry));
@@ -1843,10 +1837,11 @@ function enrichRouteMatchFromProvider(
 function createRouteFromProvider(
   provider: Provider,
   usedIds: Set<string>,
+  sourceModelId: WorkspaceSourceModelId,
 ): CodexRoute {
   const modelIds = collectProviderModelIds(provider);
   const prefixes = inferProviderPrefixes(provider, modelIds);
-  const modelMap = buildRouteModelMapFromProvider(provider);
+  const modelMap = buildRouteModelMapFromProvider(provider, sourceModelId);
   const authPolicy = { source: "provider_config" as const };
   return {
     id: uniqueRouteId(`router-${provider.id}`, usedIds),
@@ -1873,7 +1868,8 @@ function buildRouteCandidates(
   selectedPlan: Provider | null,
   modelSources: Provider[],
 ): RouteCandidate[] {
-  const routableModelSources = resolveWizardModelNameCollisions(modelSources);
+  const { sources: routableModelSources, sourceModelId } =
+    resolveWizardSourceModelContext(modelSources);
   const usedIds = new Set<string>();
   const candidates: RouteCandidate[] = [];
   const existingRoutes = selectedPlan
@@ -1925,7 +1921,7 @@ function buildRouteCandidates(
   );
   for (const provider of routableModelSources) {
     if (existingProviderIds.has(provider.id)) continue;
-    const route = createRouteFromProvider(provider, usedIds);
+    const route = createRouteFromProvider(provider, usedIds, sourceModelId);
     candidates.push({
       id: route.id!,
       route,
@@ -2136,6 +2132,7 @@ export function normalizeCodexRoutesForVisibleModelAliases(
   plan: Provider,
   routes: CodexRoute[],
   providersById: Map<string, Provider>,
+  sourceModelId?: WorkspaceSourceModelId,
 ): CodexRoute[] {
   const legacyModelById =
     readCodexRouting(plan)?.schemaVersion === 2
@@ -2148,18 +2145,24 @@ export function normalizeCodexRoutesForVisibleModelAliases(
       : [];
     if (!targetProvider || targetCatalogModels.length === 0) return route;
 
-    const targetModelByUpstream = new Map<
-      string,
-      CodexCatalogModel | CodexCatalogModelDraft
-    >();
-    const targetModelByVisible = new Map<
-      string,
-      CodexCatalogModel | CodexCatalogModelDraft
-    >();
+    const targetModelByUpstream = new Map<string, CodexCatalogModel>();
+    const targetModelByVisible = new Map<string, CodexCatalogModel>();
+    const credentialModelByReference = new Map<string, CodexCatalogModel>();
+    const canonicalCredentialIdByVisible = new Map<string, string>();
     for (const model of targetCatalogModels) {
       const visible = model.model?.trim();
       if (!visible) continue;
       targetModelByVisible.set(visible, model);
+      if (isGeneratedCodexApiKeyGroupModel(model)) {
+        const canonical = sourceModelId?.(targetProvider, model) ?? visible;
+        credentialModelByReference.set(normalizedModelIdentity(visible), model);
+        credentialModelByReference.set(
+          normalizedModelIdentity(canonical),
+          model,
+        );
+        canonicalCredentialIdByVisible.set(visible, canonical);
+        continue;
+      }
       const upstream = catalogDraftUpstreamModel(model);
       if (upstream && !targetModelByUpstream.has(upstream)) {
         targetModelByUpstream.set(upstream, model);
@@ -2176,6 +2179,10 @@ export function normalizeCodexRoutesForVisibleModelAliases(
         legacyModelById,
       );
       const targetModel =
+        credentialModelByReference.get(
+          normalizedModelIdentity(trimmedVisible),
+        ) ??
+        credentialModelByReference.get(normalizedModelIdentity(upstream)) ??
         targetModelByUpstream.get(upstream) ??
         targetModelByVisible.get(trimmedVisible);
       const nextVisible = targetModel?.model?.trim() ?? trimmedVisible;
@@ -2187,15 +2194,17 @@ export function normalizeCodexRoutesForVisibleModelAliases(
     const nextModelMapEntries = nextModels
       .map((visibleModel) => {
         const targetModel = targetModelByVisible.get(visibleModel);
-        const upstream = targetModel
-          ? catalogDraftUpstreamModel(targetModel)
-          : routeModelUpstreamForAliasRepair(
-              route,
-              visibleModel,
-              legacyModelById,
-            );
-        return upstream && upstream !== visibleModel
-          ? [visibleModel, upstream]
+        const target =
+          canonicalCredentialIdByVisible.get(visibleModel) ??
+          (targetModel
+            ? catalogDraftUpstreamModel(targetModel)
+            : routeModelUpstreamForAliasRepair(
+                route,
+                visibleModel,
+                legacyModelById,
+              ));
+        return target && target !== visibleModel
+          ? [visibleModel, target]
           : null;
       })
       .filter((entry): entry is [string, string] => Boolean(entry));
@@ -2343,6 +2352,12 @@ export function buildModelCatalogForRoutes(
   };
 
   const byModel = new Map<string, CodexCatalogModelDraft>();
+  const reservedGroupAliasNames = new Map<string, string | undefined>();
+  const pendingModels: Array<{
+    model: CodexCatalogModelDraft;
+    owner: string | undefined;
+    providerSuffix: string;
+  }> = [];
   for (const route of routes) {
     if (route.enabled === false) continue;
     const targetProvider = routeTargetProviderId(route)
@@ -2442,34 +2457,57 @@ export function buildModelCatalogForRoutes(
           selectedCanonicalModels,
         );
         if (canonical === null) return invalidCatalog;
+        const nameKey = normalizedModelIdentity(name);
+        if (
+          sourceIndex.reservesGroupAliasName(name, target) &&
+          !reservedGroupAliasNames.has(nameKey)
+        ) {
+          reservedGroupAliasNames.set(
+            nameKey,
+            canonical && JSON.stringify([route.id, canonical, name]),
+          );
+        }
         if (!canonical) continue;
         const names = aliasesByCanonical.get(canonical) ?? [];
         names.push(name);
         aliasesByCanonical.set(canonical, names);
       }
     }
-    const routableCatalogModels = isSchemaV2
-      ? selectedCatalogModels.flatMap((model) => {
-          const visibleAliases = aliasesByCanonical.get(model.model);
-          return visibleAliases
-            ? visibleAliases.map((visible) => ({
-                ...model,
-                model: visible,
-                upstreamModel: catalogDraftUpstreamModel(model),
-              }))
-            : [model];
-        })
-      : selectedCatalogModels;
-    for (const catalogModel of routableCatalogModels) {
-      const id = catalogModel.model?.trim();
-      if (!id || byModel.has(id)) continue;
-      byModel.set(
-        id,
-        applyRouteCapabilitiesToCatalogModel(
-          catalogDraftFromSourceModel(id, catalogModel, targetProvider),
+    const providerSuffix =
+      (targetProvider?.name.trim() || targetProviderId || "")
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-+|-+$/g, "") || "provider";
+    for (const catalogModel of selectedCatalogModels) {
+      const visibleAliases = aliasesByCanonical.get(catalogModel.model);
+      for (const id of visibleAliases ?? [catalogModel.model.trim()]) {
+        if (!id) continue;
+        const model = applyRouteCapabilitiesToCatalogModel(
+          catalogDraftFromSourceModel(
+            id,
+            visibleAliases
+              ? {
+                  ...catalogModel,
+                  model: id,
+                  upstreamModel: catalogDraftUpstreamModel(catalogModel),
+                }
+              : catalogModel,
+            targetProvider,
+          ),
           route,
-        ),
-      );
+        );
+        if (isSchemaV2) {
+          pendingModels.push({
+            model,
+            owner: visibleAliases
+              ? JSON.stringify([route.id, catalogModel.model, id])
+              : undefined,
+            providerSuffix,
+          });
+        } else if (!byModel.has(id)) {
+          byModel.set(id, model);
+        }
+      }
     }
     const fallbackModels =
       hasTargetCatalog || (isSchemaV2 && Boolean(targetProviderId))
@@ -2491,6 +2529,36 @@ export function buildModelCatalogForRoutes(
           },
           route,
         ),
+      );
+    }
+  }
+
+  const used = new Set(reservedGroupAliasNames.keys());
+  for (const { model, owner, providerSuffix } of pendingModels) {
+    let visible = model.model;
+    if (reservedGroupAliasNames.size > 0) {
+      const key = normalizedModelIdentity(visible);
+      if (owner !== undefined && reservedGroupAliasNames.get(key) === owner) {
+        used.delete(key);
+        reservedGroupAliasNames.set(key, undefined);
+      }
+      if (used.has(key)) {
+        const base = `${visible}-${providerSuffix}`;
+        visible = base;
+        for (
+          let suffix = 2;
+          used.has(normalizedModelIdentity(visible));
+          suffix += 1
+        ) {
+          visible = `${base}-${suffix}`;
+        }
+      }
+      used.add(normalizedModelIdentity(visible));
+    }
+    if (!byModel.has(visible)) {
+      byModel.set(
+        visible,
+        visible === model.model ? model : { ...model, model: visible },
       );
     }
   }
@@ -3326,6 +3394,7 @@ export function CodexRouterWorkspacePage({
   activeProviderId,
   initialProviderId,
   initialTab = "status",
+  onOpenCockpitDashboard,
   onEditProvider,
   onDeletePlan,
   onCreateProvider,
@@ -3339,6 +3408,7 @@ export function CodexRouterWorkspacePage({
   activeProviderId?: string;
   initialProviderId?: string | null;
   initialTab?: WorkspaceTab;
+  onOpenCockpitDashboard?: () => void;
   onEditProvider: (provider: Provider) => void;
   onDeletePlan: (provider: Provider) => void;
   onCreateProvider: () => void;
@@ -4061,7 +4131,8 @@ export function CodexRouterWorkspacePage({
   /// 路由规则编辑只更新 codexRouting.routes，不再进入通用 Provider 表单，避免“添加 router”卡死路径。
   async function handleSaveRoutingRoutes(plan: Provider, routes: CodexRoute[]) {
     const currentRouting = readCodexRouting(plan) ?? {};
-    const routableModelSources = resolveWizardModelNameCollisions(modelSources);
+    const { sources: routableModelSources, sourceModelId } =
+      resolveWizardSourceModelContext(modelSources);
     const routableProvidersById = new Map(providersById);
     for (const source of routableModelSources) {
       routableProvidersById.set(source.id, source);
@@ -4077,6 +4148,7 @@ export function CodexRouterWorkspacePage({
       plan,
       normalizedRouteDrafts,
       routableProvidersById,
+      sourceModelId,
     );
     const nextRouting: CodexRouting = {
       ...currentRouting,
@@ -4526,6 +4598,7 @@ export function CodexRouterWorkspacePage({
               isProxyRunning={isProxyRunning}
               isCodexTakeoverActive={isCodexTakeoverActive}
               activeProviderId={activeProviderId}
+              onOpenCockpitDashboard={onOpenCockpitDashboard}
               onEditPlan={handleEditPlan}
               onDeletePlan={onDeletePlan}
             />
@@ -5066,18 +5139,22 @@ function SubagentsTab({
 }) {
   if (!selectedPlan) {
     return (
-      <EmptyState
-        icon={Bot}
-        title="No configurable MultiRouter"
-        detail="Create or select a multi-route plan, then configure its sub-agent protocol and model capabilities."
-        actionLabel="Create multi-route plan"
-        onAction={onCreatePlan}
-      />
+      <div className="space-y-3">
+        <CodexSubagentConcurrencyCard />
+        <EmptyState
+          icon={Bot}
+          title="No configurable MultiRouter"
+          detail="Create or select a multi-route plan, then configure its sub-agent protocol and model capabilities."
+          actionLabel="Create multi-route plan"
+          onAction={onCreatePlan}
+        />
+      </div>
     );
   }
 
   return (
     <div className="space-y-3">
+      <CodexSubagentConcurrencyCard />
       <section
         aria-label="Current Sub-Agent plan"
         className="rounded-lg border border-blue-200 bg-blue-50/70 p-3 dark:border-blue-700/40 dark:bg-blue-950/15"
@@ -9586,6 +9663,7 @@ function StatusTab({
   isProxyRunning,
   isCodexTakeoverActive,
   activeProviderId,
+  onOpenCockpitDashboard,
   onEditPlan,
   onDeletePlan,
 }: {
@@ -9597,6 +9675,7 @@ function StatusTab({
   isProxyRunning: boolean;
   isCodexTakeoverActive: boolean;
   activeProviderId?: string;
+  onOpenCockpitDashboard?: () => void;
   onEditPlan: (provider: Provider, detail?: string) => void;
   onDeletePlan: (provider: Provider) => void;
 }) {
@@ -9605,15 +9684,8 @@ function StatusTab({
   const range = useMemo(() => ({ preset: "today" as const }), []);
   const [statusView, setStatusView] = useState<StatusView>("link");
   const trafficViewActive = statusView === "traffic";
-  const requestHealthViewActive = statusView === "request-health";
   const requestLogsNeeded =
     trafficViewActive || statusView === "link" || statusView === "protocol";
-  const {
-    snapshot: requestHealthSnapshot,
-    isRefreshing: requestHealthLoading,
-    error: requestHealthError,
-    refresh: refreshRequestHealth,
-  } = useRequestHealthDiagnostics(requestHealthViewActive);
   const { data: requestLogs, isLoading } = useRequestLogs({
     filters: { appType: "codex" },
     range,
@@ -10333,7 +10405,7 @@ function StatusTab({
                 ) : null}
               </div>
             ) : null}
-            <div className="mt-4 grid gap-3 text-sm md:grid-cols-3">
+            <div className="mt-4 grid gap-3 text-sm md:grid-cols-2">
               <DetailRow
                 label="Current proxy target"
                 value={activeTargetLabel}
@@ -10342,19 +10414,19 @@ function StatusTab({
                 label="Enabled matching rules"
                 value={`${selectedRoutes.filter(({ route }) => route.enabled !== false).length} / ${selectedRoutes.length}`}
               />
-              <DetailRow
-                label="Total proxy requests"
-                value={`${proxyStatus?.total_requests ?? 0}  requests, success rate  ${proxyStatus?.success_rate ?? 0}%`}
-              />
             </div>
-            <div className="mt-3">
-              <DetailRow
-                label="Latest error"
-                value={
-                  proxyStatus?.last_error || latestLog?.errorMessage || "None"
-                }
-              />
-            </div>
+            {onOpenCockpitDashboard && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="mt-3 gap-2"
+                onClick={onOpenCockpitDashboard}
+              >
+                <Activity className="h-4 w-4" aria-hidden="true" />
+                {t("cockpitDashboard.title")}
+              </Button>
+            )}
           </section>
         </>
       )}
@@ -10367,18 +10439,6 @@ function StatusTab({
           onRun={() => runDiagnostics("debug")}
         />
       )}
-
-      {statusView === "request-health" && (
-        <RequestHealthPanel
-          mode="status"
-          snapshot={requestHealthSnapshot}
-          isRefreshing={requestHealthLoading}
-          loadError={requestHealthError}
-          onRefresh={() => void refreshRequestHealth()}
-        />
-      )}
-
-      {statusView === "stream-retry" && <StreamRetryActivityPanel />}
 
       {statusView === "protocol" && (
         <section className="rounded-lg border border-cyan-200 bg-cyan-50/70 p-4 dark:border-cyan-700/40 dark:bg-cyan-950/10">
@@ -10810,7 +10870,6 @@ function StatusViewSwitcher({
         : "Checked"
     : "Not checked";
 
-  const { t } = useTranslation();
   const items: Array<{
     value: StatusView;
     icon: React.ComponentType<{ className?: string }>;
@@ -10847,25 +10906,11 @@ function StatusViewSwitcher({
       label: "Traffic",
       detail: `${trafficCount}  groupsstatistics`,
     },
-    {
-      value: "request-health",
-      icon: ShieldCheck,
-      label: t("settings.requestHealth.title"),
-      detail: t("settings.requestHealth.monitoring"),
-    },
-    {
-      value: "stream-retry",
-      icon: RefreshCw,
-      label: t("streamRetry.activity.tab", { defaultValue: "Stream retry" }),
-      detail: t("streamRetry.activity.tabDescription", {
-        defaultValue: "Live reconnect activity",
-      }),
-    },
   ];
 
   return (
     <div className="rounded-lg border border-border bg-card p-2 dark:border-slate-700 dark:bg-slate-950/40">
-      <div className="grid gap-2 md:grid-cols-3 xl:grid-cols-7">
+      <div className="grid gap-2 md:grid-cols-3 xl:grid-cols-5">
         {items.map((item) => {
           const Icon = item.icon;
           const active = value === item.value;
@@ -10873,6 +10918,7 @@ function StatusViewSwitcher({
             <button
               key={item.value}
               type="button"
+              aria-pressed={active}
               onClick={() => onChange(item.value)}
               className={cn(
                 "flex min-w-0 items-center gap-3 rounded-md border px-3 py-2 text-left transition",

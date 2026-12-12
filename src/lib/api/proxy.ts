@@ -20,8 +20,11 @@ import type {
   CodexHistoryVisibilityRepairOptions,
   CodexHistoryVisibilityRepairOutcome,
   CodexGuardianStatus,
+  RequestHealthOpenAIStatus,
+  RequestHealthOverview,
   RequestHealthSnapshot,
   OpenAIResponsesContractStatus,
+  ThroughputMinutes,
 } from "@/types/proxy";
 
 export const proxyApi = {
@@ -49,6 +52,16 @@ export const proxyApi = {
 
   async getRequestHealthDiagnostics(): Promise<RequestHealthSnapshot> {
     return invoke("get_request_health_diagnostics");
+  },
+
+  async getRequestHealthOverview(
+    throughputMinutes?: ThroughputMinutes,
+  ): Promise<RequestHealthOverview> {
+    return invoke("get_request_health_overview", { throughputMinutes });
+  },
+
+  async getRequestHealthOpenAIStatus(): Promise<RequestHealthOpenAIStatus> {
+    return invoke("get_request_health_openai_status");
   },
 
   async checkOpenAIResponsesContract(): Promise<OpenAIResponsesContractStatus> {

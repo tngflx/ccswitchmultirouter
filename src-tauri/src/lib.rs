@@ -5,6 +5,9 @@ mod auto_launch;
 mod claude_desktop_config;
 mod claude_mcp;
 mod claude_plugin;
+pub mod codex_agent_activity;
+mod codex_agents_template;
+mod codex_compatibility;
 pub mod codex_config;
 pub mod codex_config_consistency;
 mod codex_context;
@@ -19,6 +22,8 @@ pub mod codex_runtime_refresh;
 mod codex_session_coordination;
 mod codex_startup;
 mod codex_state_db;
+mod codex_storage_hygiene;
+pub mod codex_subagent_concurrency;
 pub(crate) mod codex_subagent_profiles;
 mod commands;
 mod config;
@@ -52,6 +57,7 @@ mod protocol_compatibility;
 mod provider;
 mod proxy;
 pub mod reasoning_capabilities;
+mod rotation;
 mod services;
 mod session_manager;
 mod settings;
@@ -494,6 +500,10 @@ pub fn run() {
             // 预先刷新 Store 覆盖配置，确保后续路径读取正确（日志/数据库等）
             app_store::refresh_app_config_dir_override(app.handle());
             let app_config_dir = crate::config::get_app_config_dir();
+            crate::config::cleanup_stale_temp_files(
+                &app_config_dir,
+                std::time::Duration::from_secs(24 * 60 * 60),
+            );
             panic_hook::init_app_config_dir(app_config_dir.clone());
             app_exit_monitor::init_app_config_dir(app_config_dir);
             #[cfg(target_os = "windows")]
@@ -1341,6 +1351,7 @@ pub fn run() {
                     }
                 }
             }
+            crate::codex_compatibility::start_periodic_checks(app.handle());
             crate::codex_egress_timezone::start_automatic_monitor(app.handle().clone());
 
             // 异常退出恢复 + 代理状态自动恢复
@@ -1348,6 +1359,18 @@ pub fn run() {
             let startup_recovery_classification = startup_recovery.classification;
             tauri::async_runtime::spawn(async move {
                 let state = app_handle.state::<AppState>();
+                // Arm app recovery before optional proxy and takeover work.
+                // The proxy port supplies diagnostics and can remain closed.
+                let watchdog_port = state
+                    .db
+                    .get_proxy_config()
+                    .await
+                    .map(|config| config.listen_port)
+                    .unwrap_or(0);
+                crate::watchdog::ensure_supervisor(
+                    &crate::config::get_app_config_dir(),
+                    watchdog_port,
+                );
                 if startup_recovery_classification.allows_proxy_startup() {
                     state.proxy_service.retain_codex_recovery_observer().await;
                 }
@@ -1415,19 +1438,6 @@ pub fn run() {
                 // long as any live takeover remains enabled. The guard shares the
                 // same verified force-release path as the fixed UI action.
                 state.proxy_service.start_configured_listener_guard();
-
-                // 内置跨平台看门狗：同一二进制以 --ccsm-supervise 模式再起一个守护进程，
-                // 主进程异常死亡后由它拉起。是否启用由设置 watchdog_enabled 控制。
-                let watchdog_port = state
-                    .db
-                    .get_proxy_config()
-                    .await
-                    .map(|config| config.listen_port)
-                    .unwrap_or(0);
-                crate::watchdog::ensure_supervisor(
-                    &crate::config::get_app_config_dir(),
-                    watchdog_port,
-                );
 
                 if startup_recovery_classification.allows_proxy_startup() {
                     // Finish the Codex CLI update before publishing reconciled
@@ -1641,7 +1651,10 @@ pub fn run() {
             commands::get_pending_recovery_outcomes,
             commands::acknowledge_recovery_outcomes,
             commands::get_codex_usage_limit_resume_count,
+            commands::open_latest_codex_proxy_failure,
+            commands::open_codex_interrupted_chat,
             commands::resume_codex_usage_limited_turns,
+            commands::resume_codex_interrupted_turns,
             commands::get_migration_result,
             commands::get_skills_migration_result,
             commands::get_app_config_path,
@@ -1674,6 +1687,8 @@ pub fn run() {
             codex_config::export_codex_reasoning_provider,
             codex_config::get_codex_subagent_profile_statuses,
             codex_config::preview_codex_subagent_profile,
+            codex_subagent_concurrency::get_codex_subagent_concurrency,
+            codex_subagent_concurrency::set_codex_subagent_concurrency,
             commands::save_settings,
             commands::patch_settings,
             commands::save_request_health_settings,
@@ -1870,7 +1885,21 @@ pub fn run() {
             commands::restore_configured_proxy_listener,
             commands::get_proxy_status,
             commands::get_request_health_diagnostics,
+            commands::get_request_health_overview,
+            commands::get_cockpit_reasoning_effort,
+            commands::get_request_health_openai_status,
             commands::check_openai_responses_contract,
+            codex_compatibility::get_codex_compatibility_status,
+            codex_compatibility::check_codex_compatibility,
+            codex_storage_hygiene::get_codex_storage_hygiene_status,
+            codex_storage_hygiene::set_codex_storage_hygiene_enabled,
+            codex_agents_template::get_agents_template_status,
+            codex_agents_template::preview_agents_template,
+            codex_agents_template::write_agents_template,
+            codex_agents_template::scan_agents_templates,
+            codex_agents_template::create_missing_agents_templates,
+            codex_agent_activity::get_codex_agent_activity,
+            codex_agent_activity::set_codex_agent_activity_enabled,
             commands::diagnose_codex_multirouter,
             commands::unlock_codex_model_picker,
             commands::get_codex_guardian_status,
@@ -1947,6 +1976,7 @@ pub fn run() {
             commands::save_stream_check_config,
             // Session manager
             commands::list_sessions,
+            commands::create_codex_session_handover,
             commands::export_codex_session_backup,
             commands::inspect_codex_session_backup,
             commands::import_codex_session_backup,
@@ -2071,6 +2101,7 @@ pub fn run() {
     app.run(move |app_handle, event| {
         if let RunEvent::Ready = &event {
             runtime_ready.notify_one();
+            app_exit_monitor::record_runtime_ready();
         }
         // 处理退出请求（所有平台）
         if let RunEvent::ExitRequested { api, code, .. } = &event {

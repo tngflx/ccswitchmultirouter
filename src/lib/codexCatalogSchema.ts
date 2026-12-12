@@ -136,6 +136,18 @@ export function normalizeCodexCatalogSettings(
   };
 }
 
+/** Copy provider settings without either catalog key for comparison or replacement. */
+export function withoutCodexCatalogSettings(
+  settings: RecordValue,
+): RecordValue {
+  const {
+    modelCatalog: _canonical,
+    model_catalog: _legacy,
+    ...rest
+  } = settings;
+  return rest;
+}
+
 /**
  * Read the one authoritative Codex catalog representation.
  *

@@ -167,19 +167,31 @@ it.each([
       />,
     );
     const status = screen.getByRole("status");
-    const statusText = {
-      connecting: errors.desktopConnecting.status,
-      unconfirmed: errors.observerUnavailable.status,
-      noListener: errors.desktopNotLinked.status,
-      closed: errors.desktopNotRunning.status,
-    };
-    expect(status).toHaveTextContent(
-      statusText[desktopConnectionState ?? "unconfirmed"],
-    );
+    const statusText =
+      desktopConnectionState === "connecting"
+        ? errors.desktopConnecting.status
+        : desktopConnectionState === "unconfirmed"
+          ? errors.observerUnavailable.status
+          : desktopConnectionState === "noListener"
+            ? errors.desktopNotLinked.status
+            : desktopConnectionState === "closed"
+              ? errors.desktopNotRunning.status
+              : en.modelPickerGuardian.polling;
+    expect(status).toHaveTextContent(statusText);
     expect(status).not.toHaveTextContent(staleMessage);
-    expect(
-      screen.queryByText(errors.desktopNotLinked.description) !== null,
-    ).toBe(desktopConnectionState === "noListener");
+    const description =
+      desktopConnectionState === "connecting"
+        ? errors.desktopConnecting.description
+        : desktopConnectionState === "unconfirmed" ||
+            desktopConnectionState === undefined
+          ? errors.observerUnavailable.description
+          : desktopConnectionState === "noListener"
+            ? errors.desktopNotLinked.description
+            : desktopConnectionState === "closed"
+              ? errors.desktopNotRunning.description
+              : undefined;
+    expect(description).toBeDefined();
+    expect(screen.getByRole("status")).toHaveTextContent(description!);
   },
 );
 

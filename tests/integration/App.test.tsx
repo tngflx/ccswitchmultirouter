@@ -14,6 +14,7 @@ import {
   within,
   fireEvent,
 } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import {
   describe,
   it,
@@ -24,6 +25,7 @@ import {
   vi,
 } from "vitest";
 import { http, HttpResponse } from "msw";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { providersApi } from "@/lib/api/providers";
 import { orchestrationProjectionQuery } from "@/lib/query/orchestration";
 import { codexMultiRouterProjectionQueryKey } from "@/lib/query/queries";
@@ -181,6 +183,7 @@ vi.mock("@/components/codex/CodexRouterWorkspacePage", async () => {
       initialProviderId,
       initialTab,
       onRuntimeReady,
+      onOpenCockpitDashboard,
       onEditProvider,
       providers,
     }: any) => (
@@ -190,6 +193,7 @@ vi.mock("@/components/codex/CodexRouterWorkspacePage", async () => {
       >
         <span data-testid="codex-router-target">{initialProviderId}</span>
         <span data-testid="codex-router-tab">{initialTab}</span>
+        <button onClick={onOpenCockpitDashboard}>open-workspace-cockpit</button>
         {Object.values(providers ?? {}).find(
           (provider: any) => provider.category !== "aggregator",
         ) ? (
@@ -332,6 +336,10 @@ vi.mock("@/components/UpdateBadge", () => ({
   ),
 }));
 
+vi.mock("@/components/settings/ThemeSettings", () => ({
+  ThemeSettings: () => <div data-testid="theme-settings" />,
+}));
+
 vi.mock("@/components/mcp/McpPanel", () => ({
   default: ({ open, onOpenChange }: any) =>
     open ? (
@@ -357,6 +365,44 @@ const renderApp = (AppComponent: ComponentType) => {
   };
 };
 
+function mockRequestHealthReads() {
+  server.use(
+    http.post("http://tauri.local/get_request_health_diagnostics", () =>
+      HttpResponse.json({
+        config: { enabled: false },
+        diagnostics: [],
+      }),
+    ),
+    http.post("http://tauri.local/get_request_health_overview", () =>
+      HttpResponse.json({
+        capturedAt: "2026-12-06T10:00:00Z",
+        requestLog: { loggingEnabled: true, metrics: null },
+        retries: null,
+        lifecycle: {
+          history: null,
+          recovery: {
+            owner: "rust",
+            enabled: false,
+            restartAttempts: 0,
+            windowMinutes: 30,
+          },
+        },
+      }),
+    ),
+    http.post("http://tauri.local/get_request_health_openai_status", () =>
+      HttpResponse.json({
+        checkedAt: "2026-12-06T10:00:00Z",
+        sourceAvailable: true,
+        codexApi: "operational",
+        responses: "operational",
+        incidentHistoryCheckedAt: "2026-12-06T10:00:00Z",
+        incidentHistoryAvailable: true,
+        incidents: [],
+      }),
+    ),
+  );
+}
+
 describe("App integration with MSW", () => {
   // App 集成测试会打开 Radix dialog/focus guard；显式清理可避免 timeout 后污染下一条用例。
   beforeAll(async () => {
@@ -375,7 +421,41 @@ describe("App integration with MSW", () => {
     toastWarningMock.mockReset();
     skillsPanelMocks.checkUpdates.mockReset();
     skillsPanelMocks.openDiscovery.mockReset();
-    localStorage.removeItem("cc-switch-last-view");
+    localStorage.setItem("cc-switch-last-view", "providers");
+  });
+
+  it("disposes a resize listener that registers after the app unmounts", async () => {
+    const window = getCurrentWindow();
+    const maximizeState = vi.mocked(window.isMaximized);
+    const resize = vi.mocked(window.onResized);
+    const unlisten = vi.fn();
+    let resolveRegistration!: (off: () => void) => void;
+    resize.mockImplementationOnce(
+      () => new Promise((resolve) => (resolveRegistration = resolve)),
+    );
+    resize.mockClear();
+    const { default: App } = await import("@/App");
+    const { unmount } = renderApp(App);
+    await waitFor(() => expect(resize).toHaveBeenCalledOnce());
+    const onResize = resize.mock.calls[0][0];
+    unmount();
+
+    const readsBeforeResize = maximizeState.mock.calls.length;
+    await act(async () => {
+      onResize({} as Parameters<typeof onResize>[0]);
+      resolveRegistration(unlisten);
+    });
+    expect(maximizeState).toHaveBeenCalledTimes(readsBeforeResize);
+    expect(unlisten).toHaveBeenCalledOnce();
+  });
+
+  it("defaults missing and invalid saved views to the Cockpit dashboard", async () => {
+    const { getInitialView } = await import("@/App");
+    expect(getInitialView({ getItem: () => null })).toBe("cockpitDashboard");
+    expect(getInitialView({ getItem: () => "removed-view" })).toBe(
+      "cockpitDashboard",
+    );
+    expect(getInitialView({ getItem: () => "providers" })).toBe("providers");
   });
 
   it("keeps app navigation usable while a new provider inventory is pending", async () => {
@@ -741,6 +821,21 @@ describe("App integration with MSW", () => {
 
   it("serializes startup attention so every visible recovery and routing action stays clickable", async () => {
     setSettings({ firstRunNoticeConfirmed: false });
+    const observedReport = {
+      state: "external_drift",
+      providerId: "codex-router",
+      expectedFingerprint: "expected",
+      actualFingerprint: "actual",
+      changedKeys: ["model"],
+      reason: null,
+      runtimeActivation: {
+        state: "current",
+        appServerStartedAt: null,
+        configModifiedAt: null,
+        reason: null,
+      },
+    };
+    const resolveRequest = vi.fn();
     server.use(
       http.post("http://tauri.local/get_pending_recovery_outcomes", () =>
         HttpResponse.json([
@@ -789,24 +884,18 @@ describe("App integration with MSW", () => {
         }),
       ),
       http.post("http://tauri.local/inspect_codex_config_consistency", () =>
-        HttpResponse.json({
-          state: "external_drift",
-          providerId: "codex-router",
-          expectedFingerprint: "expected",
-          actualFingerprint: "actual",
-          changedKeys: ["model"],
-          reason: null,
-        }),
+        HttpResponse.json(observedReport),
       ),
-      http.post("http://tauri.local/resolve_codex_config_consistency", () =>
-        HttpResponse.json({
-          state: "consistent",
-          providerId: "codex-router",
-          expectedFingerprint: "expected",
-          actualFingerprint: "actual",
-          changedKeys: [],
-          reason: null,
-        }),
+      http.post(
+        "http://tauri.local/resolve_codex_config_consistency",
+        async ({ request }) => {
+          resolveRequest(await request.json());
+          return HttpResponse.json({
+            ...observedReport,
+            state: "consistent",
+            changedKeys: [],
+          });
+        },
       ),
     );
 
@@ -832,6 +921,12 @@ describe("App integration with MSW", () => {
     expect(screen.queryByText("Welcome to CC Switch")).toBeNull();
     expect(screen.queryByText("Codex local routing is enabled")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Handle later" }));
+    await waitFor(() =>
+      expect(resolveRequest).toHaveBeenCalledWith({
+        observedReport,
+        action: "later",
+      }),
+    );
 
     expect(await screen.findByText("Welcome to CC Switch")).toBeInTheDocument();
     expect(screen.queryByText("Codex local routing is enabled")).toBeNull();
@@ -1652,7 +1747,8 @@ describe("App integration with MSW", () => {
     expect(wizard).toHaveAttribute("data-plan-id", "router-lab");
   });
 
-  it("opens the MultiRouter status workspace directly from the entry choice", async () => {
+  it("opens the MultiRouter status workspace from the entry choice and links to the cockpit", async () => {
+    setSettings({ firstRunNoticeConfirmed: true });
     setProviders("codex", {
       "codex-router": {
         id: "codex-router",
@@ -1669,6 +1765,7 @@ describe("App integration with MSW", () => {
       },
     });
     setCurrentProviderId("codex", "codex-router");
+    mockRequestHealthReads();
 
     const { default: App } = await import("@/App");
     renderApp(App);
@@ -1694,6 +1791,13 @@ describe("App integration with MSW", () => {
       "data-runtime-ready-wired",
       "false",
     );
+    fireEvent.click(screen.getByText("open-workspace-cockpit"));
+    expect(
+      await screen.findByRole("heading", { name: "Operations overview" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByTestId("codex-router-workspace"),
+    ).not.toBeInTheDocument();
   });
 
   it("returns provider editing to the router workspace that opened it", async () => {
@@ -1741,6 +1845,189 @@ describe("App integration with MSW", () => {
     expect(screen.getByTestId("codex-router-workspace")).toBeInTheDocument();
   });
 
+  it("targets the cockpit's expanded retry activity from the Codex header", async () => {
+    setSettings({ firstRunNoticeConfirmed: true });
+    mockRequestHealthReads();
+    const { default: App } = await import("@/App");
+    renderApp(App);
+    fireEvent.click(screen.getByText("switch-codex"));
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Open stream retry activity" }),
+    );
+
+    expect(
+      await screen.findByRole("button", { name: "Live reconnect activity" }),
+    ).toHaveAttribute("aria-expanded", "true");
+    expect(
+      screen.queryByTestId("codex-router-workspace"),
+    ).not.toBeInTheDocument();
+  });
+
+  it.each([null, "requestHealth"])(
+    "opens the cockpit at launch with the saved view %s",
+    async (savedView) => {
+      setSettings({ firstRunNoticeConfirmed: true });
+      if (savedView === null) {
+        localStorage.removeItem("cc-switch-last-view");
+      } else {
+        localStorage.setItem("cc-switch-last-view", savedView);
+      }
+      mockRequestHealthReads();
+      const { default: App } = await import("@/App");
+      renderApp(App);
+      expect(
+        await screen.findByRole("heading", { name: "Operations overview" }),
+      ).toBeInTheDocument();
+      await waitFor(() => {
+        const status = screen.getByRole("region", { name: "OpenAI Status" });
+        expect(
+          within(status).getByText("Codex API and Responses operational"),
+        ).toBeVisible();
+      });
+      const pagination = screen.getByRole("navigation", { name: "Main pages" });
+      expect(
+        screen.getByRole("main").compareDocumentPosition(pagination) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      expect(
+        within(pagination).getByRole("button", { name: "Cockpit Dashboard" }),
+      ).toHaveAttribute("aria-current", "page");
+      await userEvent.click(
+        within(pagination).getByRole("button", { name: "Providers" }),
+      );
+      expect(await screen.findByTestId("provider-list")).toBeInTheDocument();
+      expect(
+        within(pagination).getByRole("button", { name: "Providers" }),
+      ).toHaveAttribute("aria-current", "page");
+      await userEvent.click(
+        within(pagination).getByRole("button", { name: "Cockpit Dashboard" }),
+      );
+      expect(
+        await screen.findByRole("heading", { name: "Operations overview" }),
+      ).toBeInTheDocument();
+    },
+  );
+
+  it("opens the cockpit from Settings independent of the selected app", async () => {
+    setSettings({ firstRunNoticeConfirmed: true, language: "en" });
+    mockRequestHealthReads();
+    const { default: App } = await import("@/App");
+    renderApp(App);
+    fireEvent.click(screen.getByText("switch-claude"));
+    const user = userEvent.setup();
+
+    const pagination = screen.getByRole("navigation", { name: "Main pages" });
+    expect(
+      within(pagination).getByRole("button", { name: "Providers" }),
+    ).toHaveAttribute("aria-current", "page");
+    await user.click(
+      within(screen.getByRole("group", { name: "Navigation" })).getByRole(
+        "button",
+        { name: "Settings" },
+      ),
+    );
+    await user.click(
+      await screen.findByRole("tab", { name: "Request Health Settings" }),
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "Open Cockpit Dashboard" }),
+    );
+    expect(
+      await screen.findByRole("heading", { name: "Operations overview" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId("codex-router-workspace")).toBeNull();
+    await user.click(
+      within(screen.getByRole("navigation", { name: "Main pages" })).getByRole(
+        "button",
+        { name: "Providers" },
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("provider-list")).toHaveTextContent("claude-1"),
+    );
+  });
+
+  it("opens watchdog diagnostics from Connections & recovery and returns to the recovery settings", async () => {
+    setSettings({ firstRunNoticeConfirmed: true, language: "en" });
+    mockRequestHealthReads();
+    const { default: App } = await import("@/App");
+    renderApp(App);
+    fireEvent.click(screen.getByText("switch-claude"));
+    const user = userEvent.setup();
+    await user.click(
+      within(screen.getByRole("group", { name: "Navigation" })).getByRole(
+        "button",
+        { name: "Settings" },
+      ),
+    );
+    await user.click(
+      await screen.findByRole("tab", { name: "Connections & recovery" }),
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "Open watchdog diagnostics" }),
+    );
+    const watchdog = await screen.findByRole("heading", {
+      name: "Watchdog and proxy health",
+    });
+    await waitFor(() => expect(watchdog).toHaveFocus());
+    await user.click(
+      screen.getByRole("button", { name: "Crash recovery settings" }),
+    );
+    const recovery = await screen.findByRole("tabpanel", {
+      name: "Connections & recovery",
+    });
+    await waitFor(() =>
+      expect(
+        within(recovery).getByRole("switch", {
+          name: "Auto-recover from crashes (watchdog)",
+        }),
+      ).toBeVisible(),
+    );
+  });
+
+  it("keeps the cockpit reachable from the header when Codex providers cannot load", async () => {
+    setSettings({ firstRunNoticeConfirmed: true });
+    const getProviders = providersApi.getAll;
+    const read = vi
+      .spyOn(providersApi, "getAll")
+      .mockImplementation((app) =>
+        app === "codex"
+          ? Promise.reject(new Error("inventory unavailable"))
+          : getProviders(app),
+      );
+    mockRequestHealthReads();
+    try {
+      const { default: App } = await import("@/App");
+      renderApp(App);
+      fireEvent.click(screen.getByText("switch-codex"));
+      await waitFor(() =>
+        expect(
+          screen.getByText(/inventory unavailable/).closest('[role="alert"]'),
+        ).toBeVisible(),
+      );
+      fireEvent.click(
+        await screen.findByRole("button", {
+          name: "Open stream retry activity",
+        }),
+      );
+
+      await waitFor(() => {
+        expect(
+          screen.getByRole("heading", { name: "Operations overview" }),
+        ).toBeVisible();
+        expect(
+          screen.getByRole("heading", { name: "Proxy request logs" }),
+        ).toBeVisible();
+      });
+      expect(
+        screen.queryByTestId("codex-router-workspace"),
+      ).not.toBeInTheDocument();
+    } finally {
+      read.mockRestore();
+    }
+  });
+
   it("shows the recovery ribbon only on the Codex Providers page", async () => {
     setSettings({ firstRunNoticeConfirmed: true });
     const { default: App } = await import("@/App");
@@ -1763,9 +2050,9 @@ describe("App integration with MSW", () => {
         "Verified main chats with no automatic retries left",
       ),
     ).toBeInTheDocument();
-    expect(header).toHaveStyle({ height: "104px" });
+    expect(header).toHaveStyle({ height: "120px" });
     expect(header.parentElement).toHaveStyle({
-      paddingTop: `${dragBarHeight + 104}px`,
+      paddingTop: `${dragBarHeight + 120}px`,
     });
     await waitFor(() =>
       expect(screen.getByTestId("provider-list").textContent).toContain(
@@ -1791,7 +2078,7 @@ describe("App integration with MSW", () => {
       ),
     );
     expect(screen.getByRole("region", recoveryRegion)).toBeVisible();
-    expect(header).toHaveStyle({ height: "104px" });
+    expect(header).toHaveStyle({ height: "120px" });
   }, 15_000);
 
   it("sends Continue to verified Codex main chats with proxy and Stream Retry off", async () => {
@@ -1832,9 +2119,9 @@ describe("App integration with MSW", () => {
       screen.getByTestId("codex-usage-limit-resume-status-text"),
     ).toHaveTextContent("2 verified main chats found · scan incomplete");
     expect(resumeButton).toBeEnabled();
-    expect(document.querySelector("header")).toHaveStyle({ height: "104px" });
+    expect(document.querySelector("header")).toHaveStyle({ height: "120px" });
     expect(screen.getByTestId("codex-usage-limit-resume-row")).toHaveStyle({
-      height: "40px",
+      height: "56px",
     });
     expect(screen.getByTestId("codex-usage-limit-resume-row")).toContainElement(
       resumeButton,

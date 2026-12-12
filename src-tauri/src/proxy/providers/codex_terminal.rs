@@ -6,6 +6,8 @@
 
 use serde::Deserialize;
 use serde_json::Value;
+#[cfg(test)]
+use std::cell::Cell;
 use std::sync::OnceLock;
 
 // Embedded into the renderer by codex_desktop.rs as well. Marker vocabulary,
@@ -36,6 +38,9 @@ struct TemporaryUsageLimitPolicy {
     category_code: String,
     usage_markers: Vec<String>,
     retry_error_paths: Vec<String>,
+    deferred_error_codes: Vec<String>,
+    standalone_deferred_error_codes: Vec<String>,
+    period_limit_billing_type: String,
     retry_markers: Vec<String>,
     retry_denial_markers: Vec<String>,
     hard_limit_markers: Vec<String>,
@@ -51,22 +56,51 @@ struct PeriodLimitMarkers {
     monthly: Vec<String>,
 }
 
+/// The reset window of a deferred usage limit.
+///
+/// This is one canonical vocabulary shared by every terminal/recovery consumer.
+/// Before it existed, callers compared free-form strings and one runtime used
+/// lowercase labels while the policy emitted capitalized ones, silently
+/// discarding the period-specific error code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UsageLimitPeriod {
+    Daily,
+    Weekly,
+    Monthly,
+}
+
+impl UsageLimitPeriod {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Daily => "Daily",
+            Self::Weekly => "Weekly",
+            Self::Monthly => "Monthly",
+        }
+    }
+}
+
+impl std::fmt::Display for UsageLimitPeriod {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 impl PeriodLimitMarkers {
-    fn periods(&self) -> [(&'static str, &[String]); 3] {
+    fn periods(&self) -> [(UsageLimitPeriod, &[String]); 3] {
         [
-            ("Daily", self.daily.as_slice()),
-            ("Weekly", self.weekly.as_slice()),
-            ("Monthly", self.monthly.as_slice()),
+            (UsageLimitPeriod::Daily, self.daily.as_slice()),
+            (UsageLimitPeriod::Weekly, self.weekly.as_slice()),
+            (UsageLimitPeriod::Monthly, self.monthly.as_slice()),
         ]
     }
 
-    fn classify(&self, summary: &[String]) -> Option<&'static str> {
+    fn classify(&self, summary: &[String]) -> Option<UsageLimitPeriod> {
         self.periods()
             .into_iter()
             .find_map(|(period, markers)| contains_marker(summary, markers).then_some(period))
     }
 
-    fn classify_notice(&self, statement: &str) -> Option<&'static str> {
+    fn classify_notice(&self, statement: &str) -> Option<UsageLimitPeriod> {
         let limit = ["reached", "exceeded", "exhausted"]
             .into_iter()
             .find_map(|ending| statement.strip_suffix(ending))?;
@@ -113,6 +147,8 @@ impl TerminalErrorPolicy {
     }
 
     fn summary(&self, payload: &Value) -> Vec<String> {
+        #[cfg(test)]
+        SUMMARY_SCAN_COUNT.with(|count| count.set(count.get() + 1));
         self.summary_paths
             .iter()
             .filter_map(|pointer| payload.pointer(pointer))
@@ -122,6 +158,8 @@ impl TerminalErrorPolicy {
     }
 
     fn details(&self, payload: &Value) -> Vec<String> {
+        #[cfg(test)]
+        DETAILS_SCAN_COUNT.with(|count| count.set(count.get() + 1));
         self.serialized_paths
             .iter()
             .filter_map(|pointer| payload.pointer(pointer))
@@ -130,10 +168,36 @@ impl TerminalErrorPolicy {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static SUMMARY_SCAN_COUNT: Cell<usize> = const { Cell::new(0) };
+    static DETAILS_SCAN_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
 fn contains_marker(values: &[String], markers: &[String]) -> bool {
     values
         .iter()
         .any(|value| markers.iter().any(|marker| value.contains(marker)))
+}
+
+struct TerminalPayloadContext {
+    summary: Vec<String>,
+    details: Vec<String>,
+    retry_decision: Option<bool>,
+}
+
+impl TerminalPayloadContext {
+    fn new(policy: &TerminalErrorPolicy, payload: &Value) -> Self {
+        let summary = policy.summary(payload);
+        let details = policy.details(payload);
+        let retry_decision =
+            explicit_retry_decision_from_policy_with_summary(policy, payload, &summary);
+        Self {
+            summary,
+            details,
+            retry_decision,
+        }
+    }
 }
 
 fn terminal_error_policy() -> &'static TerminalErrorPolicy {
@@ -231,6 +295,15 @@ fn explicit_retry_decision_from_policy(
     policy: &TerminalErrorPolicy,
     payload: &Value,
 ) -> Option<bool> {
+    let summary = policy.summary(payload);
+    explicit_retry_decision_from_policy_with_summary(policy, payload, &summary)
+}
+
+fn explicit_retry_decision_from_policy_with_summary(
+    policy: &TerminalErrorPolicy,
+    payload: &Value,
+    summary: &[String],
+) -> Option<bool> {
     let mut decision = None;
     for flag in policy
         .non_retryable
@@ -244,19 +317,8 @@ fn explicit_retry_decision_from_policy(
         }
         decision = Some(true);
     }
-    let text_denies_retry = policy
-        .summary_paths
-        .iter()
-        .filter_map(|pointer| payload.pointer(pointer))
-        .filter_map(Value::as_str)
-        .map(|value| policy.normalize(value))
-        .any(|value| {
-            policy
-                .temporary_usage_limit
-                .retry_denial_markers
-                .iter()
-                .any(|marker| value.contains(marker))
-        });
+    let text_denies_retry =
+        contains_marker(summary, &policy.temporary_usage_limit.retry_denial_markers);
     if text_denies_retry {
         Some(false)
     } else {
@@ -264,31 +326,44 @@ fn explicit_retry_decision_from_policy(
     }
 }
 
-fn explicit_retry_denial_matches(policy: &TerminalErrorPolicy, payload: &Value) -> bool {
-    explicit_retry_decision_from_policy(policy, payload) == Some(false)
+fn temporary_usage_limit_matches(policy: &TerminalErrorPolicy, payload: &Value) -> bool {
+    let context = TerminalPayloadContext::new(policy, payload);
+    temporary_usage_limit_matches_with_context(policy, payload, &context)
 }
 
-fn temporary_usage_limit_matches(policy: &TerminalErrorPolicy, payload: &Value) -> bool {
-    if explicit_retry_denial_matches(policy, payload) {
+fn temporary_usage_limit_matches_with_context(
+    policy: &TerminalErrorPolicy,
+    payload: &Value,
+    context: &TerminalPayloadContext,
+) -> bool {
+    if context.retry_decision == Some(false) {
         return false;
     }
     let rule = &policy.temporary_usage_limit;
-    let summary = policy.summary(payload);
-    let serialized = policy.details(payload);
     // Explicit refusal always wins over a positive substring such as `retry`
     // or `reset`, including a denial in a structured code or nested detail.
-    if summary.iter().chain(serialized.iter()).any(|value| {
-        rule.retry_denial_markers
-            .iter()
-            .any(|marker| value.contains(marker))
-    }) {
+    if context
+        .summary
+        .iter()
+        .chain(context.details.iter())
+        .any(|value| {
+            rule.retry_denial_markers
+                .iter()
+                .any(|marker| value.contains(marker))
+        })
+    {
         return false;
     }
-    if summary.iter().chain(serialized.iter()).any(|value| {
-        rule.hard_limit_markers
-            .iter()
-            .any(|marker| value.contains(marker))
-    }) {
+    if context
+        .summary
+        .iter()
+        .chain(context.details.iter())
+        .any(|value| {
+            rule.hard_limit_markers
+                .iter()
+                .any(|marker| value.contains(marker))
+        })
+    {
         return false;
     }
     // A retry hint about an overload must not make a separate quota error
@@ -329,6 +404,16 @@ fn temporary_usage_limit_matches(policy: &TerminalErrorPolicy, payload: &Value) 
 /// protocol-specific wire message while this function owns marker precedence.
 pub(crate) fn terminal_error_code(event_name: &str, payload: &Value) -> Option<&'static str> {
     let policy = terminal_error_policy();
+    let context = TerminalPayloadContext::new(policy, payload);
+    terminal_error_code_with_context(policy, event_name, payload, &context)
+}
+
+fn terminal_error_code_with_context(
+    policy: &'static TerminalErrorPolicy,
+    event_name: &str,
+    payload: &Value,
+    context: &TerminalPayloadContext,
+) -> Option<&'static str> {
     if policy
         .cancelled_events
         .iter()
@@ -338,11 +423,10 @@ pub(crate) fn terminal_error_code(event_name: &str, payload: &Value) -> Option<&
     }
     // Keep fields separate: joining an unrelated code and message must not
     // manufacture a permanent marker across their boundary.
-    let summary = policy.summary(payload);
     // Preserve the renderer's conservative guards for nested error details and
     // keys. JSON punctuation keeps separate fields from forming new markers.
-    let serialized = policy.details(payload);
-    let temporary_usage_limit = temporary_usage_limit_matches(policy, payload);
+    let temporary_usage_limit =
+        temporary_usage_limit_matches_with_context(policy, payload, context);
     let category = policy
         .categories
         .iter()
@@ -350,13 +434,13 @@ pub(crate) fn terminal_error_code(event_name: &str, payload: &Value) -> Option<&
             // Both runtimes use the shared order. Specific permission evidence
             // wins over quota, while a generic policy label alone does not.
             !(temporary_usage_limit && category.code == policy.temporary_usage_limit.category_code)
-                && category.matches(&summary, &serialized)
+                && category.matches(&context.summary, &context.details)
         })
         .map(|category| category.code.as_str());
     // Preserve the established auth/quota/cancellation reason priority while
     // still stopping unrecognized server errors that explicitly forbid retry.
     category.or_else(|| {
-        explicit_retry_denial_matches(policy, payload)
+        (context.retry_decision == Some(false))
             .then_some(policy.non_retryable.category_code.as_str())
     })
 }
@@ -493,18 +577,20 @@ pub(crate) fn preserve_responses_terminal_error(
         // The quota class itself vetoes replay. Do not manufacture an explicit
         // retry refusal: that would conflate ambiguous billing with a known
         // usage limit or grant a manual ticket for an otherwise ambiguous reply.
-        let period = deferred_usage_limit_period(event_name, payload);
-        let deferred = period.is_some() || is_deferred_usage_limit(event_name, payload);
+        let facts = usage_limit_facts(event_name, payload);
+        let period = facts.period;
+        let deferred = facts.is_deferred();
+        let projected_facts = usage_limit_facts("response.failed", &projected);
         if category_matches
-            && period == deferred_usage_limit_period("response.failed", &projected)
-            && deferred == is_deferred_usage_limit("response.failed", &projected)
+            && period == projected_facts.period
+            && deferred == projected_facts.is_deferred()
         {
             return projected["response"]["error"].take();
         }
         let (code, message) = match period {
             Some(period) => (
                 "usage_limit_reached",
-                format!("{period} usage limit reached."),
+                format!("{} usage limit reached.", period.as_str()),
             ),
             None if deferred => (
                 "usage_limit_reached",
@@ -544,15 +630,18 @@ pub(crate) fn is_retryable_usage_limit_payload(payload: &Value) -> bool {
 /// cannot replace the body with a transient-looking error and reopen recovery.
 pub(crate) fn has_usage_limit_evidence(payload: &Value) -> bool {
     let policy = terminal_error_policy();
-    let summary = policy.summary(payload);
-    let serialized = policy.details(payload);
-    summary.iter().chain(serialized.iter()).any(|value| {
-        policy
-            .temporary_usage_limit
-            .usage_markers
-            .iter()
-            .any(|marker| value.contains(marker))
-    })
+    let context = TerminalPayloadContext::new(policy, payload);
+    context
+        .summary
+        .iter()
+        .chain(context.details.iter())
+        .any(|value| {
+            policy
+                .temporary_usage_limit
+                .usage_markers
+                .iter()
+                .any(|marker| value.contains(marker))
+        })
 }
 /// A hard daily/weekly/monthly usage limit cannot be replayed automatically,
 /// but it still identifies a failed Desktop turn that the user may continue
@@ -562,8 +651,18 @@ pub(crate) fn has_usage_limit_evidence(payload: &Value) -> bool {
 pub(crate) fn deferred_usage_limit_period(
     event_name: &str,
     payload: &Value,
-) -> Option<&'static str> {
+) -> Option<UsageLimitPeriod> {
     let policy = terminal_error_policy();
+    let context = TerminalPayloadContext::new(policy, payload);
+    deferred_usage_limit_period_with_context(policy, event_name, payload, &context)
+}
+
+fn deferred_usage_limit_period_with_context(
+    policy: &TerminalErrorPolicy,
+    event_name: &str,
+    payload: &Value,
+    context: &TerminalPayloadContext,
+) -> Option<UsageLimitPeriod> {
     if policy
         .cancelled_events
         .iter()
@@ -571,73 +670,121 @@ pub(crate) fn deferred_usage_limit_period(
     {
         return None;
     }
-    deferred_usage_limit_period_for_payload(policy, payload)
-        .or_else(|| deferred_usage_limit_period_in_output(policy, event_name, payload))
+    deferred_usage_limit_period_for_payload_with_context(policy, payload, context)
+        .or_else(|| deferred_usage_limit_period_in_output(policy, event_name, payload, context))
 }
 
 /// A provider may return its exact usage-limit code without a reset hint.
 /// This is enough for manual recovery when the request already has an exact
 /// Desktop binding. Keep the automatic retry policy separate.
+#[cfg(test)]
 pub(crate) fn is_deferred_usage_limit(event_name: &str, payload: &Value) -> bool {
-    if deferred_usage_limit_period(event_name, payload).is_some() {
+    let policy = terminal_error_policy();
+    let context = TerminalPayloadContext::new(policy, payload);
+    let period = deferred_usage_limit_period_with_context(policy, event_name, payload, &context);
+    is_deferred_usage_limit_with_context(event_name, payload, period, &context)
+}
+
+fn is_deferred_usage_limit_with_context(
+    event_name: &str,
+    payload: &Value,
+    period: Option<UsageLimitPeriod>,
+    context: &TerminalPayloadContext,
+) -> bool {
+    if period.is_some() {
         return true;
-    }
-    let typed_error = ["/response/error", "/error", ""]
-        .into_iter()
-        .filter_map(|path| payload.pointer(path))
-        .any(|error| match (error.get("code"), error.get("type")) {
-            (Some(code), Some(kind)) => is_usage_limit_code(code) && is_usage_limit_code(kind),
-            (Some(field), None) | (None, Some(field)) => is_usage_limit_code(field),
-            (None, None) => false,
-        });
-    let exact_usage_limit_code = ["/response/error", "/error", ""]
-        .into_iter()
-        .filter_map(|path| payload.pointer(path))
-        .any(|error| {
-            ["code", "type"]
-                .into_iter()
-                .filter_map(|field| error.get(field))
-                .any(is_exact_usage_limit_code)
-        });
-    if !typed_error && !exact_usage_limit_code {
-        return false;
     }
     let policy = terminal_error_policy();
     let rule = &policy.temporary_usage_limit;
-    let terminal_code = terminal_error_code(event_name, payload);
-    let safe_typed_code = terminal_code == Some(rule.category_code.as_str());
+    let errors = rule
+        .retry_error_paths
+        .iter()
+        .filter_map(|path| payload.pointer(path))
+        .map(|error| (error.get("code"), error.get("type")));
+    let matches_code = |value: &Value, codes: &[String]| {
+        value
+            .as_str()
+            .is_some_and(|value| codes.iter().any(|code| code == value))
+    };
+    let typed_error = errors.clone().any(|(code, kind)| match (code, kind) {
+        (Some(code), Some(kind)) => {
+            matches_code(code, &rule.deferred_error_codes)
+                && matches_code(kind, &rule.deferred_error_codes)
+        }
+        (Some(field), None) | (None, Some(field)) => {
+            matches_code(field, &rule.deferred_error_codes)
+        }
+        (None, None) => false,
+    });
+    let exact_usage_limit_code = errors.clone().any(|(code, kind)| {
+        [code, kind]
+            .into_iter()
+            .flatten()
+            .any(|field| matches_code(field, &rule.standalone_deferred_error_codes))
+    });
+    if !typed_error && !exact_usage_limit_code {
+        return false;
+    }
+    let terminal_code = terminal_error_code_with_context(policy, event_name, payload, context);
+    let safe_typed_code =
+        typed_error && terminal_code.is_none_or(|code| code == rule.category_code.as_str());
     let safe_exact_code = exact_usage_limit_code
         && terminal_code.is_none_or(|code| code == rule.category_code.as_str());
     (safe_typed_code || safe_exact_code)
-        && !explicit_retry_denial_matches(policy, payload)
-        && [policy.summary(payload), policy.details(payload)]
-            .iter()
-            .all(|values| {
-                !contains_marker(values, &rule.hard_limit_markers)
-                    && !contains_marker(values, &rule.retry_denial_markers)
-                    && !contains_marker(values, &rule.period_limit_blocking_markers)
-                    && !policy.categories.iter().any(|category| {
-                        category.code != rule.category_code && category.matches(values, values)
-                    })
-            })
+        && context.retry_decision != Some(false)
+        && [&context.summary, &context.details].iter().all(|values| {
+            !contains_marker(values, &rule.hard_limit_markers)
+                && !contains_marker(values, &rule.retry_denial_markers)
+                && !contains_marker(values, &rule.period_limit_blocking_markers)
+                && !policy.categories.iter().any(|category| {
+                    category.code != rule.category_code && category.matches(values, values)
+                })
+        })
 }
 
-fn is_usage_limit_code(value: &Value) -> bool {
-    matches!(
-        value.as_str(),
-        Some("usage_limit_reached" | "USAGE_LIMIT_EXCEEDED")
-    )
+/// One canonical fact set for a terminal payload.
+///
+/// Callers used to call the same predicates independently and in a different
+/// order, which made precedence easy to get wrong. Each decision boundary now
+/// reads one fact set, and period classification is shared within that set.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UsageLimitFacts {
+    /// Exact reset window when a period notice was recognized.
+    pub(crate) period: Option<UsageLimitPeriod>,
+    /// Temporary limit with an explicit retry/reset window.
+    pub(crate) temporary: bool,
+    /// Typed/deferred limit without a period notice.
+    pub(crate) deferred_typed: bool,
+    /// Provider's explicit retry decision, when present.
+    pub(crate) retry_decision: Option<bool>,
 }
 
-fn is_exact_usage_limit_code(value: &Value) -> bool {
-    value.as_str() == Some("USAGE_LIMIT_EXCEEDED")
+impl UsageLimitFacts {
+    pub(crate) fn is_deferred(self) -> bool {
+        self.period.is_some() || self.deferred_typed
+    }
+}
+
+pub(crate) fn usage_limit_facts(event_name: &str, payload: &Value) -> UsageLimitFacts {
+    let policy = terminal_error_policy();
+    let context = TerminalPayloadContext::new(policy, payload);
+    let period = deferred_usage_limit_period_with_context(policy, event_name, payload, &context);
+    UsageLimitFacts {
+        period,
+        temporary: temporary_usage_limit_matches_with_context(policy, payload, &context)
+            && terminal_error_code_with_context(policy, "response.failed", payload, &context)
+                .is_none(),
+        deferred_typed: is_deferred_usage_limit_with_context(event_name, payload, period, &context),
+        retry_decision: context.retry_decision,
+    }
 }
 
 fn deferred_usage_limit_period_in_output(
     policy: &TerminalErrorPolicy,
     event_name: &str,
     payload: &Value,
-) -> Option<&'static str> {
+    context: &TerminalPayloadContext,
+) -> Option<UsageLimitPeriod> {
     let status = payload.pointer("/response/status").and_then(Value::as_str);
     if !matches!(
         (event_name, status),
@@ -682,7 +829,8 @@ fn deferred_usage_limit_period_in_output(
         .iter()
         .any(|notice| suffix.eq_ignore_ascii_case(notice))
         || suffix.eq_ignore_ascii_case(&format!(
-            "The upstream provider's {period} Codex allowance is exhausted"
+            "The upstream provider's {} Codex allowance is exhausted",
+            period.as_str()
         ));
     (is_notice
         && ![
@@ -695,23 +843,82 @@ fn deferred_usage_limit_period_in_output(
         .iter()
         .filter_map(|pointer| payload.pointer(pointer))
         .any(|field| !field.is_null())
-        && !explicit_retry_denial_matches(policy, payload))
+        && context.retry_decision != Some(false))
     .then_some(period)
 }
 
-fn deferred_usage_limit_period_for_payload(
+fn deferred_usage_limit_period_for_payload_with_context(
     policy: &TerminalErrorPolicy,
     payload: &Value,
-) -> Option<&'static str> {
+    context: &TerminalPayloadContext,
+) -> Option<UsageLimitPeriod> {
     let rule = &policy.temporary_usage_limit;
-    let summary = policy.summary(payload);
-    let period = rule.period_limit_markers.classify(&summary)?;
+    let period = rule.period_limit_markers.classify(&context.summary)?;
+    // Some providers use billing_error as a label for a resettable allowance.
+    // Exempt only the type field of an exact period notice. Other errors and
+    // every other field on the same error still participate in the vetoes.
+    let billing_notice_paths: Vec<_> = rule
+        .retry_error_paths
+        .iter()
+        .filter(|path| {
+            let Some(error) = payload.pointer(path) else {
+                return false;
+            };
+            error.get("type").and_then(Value::as_str) == Some(&rule.period_limit_billing_type)
+                && error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .is_some_and(|message| {
+                        message.len() <= 256
+                            && rule
+                                .period_limit_markers
+                                .classify_notice(&policy.normalize(message))
+                                .is_some()
+                    })
+        })
+        .collect();
+    let summary = if billing_notice_paths.is_empty() {
+        context.summary.clone()
+    } else {
+        policy
+            .summary_paths
+            .iter()
+            .filter(|path| {
+                !path.strip_suffix("/type").is_some_and(|parent| {
+                    billing_notice_paths.iter().any(|notice| *notice == parent)
+                })
+            })
+            .filter_map(|path| payload.pointer(path).and_then(Value::as_str))
+            .map(|value| policy.normalize(value))
+            .collect()
+    };
     if contains_marker(&summary, &rule.period_limit_blocking_markers)
-        || explicit_retry_denial_matches(policy, payload)
+        || context.retry_decision == Some(false)
     {
         return None;
     }
-    let details = policy.details(payload);
+    let details = if billing_notice_paths.is_empty() {
+        context.details.clone()
+    } else {
+        policy
+            .serialized_paths
+            .iter()
+            .filter_map(|path| {
+                let value = payload.pointer(path)?;
+                Some(if billing_notice_paths.contains(&path) {
+                    value
+                        .as_object()?
+                        .iter()
+                        .filter(|(key, _)| key.as_str() != "type")
+                        .map(|(key, value)| policy.normalize(&format!("{key}:{value}")))
+                        .collect::<Vec<_>>()
+                } else {
+                    vec![policy.normalize(&value.to_string())]
+                })
+            })
+            .flatten()
+            .collect()
+    };
     (!contains_marker(&details, &rule.period_limit_blocking_markers)
         && !contains_marker(&details, &rule.retry_denial_markers)
         && !policy.categories.iter().any(|category| {
@@ -874,16 +1081,19 @@ impl NativeResponsesEvidence {
                 }
             }
             "response.completed" => {
-                if let Some(output) = payload
-                    .pointer("/response/output")
-                    .and_then(Value::as_array)
-                {
-                    for item in output {
-                        self.observe_output_item(item);
-                    }
+                if let Some(response) = payload.get("response") {
+                    self.observe_response_output(response);
                 }
             }
             _ => {}
+        }
+    }
+
+    pub(crate) fn observe_response_output(&mut self, response: &Value) {
+        if let Some(output) = response.get("output").and_then(Value::as_array) {
+            for item in output {
+                self.observe_output_item(item);
+            }
         }
     }
 
@@ -898,6 +1108,9 @@ impl NativeResponsesEvidence {
             Some("compaction") => {
                 self.has_compaction_output |= is_nonempty_string(item.get("encrypted_content"));
             }
+            Some(item_type)
+                if matches!(item_type, "video_metadata_call" | "video_read_call")
+                    && item.get("execution").and_then(Value::as_str) == Some("server") => {}
             Some(item_type) if is_client_tool_call_type(item_type) => {
                 if is_complete_client_tool_call(item_type, item) {
                     self.valid_tool_calls += 1;
@@ -926,37 +1139,10 @@ pub(crate) fn classify_native_responses_terminal(
     let response_status = payload.pointer("/response/status").and_then(Value::as_str);
 
     match event_name {
-        "response.completed" => {
-            if response_status != Some("completed") {
-                return Some(NativeResponsesTerminalDisposition::ProtocolError {
-                    code: "upstream_terminal_status_mismatch",
-                    message: format!(
-                        "Upstream response.completed carried status={}",
-                        response_status.unwrap_or("missing")
-                    ),
-                });
-            }
-            if evidence.dropped_tool_calls > 0 {
-                return Some(NativeResponsesTerminalDisposition::ProtocolError {
-                    code: "upstream_tool_call_dropped",
-                    message: format!(
-                        "Upstream response.completed included {} structurally incomplete client tool call(s); the turn cannot complete after dropping requested actions",
-                        evidence.dropped_tool_calls
-                    ),
-                });
-            }
-            if evidence.has_final_message
-                || evidence.has_compaction_output
-                || evidence.valid_tool_calls > 0
-            {
-                Some(NativeResponsesTerminalDisposition::Completed)
-            } else {
-                Some(NativeResponsesTerminalDisposition::ProtocolError {
-                    code: "upstream_final_output_missing",
-                    message: "Upstream response.completed did not include final output text, refusal, compaction output, or a complete client tool call".to_string(),
-                })
-            }
-        }
+        "response.completed" => Some(classify_completed_native_response(
+            response_status,
+            evidence,
+        )),
         "response.incomplete" => {
             if response_status.is_some_and(|status| status != "incomplete") {
                 Some(NativeResponsesTerminalDisposition::ProtocolError {
@@ -989,6 +1175,39 @@ pub(crate) fn classify_native_responses_terminal(
     }
 }
 
+pub(crate) fn classify_completed_native_response(
+    response_status: Option<&str>,
+    evidence: NativeResponsesEvidence,
+) -> NativeResponsesTerminalDisposition {
+    if response_status != Some("completed") {
+        return NativeResponsesTerminalDisposition::ProtocolError {
+            code: "upstream_terminal_status_mismatch",
+            message: format!(
+                "Upstream response.completed carried status={}",
+                response_status.unwrap_or("missing")
+            ),
+        };
+    }
+    if evidence.dropped_tool_calls > 0 {
+        return NativeResponsesTerminalDisposition::ProtocolError {
+            code: "upstream_tool_call_dropped",
+            message: format!(
+                "Upstream response.completed included {} structurally incomplete client tool call(s); the turn cannot complete after dropping requested actions",
+                evidence.dropped_tool_calls
+            ),
+        };
+    }
+    if evidence.has_final_message || evidence.has_compaction_output || evidence.valid_tool_calls > 0
+    {
+        NativeResponsesTerminalDisposition::Completed
+    } else {
+        NativeResponsesTerminalDisposition::ProtocolError {
+            code: "upstream_final_output_missing",
+            message: "Upstream response.completed did not include final output text, refusal, compaction output, or a complete client tool call".to_string(),
+        }
+    }
+}
+
 fn is_nonempty_string(value: Option<&Value>) -> bool {
     value
         .and_then(Value::as_str)
@@ -1006,11 +1225,18 @@ fn is_nonempty_final_content(content: &Value) -> bool {
 fn is_client_tool_call_type(item_type: &str) -> bool {
     matches!(
         item_type,
-        "function_call"
+        "apply_patch_call"
+            | "clock_call"
+            | "computer_call"
+            | "function_call"
+            | "mcp_call"
+            | "program"
             | "custom_tool_call"
             | "tool_search_call"
             | "local_shell_call"
             | "shell_call"
+            | "video_metadata_call"
+            | "video_read_call"
     )
 }
 
@@ -1019,11 +1245,23 @@ fn is_complete_client_tool_call(item_type: &str, item: &Value) -> bool {
         .get("status")
         .and_then(Value::as_str)
         .is_none_or(|status| status == "completed");
-    if !status_is_usable || !is_nonempty_string(item.get("call_id")) {
+    let has_call_identity = match item_type {
+        "mcp_call" => is_nonempty_string(item.get("id")),
+        _ => is_nonempty_string(item.get("call_id")),
+    };
+    if !status_is_usable || !has_call_identity {
         return false;
     }
 
     match item_type {
+        "apply_patch_call" => item.get("operation").is_some_and(Value::is_object),
+        "clock_call" => {
+            is_nonempty_string(item.get("id")) && is_nonempty_string(item.get("call_id"))
+        }
+        "computer_call" => {
+            item.get("action").is_some_and(Value::is_object)
+                || item.get("actions").is_some_and(Value::is_array)
+        }
         "function_call" => {
             is_nonempty_string(item.get("name"))
                 && item
@@ -1033,6 +1271,23 @@ fn is_complete_client_tool_call(item_type: &str, item: &Value) -> bool {
                         !arguments.trim().is_empty()
                             && streamed_tool_arguments_are_complete(arguments)
                     })
+        }
+        "mcp_call" => {
+            is_nonempty_string(item.get("name"))
+                && is_nonempty_string(item.get("server_label"))
+                && item
+                    .get("arguments")
+                    .and_then(Value::as_str)
+                    .is_some_and(|arguments| {
+                        !arguments.trim().is_empty()
+                            && streamed_tool_arguments_are_complete(arguments)
+                    })
+        }
+        "program" => {
+            is_nonempty_string(item.get("id"))
+                && is_nonempty_string(item.get("call_id"))
+                && is_nonempty_string(item.get("code"))
+                && is_nonempty_string(item.get("fingerprint"))
         }
         "custom_tool_call" => {
             is_nonempty_string(item.get("name")) && is_nonempty_string(item.get("input"))
@@ -1045,6 +1300,10 @@ fn is_complete_client_tool_call(item_type: &str, item: &Value) -> bool {
         }
         "local_shell_call" | "shell_call" => {
             item.get("action").is_some_and(|action| action.is_object())
+        }
+        "video_metadata_call" | "video_read_call" => {
+            item.get("execution").and_then(Value::as_str) == Some("client")
+                && is_nonempty_string(item.get("id"))
         }
         _ => false,
     }
@@ -1067,7 +1326,7 @@ mod tests {
             (
                 "usage_limit_reached",
                 "Weekly usage limit reached",
-                Some("Weekly"),
+                Some(UsageLimitPeriod::Weekly),
                 true,
                 None,
             ),
@@ -1227,14 +1486,14 @@ mod tests {
         for (text, expected) in [
             (
                 "Daily usage limit reached. Please try again later.",
-                Some("Daily"),
+                Some(UsageLimitPeriod::Daily),
             ),
             (
                 "Daily usage limit exceeded. The upstream provider's daily Codex allowance is exhausted.",
-                Some("Daily"),
+                Some(UsageLimitPeriod::Daily),
             ),
-            ("Weekly limit exceeded.", Some("Weekly")),
-            ("Monthly usage limit reached; please retry later", Some("Monthly")),
+            ("Weekly limit exceeded.", Some(UsageLimitPeriod::Weekly)),
+            ("Monthly usage limit reached; please retry later", Some(UsageLimitPeriod::Monthly)),
             ("The code emits 'Daily usage limit reached.'", None),
             ("\"Daily usage limit reached.\"", None),
             ("Daily usage limit reached. I updated the error message.", None),
@@ -1281,7 +1540,7 @@ mod tests {
         }});
         assert_eq!(
             deferred_usage_limit_period("response.failed", &failed),
-            Some("Monthly")
+            Some(UsageLimitPeriod::Monthly)
         );
 
         for error in [
@@ -1426,21 +1685,82 @@ mod tests {
     }
 
     #[test]
+    fn usage_limit_facts_match_the_canonical_predicates() {
+        for payload in [
+            json!({"error":{"type":"usage_limit_reached","code":"usage_limit_reached","message":"Daily usage limit exceeded."}}),
+            json!({"error":{"type":"usage_limit_reached","message":"Usage limit reached. Please retry later."}}),
+            json!({"error":{"type":"billing_error","message":"daily usage limit exceeded","retryable":false}}),
+            json!({"error":{"type":"server_error","message":"Service temporarily overloaded"}}),
+        ] {
+            let facts = usage_limit_facts("response.failed", &payload);
+            assert_eq!(
+                facts.period,
+                deferred_usage_limit_period("response.failed", &payload)
+            );
+            assert_eq!(facts.temporary, is_retryable_usage_limit_payload(&payload));
+            assert_eq!(
+                facts.deferred_typed,
+                is_deferred_usage_limit("response.failed", &payload)
+            );
+            assert_eq!(facts.retry_decision, explicit_retry_decision(&payload));
+        }
+    }
+
+    #[test]
+    fn usage_limit_facts_reuse_one_payload_context() {
+        SUMMARY_SCAN_COUNT.with(|count| count.set(0));
+        DETAILS_SCAN_COUNT.with(|count| count.set(0));
+        let payload = json!({
+            "error": {
+                "type": "usage_limit_reached",
+                "code": "usage_limit_reached",
+                "message": "Usage limit reached. Please retry later."
+            }
+        });
+
+        let facts = usage_limit_facts("response.failed", &payload);
+
+        let _ = facts;
+        assert_eq!(SUMMARY_SCAN_COUNT.with(Cell::get), 1);
+        assert_eq!(DETAILS_SCAN_COUNT.with(Cell::get), 1);
+    }
+
+    #[test]
     fn terminal_error_policy_shared_contract() {
         let cases: Vec<Value> = serde_json::from_str(include_str!(
             "../../../../tests/fixtures/terminalErrorPolicy.json"
         ))
         .expect("parse shared terminal-error fixtures");
         for case in cases {
+            let event = case["event"].as_str().unwrap();
+            let payload = json!({ "error": case["error"] });
             assert_eq!(
-                terminal_error_code(
-                    case["event"].as_str().unwrap(),
-                    &json!({ "error": case["error"] }),
-                ),
+                terminal_error_code(event, &payload),
                 case["expectedCode"].as_str(),
                 "{}",
                 case["name"],
             );
+            if let Some(expected) = case["expectedDeferredUsageLimit"].as_bool() {
+                assert_eq!(
+                    is_deferred_usage_limit(event, &payload),
+                    expected,
+                    "{}",
+                    case["name"]
+                );
+                assert!(
+                    !is_retryable_usage_limit_payload(&payload),
+                    "{}",
+                    case["name"]
+                );
+            }
+            if let Some(expected) = case["expectedPeriod"].as_str() {
+                assert_eq!(
+                    deferred_usage_limit_period(event, &payload).map(|period| period.as_str()),
+                    Some(expected),
+                    "{}",
+                    case["name"]
+                );
+            }
         }
     }
 
@@ -1597,6 +1917,87 @@ mod tests {
                 code: "upstream_tool_call_dropped",
                 ..
             })
+        ));
+    }
+
+    #[test]
+    fn responses_terminal_accepts_official_client_action_output_items() {
+        let output = vec![
+            json!({
+                "type": "apply_patch_call",
+                "call_id": "patch-1",
+                "operation": {"type": "update_file", "path": "src/lib.rs", "diff": "@@"},
+                "status": "completed"
+            }),
+            json!({
+                "type": "computer_call",
+                "call_id": "computer-1",
+                "action": {"type": "click", "x": 10, "y": 20},
+                "status": "completed"
+            }),
+            json!({
+                "type": "computer_call",
+                "call_id": "computer-2",
+                "actions": [{"type": "screenshot"}],
+                "status": "completed"
+            }),
+            json!({
+                "type": "mcp_call",
+                "id": "mcp-1",
+                "name": "read_file",
+                "server_label": "files",
+                "arguments": "{\"path\":\"src/lib.rs\"}",
+                "status": "completed"
+            }),
+            json!({
+                "type": "program",
+                "id": "program-1",
+                "call_id": "program-call-1",
+                "code": "return 1",
+                "fingerprint": "sha256:abc"
+            }),
+            json!({
+                "type": "shell_call",
+                "call_id": "shell-1",
+                "action": {"commands": ["pwd"]},
+                "status": "completed"
+            }),
+            json!({
+                "type": "clock_call",
+                "id": "clock-1",
+                "call_id": "clock-call-1"
+            }),
+            json!({
+                "type": "video_metadata_call",
+                "id": "video-1",
+                "call_id": "video-call-1",
+                "execution": "client"
+            }),
+            json!({
+                "type": "video_read_call",
+                "id": "video-2",
+                "call_id": "video-call-2",
+                "execution": "server"
+            }),
+            json!({
+                "type": "video_read_call",
+                "id": "video-3",
+                "call_id": "video-call-3",
+                "execution": "client"
+            }),
+        ];
+        let response = json!({
+            "status": "completed",
+            "output": output,
+        });
+        let mut evidence = NativeResponsesEvidence::default();
+        evidence.observe_response_output(&response);
+
+        assert_eq!(evidence.valid_tool_calls, 9);
+        assert_eq!(evidence.dropped_tool_calls, 0);
+        assert!(matches!(
+            classify_completed_native_response(Some("completed"), evidence),
+            NativeResponsesTerminalDisposition::Completed
         ));
     }
 }

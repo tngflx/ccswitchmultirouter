@@ -19,6 +19,14 @@ const codexOwnerRemoteViewReferences = new Map();
 const codexOwnerRemoteViewReads = new Map();
 const codexOwnerRemoteOwnData = (value, key) => {
   if (!value || typeof value !== "object") return undefined;
+  // The continuation core is injected before this fragment; reuse its
+  // accessor-safe reader with the strict owner-remote error message.
+  if (typeof codexContinuationOwnData === "function")
+    return codexContinuationOwnData(
+      value,
+      key,
+      "owner_remote_unreadable_field",
+    );
   const descriptor = Object.getOwnPropertyDescriptor(value, key);
   if (descriptor && !Object.hasOwn(descriptor, "value"))
     throw new Error("owner_remote_unreadable_field");

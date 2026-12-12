@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   existsSync,
   closeSync,
@@ -26,6 +26,22 @@ import {
 } from "./dev-app-exit.mjs";
 import { parseGuardianJson, utcTicks } from "./ccswitchmulti-guardian-core.mjs";
 import {
+  commitDevBuildOutcome,
+  DEV_CARGO_INCREMENTAL,
+  devBuildArtifactId,
+  devBuildFingerprint,
+  devBuildRecoveryPauseReason,
+  devCargoCompileFailure,
+  devCrashReport,
+  exchangeDevBuildMessage,
+  finishDevBuildWorker,
+  isDevBuildAttemptId,
+  isDevBuildFingerprint,
+  readDevBuildOutcome,
+  readDevBuildRecovery,
+} from "./dev-build-recovery.mjs";
+import { observeDevNativeExit } from "./dev-native-exit.mjs";
+import {
   appendBoundedDevLog,
   appendDevRecoveryOutput,
   devRecoveryLogPath,
@@ -43,10 +59,11 @@ import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import {
-  createDevReconnectTracker,
   createDevWatchdogOutputReader,
   DEV_RECOVERY_POLICY,
   devRestartDecision,
+  isNativeStackOverflowStatus,
+  normalizeNativeStatus,
   readDevWatchdogOverride,
   readWatchdogEnabledSetting,
   recentDevRestartTimesMs,
@@ -105,6 +122,11 @@ const BACKEND_REPO_ROOT_FILES = new Set([
   "rust-toolchain.toml",
   path.join("contracts", "openai-responses.v1.json"),
 ]);
+// These are part of build identity without expanding the automatic edit watcher.
+const CARGO_CONFIG_FILES = [
+  path.join(".cargo", "config"),
+  path.join(".cargo", "config.toml"),
+];
 
 export function normalizeCliArgs(args) {
   return args[0] === "--" ? args.slice(1) : args;
@@ -363,6 +385,7 @@ export function devWorkerRestartDecision({
   watchdogEnabled,
   nowMs = Date.now(),
   restartTimesMs = [],
+  maxRestarts = DEV_RECOVERY_POLICY.maxRestarts,
 }) {
   return devRestartDecision({
     intentionalExitReason: expectedExit ? "expected-exit" : undefined,
@@ -370,7 +393,12 @@ export function devWorkerRestartDecision({
     watchdogEnabled,
     nowMs,
     restartTimesMs,
+    maxRestarts,
   });
+}
+
+export function shouldEscalateDevWorkerRecovery(reason) {
+  return reason === "backend-process-crashed";
 }
 
 export function readDevRestartTimesMs(session, nowMs = Date.now()) {
@@ -633,7 +661,9 @@ function fingerprintBackendFile(filePath) {
   }
 }
 
-export function snapshotBackendFileFingerprints() {
+export function snapshotBackendFileFingerprints({
+  includeBuildOptions = false,
+} = {}) {
   const entries = [];
   const addFile = (relativePath, baseDirectory = TAURI_DIR) => {
     const absolutePath = path.join(baseDirectory, relativePath);
@@ -675,6 +705,14 @@ export function snapshotBackendFileFingerprints() {
   }
   for (const relativePath of BACKEND_REPO_ROOT_FILES) {
     addFile(relativePath, REPO_ROOT);
+  }
+  if (includeBuildOptions) {
+    for (const config of CARGO_CONFIG_FILES) {
+      addFile(config);
+      addFile(config, REPO_ROOT);
+    }
+    addFile("package.json", REPO_ROOT);
+    addFile("pnpm-lock.yaml", REPO_ROOT);
   }
   return entries;
 }
@@ -1722,47 +1760,62 @@ export function reportDevSupervisorDecision(
     );
   else if (decision.reason === "rate-limited")
     logger.error(
-      `[dev watchdog] Restart limit reached (${DEV_RECOVERY_POLICY.maxRestarts} in ${DEV_RECOVERY_POLICY.restartWindowMs / 60_000} minutes).`,
+      `[dev watchdog] Restart limit reached (${DEV_RECOVERY_POLICY.maxAutomaticDevRestarts} in ${DEV_RECOVERY_POLICY.restartWindowMs / 60_000} minutes).`,
     );
 }
 
 export async function superviseDevSessions({
   spawnSession,
   cleanSession,
+  beforeSpawn,
+  decideOwnedExit,
   readEnabled = readDevWatchdogEnabled,
   isStopping = () => false,
   waitToRestart = () =>
     new Promise((resolve) => setTimeout(resolve, DEV_AUTO_RESTART_DELAY_MS)),
   now = Date.now,
   restartTimesMs = [],
+  restartLimit = DEV_RECOVERY_POLICY.maxRestarts,
   onRestart = () => {},
   onEvent = () => {},
 }) {
   while (!isStopping()) {
-    const child = spawnSession();
-    const outcome = await new Promise((resolve) => {
-      const onExit = (exitCode, signal) => {
-        child.off("error", onError);
-        resolve({ exitCode, signal });
-      };
-      const onError = (error) => {
-        child.off("exit", onExit);
-        resolve({ exitCode: 1, signal: null, error });
-      };
-      child.once("exit", onExit);
-      child.once("error", onError);
-    });
+    const release = beforeSpawn ? await beforeSpawn() : null;
+    let child;
+    let exited;
+    try {
+      if (isStopping()) return 0;
+      child = spawnSession();
+      exited = new Promise((resolve) => {
+        const onExit = (exitCode, signal) => {
+          child.off("error", onError);
+          resolve({ exitCode, signal });
+        };
+        const onError = (error) => {
+          child.off("exit", onExit);
+          resolve({ exitCode: 1, signal: null, error });
+        };
+        child.once("exit", onExit);
+        child.once("error", onError);
+      });
+    } finally {
+      if (release) await release();
+    }
+    const outcome = await exited;
     // Cleanup finishes before a new worker starts; orphaned Cargo, cc-switch
     // and Vite processes must not retain listeners or the debug executable.
     await cleanSession(child);
     const decisionAtMs = now();
-    const decision = devWorkerRestartDecision({
-      ...outcome,
-      expectedExit: isStopping(),
-      watchdogEnabled: readEnabled(),
-      nowMs: decisionAtMs,
-      restartTimesMs,
-    });
+    const decision = decideOwnedExit
+      ? await decideOwnedExit(child, outcome)
+      : devWorkerRestartDecision({
+          ...outcome,
+          expectedExit: isStopping(),
+          watchdogEnabled: readEnabled(),
+          nowMs: decisionAtMs,
+          restartTimesMs,
+          maxRestarts: restartLimit,
+        });
     const watchdogEvent =
       decision.reason === "rate-limited"
         ? {
@@ -1778,15 +1831,16 @@ export async function superviseDevSessions({
         : null;
     onEvent(decision, outcome, watchdogEvent);
     if (!decision.restart) return outcome.exitCode ?? 1;
-    const restartAtMs = now();
-    restartTimesMs.splice(
-      0,
-      restartTimesMs.length,
-      ...readDevRestartTimesMs({ restartTimesMs }, restartAtMs),
-      restartAtMs,
-    );
-    // Persist before waiting so launcher recovery cannot reset this budget.
-    onRestart();
+    if (!decideOwnedExit) {
+      const restartAtMs = now();
+      restartTimesMs.splice(
+        0,
+        restartTimesMs.length,
+        ...readDevRestartTimesMs({ restartTimesMs }, restartAtMs),
+        restartAtMs,
+      );
+      onRestart();
+    }
     await waitToRestart();
     if (!readEnabled()) return outcome.exitCode ?? 1;
   }
@@ -2150,6 +2204,76 @@ export function recordUnexpectedTauriExit(
   });
 }
 
+export function devTerminalNativeCrashOutcome({
+  attemptId,
+  code,
+  buildFingerprint,
+  buildInputsStable,
+  appIdentity,
+}) {
+  // The Tauri wrapper can lose the app identity before reporting the native
+  // status. Preserve this fatal evidence without guessing a replacement app.
+  const nativeStatus = normalizeNativeStatus(code);
+  if (!attemptId || !isNativeStackOverflowStatus(nativeStatus)) {
+    return null;
+  }
+  return {
+    kind: "native-crash",
+    appPid: appIdentity?.pid ?? null,
+    processStartedAtTicks: appIdentity?.processStartedAtTicks ?? null,
+    buildFingerprint: buildInputsStable ? buildFingerprint : null,
+    artifactId: null,
+    nativeStatus,
+    uptimeMs: 0,
+  };
+}
+
+function devBuildRevision() {
+  const git = (args) =>
+    spawnSync("git", ["--no-optional-locks", ...args], {
+      cwd: REPO_ROOT,
+      windowsHide: true,
+      timeout: 2_000,
+      maxBuffer: 512 * 1024,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+  const revision = git(["rev-parse", "--verify", "HEAD"]);
+  const status = git(["status", "--porcelain", "--untracked-files=normal"]);
+  return {
+    revision: revision.status === 0 ? revision.stdout.trim() : null,
+    dirty: status.status === 0 ? status.stdout.length > 0 : null,
+  };
+}
+
+function writeDevCrashReport(markerPath, report) {
+  const filename = path.join(path.dirname(markerPath), "dev-crash-report.json");
+  const temporary = `${filename}.${randomUUID()}.tmp`;
+  let created = false;
+  try {
+    const descriptor = openSync(temporary, "wx");
+    created = true;
+    try {
+      writeFileSync(descriptor, `${JSON.stringify(report, null, 2)}\n`);
+    } finally {
+      closeSync(descriptor);
+    }
+    renameSync(temporary, filename);
+    console.error(
+      `[dev watchdog] Automatic recovery paused (${report.reason}). Report: ${filename}`,
+    );
+  } catch {
+    if (created) {
+      try {
+        rmSync(temporary, { force: true });
+      } catch {}
+    }
+    console.error(
+      `[dev watchdog] Automatic recovery paused (${report.reason}). Could not write the incident report.`,
+    );
+  }
+}
+
 function devSupervisorIsAlive(session, processes) {
   if (!Number.isInteger(session?.supervisorPid) || session.supervisorPid < 1)
     return false;
@@ -2377,6 +2501,13 @@ export async function handoffDetachedDevSupervisor({
   let replacement;
   let decision;
   let launchedAtMs;
+  const buildStop = (current) => {
+    try {
+      return devBuildRecoveryPauseReason(current);
+    } catch {
+      return "invalid-build-recovery";
+    }
+  };
   const releaseLaunch = await acquireLaunchLock({ markerPath });
   try {
     releaseLaunch.assertHeld();
@@ -2384,12 +2515,15 @@ export async function handoffDetachedDevSupervisor({
     releaseLaunch.assertHeld();
     let changed = sessionChanged(current);
     if (changed) return skip(changed, current);
+    const initialBuildStop = buildStop(current);
+    if (initialBuildStop) return skip(initialBuildStop, current);
     decision = devWorkerRestartDecision({
       exitCode: 1,
       signal: null,
       watchdogEnabled: readEnabled(),
       nowMs: now(),
       restartTimesMs: readDevRestartTimesMs(current, now()),
+      maxRestarts: DEV_RECOVERY_POLICY.maxAutomaticDevRestarts,
     });
     if (!decision.restart) return skip(decision.reason, current);
 
@@ -2406,6 +2540,8 @@ export async function handoffDetachedDevSupervisor({
     if (changed) return skip(changed, current);
     if (absent !== true)
       return skip("supervisor-present-or-unknown", current, true);
+    const finalBuildStop = buildStop(current);
+    if (finalBuildStop) return skip(finalBuildStop, current);
     const nowMs = now();
     const restartTimesMs = readDevRestartTimesMs(current, nowMs);
     decision = devWorkerRestartDecision({
@@ -2414,6 +2550,7 @@ export async function handoffDetachedDevSupervisor({
       watchdogEnabled: readEnabled(),
       nowMs,
       restartTimesMs,
+      maxRestarts: DEV_RECOVERY_POLICY.maxAutomaticDevRestarts,
     });
     if (!decision.restart) return skip(decision.reason, current);
     releaseLaunch.assertHeld();
@@ -2716,6 +2853,7 @@ async function runDevSupervisor(launchArgs) {
   parseNoRebuild(args);
   parsePort();
   const markerPath = devSessionPath();
+  const useBuildRecovery = process.platform === "win32" && Boolean(markerPath);
   const releaseLaunch = await acquireDevSessionLaunchLock({ markerPath });
   let launchReleased = false;
   try {
@@ -2785,6 +2923,11 @@ async function runDevSupervisor(launchArgs) {
     let roots = new Map();
     let restartTimer;
     let finishRestartWait;
+    let buildAttempt;
+    let buildMessages = Promise.resolve();
+    let buildPersistenceFailed = false;
+    let retryFingerprint;
+    const previousBuildRecovery = readDevBuildRecovery(previous);
     const session = {
       schemaVersion: 1,
       handoffProtocolVersion: 1,
@@ -2799,7 +2942,10 @@ async function runDevSupervisor(launchArgs) {
       environment: devSessionEnvironment(process.env),
       startedAtUtc: new Date().toISOString(),
       restartTimesMs,
+      supervisorLaunchCount: (previous?.supervisorLaunchCount ?? 0) + 1,
+      workerLaunchCount: previous?.workerLaunchCount ?? 0,
       state: "running",
+      ...(previousBuildRecovery && { buildRecovery: previousBuildRecovery }),
     };
     const lockPath = markerPath ? `${markerPath}.lock` : null;
     if (lockPath) {
@@ -2861,6 +3007,139 @@ async function runDevSupervisor(launchArgs) {
         ),
       );
     };
+    const isCurrentOwner = (record) =>
+      record?.supervisorPid === process.pid &&
+      record.supervisorStartedAtUtc === session.supervisorStartedAtUtc &&
+      record.state === "running" &&
+      !record.handoffIntent &&
+      !stopping &&
+      !manualHandoff;
+    const withWorkerLedger = async (child, operation) => {
+      const release = await acquireDevSessionLaunchLock({ markerPath });
+      try {
+        release.assertHeld();
+        const current = readSession();
+        if (
+          !isCurrentOwner(current) ||
+          worker !== child ||
+          current.workerPid !== child.pid
+        )
+          return null;
+        const persist = (updated) => {
+          release.assertHeld();
+          writeSession(updated);
+          for (const key of ["pendingWorkerOutcome", "buildRecovery"]) {
+            if (Object.hasOwn(updated, key)) session[key] = updated[key];
+            else delete session[key];
+          }
+          session.state = updated.state;
+          restartTimesMs.splice(
+            0,
+            restartTimesMs.length,
+            ...updated.restartTimesMs,
+          );
+        };
+        return operation(current, persist);
+      } finally {
+        await release();
+      }
+    };
+    const receiveBuildMessage = (child, message) =>
+      withWorkerLedger(child, (current, persist) => {
+        const { attemptId } = message;
+        if (!isDevBuildAttemptId(attemptId)) return false;
+        const previous = readDevBuildRecovery(current);
+        const appIdentity = roots.get("tauri")?.appIdentity;
+        if (message.type === "dev-build-start") {
+          if (
+            !isDevBuildFingerprint(message.buildFingerprint) ||
+            buildAttempt?.id === attemptId ||
+            previous?.lastAttemptId === attemptId
+          )
+            return false;
+          if (
+            retryFingerprint &&
+            retryFingerprint !== message.buildFingerprint
+          ) {
+            console.error(
+              "[dev watchdog] Build inputs changed before the retry. Run pnpm dev to launch the new inputs.",
+            );
+            return false;
+          }
+          retryFingerprint = undefined;
+          persist({ ...current, pendingWorkerOutcome: attemptId });
+          buildAttempt = {
+            id: attemptId,
+            fingerprint: message.buildFingerprint,
+            revision: devBuildRevision(),
+          };
+          return true;
+        }
+        if (buildAttempt?.id !== attemptId || buildAttempt.decision)
+          return false;
+        if (message.type === "dev-build-ready") {
+          if (
+            current.pendingWorkerOutcome !== attemptId ||
+            !appIdentity ||
+            appIdentity.pid !== message.appPid ||
+            appIdentity.processStartedAtTicks !== message.processStartedAtTicks
+          )
+            return false;
+          const updated = { ...current };
+          delete updated.pendingWorkerOutcome;
+          if (
+            message.buildFingerprint === buildAttempt.fingerprint &&
+            isDevBuildFingerprint(message.artifactId)
+          ) {
+            buildAttempt.artifactId = message.artifactId;
+            if (
+              previous &&
+              previous.state.buildFingerprint !== buildAttempt.fingerprint
+            )
+              delete updated.buildRecovery;
+          }
+          persist(updated);
+          return true;
+        }
+        const outcome = readDevBuildOutcome(
+          message,
+          buildAttempt.id,
+          appIdentity,
+        );
+        if (!outcome) return false;
+        if (
+          outcome.verifiedBuildFingerprint !== buildAttempt.fingerprint ||
+          (outcome.kind === "native-crash" &&
+            outcome.artifactId !== buildAttempt.artifactId)
+        ) {
+          outcome.verifiedBuildFingerprint = null;
+        }
+        const nowMs = Date.now();
+        const result = commitDevBuildOutcome(
+          current,
+          {
+            attemptId,
+            outcome,
+            nowMs,
+            watchdogEnabled: readDevWatchdogEnabled(),
+            maxRestarts: DEV_RECOVERY_POLICY.maxAutomaticDevRestarts,
+          },
+          persist,
+          { cleanupPending: true },
+        );
+        if (!result.updated) return false;
+        buildAttempt.decision = result.decision;
+        if (result.paused) {
+          writeDevCrashReport(
+            markerPath,
+            devCrashReport(result.updated.buildRecovery, outcome, {
+              nowMs,
+              ...buildAttempt.revision,
+            }),
+          );
+        }
+        return true;
+      });
     const stop = (exitCode) => {
       if (stopping) return;
       stopping = true;
@@ -2880,6 +3159,11 @@ async function runDevSupervisor(launchArgs) {
     process.once("SIGINT", onInterrupt);
     process.once("SIGTERM", onTerminate);
     saveSession();
+    writeDevLifecycleEvent("dev-supervisor-started", {
+      supervisorPid: process.pid,
+      supervisorLaunchCount: session.supervisorLaunchCount,
+      previousSupervisorPid: previous?.supervisorPid ?? null,
+    });
     const handoff = createDevSupervisorHandoff({
       getWorker: () => worker,
       getContext: () => ({
@@ -2975,8 +3259,33 @@ async function runDevSupervisor(launchArgs) {
     let completed = false;
     try {
       const code = await superviseDevSessions({
+        restartLimit: DEV_RECOVERY_POLICY.maxAutomaticDevRestarts,
+        beforeSpawn: useBuildRecovery
+          ? async () => {
+              if (!launchReleased) {
+                launchReleased = true;
+                return releaseLaunch;
+              }
+              const release = await acquireDevSessionLaunchLock({ markerPath });
+              try {
+                release.assertHeld();
+                if (isCurrentOwner(readSession())) return release;
+                throw new Error(
+                  "Development recovery no longer owns its session",
+                );
+              } catch (error) {
+                await release();
+                throw error;
+              }
+            }
+          : undefined,
         spawnSession() {
           roots = new Map();
+          buildAttempt = undefined;
+          buildMessages = Promise.resolve();
+          buildPersistenceFailed = false;
+          session.workerLaunchCount += 1;
+          saveSession();
           const command = devWorkerCommand(args);
           worker = spawn(command.executable, command.args, command.options);
           const sessionWorker = worker;
@@ -2997,6 +3306,12 @@ async function runDevSupervisor(launchArgs) {
             );
             saveSession();
           }
+          writeDevLifecycleEvent("dev-worker-started", {
+            supervisorPid: process.pid,
+            workerPid: worker.pid ?? null,
+            supervisorLaunchCount: session.supervisorLaunchCount,
+            workerLaunchCount: session.workerLaunchCount,
+          });
           // The replacement now owns its first worker and its persisted identity.
           // Concurrent explicit launches can take over after the startup gate opens.
           if (!launchReleased) {
@@ -3006,6 +3321,38 @@ async function runDevSupervisor(launchArgs) {
           }
           worker.on("message", (message) => {
             if (worker !== sessionWorker) return;
+            if (
+              useBuildRecovery &&
+              [
+                "dev-build-start",
+                "dev-build-ready",
+                "dev-build-outcome",
+              ].includes(message?.type)
+            ) {
+              buildMessages = buildMessages.then(async () => {
+                let accepted = false;
+                try {
+                  accepted = await receiveBuildMessage(sessionWorker, message);
+                } catch {
+                  buildPersistenceFailed = true;
+                  console.error(
+                    "[dev watchdog] Could not persist owned build evidence.",
+                  );
+                }
+                if (sessionWorker.connected) {
+                  sessionWorker.send(
+                    {
+                      type: "dev-build-ack",
+                      operation: message.type,
+                      attemptId: message.attemptId,
+                      accepted: accepted === true,
+                    },
+                    () => {},
+                  );
+                }
+              });
+              return;
+            }
             if (handoff.acknowledge(sessionWorker, message)) {
               writeDevLifecycleEvent("dev-live-owner-handoff", {
                 supervisor_pid: process.pid,
@@ -3029,6 +3376,66 @@ async function runDevSupervisor(launchArgs) {
           });
           return worker;
         },
+        decideOwnedExit: useBuildRecovery
+          ? async (child, exit) => {
+              if (stopping || manualHandoff)
+                return { restart: false, reason: "expected-exit" };
+              await buildMessages;
+              if (buildPersistenceFailed)
+                return { restart: false, reason: "persistence-failed" };
+              try {
+                return (
+                  (await withWorkerLedger(child, (current, persist) => {
+                    const attemptId = buildAttempt?.id ?? randomUUID();
+                    let decision = buildAttempt?.decision;
+                    let updated;
+                    if (decision) {
+                      if (current.pendingWorkerOutcome !== attemptId)
+                        return {
+                          restart: false,
+                          reason: "stale-worker-outcome",
+                        };
+                      updated = finishDevBuildWorker(current, decision);
+                      persist(updated);
+                    } else {
+                      const result = commitDevBuildOutcome(
+                        current,
+                        {
+                          attemptId,
+                          watchdogEnabled: readDevWatchdogEnabled(),
+                          maxRestarts:
+                            DEV_RECOVERY_POLICY.maxAutomaticDevRestarts,
+                          nowMs: Date.now(),
+                          expectedExit: ["SIGINT", "SIGTERM"].includes(
+                            exit.signal,
+                          ),
+                          cleanExit:
+                            exit.exitCode === 0 && exit.signal === null,
+                        },
+                        persist,
+                      );
+                      decision = result.decision;
+                      updated = result.updated;
+                      if (!updated) return decision;
+                    }
+                    worker = undefined;
+                    workerIdentity = undefined;
+                    roots.clear();
+                    retryFingerprint =
+                      decision.reason === "native-crash-retry"
+                        ? updated.buildRecovery.state.buildFingerprint
+                        : undefined;
+                    return decision;
+                  })) ?? { restart: false, reason: "superseded-session" }
+                );
+              } catch {
+                console.error(
+                  "[dev watchdog] Could not persist the build recovery decision. Restart refused.",
+                );
+                return { restart: false, reason: "persistence-failed" };
+              }
+            }
+          : undefined,
         async cleanSession(child) {
           if (manualHandoff) return;
           if (!child.pid) return;
@@ -3080,7 +3487,9 @@ async function runDevSupervisor(launchArgs) {
         } catch {}
         if (
           recorded?.supervisorPid === process.pid &&
-          recorded?.supervisorStartedAtUtc === session.supervisorStartedAtUtc
+          recorded?.supervisorStartedAtUtc === session.supervisorStartedAtUtc &&
+          !Object.hasOwn(recorded, "buildRecovery") &&
+          !Object.hasOwn(recorded, "pendingWorkerOutcome")
         )
           rmSync(markerPath, { force: true });
         let owner;
@@ -3101,6 +3510,8 @@ async function runDevSupervisor(launchArgs) {
 
 async function runDevWorker(args) {
   const hadParent = typeof process.send === "function";
+  const useBuildRecovery =
+    hadParent && process.platform === "win32" && Boolean(devSessionPath());
   const supervisorPid = process.ppid;
   // This process cannot reuse its own PID while alive. Capture its verified
   // identity before launching app roots so handoff cleanup never depends on
@@ -3135,11 +3546,13 @@ Options:
   --no-rebuild      Disable source-edit rebuilds (watchdog crash recovery still applies)
 
 Watchdog:
-  watchdogEnabled recovers crashes and sustained reconnect loops immediately,
-  without the source-edit delay (maximum 5 automatic restarts / 30 minutes).
-  A worker crash is restarted by the supervisor in the launching terminal.
-  If the supervisor itself disappears, a detached watchdog relaunches the
-  complete pnpm dev session independently and writes output to dev-recovery.log.
+  watchdogEnabled recovers unexpected process exits, up to
+  ${DEV_RECOVERY_POLICY.maxAutomaticDevRestarts} automatic restart(s) per ${DEV_RECOVERY_POLICY.restartWindowMs / 60_000} minutes.
+  Sustained reconnect loops are recorded as diagnostics and do not trigger a full-session restart. On Windows, confirmed
+  compile failures and repeat native crashes of a verified build pause recovery
+  and write dev-crash-report.json. Start a new build manually after an input change.
+  The detached watchdog can recover an absent supervisor after it verifies that
+  the session is eligible. Its launcher output goes to dev-recovery.log.
   Ctrl+C, a clean/manual quit, a disabled watchdog, or the restart limit does
   not trigger another launch.
 
@@ -3192,6 +3605,9 @@ Use "pnpm dev:immediate" for the same verified lifecycle with no quiet delay.`);
   let restartInProgress = false;
   let shutdownPromise;
   let tauriRecovery;
+  let nativeExitObserver;
+  let recoveringTauri;
+  let backendContentRevision = 0;
   const expectedTauriExits = createExpectedExitRegistry();
   const backendContentTracker = createBackendContentTracker();
   let lastBackendEditAt;
@@ -3237,6 +3653,7 @@ Use "pnpm dev:immediate" for the same verified lifecycle with no quiet delay.`);
       if (!contentStateChanged) {
         return false;
       }
+      backendContentRevision += 1;
 
       const dirtyPaths = backendContentTracker.dirtyPaths();
       if (dirtyPaths.length === 0) {
@@ -3333,13 +3750,51 @@ Use "pnpm dev:immediate" for the same verified lifecycle with no quiet delay.`);
     console.log("[dev] Backend watcher armed.");
   };
 
-  const startTauri = () => {
+  const startTauri = async () => {
     let outputTail = "";
+    let cargoStderrTail = "";
     let appStarted = false;
     const sessionStartedAt = Date.now();
+    const devUrl = `http://localhost:${frontendPort}`;
+    const inputs = snapshotBackendFileFingerprints({
+      includeBuildOptions: useBuildRecovery,
+    });
+    backendContentTracker.beginBuild(inputs);
+    const startRevision = backendContentRevision;
+    const buildFingerprint = useBuildRecovery
+      ? devBuildFingerprint(inputs, { devUrl })
+      : null;
+    const attemptId = useBuildRecovery ? randomUUID() : null;
+    const stableBuildInputs = () => {
+      try {
+        return (
+          startRevision === backendContentRevision &&
+          buildFingerprint ===
+            devBuildFingerprint(
+              snapshotBackendFileFingerprints({ includeBuildOptions: true }),
+              { devUrl },
+            )
+        );
+      } catch {
+        return false;
+      }
+    };
+    if (
+      attemptId &&
+      !(await exchangeDevBuildMessage(process, {
+        type: "dev-build-start",
+        attemptId,
+        buildFingerprint,
+      }))
+    )
+      throw new Error("Could not establish owned development build inputs");
+    if (shuttingDown) return;
     let observedAppProcess;
     let processQueryFailed = false;
-    const reconnectTracker = createDevReconnectTracker();
+    let artifactId;
+    let readyFingerprint;
+    let exitProbe;
+    let terminalRecoveryStarted = false;
     const child = startProcess(
       process.execPath,
       [
@@ -3350,15 +3805,16 @@ Use "pnpm dev:immediate" for the same verified lifecycle with no quiet delay.`);
         JSON.stringify({
           build: {
             beforeDevCommand: "",
-            devUrl: `http://localhost:${frontendPort}`,
+            devUrl,
           },
         }),
       ],
       {
         stdio: ["inherit", "pipe", "pipe"],
+        windowsHide: true,
         env: {
           ...process.env,
-          CARGO_INCREMENTAL: "0",
+          CARGO_INCREMENTAL: DEV_CARGO_INCREMENTAL,
           // In a `pnpm dev` session this Node process owns the Tauri child.
           // The Rust supervisor stays disabled here so both layers cannot
           // relaunch the same app after one crash.
@@ -3408,6 +3864,32 @@ Use "pnpm dev:immediate" for the same verified lifecycle with no quiet delay.`);
                   (candidate) => Number(candidate.ProcessId) === packet.pid,
                 );
                 sendDevRoot("tauri", child, root.appIdentity);
+                if (attemptId && !exitProbe) {
+                  exitProbe = observeDevNativeExit(root.appIdentity);
+                  nativeExitObserver = exitProbe;
+                  try {
+                    if (stableBuildInputs()) {
+                      artifactId = devBuildArtifactId(
+                        root.appIdentity,
+                        statSync(root.appIdentity.executablePath, {
+                          bigint: true,
+                        }),
+                      );
+                      readyFingerprint = buildFingerprint;
+                    }
+                  } catch {
+                    // Missing proof leaves the artifact unassociated with these inputs.
+                  }
+                  void exchangeDevBuildMessage(process, {
+                    type: "dev-build-ready",
+                    attemptId,
+                    appPid: root.appIdentity.pid,
+                    processStartedAtTicks:
+                      root.appIdentity.processStartedAtTicks,
+                    buildFingerprint: readyFingerprint,
+                    artifactId,
+                  });
+                }
               }
             } catch {
               // A failed OS query is not proof that the app crashed and cannot
@@ -3417,7 +3899,6 @@ Use "pnpm dev:immediate" for the same verified lifecycle with no quiet delay.`);
             appIdentitiesByTauri.set(child, packet);
           }
         }
-        reconnectTracker.observe(packet);
       },
       { parsePacket: parseGuardianJson },
     );
@@ -3432,6 +3913,95 @@ Use "pnpm dev:immediate" for the same verified lifecycle with no quiet delay.`);
       );
       return windowsProcessObservationCrashed(observedAppProcess, current);
     };
+    const recoverFromTauri = async (error, { code, uncleanExit } = {}) => {
+      if (
+        terminalRecoveryStarted ||
+        shuttingDown ||
+        tauri !== child ||
+        restartInProgress
+      )
+        return;
+      terminalRecoveryStarted = true;
+      recoveringTauri = child;
+      rebuildGate.cancel();
+      try {
+        let outcome;
+        const appIdentity = appIdentitiesByTauri.get(child);
+        let terminalStackOverflow = isNativeStackOverflowStatus(code);
+        const terminalNativeCrash = devTerminalNativeCrashOutcome({
+          attemptId,
+          code,
+          buildFingerprint,
+          buildInputsStable: stableBuildInputs(),
+          appIdentity,
+        });
+        terminalStackOverflow ||= Boolean(terminalNativeCrash);
+        if (terminalNativeCrash) {
+          outcome = terminalNativeCrash;
+        } else if (attemptId && appIdentity && uncleanExit && exitProbe) {
+          // Allow the retained handle's receipt to drain without waiting for an
+          // app/probe that stayed alive after the CLI wrapper exited.
+          let timeout;
+          const native = await Promise.race([
+            exitProbe.outcome,
+            new Promise((resolve) => {
+              timeout = setTimeout(resolve, 500);
+            }),
+          ]).finally(() => clearTimeout(timeout));
+          if (native?.nativeStatus) {
+            terminalStackOverflow ||= isNativeStackOverflowStatus(
+              native.nativeStatus,
+            );
+            outcome = {
+              kind: "native-crash",
+              buildFingerprint: readyFingerprint,
+              artifactId,
+              appPid: appIdentity.pid,
+              processStartedAtTicks: appIdentity.processStartedAtTicks,
+              ...native,
+            };
+          }
+        } else if (
+          attemptId &&
+          !appIdentity &&
+          devCargoCompileFailure(cargoStderrTail, code, appStarted)
+        ) {
+          outcome = {
+            kind: "compile-failure",
+            buildFingerprint: stableBuildInputs() ? buildFingerprint : null,
+          };
+        }
+        if (shuttingDown || tauri !== child || restartInProgress) return;
+        if (outcome) {
+          const accepted = await exchangeDevBuildMessage(process, {
+            type: "dev-build-outcome",
+            attemptId,
+            ...outcome,
+          });
+          if (!accepted && !shuttingDown) {
+            // An acknowledged outcome may be durable and the ACK itself lost.
+            // The parent decides from its ledger, never from a fallback wrapper code alone.
+            console.error(
+              "[dev watchdog] Build outcome acknowledgement unavailable.",
+            );
+          }
+        }
+        if (terminalStackOverflow) {
+          writeDevLifecycleEvent("dev-stack-overflow-paused", {
+            workerPid: process.pid,
+            appPid: appIdentity?.pid ?? null,
+            exitCode: code ?? null,
+            nativeStatus: outcome?.nativeStatus ?? null,
+          });
+          await shutdown(0);
+          return;
+        }
+        if (!shuttingDown && tauri === child && !restartInProgress)
+          await shutdownWithError(error);
+      } finally {
+        exitProbe?.cancel();
+      }
+    };
     const recovery = createDevWorkerRecovery({
       isCurrent: () => !shuttingDown && !restartInProgress && tauri === child,
       readMarkerPresent: () =>
@@ -3441,14 +4011,13 @@ Use "pnpm dev:immediate" for the same verified lifecycle with no quiet delay.`);
           appIdentitiesByTauri.get(child),
         ),
       isRecoveryNeeded: (reason) =>
-        reason === "reconnect-loop"
-          ? reconnectTracker.recoveryReason() === reason
-          : reason === "backend-process-crashed" && backendProcessCrashed(),
+        shouldEscalateDevWorkerRecovery(reason) && backendProcessCrashed(),
       recover: (reason) => {
-        void shutdownWithError(
+        void recoverFromTauri(
           new Error(
             `${reason}; handing recovery to the complete pnpm dev session watchdog.`,
           ),
+          { uncleanExit: reason === "backend-process-crashed" },
         );
       },
     });
@@ -3477,10 +4046,6 @@ Use "pnpm dev:immediate" for the same verified lifecycle with no quiet delay.`);
           }
         }
       }
-      const reason = reconnectTracker.recoveryReason();
-      if (reason) {
-        recovery.request(reason);
-      }
     }, 5_000);
     reconnectTimer.unref();
     child.once("exit", () => {
@@ -3492,6 +4057,8 @@ Use "pnpm dev:immediate" for the same verified lifecycle with no quiet delay.`);
       destination.write(chunk);
       if (destination === process.stdout) {
         packetReader.push(chunk);
+      } else if (attemptId && !appStarted) {
+        cargoStderrTail = `${cargoStderrTail}${chunk.toString()}`.slice(-8_192);
       }
       if (appStarted || tauri !== child) {
         return;
@@ -3513,6 +4080,7 @@ Use "pnpm dev:immediate" for the same verified lifecycle with no quiet delay.`);
 
     observeDevChildTermination(child, (code, signal) => {
       if (expectedTauriExits.consume(child)) {
+        exitProbe?.cancel();
         return;
       }
       if (!shuttingDown && tauri === child) {
@@ -3541,21 +4109,27 @@ Use "pnpm dev:immediate" for the same verified lifecycle with no quiet delay.`);
           appPid: appIdentity?.pid,
           workerPid: process.pid,
         });
-        void shutdownWithError(
+        void recoverFromTauri(
           new Error(
             `Tauri backend exited unexpectedly (${signal ?? `code ${code}`}${uncleanExit ? "; crash marker remains" : ""}); handing recovery to the pnpm dev watchdog.`,
           ),
+          { code, uncleanExit },
         );
       }
     });
   };
 
   const restartTauri = async (reason = "backend-edit") => {
-    if (restartInProgress || shuttingDown) {
+    if (
+      restartInProgress ||
+      shuttingDown ||
+      (recoveringTauri && recoveringTauri === tauri)
+    ) {
       return;
     }
     restartInProgress = true;
     tauriRecovery?.cancel();
+    nativeExitObserver?.cancel();
     const rebuildStartedAt = new Date().toISOString();
     const triggeringPaths = lastBackendEditPaths;
     const triggeringSummary = triggeringPaths.slice(0, 8).join(", ");
@@ -3563,7 +4137,6 @@ Use "pnpm dev:immediate" for the same verified lifecycle with no quiet delay.`);
     const previousTauri = tauri;
     try {
       rebuildGate.markBuilding();
-      backendContentTracker.beginBuild(snapshotBackendFileFingerprints());
       logBackendEvent(
         `Backend rebuild triggered at ${rebuildStartedAt}; reason=${reason}; last edit detected at ${lastBackendEditAt ?? "unknown"}; paths: ${triggeringSummary || "unknown"}${extraCount > 0 ? ` (+${extraCount} more)` : ""}.`,
       );
@@ -3586,7 +4159,7 @@ Use "pnpm dev:immediate" for the same verified lifecycle with no quiet delay.`);
         tauri = undefined;
       }
       if (!shuttingDown) {
-        startTauri();
+        await startTauri();
       }
     } catch (error) {
       if (previousTauri) {
@@ -3616,6 +4189,7 @@ Use "pnpm dev:immediate" for the same verified lifecycle with no quiet delay.`);
     }
     shuttingDown = true;
     tauriRecovery?.cancel();
+    nativeExitObserver?.cancel();
     rebuildGate.cancel();
     closeBackendWatchers();
     process.exitCode = exitCode;
@@ -3658,6 +4232,7 @@ Use "pnpm dev:immediate" for the same verified lifecycle with no quiet delay.`);
   const retireMonitors = () => {
     shuttingDown = true;
     tauriRecovery?.cancel();
+    nativeExitObserver?.cancel();
     rebuildGate.cancel();
     closeBackendWatchers();
     process.exitCode = 143;
@@ -3734,8 +4309,7 @@ Use "pnpm dev:immediate" for the same verified lifecycle with no quiet delay.`);
   try {
     await waitForPort(frontendPort, vite);
     startBackendWatchers();
-    backendContentTracker.beginBuild(snapshotBackendFileFingerprints());
-    startTauri();
+    await startTauri();
   } catch (error) {
     await shutdown(1);
     throw error;

@@ -1,7 +1,7 @@
 import { useEffect } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { useQueryClient } from "@tanstack/react-query";
-import { usageKeys } from "@/lib/query/usage";
+import { isUsageLogQuery, usageKeys } from "@/lib/query/usage";
 import type { SessionCollectionStatus } from "@/types/usage";
 
 /**
@@ -46,10 +46,10 @@ export function useUsageEventBridge() {
     register(
       listen("usage-log-recorded", () => {
         if (disposed) return;
-        // The collection lifecycle event owns collection status.
+        // Refresh local log views. Provider quota scripts have their own cadence.
         queryClient.invalidateQueries({
           queryKey: usageKeys.all,
-          predicate: ({ queryKey }) => queryKey[1] !== collectionStatusKey[1],
+          predicate: ({ queryKey }) => isUsageLogQuery(queryKey),
         });
       }),
       (off) => {

@@ -7,6 +7,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { randomUUID, createHash } from "node:crypto";
+import { devBuildRecoveryPauseReason } from "./dev-build-recovery.mjs";
 import {
   DEV_RECOVERY_POLICY,
   readDevWatchdogOverride,
@@ -16,6 +17,9 @@ import {
 
 const FILETIME_UNIX_OFFSET = 116444736000000000n;
 const validPid = (value) => Number.isSafeInteger(value) && value > 0;
+const validLaunchCount = (value) =>
+  value === undefined ||
+  (Number.isSafeInteger(value) && value >= 0 && value <= 1_000_000_000);
 const object = (value) =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 export const parseGuardianJson = (source) =>
@@ -168,11 +172,14 @@ export async function devSessionRecoveryPlan({
     Roots: [],
     Environment: {},
     SupervisorPid: 0,
+    SupervisorLaunchCount: 0,
+    WorkerLaunchCount: 0,
     Marker: null,
     ConfigPath: path.resolve(configPath),
     SessionPath: path.join(configPath, "logs", "dev-session.json"),
     Session: null,
     SessionJson: "",
+    BuildRecoveryBlock: null,
     WatchdogActive: false,
     WatchdogOwnershipUnknown: false,
   };
@@ -224,6 +231,11 @@ export async function devSessionRecoveryPlan({
     )
       return plan;
     if (
+      !validLaunchCount(session.supervisorLaunchCount) ||
+      !validLaunchCount(session.workerLaunchCount)
+    )
+      return plan;
+    if (
       session.args.some(
         (arg) => typeof arg !== "string" || /[\0\r\n]/.test(arg),
       )
@@ -246,12 +258,19 @@ export async function devSessionRecoveryPlan({
     Object.assign(plan, {
       Executable: canonicalPath(session.supervisorExecutablePath),
       SupervisorPid: session.supervisorPid,
+      SupervisorLaunchCount: session.supervisorLaunchCount ?? 0,
+      WorkerLaunchCount: session.workerLaunchCount ?? 0,
       Args: [...session.args],
       Roots: [...session.roots],
       Session: session,
       SessionJson: sessionJson,
       Environment: devSessionEnvironment(session.environment),
     });
+    try {
+      plan.BuildRecoveryBlock = devBuildRecoveryPauseReason(session);
+    } catch {
+      plan.BuildRecoveryBlock = "invalid-build-ledger";
+    }
     let owner;
     try {
       owner = await getProcessIdentity(plan.SupervisorPid);
@@ -286,9 +305,11 @@ export async function devSessionRecoveryPlan({
         !object(ownership) || ownership.Unknown !== false;
     }
     plan.Recoverable =
+      owner === null &&
       !plan.Active &&
       !plan.WatchdogActive &&
       !plan.WatchdogOwnershipUnknown &&
+      !plan.BuildRecoveryBlock &&
       plan.State === "running";
   } catch {
     plan.Active = false;
@@ -326,6 +347,7 @@ export async function devSessionRecovery({
   writeEvent,
   nowMs = Date.now(),
   assertHeld = () => {},
+  withLaunchLock,
   persistBudget = (filename, source, updated) => {
     // A reread prevents a stale plan from overwriting a newer owner. Runtime
     // ownership is rechecked before this bounded, synchronous atomic replacement.
@@ -348,6 +370,13 @@ export async function devSessionRecovery({
       State: current.State,
       Active: current.Active,
     });
+  const blocked = (current) =>
+    current.BuildRecoveryBlock === "invalid-build-ledger"
+      ? writeEvent("error", "dev-session-recovery-invalid-build-ledger", null)
+      : writeEvent("warning", "dev-session-restart-paused", {
+          Reason: current.BuildRecoveryBlock,
+        });
+  if (plan.BuildRecoveryBlock) return blocked(plan);
   if (
     plan.Active ||
     plan.WatchdogActive ||
@@ -371,64 +400,90 @@ export async function devSessionRecovery({
       "dev-session-restart-skipped-watchdog-disabled",
       null,
     );
-  const ownerPid = await getListenerOwner();
-  if (ownerPid != null) {
-    let identity;
-    try {
-      identity = await getProcessIdentity(ownerPid);
-    } catch {
-      /* An unidentified listener blocks replacement. */
-    }
-    if (!identity || !devSessionListenerIdentity({ plan, identity }))
-      return writeEvent("error", "foreign-listener-blocked-dev-recovery", {
-        ProcessId: ownerPid,
+  const started = await withLaunchLock(
+    { markerPath: plan.SessionPath },
+    async (assertLaunchHeld) => {
+      const ownerPid = await getListenerOwner();
+      if (ownerPid != null) {
+        let identity;
+        try {
+          identity = await getProcessIdentity(ownerPid);
+        } catch {
+          /* An unidentified listener blocks replacement. */
+        }
+        if (!identity || !devSessionListenerIdentity({ plan, identity })) {
+          await writeEvent("error", "foreign-listener-blocked-dev-recovery", {
+            ProcessId: ownerPid,
+          });
+          return;
+        }
+      }
+      if ((await isMaintenance()) || !enabled(plan)) {
+        await deferred();
+        return;
+      }
+      const current = await devSessionRecoveryPlan({
+        configPath: plan.ConfigPath,
+        getProcessIdentity,
+        inspectWatchdogOwnership,
       });
-  }
-  if ((await isMaintenance()) || !enabled(plan)) return deferred();
-  const current = await devSessionRecoveryPlan({
-    configPath: plan.ConfigPath,
-    getProcessIdentity,
-    inspectWatchdogOwnership,
-  });
-  if (
-    !current.Recoverable ||
-    current.SupervisorPid !== plan.SupervisorPid ||
-    !samePath(current.ScriptPath, plan.ScriptPath) ||
-    !samePath(current.Executable, plan.Executable)
-  )
-    return deferred(current);
-  plan = current;
-  if (!enabled(plan))
-    return writeEvent(
-      "info",
-      "dev-session-restart-skipped-watchdog-disabled",
-      null,
-    );
-  const history = devRestartTimes(plan.Session, nowMs);
-  if (history.length >= DEV_RECOVERY_POLICY.maxRestarts)
-    return writeEvent("warning", "dev-session-restart-rate-limited", {
-      RestartsInWindow: history.length,
-    });
-  const updated = { ...plan.Session, restartTimesMs: [...history, nowMs] };
-  delete updated.supervisorRestartTimesMs;
-  assertHeld();
-  try {
-    await persistBudget(plan.SessionPath, plan.SessionJson, updated);
-  } catch {
-    return writeEvent(
-      "error",
-      "dev-session-restart-budget-persist-failed",
-      null,
-    );
-  }
-  assertHeld();
-  const startedPid = await startDevSession(plan);
+      assertLaunchHeld();
+      if (current.BuildRecoveryBlock) {
+        await blocked(current);
+        return;
+      }
+      // Revalidate the exact observed record after acquiring the shared lock.
+      // A concurrent owner may have reserved a restart without changing PID.
+      if (!current.Recoverable || current.SessionJson !== plan.SessionJson) {
+        await deferred(current);
+        return;
+      }
+      if (!enabled(current)) {
+        await writeEvent(
+          "info",
+          "dev-session-restart-skipped-watchdog-disabled",
+          null,
+        );
+        return;
+      }
+      const history = devRestartTimes(current.Session, nowMs);
+      if (history.length >= DEV_RECOVERY_POLICY.maxAutomaticDevRestarts) {
+        await writeEvent("warning", "dev-session-restart-rate-limited", {
+          RestartsInWindow: history.length,
+        });
+        return;
+      }
+      const updated = {
+        ...current.Session,
+        restartTimesMs: [...history, nowMs],
+      };
+      delete updated.supervisorRestartTimesMs;
+      assertHeld();
+      assertLaunchHeld();
+      try {
+        await persistBudget(current.SessionPath, current.SessionJson, updated);
+      } catch {
+        await writeEvent(
+          "error",
+          "dev-session-restart-budget-persist-failed",
+          null,
+        );
+        return;
+      }
+      assertHeld();
+      assertLaunchHeld();
+      // Wait for spawn only. The replacement publishes once this lock opens.
+      return { pid: await startDevSession(current), plan: current };
+    },
+  );
+  if (!started) return;
+  const { pid: startedPid, plan: startedPlan } = started;
   assertHeld();
   await writeEvent("warning", "dev-session-started", {
     ProcessId: startedPid,
-    Executable: plan.Executable,
-    ScriptPath: plan.ScriptPath,
-    RepoRoot: plan.RepoRoot,
+    Executable: startedPlan.Executable,
+    ScriptPath: startedPlan.ScriptPath,
+    RepoRoot: startedPlan.RepoRoot,
   });
   return writeEvent("info", "dev-session-rebuild-pending", {
     ProcessId: startedPid,

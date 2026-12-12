@@ -86,6 +86,7 @@ impl CodexDiscoveryState {
             candidates.extend(found);
             roots.push((root.kind, root_path));
         }
+        prefer_plain_rollouts(&mut candidates);
 
         // The candidates already passed the existence and containment checks.
         // Reuse them for the next pass, including candidates in overlapping roots.
@@ -158,7 +159,29 @@ fn canonical_existing_directory(path: &Path) -> Result<PathBuf, AppError> {
 }
 
 fn is_jsonl(path: &Path) -> bool {
-    path.extension().and_then(|value| value.to_str()) == Some("jsonl")
+    path.file_name()
+        .and_then(|value| value.to_str())
+        .is_some_and(|value| value.ends_with(".jsonl") || value.ends_with(".jsonl.zst"))
+}
+
+fn logical_rollout_path(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default();
+    path.with_file_name(name.strip_suffix(".zst").unwrap_or(name))
+}
+
+fn prefer_plain_rollouts(paths: &mut BTreeSet<PathBuf>) {
+    let plain_paths: BTreeSet<PathBuf> = paths
+        .iter()
+        .filter(|path| !path.to_string_lossy().ends_with(".jsonl.zst"))
+        .cloned()
+        .collect();
+    paths.retain(|path| {
+        !path.to_string_lossy().ends_with(".jsonl.zst")
+            || !plain_paths.contains(&logical_rollout_path(path))
+    });
 }
 
 fn is_path_within_root(path: &Path, root: &Path) -> bool {
@@ -185,6 +208,7 @@ fn collect_jsonl_shallow(
             }
         }
     }
+    prefer_plain_rollouts(&mut paths);
     Ok(paths)
 }
 
@@ -226,6 +250,7 @@ fn collect_jsonl_recursive(root: &Path) -> Result<BTreeSet<PathBuf>, AppError> {
             }
         }
     }
+    prefer_plain_rollouts(&mut paths);
     Ok(paths)
 }
 
@@ -397,5 +422,35 @@ mod tests {
         assert!(!is_path_within_root(&external_canonical, &root_canonical));
         fs::remove_dir_all(root).expect("cleanup root fixture");
         fs::remove_dir_all(external).expect("cleanup external fixture");
+    }
+
+    #[test]
+    fn discovers_compressed_rollouts_and_prefers_plain_sibling() {
+        let root = fixture_root("compressed");
+        let sessions = root.join("sessions");
+        let compressed = sessions.join("compressed.jsonl.zst");
+        let sibling_plain = sessions.join("sibling.jsonl");
+        let sibling_compressed = sessions.join("sibling.jsonl.zst");
+        write_fixture(&compressed);
+        write_fixture(&sibling_plain);
+        write_fixture(&sibling_compressed);
+        let mut state = CodexDiscoveryState::new(vec![CodexDiscoveryRoot {
+            kind: CodexDiscoveryRootKind::Sessions,
+            path: sessions,
+        }]);
+        let batch = state.discover_at(1_700_000_000).expect("discover rollouts");
+        assert!(batch
+            .paths
+            .iter()
+            .any(|path| path.ends_with("compressed.jsonl.zst")));
+        assert!(batch
+            .paths
+            .iter()
+            .any(|path| path.ends_with("sibling.jsonl")));
+        assert!(!batch
+            .paths
+            .iter()
+            .any(|path| path.ends_with("sibling.jsonl.zst")));
+        fs::remove_dir_all(root).expect("cleanup fixture");
     }
 }

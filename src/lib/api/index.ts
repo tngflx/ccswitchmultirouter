@@ -24,6 +24,13 @@ export { proxyApi } from "./proxy";
 export { openclawApi } from "./openclaw";
 export { sessionsApi } from "./sessions";
 export { workspaceApi } from "./workspace";
+export {
+  agentsTemplateApi,
+  type AgentsTemplateCreateReport,
+  type AgentsTemplateScan,
+  type AgentsTemplateStatus,
+  type AgentsTemplateTarget,
+} from "./agentsTemplate";
 export { repositoryPushApi } from "./repositoryPush";
 export type {
   RepositoryPushPreview,
@@ -32,6 +39,8 @@ export type {
 } from "./repositoryPush";
 export { orchestrationApi } from "./orchestration";
 export { codexSubagentV2Api } from "./codexSubagentV2";
+export { codexSubagentConcurrencyApi } from "./codexSubagentConcurrency";
+export type { CodexSubagentConcurrency } from "./codexSubagentConcurrency";
 export {
   codexConfigConsistencyApi,
   type CodexConfigConsistencyAction,

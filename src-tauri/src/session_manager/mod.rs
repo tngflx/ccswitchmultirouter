@@ -3,6 +3,7 @@ pub mod providers;
 pub mod terminal;
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use providers::{claude, codex, gemini, grokbuild, hermes, openclaw, opencode, pi};
@@ -62,6 +63,8 @@ pub struct PurgeArchivedSessionsOutcome {
     pub attempted: usize,
     pub deleted: usize,
     pub failed: usize,
+    /// Retained for IPC compatibility. Native deletion failures are reported
+    /// through `failed` and `errors` and never trigger local cleanup.
     pub index_cleanup_warnings: usize,
     pub errors: Vec<String>,
 }
@@ -143,8 +146,15 @@ pub fn delete_session(
         return hermes::delete_session_sqlite(session_id, source_path);
     }
 
-    let roots = provider_roots(provider_id)?;
-    delete_session_with_roots(provider_id, session_id, Path::new(source_path), &roots)
+    let codex_home = crate::codex_config::get_codex_config_dir();
+    let roots = provider_roots(provider_id, &codex_home)?;
+    delete_session_with_roots(
+        provider_id,
+        session_id,
+        Path::new(source_path),
+        &roots,
+        |ids| crate::codex_session_coordination::delete_threads_blocking(&codex_home, ids),
+    )
 }
 
 pub fn delete_sessions(requests: &[DeleteSessionRequest]) -> Vec<DeleteSessionOutcome> {
@@ -162,6 +172,7 @@ fn delete_session_with_roots(
     session_id: &str,
     source_path: &Path,
     roots: &[PathBuf],
+    delete_codex_threads: impl FnOnce(&[String]) -> Vec<Result<(), String>>,
 ) -> Result<bool, String> {
     let validated_source = canonicalize_existing_path(source_path, "session source")?;
 
@@ -175,7 +186,13 @@ fn delete_session_with_roots(
         let validated_root = canonicalize_existing_path(root, "session root")?;
         if validated_source.starts_with(&validated_root) {
             return match provider_id {
-                "codex" => delete_codex_session(&validated_root, &validated_source, session_id),
+                "codex" => {
+                    codex::validate_session_id(&validated_source, session_id)?;
+                    let mut results = delete_codex_threads(&[session_id.to_string()]).into_iter();
+                    results.next().ok_or_else(missing_codex_delete_result)??;
+                    confirm_codex_rollout_removed(&validated_source)?;
+                    Ok(true)
+                }
                 "claude" => claude::delete_session(&validated_root, &validated_source, session_id),
                 "opencode" => {
                     opencode::delete_session(&validated_root, &validated_source, session_id)
@@ -210,23 +227,19 @@ fn delete_session_with_roots(
     ))
 }
 
-fn delete_codex_session(root: &Path, path: &Path, session_id: &str) -> Result<bool, String> {
-    // The rollout is the user-selected source of truth. Remove it first so an
-    // unavailable app-server cannot prevent local deletion.
-    codex::delete_session(root, path, session_id)?;
-    let rpc_result =
-        crate::codex_session_coordination::delete_threads_blocking(&[session_id.to_string()])
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| Err("Codex app-server did not attempt thread deletion".to_string()));
+fn missing_codex_delete_result() -> String {
+    "Codex app-server omitted a thread/delete result".to_string()
+}
 
-    if let Err(error) = rpc_result {
-        log::warn!(
-            "Codex thread/delete failed for {session_id} after local rollout removal {}: {error}",
+fn confirm_codex_rollout_removed(path: &Path) -> Result<(), String> {
+    match path.try_exists() {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(format!("Codex did not remove rollout {}", path.display())),
+        Err(error) => Err(format!(
+            "Could not verify Codex rollout removal at {}: {error}",
             path.display()
-        );
+        )),
     }
-    Ok(true)
 }
 
 pub fn purge_archived_sessions(provider_id: &str) -> Result<PurgeArchivedSessionsOutcome, String> {
@@ -236,104 +249,68 @@ pub fn purge_archived_sessions(provider_id: &str) -> Result<PurgeArchivedSession
         ));
     }
 
-    let files = codex::archived_session_files();
-    Ok(purge_codex_archived_files_with(&files, |thread_ids| {
-        crate::codex_session_coordination::delete_threads_blocking(thread_ids)
+    let codex_home = crate::codex_config::get_codex_config_dir();
+    let files = codex::archived_session_files(&codex_home);
+    Ok(purge_codex_archived_files_with(&files, |ids| {
+        crate::codex_session_coordination::delete_threads_blocking(&codex_home, ids)
     }))
 }
 
-fn purge_codex_archived_files_with<F>(
+fn purge_codex_archived_files_with(
     files: &[PathBuf],
-    mut delete_threads: F,
-) -> PurgeArchivedSessionsOutcome
-where
-    F: FnMut(&[String]) -> Vec<Result<(), String>>,
-{
-    // Read each ID once before any app-server or filesystem mutation. The
-    // app-server may remove/index a rollout while this batch is in flight.
-    let identities = files
-        .iter()
-        .map(|path| (path.clone(), codex::session_id_for_delete(path)))
-        .collect::<Vec<_>>();
-    let thread_ids = identities
-        .iter()
-        .filter_map(|(_, thread_id)| thread_id.clone())
-        .collect::<Vec<_>>();
-    let mut rpc_results = delete_threads(&thread_ids).into_iter();
-    let mut deleted = 0;
-    let mut failed = 0;
-    let mut index_cleanup_warnings = 0;
-    let mut errors = Vec::new();
-
-    for (path, thread_id) in &identities {
-        let rpc_result = thread_id.as_ref().map(|thread_id| {
-            (
-                thread_id,
-                rpc_results.next().unwrap_or_else(|| {
-                    Err("Codex app-server omitted a thread/delete result".to_string())
-                }),
-            )
-        });
-
-        let local_result = if path.exists() {
-            std::fs::remove_file(path).map_err(|error| {
-                format!(
-                    "Failed to delete archived Codex session {}: {error}",
-                    path.display()
-                )
-            })
+    delete_threads: impl FnOnce(&[String]) -> Vec<Result<(), String>>,
+) -> PurgeArchivedSessionsOutcome {
+    let mut outcome = PurgeArchivedSessionsOutcome {
+        attempted: files.len(),
+        deleted: 0,
+        failed: 0,
+        index_cleanup_warnings: 0,
+        errors: Vec::new(),
+    };
+    // Capture logical IDs before native deletion can remove any rollout. Codex
+    // checks fork references and owns the deletion of all files for each ID.
+    let mut rollouts_by_thread = BTreeMap::<String, Vec<&Path>>::new();
+    for path in files {
+        if let Some(thread_id) = codex::session_id_for_delete(path) {
+            rollouts_by_thread.entry(thread_id).or_default().push(path);
         } else {
-            Ok(())
-        };
-
-        match local_result {
-            Ok(()) => {
-                deleted += 1;
-                match rpc_result {
-                    Some((thread_id, Err(error))) => {
-                        index_cleanup_warnings += 1;
-                        log::warn!(
-                            "Codex thread/delete failed for archived thread {thread_id}; local rollout was removed: {error}"
-                        );
-                    }
-                    None => {
-                        index_cleanup_warnings += 1;
-                        log::warn!(
-                            "Archived Codex rollout {} had no readable thread id; removed the local file without app-server index cleanup",
-                            path.display()
-                        );
-                    }
-                    Some((_, Ok(()))) => {}
-                }
-            }
-            Err(local_error) => {
-                failed += 1;
-                let error = match rpc_result {
-                    Some((thread_id, Err(rpc_error))) => format!(
-                        "{local_error}; Codex thread/delete also failed for {thread_id}: {rpc_error}"
-                    ),
-                    Some((thread_id, Ok(()))) => format!(
-                        "{local_error}; Codex thread/delete reported success for {thread_id}"
-                    ),
-                    None => local_error,
-                };
-                errors.push(error);
-            }
+            outcome.failed += 1;
+            outcome.errors.push(format!(
+                "Could not identify the Codex chat for archived rollout {}",
+                path.display()
+            ));
         }
     }
 
-    PurgeArchivedSessionsOutcome {
-        attempted: files.len(),
-        deleted,
-        failed,
-        index_cleanup_warnings,
-        errors,
+    let thread_ids: Vec<_> = rollouts_by_thread.keys().cloned().collect();
+    let mut results = delete_threads(&thread_ids).into_iter();
+    for (thread_id, paths) in rollouts_by_thread {
+        if let Err(error) = results
+            .next()
+            .unwrap_or_else(|| Err(missing_codex_delete_result()))
+        {
+            outcome.failed += paths.len();
+            outcome.errors.push(format!(
+                "Codex thread/delete failed for archived chat {thread_id}: {error}"
+            ));
+            continue;
+        }
+        for path in paths {
+            match confirm_codex_rollout_removed(path) {
+                Ok(()) => outcome.deleted += 1,
+                Err(error) => {
+                    outcome.failed += 1;
+                    outcome.errors.push(error);
+                }
+            }
+        }
     }
+    outcome
 }
 
-fn provider_roots(provider_id: &str) -> Result<Vec<PathBuf>, String> {
+fn provider_roots(provider_id: &str, codex_home: &Path) -> Result<Vec<PathBuf>, String> {
     let roots = match provider_id {
-        "codex" => codex::session_roots(),
+        "codex" => codex::session_roots(codex_home),
         "claude" => vec![crate::config::get_claude_config_dir().join("projects")],
         "opencode" => vec![opencode::get_opencode_data_dir()],
         "openclaw" => vec![crate::openclaw_config::get_openclaw_dir().join("agents")],
@@ -422,6 +399,12 @@ mod tests {
                 active_root.path().to_path_buf(),
                 archived_root.path().to_path_buf(),
             ],
+            |ids| {
+                assert_eq!(ids, ["archived-session"]);
+                assert!(source.is_file());
+                std::fs::remove_file(&source).expect("simulate native deletion");
+                vec![Ok(())]
+            },
         )
         .expect("delete archived session");
 
@@ -436,9 +419,14 @@ mod tests {
         let source = outside.path().join("session.jsonl");
         std::fs::write(&source, "{}").expect("write source");
 
-        let err =
-            delete_session_with_roots("codex", "session-1", &source, &[root.path().to_path_buf()])
-                .expect_err("expected outside-root path to be rejected");
+        let err = delete_session_with_roots(
+            "codex",
+            "session-1",
+            &source,
+            &[root.path().to_path_buf()],
+            |_| panic!("source validation must run before native deletion"),
+        )
+        .expect_err("expected outside-root path to be rejected");
 
         assert!(err.contains("outside provider roots"));
     }
@@ -448,11 +436,41 @@ mod tests {
         let root = tempdir().expect("tempdir");
         let missing = root.path().join("missing.jsonl");
 
-        let err =
-            delete_session_with_roots("codex", "session-1", &missing, &[root.path().to_path_buf()])
-                .expect_err("expected missing source path to fail");
+        let err = delete_session_with_roots(
+            "codex",
+            "session-1",
+            &missing,
+            &[root.path().to_path_buf()],
+            |_| panic!("source validation must run before native deletion"),
+        )
+        .expect_err("expected missing source path to fail");
 
         assert!(err.contains("session source not found"));
+    }
+
+    #[test]
+    fn single_codex_delete_preserves_rollout_on_native_refusal() {
+        let root = tempdir().expect("session root");
+        let source = root.path().join("session.jsonl");
+        write_codex_session(&source, "session-1");
+        let roots = [root.path().to_path_buf()];
+        let original = std::fs::read(&source).expect("read fixture");
+
+        let error = delete_session_with_roots("codex", "other-id", &source, &roots, |_| {
+            panic!("the selected ID does not own the rollout")
+        })
+        .expect_err("reject mismatched identity");
+        assert!(error.contains("Codex session ID mismatch"));
+
+        let refusal = "forked history still references it";
+        let error = delete_session_with_roots("codex", "session-1", &source, &roots, |ids| {
+            assert_eq!(ids, ["session-1"]);
+            assert!(source.is_file());
+            vec![Err(refusal.to_string())]
+        })
+        .expect_err("surface the native refusal");
+        assert_eq!(error, refusal);
+        assert_eq!(std::fs::read(&source).expect("retained rollout"), original);
     }
 
     #[test]
@@ -496,35 +514,51 @@ mod tests {
     }
 
     #[test]
-    fn archived_purge_attempts_every_file_and_falls_back_after_rpc_errors() {
+    fn archived_purge_keeps_all_rollouts_of_a_refused_chat_and_continues() {
         let root = tempdir().expect("archive root");
-        let first = root
+        let parent_id = "00000000-0000-0000-0000-000000000001";
+        let other_id = "00000000-0000-0000-0000-000000000002";
+        let page_id = "00000000-0000-0000-0000-000000000003";
+        let parent = root
             .path()
-            .join("rollout-2026-08-31T00-00-00-00000000-0000-0000-0000-000000000001.jsonl");
-        let second = root
+            .join(format!("rollout-2026-08-31T00-00-00-{parent_id}.jsonl"));
+        let page = root.path().join(format!(
+            "rollout-2026-08-31T01-00-00-{parent_id}_{page_id}.jsonl"
+        ));
+        let other = root
             .path()
-            .join("rollout-2026-08-31T00-00-00-00000000-0000-0000-0000-000000000002.jsonl");
-        write_codex_session(&first, "00000000-0000-0000-0000-000000000001");
-        write_codex_session(&second, "00000000-0000-0000-0000-000000000002");
+            .join(format!("rollout-2026-08-31T02-00-00-{other_id}.jsonl"));
+        write_codex_session(&parent, parent_id);
+        write_codex_session(&page, parent_id);
+        write_codex_session(&other, other_id);
 
-        let outcome =
-            purge_codex_archived_files_with(&[first.clone(), second.clone()], |thread_ids| {
-                assert_eq!(thread_ids.len(), 2);
-                vec![Err("index locked".to_string()), Ok(())]
-            });
+        let refusal = "forked history still references it";
+        let outcome = purge_codex_archived_files_with(
+            &[parent.clone(), page.clone(), other.clone()],
+            |thread_ids| {
+                assert_eq!(thread_ids, [parent_id, other_id]);
+                std::fs::remove_file(&other).expect("simulate native deletion");
+                vec![Err(refusal.to_string()), Ok(())]
+            },
+        );
 
-        assert_eq!(outcome.attempted, 2);
-        assert_eq!(outcome.deleted, 2);
-        assert_eq!(outcome.failed, 0);
-        assert_eq!(outcome.index_cleanup_warnings, 1);
-        assert!(!first.exists());
-        assert!(!second.exists());
+        assert_eq!(outcome.attempted, 3);
+        assert_eq!(outcome.deleted, 1);
+        assert_eq!(outcome.failed, 2);
+        assert_eq!(outcome.errors.len(), 1);
+        assert!(outcome.errors[0].contains(refusal));
+        assert_eq!(outcome.index_cleanup_warnings, 0);
+        assert!(parent.is_file());
+        assert!(page.is_file());
+        assert!(!other.exists());
     }
 
     #[test]
-    fn archived_purge_removes_malformed_rollouts_without_stopping() {
+    fn archived_purge_preserves_rollouts_without_a_verified_header() {
         let root = tempdir().expect("archive root");
-        let malformed = root.path().join("malformed.jsonl");
+        let malformed = root
+            .path()
+            .join("rollout-2026-08-31T00-00-00-00000000-0000-0000-0000-000000000001.jsonl");
         std::fs::write(&malformed, "not-json\n").expect("write malformed rollout");
 
         let outcome = purge_codex_archived_files_with(&[malformed.clone()], |thread_ids| {
@@ -532,9 +566,31 @@ mod tests {
             Vec::new()
         });
 
-        assert_eq!(outcome.deleted, 1);
-        assert_eq!(outcome.index_cleanup_warnings, 1);
-        assert!(!malformed.exists());
+        assert_eq!(outcome.deleted, 0);
+        assert_eq!(outcome.failed, 1);
+        assert!(outcome.errors[0].contains("Could not identify the Codex chat"));
+        assert_eq!(outcome.index_cleanup_warnings, 0);
+        assert!(malformed.is_file());
+    }
+
+    #[test]
+    fn archived_purge_preserves_rollouts_when_native_deletion_is_unconfirmed() {
+        let root = tempdir().expect("archive root");
+        let source = root.path().join("session.jsonl");
+        write_codex_session(&source, "session-1");
+
+        for (results, expected_error) in [
+            (Vec::new(), "omitted a thread/delete result"),
+            (vec![Ok(())], "Codex did not remove rollout"),
+        ] {
+            let outcome =
+                purge_codex_archived_files_with(std::slice::from_ref(&source), |_| results);
+            assert_eq!(outcome.attempted, 1);
+            assert_eq!(outcome.failed, 1);
+            assert_eq!(outcome.deleted, 0);
+            assert!(outcome.errors[0].contains(expected_error));
+            assert!(source.is_file());
+        }
     }
 
     #[test]

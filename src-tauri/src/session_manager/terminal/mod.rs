@@ -1,5 +1,6 @@
 use std::process::Command;
 
+#[allow(unused_variables)]
 pub fn launch_terminal(
     target: &str,
     command: &str,
@@ -10,27 +11,97 @@ pub fn launch_terminal(
         return Err("Resume command is empty".to_string());
     }
 
-    if !cfg!(target_os = "macos") {
-        return Err("Terminal resume is only supported on macOS".to_string());
+    #[cfg(target_os = "macos")]
+    {
+        return match target {
+            "terminal" => launch_macos_terminal(command, cwd),
+            "iTerm" | "iterm" => launch_iterm(command, cwd),
+            "ghostty" => launch_ghostty(command, cwd),
+            "kitty" => launch_kitty(command, cwd),
+            "otty" => launch_otty(command, cwd),
+            "wezterm" => launch_wezterm(command, cwd),
+            "kaku" => launch_kaku(command, cwd),
+            "alacritty" => launch_alacritty(command, cwd),
+            "warp" => launch_warp(command, cwd),
+            "custom" => launch_custom(command, cwd, custom_config),
+            _ => Err(format!("Unsupported terminal target: {target}")),
+        };
     }
 
-    match target {
-        "terminal" => launch_macos_terminal(command, cwd),
-        "iTerm" | "iterm" => launch_iterm(command, cwd),
-        "ghostty" => launch_ghostty(command, cwd),
-        "kitty" => launch_kitty(command, cwd),
-        #[cfg(target_os = "macos")]
-        "otty" => launch_otty(command, cwd),
-        "wezterm" => launch_wezterm(command, cwd),
-        "kaku" => launch_kaku(command, cwd),
-        "alacritty" => launch_alacritty(command, cwd),
-        #[cfg(unix)]
-        "warp" => launch_warp(command, cwd),
-        "custom" => launch_custom(command, cwd, custom_config),
-        _ => Err(format!("Unsupported terminal target: {target}")),
+    #[cfg(target_os = "windows")]
+    {
+        return match target {
+            "terminal" | "windows-terminal" | "wt" => launch_windows_terminal(command, cwd),
+            _ => Err(format!("Unsupported terminal target on Windows: {target}")),
+        };
     }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        return match target {
+            "terminal" | "x-terminal-emulator" => launch_linux_terminal(command, cwd),
+            _ => Err(format!("Unsupported terminal target on Linux: {target}")),
+        };
+    }
+
+    #[allow(unreachable_code)]
+    Err(format!("Unsupported terminal target: {target}"))
 }
 
+#[cfg(target_os = "windows")]
+fn launch_windows_terminal(command: &str, cwd: Option<&str>) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let mut windows_terminal = Command::new("wt.exe");
+    windows_terminal.creation_flags(CREATE_NO_WINDOW);
+    windows_terminal.arg("new-tab");
+    if let Some(directory) = cwd.filter(|value| !value.trim().is_empty()) {
+        windows_terminal.args(["--startingDirectory", directory]);
+    }
+    windows_terminal.args(["powershell.exe", "-NoLogo", "-NoExit", "-Command", command]);
+    if windows_terminal.spawn().is_ok() {
+        return Ok(());
+    }
+
+    let mut fallback = Command::new("cmd.exe");
+    fallback.creation_flags(CREATE_NO_WINDOW);
+    fallback.arg("/K").arg(command);
+    if let Some(directory) = cwd.filter(|value| !value.trim().is_empty()) {
+        fallback.current_dir(directory);
+    }
+    fallback
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("Failed to launch Windows Terminal or cmd.exe: {error}"))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn launch_linux_terminal(command: &str, cwd: Option<&str>) -> Result<(), String> {
+    let shell_command = build_shell_command(command, cwd);
+    let candidates = [
+        ("x-terminal-emulator", vec!["-e", "sh", "-lc"]),
+        ("gnome-terminal", vec!["--", "sh", "-lc"]),
+        ("konsole", vec!["-e", "sh", "-lc"]),
+        ("xfce4-terminal", vec!["--command", "sh -lc"]),
+    ];
+    let mut errors = Vec::new();
+    for (program, args) in candidates {
+        let mut child = Command::new(program);
+        child.args(args.iter().copied()).arg(&shell_command);
+        match child.spawn() {
+            Ok(_) => return Ok(()),
+            Err(error) => errors.push(format!("{program}: {error}")),
+        }
+    }
+    Err(format!(
+        "No supported Linux terminal emulator could be started. {}",
+        errors.join(" | ")
+    ))
+}
+
+#[allow(dead_code)]
 fn launch_macos_terminal(command: &str, cwd: Option<&str>) -> Result<(), String> {
     let full_command = build_shell_command(command, cwd);
     let escaped = escape_osascript(&full_command);
@@ -54,6 +125,7 @@ end tell"#
     }
 }
 
+#[allow(dead_code)]
 fn launch_iterm(command: &str, cwd: Option<&str>) -> Result<(), String> {
     let full_command = build_shell_command(command, cwd);
     let escaped = escape_osascript(&full_command);
@@ -81,6 +153,7 @@ end tell"#
     }
 }
 
+#[allow(dead_code)]
 fn launch_ghostty(command: &str, cwd: Option<&str>) -> Result<(), String> {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
 
@@ -115,6 +188,7 @@ fn launch_ghostty(command: &str, cwd: Option<&str>) -> Result<(), String> {
     }
 }
 
+#[allow(dead_code)]
 fn launch_kitty(command: &str, cwd: Option<&str>) -> Result<(), String> {
     let full_command = build_shell_command(command, cwd);
 
@@ -239,6 +313,7 @@ fn is_executable_file(path: &std::path::Path) -> bool {
         .unwrap_or(false)
 }
 
+#[allow(dead_code)]
 fn launch_wezterm(command: &str, cwd: Option<&str>) -> Result<(), String> {
     // wezterm start --cwd ... -- command
     // To invoke via `open`, we use `open -na "WezTerm" --args start ...`
@@ -256,6 +331,7 @@ fn launch_wezterm(command: &str, cwd: Option<&str>) -> Result<(), String> {
     }
 }
 
+#[allow(dead_code)]
 fn launch_kaku(command: &str, cwd: Option<&str>) -> Result<(), String> {
     // Kaku is a WezTerm-derived terminal and keeps a compatible `start` entrypoint.
     let args = build_wezterm_compatible_args("Kaku", command, cwd);
@@ -272,6 +348,7 @@ fn launch_kaku(command: &str, cwd: Option<&str>) -> Result<(), String> {
     }
 }
 
+#[allow(dead_code)]
 fn build_wezterm_compatible_args(app_name: &str, command: &str, cwd: Option<&str>) -> Vec<String> {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
     build_wezterm_compatible_args_with_shell(app_name, command, cwd, &shell)
@@ -346,6 +423,7 @@ fn launch_warp(command: &str, cwd: Option<&str>) -> Result<(), String> {
     }
 }
 
+#[allow(dead_code)]
 fn launch_alacritty(command: &str, cwd: Option<&str>) -> Result<(), String> {
     // Alacritty: open -na Alacritty --args --working-directory ... -e shell -c command
     let full_command = build_shell_command(command, None);
@@ -375,6 +453,7 @@ fn launch_alacritty(command: &str, cwd: Option<&str>) -> Result<(), String> {
     }
 }
 
+#[allow(dead_code)]
 fn launch_custom(
     command: &str,
     cwd: Option<&str>,

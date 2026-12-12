@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 import { DEV_RECOVERY_POLICY } from "./dev-watchdog-policy.mjs";
 import { inspectCanonicalDevWatchdog } from "./dev-watchdog-identity.mjs";
 import { spawnDevRecoveryProcess } from "./dev-recovery-output.mjs";
+import { withDevSessionLaunchLock } from "./dev-session-launch.mjs";
 import {
   devSessionEnvironment,
   samePath,
@@ -172,6 +173,7 @@ export function parseGuardianArgs(argv, { environment = process.env } = {}) {
     // dev supervisor policy. The Rust supervisor is the release owner; this
     // JS guardian is only a legacy fallback when explicitly enabled.
     MaxRestartsPerWindow: DEV_RECOVERY_POLICY.maxRestarts,
+    MaxAutomaticDevRestarts: DEV_RECOVERY_POLICY.maxAutomaticDevRestarts,
     RestartWindowMinutes: DEV_RECOVERY_POLICY.restartWindowMs / 60_000,
     RestartOnCleanExit: false,
     NoRestart: false,
@@ -710,6 +712,7 @@ export async function guardianRecoveryPolicy({ plan, runtime, core }) {
     inspectWatchdogOwnership: runtime.inspectWatchdogOwnership,
     startDevSession: runtime.startDevSession,
     assertHeld: runtime.assertHeld,
+    withLaunchLock: runtime.withLaunchLock ?? withDevSessionLaunchLock,
     writeEvent,
   });
 }

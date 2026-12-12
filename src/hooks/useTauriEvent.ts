@@ -19,7 +19,7 @@ export function useTauriEvent<P>(
     void (async () => {
       try {
         const off = await listen<P>(eventName, (event) => {
-          void handlerRef.current(event.payload);
+          if (!disposed) void handlerRef.current(event.payload);
         });
         if (disposed) {
           off();

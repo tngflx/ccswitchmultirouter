@@ -46,6 +46,7 @@ async function mount(
   defaultTab = "general",
   language: "en" | "zh" | "zh-TW" | "ja" = "en",
   client = createTestQueryClient(),
+  onOpenCockpitDashboard = vi.fn(),
 ) {
   setSettings({ language });
   const i18n = await createLocalizedTestI18n(language);
@@ -59,6 +60,7 @@ async function mount(
           <SettingsPage
             open
             onOpenChange={vi.fn()}
+            onOpenCockpitDashboard={onOpenCockpitDashboard}
             defaultTab={tab}
             navigationRevision={revision}
           />
@@ -107,27 +109,17 @@ beforeEach(() => {
     running: true,
     httpsOrigin,
   }));
-  vi.mocked(watchdogApi.getStatus).mockImplementation(async () => ({
-    enabled: getSettings().watchdogEnabled !== false,
-    supervisorMode: "pnpm-dev",
-    appPid: 100,
-    supervisorPid: null,
-    supervisorAlive: false,
-    restartsInWindow: 0,
-    port: 15721,
-    portReady: true,
-    portDiagnosis: "test harness",
-    recentEvents: [],
-  }));
+  vi.mocked(watchdogApi.getStatus).mockReset();
 });
 
 describe("Settings connections and recovery", () => {
   it("makes the existing controls discoverable without mounting hidden runtime panels in General", async () => {
     const client = createTestQueryClient();
+    const onOpenCockpitDashboard = vi.fn();
     // Exercise navigation from the loaded General page without timing startup IPC.
     client.setQueryDefaults(["settings"], { staleTime: Infinity });
     client.setQueryData(["settings"], getSettings());
-    await mount("general", "en", client);
+    await mount("general", "en", client, onOpenCockpitDashboard);
     const tabs = within(screen.getByRole("tablist"));
     const general = within(screen.getByRole("tabpanel", { name: "General" }));
     const shortcut = general.getByRole("button", {
@@ -165,10 +157,24 @@ describe("Settings connections and recovery", () => {
     expect(
       tabs.getByRole("tab", { name: "Connections & recovery" }),
     ).toHaveAttribute("aria-selected", "true");
-    expect(connections.getByText("Dev supervisor")).toBeInTheDocument();
     expect(
-      connections.getByText("Diagnostics").closest("details"),
-    ).not.toHaveAttribute("open");
+      connections.queryByRole("heading", {
+        name: testLocaleResources.en.translation.cockpitDashboard.watchdogTitle,
+      }),
+    ).not.toBeInTheDocument();
+    expect(
+      connections.queryByText(
+        testLocaleResources.en.translation.settings.crashRecoveryWhenTitle,
+      ),
+    ).not.toBeInTheDocument();
+    fireEvent.click(
+      connections.getByRole("button", {
+        name: testLocaleResources.en.translation.cockpitDashboard.openWatchdog,
+      }),
+    );
+    expect(onOpenCockpitDashboard).toHaveBeenCalledOnce();
+    expect(onOpenCockpitDashboard).toHaveBeenCalledWith("watchdog");
+    expect(watchdogApi.getStatus).not.toHaveBeenCalled();
     expect(
       connections.queryByRole("button", {
         name: "Enable automatic monitoring",
@@ -218,6 +224,7 @@ describe("Settings connections and recovery", () => {
       expect(
         screen.getByText(strings.crashRecoveryIndependent),
       ).toBeInTheDocument();
+      expect(watchdogApi.getStatus).not.toHaveBeenCalled();
       expect(ownerRemoteApi.start).not.toHaveBeenCalled();
       expect(ownerRemoteApi.stop).not.toHaveBeenCalled();
     },
@@ -277,30 +284,29 @@ describe("Settings connections and recovery", () => {
     expect(watchdogApi.getStatus).not.toHaveBeenCalled();
   });
 
-  it("persists both directions of the existing watchdog setting and refreshes native status without enabling remote access", async () => {
+  it("persists both directions of the watchdog setting without reading status or enabling remote access", async () => {
     const save = vi.spyOn(settingsApi, "save");
     await mount("connections");
-    await screen.findByText("Dev supervisor");
-    const toggle = screen.getByRole("switch", {
+    const toggle = await screen.findByRole("switch", {
       name: "Auto-recover from crashes (watchdog)",
     });
     fireEvent.click(toggle);
     await waitFor(() => expect(getSettings().watchdogEnabled).toBe(false));
     await waitFor(() => expect(toggle).not.toBeDisabled());
-    expect(await screen.findByText("Disabled")).toBeInTheDocument();
     expect(toggle).toHaveAttribute("aria-checked", "false");
 
     fireEvent.click(toggle);
     await waitFor(() => expect(getSettings().watchdogEnabled).toBe(true));
     await waitFor(() => expect(toggle).not.toBeDisabled());
-    expect(await screen.findByText("Dev supervisor")).toBeInTheDocument();
+    expect(toggle).toHaveAttribute("aria-checked", "true");
     expect(save).toHaveBeenCalledTimes(2);
+    expect(watchdogApi.getStatus).not.toHaveBeenCalled();
     expect(ownerRemoteApi.start).not.toHaveBeenCalled();
     expect(ownerRemoteApi.stop).not.toHaveBeenCalled();
     save.mockRestore();
   });
 
-  it("refreshes authoritative watchdog status after a pending save survives a tab round trip", async () => {
+  it("persists a pending watchdog change through a tab round trip without reading status", async () => {
     let finishSave!: () => void;
     const pendingSave = new Promise<void>((resolve) => {
       finishSave = resolve;
@@ -313,9 +319,8 @@ describe("Settings connections and recovery", () => {
         return persist(settings);
       });
     await mount("connections");
-    await screen.findByText("Dev supervisor");
     fireEvent.click(
-      screen.getByRole("switch", {
+      await screen.findByRole("switch", {
         name: "Auto-recover from crashes (watchdog)",
       }),
     );
@@ -334,15 +339,18 @@ describe("Settings connections and recovery", () => {
       screen.getByRole("tab", { name: "Connections & recovery" }),
       { button: 0, ctrlKey: false },
     );
-    await screen.findByText("Dev supervisor");
+    const toggle = await screen.findByRole("switch", {
+      name: "Auto-recover from crashes (watchdog)",
+    });
     expect(getSettings().watchdogEnabled).toBe(true);
-    expect(watchdogApi.getStatus).toHaveBeenCalledTimes(2);
+    expect(watchdogApi.getStatus).not.toHaveBeenCalled();
 
     await act(async () => finishSave());
 
     await waitFor(() => expect(getSettings().watchdogEnabled).toBe(false));
-    expect(await screen.findByText("Disabled")).toBeInTheDocument();
-    expect(watchdogApi.getStatus).toHaveBeenCalledTimes(3);
+    await waitFor(() => expect(toggle).not.toBeDisabled());
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+    expect(watchdogApi.getStatus).not.toHaveBeenCalled();
     expect(save).toHaveBeenCalledTimes(1);
   });
 
@@ -359,9 +367,8 @@ describe("Settings connections and recovery", () => {
         return persist(settings);
       });
     await mount("connections");
-    await screen.findByText("Dev supervisor");
     fireEvent.click(
-      screen.getByRole("switch", {
+      await screen.findByRole("switch", {
         name: "Auto-recover from crashes (watchdog)",
       }),
     );
@@ -388,7 +395,8 @@ describe("Settings connections and recovery", () => {
     await act(async () => finishSave());
 
     await waitFor(() => expect(toggle).not.toBeDisabled());
-    expect(await screen.findByText("Disabled")).toBeInTheDocument();
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+    expect(watchdogApi.getStatus).not.toHaveBeenCalled();
     expect(save).toHaveBeenCalledTimes(1);
   });
 
@@ -400,9 +408,8 @@ describe("Settings connections and recovery", () => {
       ),
     );
     await mount("connections");
-    await screen.findByText("Dev supervisor");
     fireEvent.click(
-      screen.getByRole("switch", {
+      await screen.findByRole("switch", {
         name: "Auto-recover from crashes (watchdog)",
       }),
     );
@@ -428,7 +435,7 @@ describe("Settings connections and recovery", () => {
       }),
     ).toHaveAttribute("aria-checked", "true");
     expect(getSettings().watchdogEnabled).toBe(true);
-    expect(await screen.findByText("Dev supervisor")).toBeInTheDocument();
+    expect(watchdogApi.getStatus).not.toHaveBeenCalled();
   });
 
   it("keeps remote start and stop separate from crash recovery persistence", async () => {
@@ -565,7 +572,7 @@ describe("Settings connections and recovery", () => {
     expect(ownerRemoteApi.start).toHaveBeenCalledTimes(1);
   });
 
-  it("rolls back a failed watchdog save without reporting recovery disabled", async () => {
+  it("rolls back a failed watchdog save without reading live status", async () => {
     server.use(
       http.post(
         "http://tauri.local/save_settings",
@@ -573,8 +580,7 @@ describe("Settings connections and recovery", () => {
       ),
     );
     await mount("connections");
-    await screen.findByText("Dev supervisor");
-    const toggle = screen.getByRole("switch", {
+    const toggle = await screen.findByRole("switch", {
       name: "Auto-recover from crashes (watchdog)",
     });
     fireEvent.click(toggle);
@@ -585,8 +591,7 @@ describe("Settings connections and recovery", () => {
     ).toBeInTheDocument();
     expect(toggle).toHaveAttribute("aria-checked", "true");
     expect(getSettings().watchdogEnabled).toBe(true);
-    expect(screen.queryByText("Disabled")).not.toBeInTheDocument();
-    expect(watchdogApi.getStatus).toHaveBeenCalledTimes(1);
+    expect(watchdogApi.getStatus).not.toHaveBeenCalled();
     expect(ownerRemoteApi.start).not.toHaveBeenCalled();
   });
 });

@@ -273,6 +273,65 @@ describe("SessionManagerPage", () => {
     ).toBeVisible();
   });
 
+  it("creates a fresh Codex handover while preserving the selected session", async () => {
+    const handover = vi
+      .spyOn(sessionsApi, "createCodexSessionHandover")
+      .mockResolvedValue({
+        newThreadId: "codex-session-handoff",
+        handoffTurnId: "handoff-turn",
+        debugPort: 9229,
+        targetId: "target",
+      });
+
+    renderPage();
+    expect(
+      await screen.findByRole("heading", { name: "Alpha Session" }),
+    ).toBeVisible();
+    await userEvent.click(
+      screen.getByRole("button", {
+        name: /Create handover session/i,
+      }),
+    );
+
+    await waitFor(() =>
+      expect(handover).toHaveBeenCalledWith("codex-session-1"),
+    );
+    expect(
+      screen.getByText(/Source codex-session-1 → New codex-session-handoff/),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("heading", { name: "Alpha Session" }),
+    ).toBeVisible();
+    handover.mockRestore();
+  });
+
+  it("does not offer handover for archived Codex sessions", async () => {
+    setSessionFixtures(
+      [
+        {
+          providerId: "codex",
+          sessionId: "archived-codex-session",
+          title: "Archived Session",
+          projectDir: "/mock/codex",
+          sourcePath: "/mock/codex/archived_sessions/session.jsonl",
+        },
+      ],
+      {
+        "codex:/mock/codex/archived_sessions/session.jsonl": [
+          { role: "user", content: "archived", ts: 1 },
+        ],
+      },
+    );
+
+    renderPage();
+    expect(
+      await screen.findByRole("heading", { name: "Archived Session" }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: /Create handover session/i }),
+    ).toBeNull();
+  });
+
   it("surfaces a relative Pi sessionDir instead of presenting an empty scan as authoritative", async () => {
     const discovery = vi.spyOn(piApi, "getSessionDiscovery").mockResolvedValue({
       status: "requires_project_context",
@@ -315,6 +374,105 @@ describe("SessionManagerPage", () => {
     expect(screen.queryByText("Alpha Session")).not.toBeInTheDocument();
     expect(toastErrorMock).not.toHaveBeenCalled();
     expect(toastSuccessMock).toHaveBeenCalled();
+  });
+
+  it("keeps a session visible when the backend does not confirm deletion", async () => {
+    const deleteSpy = vi
+      .spyOn(sessionsApi, "delete")
+      .mockResolvedValueOnce(false);
+
+    renderPage();
+
+    await waitFor(() =>
+      expect(
+        screen.getByRole("heading", { name: "Alpha Session" }),
+      ).toBeInTheDocument(),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Delete session/i }));
+    const dialog = screen.getByTestId("confirm-dialog");
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: /Delete session/i }),
+    );
+
+    await waitFor(() => expect(toastErrorMock).toHaveBeenCalled());
+    expect(
+      screen.getByRole("heading", { name: "Alpha Session" }),
+    ).toBeInTheDocument();
+    expect(toastSuccessMock).not.toHaveBeenCalled();
+
+    deleteSpy.mockRestore();
+  });
+
+  it("shows a retryable error when the session scan fails", async () => {
+    const listSpy = vi
+      .spyOn(sessionsApi, "list")
+      .mockRejectedValueOnce(new Error("session scan failed"));
+
+    renderPage();
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("session scan failed");
+    expect(
+      within(alert).getByRole("button", { name: /Retry/i }),
+    ).toBeInTheDocument();
+
+    listSpy.mockRestore();
+  });
+
+  it("shows a retryable error when a transcript cannot be loaded", async () => {
+    const messagesSpy = vi
+      .spyOn(sessionsApi, "getMessages")
+      .mockRejectedValueOnce(new Error("transcript read failed"));
+
+    renderPage();
+
+    await waitFor(() =>
+      expect(
+        screen.getByRole("heading", { name: "Alpha Session" }),
+      ).toBeInTheDocument(),
+    );
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("transcript read failed");
+    expect(
+      within(alert).getByRole("button", { name: /Retry/i }),
+    ).toBeInTheDocument();
+
+    messagesSpy.mockRestore();
+  });
+
+  it("offers Hermes in the provider filter", async () => {
+    renderPage("hermes");
+
+    const providerFilter = await screen.findByRole("combobox", {
+      name: /Provider filter/i,
+    });
+    await userEvent.click(providerFilter);
+
+    expect(await screen.findByText("Hermes")).toBeInTheDocument();
+  });
+
+  it("keeps working when browser storage is unavailable", async () => {
+    const getItemSpy = vi
+      .spyOn(Storage.prototype, "getItem")
+      .mockImplementation(() => {
+        throw new Error("storage blocked");
+      });
+    const setItemSpy = vi
+      .spyOn(Storage.prototype, "setItem")
+      .mockImplementation(() => {
+        throw new Error("storage blocked");
+      });
+
+    renderPage();
+
+    expect(
+      await screen.findByRole("heading", { name: "Alpha Session" }),
+    ).toBeInTheDocument();
+
+    getItemSpy.mockRestore();
+    setItemSpy.mockRestore();
   });
 
   it("removes a deleted session from filtered search results", async () => {
@@ -439,6 +597,62 @@ describe("SessionManagerPage", () => {
     expect(toastErrorMock).not.toHaveBeenCalled();
 
     purgeSpy.mockRestore();
+  });
+
+  it("shows why Codex kept a referenced chat after deleting another archived chat", async () => {
+    const kept: SessionMeta = {
+      providerId: "codex",
+      sessionId: "kept-chat",
+      title: "Referenced chat",
+      projectDir: "/mock/codex",
+      sourcePath: "/mock/.codex/archived_sessions/kept-chat.jsonl",
+    };
+    const removed: SessionMeta = {
+      ...kept,
+      sessionId: "removed-chat",
+      title: "Unreferenced chat",
+      sourcePath: "/mock/.codex/archived_sessions/removed-chat.jsonl",
+    };
+    const refusal = "forked history still references it";
+    setSessionFixtures([kept, removed], {});
+    const purge = vi
+      .spyOn(sessionsApi, "purgeArchived")
+      .mockImplementationOnce(async () => {
+        setSessionFixtures([kept], {});
+        return {
+          attempted: 2,
+          deleted: 1,
+          failed: 1,
+          indexCleanupWarnings: 0,
+          errors: [refusal],
+        };
+      });
+
+    renderPage();
+    await screen.findByText("Unreferenced chat");
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: /Delete all archived Codex sessions/i,
+      }),
+    );
+    fireEvent.click(
+      within(screen.getByTestId("confirm-dialog")).getByRole("button", {
+        name: /Delete all archived/i,
+      }),
+    );
+
+    await waitFor(() => {
+      expect(toastErrorMock).toHaveBeenCalledWith(
+        "sessionManager.purgeArchivedFailed",
+        { description: refusal },
+      );
+      expect(toastSuccessMock).toHaveBeenCalledWith(
+        "sessionManager.purgeArchivedSuccess",
+      );
+      expect(screen.queryByText("Unreferenced chat")).not.toBeInTheDocument();
+    });
+    expect(screen.getAllByText("Referenced chat")[0]).toBeInTheDocument();
+    purge.mockRestore();
   });
 
   it("keeps the exit batch mode button visible when search hides all sessions", async () => {

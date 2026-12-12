@@ -1,9 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type Ref,
+} from "react";
 import { useTranslation } from "react-i18next";
 import {
   Activity,
   CheckCircle2,
   RefreshCw,
+  Settings,
   ShieldAlert,
   ShieldCheck,
 } from "lucide-react";
@@ -12,50 +20,60 @@ import { Button } from "@/components/ui/button";
 import { watchdogApi, type WatchdogStatus } from "@/lib/api/watchdog";
 
 interface WatchdogStatusPanelProps {
-  /** Advance only after a settings save has completed successfully. */
+  /** A dashboard-wide refresh also refreshes the watchdog probe. */
   refreshVersion?: number;
+  id?: string;
+  headingRef?: Ref<HTMLHeadingElement>;
+  onOpenSettings?: () => void;
+  onLoadingChange?: (loading: boolean) => void;
 }
 
-/**
- * 只读的“看门狗与端口自检”面板：守护进程是否在跑、最近自动拉起次数、
- * 当前端口归属与占用诊断。数据来自后端 get_watchdog_status 命令。
- */
 export function WatchdogStatusPanel({
   refreshVersion = 0,
+  id,
+  headingRef,
+  onOpenSettings,
+  onLoadingChange,
 }: WatchdogStatusPanelProps = {}) {
   const { t } = useTranslation();
+  const headingId = useId();
   const [status, setStatus] = useState<WatchdogStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [failed, setFailed] = useState(false);
-  const mountedRef = useRef(false);
-  const requestVersionRef = useRef(0);
+  const pendingRead = useRef<symbol | null>(null);
 
   const load = useCallback(async () => {
-    const requestVersion = ++requestVersionRef.current;
-    const isCurrent = () =>
-      mountedRef.current && requestVersion === requestVersionRef.current;
+    if (pendingRead.current) return;
+    const read = Symbol();
+    pendingRead.current = read;
     setLoading(true);
+    onLoadingChange?.(true);
     try {
       const next = await watchdogApi.getStatus();
-      if (!isCurrent()) return;
+      if (pendingRead.current !== read) return;
       setStatus(next);
       setFailed(false);
     } catch {
       // Native errors may contain private details; never render or log them.
-      if (isCurrent()) setFailed(true);
+      if (pendingRead.current === read) setFailed(true);
     } finally {
-      if (isCurrent()) setLoading(false);
+      if (pendingRead.current === read) {
+        pendingRead.current = null;
+        setLoading(false);
+        onLoadingChange?.(false);
+      }
     }
-  }, []);
+  }, [onLoadingChange]);
 
   useEffect(() => {
-    mountedRef.current = true;
-    void load();
     return () => {
-      mountedRef.current = false;
-      // Invalidate pending reads on unmount and before a newer save refresh.
-      requestVersionRef.current += 1;
+      pendingRead.current = null;
+      onLoadingChange?.(false);
     };
+  }, [onLoadingChange]);
+
+  useEffect(() => {
+    void load();
   }, [load, refreshVersion]);
 
   const supervisorBadge = !status
@@ -72,8 +90,8 @@ export function WatchdogStatusPanel({
           }
         : status.supervisorMode === "pnpm-dev"
           ? {
-              label: t("settings.watchdogStateDevManaged"),
-              variant: "default" as const,
+              label: t("cockpitDashboard.watchdogUnverified"),
+              variant: "secondary" as const,
             }
           : {
               label: t("settings.watchdogStateStopped"),
@@ -81,31 +99,62 @@ export function WatchdogStatusPanel({
             };
 
   return (
-    <section className="space-y-4">
-      <div className="flex items-center gap-2 pb-2 border-b border-border/40">
-        <Activity className="h-4 w-4 text-primary" />
-        <h3 className="text-sm font-medium">
-          {t("settings.watchdogPanelTitle")}
-        </h3>
-        <Button
-          type="button"
-          size="icon"
-          variant="ghost"
-          className="ml-auto h-7 w-7"
-          title={t("settings.watchdogRefresh")}
-          aria-label={t("settings.watchdogRefresh")}
-          onClick={() => void load()}
-          disabled={loading}
+    <section
+      id={id}
+      aria-labelledby={headingId}
+      className="min-w-0 space-y-3 rounded-lg border border-border bg-card p-4"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h4
+          id={headingId}
+          ref={headingRef}
+          tabIndex={headingRef ? -1 : undefined}
+          className="flex scroll-mt-4 items-center gap-2 rounded-sm text-sm font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
-          <RefreshCw
-            className={loading ? "h-3.5 w-3.5 animate-spin" : "h-3.5 w-3.5"}
+          <Activity
+            className="size-4 shrink-0 text-primary"
+            aria-hidden="true"
           />
-        </Button>
+          {t("cockpitDashboard.watchdogTitle")}
+        </h4>
+        <div className="flex flex-wrap items-center gap-2">
+          {onOpenSettings && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="gap-2"
+              onClick={onOpenSettings}
+            >
+              <Settings className="size-3.5" aria-hidden="true" />
+              {t("cockpitDashboard.watchdogSettings")}
+            </Button>
+          )}
+          <Button
+            type="button"
+            size="icon"
+            variant="ghost"
+            className="size-8"
+            title={t("settings.watchdogRefresh")}
+            aria-label={t("settings.watchdogRefresh")}
+            onClick={() => void load()}
+            disabled={loading}
+          >
+            <RefreshCw
+              className={loading ? "size-3.5 animate-spin" : "size-3.5"}
+              aria-hidden="true"
+            />
+          </Button>
+        </div>
       </div>
 
       {failed ? (
         <p role="alert" className="text-xs text-destructive">
-          {t("settings.watchdogLoadFailed")}
+          {t(
+            status
+              ? "cockpitDashboard.watchdogStale"
+              : "settings.watchdogLoadFailed",
+          )}
         </p>
       ) : null}
       {!status && !failed ? (
@@ -125,6 +174,11 @@ export function WatchdogStatusPanel({
                 {supervisorBadge.label}
               </Badge>
             ) : null}
+            {status.supervisorMode === "rust" && (
+              <span className="text-muted-foreground">
+                {t("cockpitDashboard.watchdogNativeOwner")}
+              </span>
+            )}
             {status.supervisorMode === "pnpm-dev" ? (
               <div className="basis-full space-y-0.5 pl-5 text-muted-foreground">
                 <p>{t("settings.watchdogDevSupervisor")}</p>
@@ -168,7 +222,10 @@ export function WatchdogStatusPanel({
             <span className="text-muted-foreground">
               {t("settings.watchdogRestartsWindow")}
             </span>
-            <span className="font-mono">{status.restartsInWindow}</span>
+            <span className="font-mono">
+              {status.restartsInWindow ??
+                t("cockpitDashboard.watchdogRestartCountUnavailable")}
+            </span>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -220,7 +277,11 @@ export function WatchdogStatusPanel({
                 </p>
                 {status.recentEvents.length === 0 ? (
                   <p className="text-muted-foreground">
-                    {t("settings.watchdogNoEvents")}
+                    {t(
+                      status.supervisorMode === "pnpm-dev"
+                        ? "cockpitDashboard.watchdogDevEvents"
+                        : "settings.watchdogNoEvents",
+                    )}
                   </p>
                 ) : (
                   <ul className="space-y-0.5 font-mono text-[11px] text-muted-foreground">
@@ -243,6 +304,17 @@ export function WatchdogStatusPanel({
           </details>
         </div>
       ) : null}
+      <details className="rounded-md border border-border/40 px-3 py-2 text-xs">
+        <summary className="cursor-pointer select-none text-muted-foreground">
+          {t("settings.crashRecoveryWhenTitle")}
+        </summary>
+        <ul className="mt-2 list-disc space-y-1 pl-4 text-muted-foreground">
+          <li>{t("settings.crashRecoveryUnexpected")}</li>
+          <li>{t("settings.crashRecoveryManualQuit")}</li>
+          <li>{t("settings.crashRecoveryRateLimit")}</li>
+          <li>{t("settings.crashRecoveryDevOutput")}</li>
+        </ul>
+      </details>
     </section>
   );
 }

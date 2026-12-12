@@ -579,6 +579,17 @@ impl Default for CodexEgressTimezoneSettings {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexStorageHygieneSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled_at: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -646,9 +657,16 @@ pub struct AppSettings {
     /// Opt in to unlimited pre-semantic reconnects in Aggressive mode.
     #[serde(default)]
     pub stream_retry_unlimited_reconnects: bool,
+    /// Optional per-wait cap (seconds) for upstream capacity backoff.
+    /// Unset or 0 keeps the historical 5/10/20/40/80-minute sequence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity_retry_max_wait_secs: Option<u64>,
     /// Provider-neutral request size diagnostics and conservative JSON cleanup.
     #[serde(default)]
     pub request_health: RequestHealthConfig,
+    /// Opt-in Codex storage hygiene policy surfaced in the cockpit.
+    #[serde(default)]
+    pub codex_storage_hygiene: CodexStorageHygieneSettings,
     /// Whether to show the project profile switcher on the main page header
     #[serde(default = "default_show_profile_switcher")]
     pub show_profile_switcher: bool,
@@ -821,7 +839,9 @@ impl Default for AppSettings {
             stream_retry_mode: StreamRetryMode::Safe,
             stream_retry_max_attempts: default_stream_retry_max_attempts(),
             stream_retry_unlimited_reconnects: false,
+            capacity_retry_max_wait_secs: None,
             request_health: RequestHealthConfig::default(),
+            codex_storage_hygiene: CodexStorageHygieneSettings::default(),
             show_profile_switcher: true,
             preserve_codex_official_auth_on_switch: false,
             unify_codex_session_history: false,
@@ -1183,6 +1203,7 @@ pub(crate) fn preserve_dedicated_settings(incoming: &mut AppSettings, existing: 
     incoming.stream_retry_mode = existing.stream_retry_mode;
     incoming.stream_retry_max_attempts = existing.stream_retry_max_attempts;
     incoming.stream_retry_unlimited_reconnects = existing.stream_retry_unlimited_reconnects;
+    incoming.capacity_retry_max_wait_secs = existing.capacity_retry_max_wait_secs;
     incoming.current_provider_claude = existing.current_provider_claude.clone();
     incoming.current_provider_claude_desktop = existing.current_provider_claude_desktop.clone();
     incoming.current_provider_codex = existing.current_provider_codex.clone();
@@ -2394,6 +2415,20 @@ mod tests {
             assert_eq!(settings.stream_retry_budget(5), 5);
             assert_eq!(settings.stream_recovery_budget(), expected);
         }
+    }
+
+    #[test]
+    fn capacity_retry_max_wait_is_optional_and_survives_stale_saves() {
+        assert_eq!(AppSettings::default().capacity_retry_max_wait_secs, None);
+        let decoded: AppSettings = serde_json::from_value(serde_json::json!({
+            "capacityRetryMaxWaitSecs": 45,
+        }))
+        .expect("settings payload");
+        assert_eq!(decoded.capacity_retry_max_wait_secs, Some(45));
+        let mut incoming = AppSettings::default();
+        incoming.capacity_retry_max_wait_secs = None;
+        super::preserve_dedicated_settings(&mut incoming, &decoded);
+        assert_eq!(incoming.capacity_retry_max_wait_secs, Some(45));
     }
 
     #[test]

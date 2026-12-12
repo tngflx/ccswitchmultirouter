@@ -73,6 +73,21 @@ pub struct CodexConfigConsistencyReport {
     pub runtime_activation: CodexConfigRuntimeActivation,
 }
 
+impl CodexConfigConsistencyReport {
+    /// Runtime activation can settle independently of the displayed config
+    /// evidence. Acknowledgements only bind the latter, so an action must not
+    /// be rejected just because a Codex app-server timestamp advanced after
+    /// the dialog was shown.
+    fn matches_config_evidence(&self, observed: &Self) -> bool {
+        self.state == observed.state
+            && self.provider_id == observed.provider_id
+            && self.expected_fingerprint == observed.expected_fingerprint
+            && self.actual_fingerprint == observed.actual_fingerprint
+            && self.changed_keys == observed.changed_keys
+            && self.reason == observed.reason
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CodexConfigConsistencyAction {
@@ -429,12 +444,36 @@ struct CodexConfigConsistencySnapshot {
     provider_id: Option<String>,
     expected_fingerprint: Option<String>,
     actual_fingerprint: Option<String>,
+    // The drift fingerprint can include the expected provider's scope or
+    // external catalog changes. Activation receipts bind only the live TOML.
+    activation_fingerprint: Option<String>,
     changed_keys: Vec<String>,
     reason: Option<String>,
 }
 
 impl CodexConfigConsistencySnapshot {
+    fn matches_config_evidence(&self, observed: &CodexConfigConsistencyReport) -> bool {
+        self.state == observed.state
+            && self.provider_id == observed.provider_id
+            && self.expected_fingerprint == observed.expected_fingerprint
+            && self.actual_fingerprint == observed.actual_fingerprint
+            && self.changed_keys == observed.changed_keys
+            && self.reason == observed.reason
+    }
+
+    fn with_activation_fingerprint(mut self, fingerprint: String) -> Self {
+        self.activation_fingerprint = Some(fingerprint);
+        self
+    }
+
     fn into_report(self) -> CodexConfigConsistencyReport {
+        self.into_report_with_activation(runtime_activation_from_system)
+    }
+
+    fn into_report_with_activation(
+        self,
+        inspect_activation: impl FnOnce(Option<&str>) -> CodexConfigRuntimeActivation,
+    ) -> CodexConfigConsistencyReport {
         let runtime_activation = if self.reason.as_deref() == Some("startup_reconciliation_pending")
         {
             CodexConfigRuntimeActivation {
@@ -444,7 +483,7 @@ impl CodexConfigConsistencySnapshot {
                 reason: self.reason.clone(),
             }
         } else {
-            runtime_activation_from_system(self.actual_fingerprint.as_deref())
+            inspect_activation(self.activation_fingerprint.as_deref())
         };
         CodexConfigConsistencyReport {
             state: self.state,
@@ -471,6 +510,7 @@ fn config_snapshot(
         provider_id,
         expected_fingerprint,
         actual_fingerprint,
+        activation_fingerprint: None,
         changed_keys,
         reason: reason.map(str::to_string),
     }
@@ -672,9 +712,12 @@ fn read_managed_activation_receipt() -> Result<Option<CodexManagedConfigActivati
         })
 }
 
+fn managed_activation_fingerprint(config_text: &str) -> Result<String, AppError> {
+    managed_fingerprint(config_text, None, false)
+}
+
 pub(crate) fn record_managed_config_write(config_text: &str) -> Result<(), AppError> {
-    let provider_id = active_model_provider_id_from_text(config_text)?;
-    let managed_fingerprint = managed_fingerprint(config_text, provider_id.as_deref(), false)?;
+    let managed_fingerprint = managed_activation_fingerprint(config_text)?;
     if read_managed_activation_receipt()?
         .as_ref()
         .is_some_and(|receipt| receipt.managed_fingerprint == managed_fingerprint)
@@ -697,7 +740,7 @@ pub(crate) fn record_managed_config_write(config_text: &str) -> Result<(), AppEr
 }
 
 fn runtime_activation_from_system(
-    actual_managed_fingerprint: Option<&str>,
+    activation_fingerprint: Option<&str>,
 ) -> CodexConfigRuntimeActivation {
     #[cfg(test)]
     RUNTIME_ACTIVATION_PROBES.with(|count| count.set(count.get() + 1));
@@ -719,14 +762,15 @@ fn runtime_activation_from_system(
         ),
     };
     let detection_error = detection_error.or(receipt_error);
-    let discovered_actual_fingerprint = actual_managed_fingerprint.is_none().then(|| {
-        let live = fs::read_to_string(codex_config::get_codex_config_path()).ok()?;
-        let provider_id = active_model_provider_id_from_text(&live).ok()?;
-        managed_fingerprint(&live, provider_id.as_deref(), false).ok()
-    });
-    let discovered_actual_fingerprint = discovered_actual_fingerprint.flatten();
-    let actual_managed_fingerprint =
-        actual_managed_fingerprint.or(discovered_actual_fingerprint.as_deref());
+    let discovered_fingerprint = if activation_fingerprint.is_none() {
+        read_consistency_live_config()
+            .ok()
+            .flatten()
+            .and_then(|live| managed_activation_fingerprint(&live).ok())
+    } else {
+        None
+    };
+    let activation_fingerprint = activation_fingerprint.or(discovered_fingerprint.as_deref());
 
     runtime_activation_from_managed_receipt_evidence(
         newest_app_server.as_ref().map(|(timestamp, _)| *timestamp),
@@ -734,7 +778,7 @@ fn runtime_activation_from_system(
         receipt
             .as_ref()
             .map(|receipt| receipt.managed_fingerprint.as_str()),
-        actual_managed_fingerprint,
+        activation_fingerprint,
         newest_app_server.map(|(_, text)| text),
         receipt.as_ref().map(|receipt| receipt.written_at.clone()),
         detection_error,
@@ -849,17 +893,16 @@ fn inspect_with_preparation(
             }
             Err(error) => return Err(AppError::io(&live_path, error)),
         };
-        let actual_provider_id = active_model_provider_id_from_text(&actual_text)?;
-        let actual_fingerprint =
-            managed_fingerprint(&actual_text, actual_provider_id.as_deref(), false)?;
+        let actual_fingerprint = managed_activation_fingerprint(&actual_text)?;
         return Ok(config_snapshot(
             CodexConfigConsistencyState::ExternalDrift,
             Some(provider_id),
             None,
-            Some(actual_fingerprint),
+            Some(actual_fingerprint.clone()),
             Vec::new(),
             Some("takeover_projection_drift"),
-        ));
+        )
+        .with_activation_fingerprint(actual_fingerprint));
     }
 
     let provider = state
@@ -958,35 +1001,35 @@ fn inspect_direct_config(
         }
     };
 
-    if expected_fingerprint == actual_fingerprint {
-        return Ok(config_snapshot(
-            CodexConfigConsistencyState::Consistent,
-            Some(provider_id),
-            Some(expected_fingerprint),
-            Some(actual_fingerprint),
-            Vec::new(),
-            None,
-        ));
-    }
-
-    let changed_keys = if catalog_drift {
-        vec!["model_catalog_json".to_owned()]
+    let activation_fingerprint = managed_activation_fingerprint(actual_text)?;
+    let (state, changed_keys, reason) = if expected_fingerprint == actual_fingerprint {
+        (CodexConfigConsistencyState::Consistent, Vec::new(), None)
     } else {
-        changed_managed_key_paths(
-            expected_text,
-            actual_text,
-            expected_provider_id.as_deref(),
-            owns_official_context,
-        )?
+        let changed_keys = if catalog_drift {
+            vec!["model_catalog_json".to_owned()]
+        } else {
+            changed_managed_key_paths(
+                expected_text,
+                actual_text,
+                expected_provider_id.as_deref(),
+                owns_official_context,
+            )?
+        };
+        (
+            CodexConfigConsistencyState::ExternalDrift,
+            changed_keys,
+            Some("live_config_changed"),
+        )
     };
     Ok(config_snapshot(
-        CodexConfigConsistencyState::ExternalDrift,
+        state,
         Some(provider_id),
         Some(expected_fingerprint),
         Some(actual_fingerprint),
         changed_keys,
-        Some("live_config_changed"),
-    ))
+        reason,
+    )
+    .with_activation_fingerprint(activation_fingerprint))
 }
 
 fn direct_config_actual_fingerprint(
@@ -1011,38 +1054,24 @@ fn direct_config_actual_fingerprint(
     Ok((actual_fingerprint, false))
 }
 
-fn apply_inspected_direct_projection(
-    state: &AppState,
-    expected_fingerprint: &str,
-    current: CodexConfigConsistencySnapshot,
-    prepared: Option<PreparedCodexProviderConfig>,
-) -> Result<CodexConfigConsistencySnapshot, AppError> {
-    let Some(actual_fingerprint) = current.actual_fingerprint.as_deref() else {
-        return Ok(current);
-    };
-    if expected_fingerprint != actual_fingerprint {
-        return Err(AppError::InvalidInput(
-            "codex_config_consistency_stale_fingerprint".to_string(),
-        ));
-    }
-    let provider_id = current
-        .provider_id
-        .ok_or_else(|| AppError::Config("Codex current provider is missing".to_string()))?;
-    let prepared = prepared
-        .ok_or_else(|| AppError::Config("Codex expected config is unavailable".to_string()))?;
-    let result =
-        apply_direct_projection(provider_id, &prepared, Some(expected_fingerprint), "drift")?;
-    clear_acknowledgement(state)?;
-    Ok(result)
+fn stale_report_error() -> AppError {
+    AppError::InvalidInput("codex_config_consistency_stale_fingerprint".to_string())
 }
 
 async fn resolve_for_command(
     state: &AppState,
-    expected_fingerprint: String,
+    observed_report: &CodexConfigConsistencyReport,
     action: CodexConfigConsistencyAction,
 ) -> Result<CodexConfigConsistencyReport, AppError> {
     if action != CodexConfigConsistencyAction::ApplyCcsm {
+        let _guard = state
+            .proxy_service
+            .lock_switch_for_app(AppType::Codex.as_str())
+            .await;
         let current = inspect(state)?;
+        if !current.matches_config_evidence(observed_report) {
+            return Err(stale_report_error());
+        }
         if action == CodexConfigConsistencyAction::KeepCodex
             && current.reason.as_deref() == Some("takeover_projection_drift")
         {
@@ -1054,6 +1083,11 @@ async fn resolve_for_command(
         return Ok(current);
     }
 
+    let observed_live_fingerprint = observed_report
+        .actual_fingerprint
+        .as_deref()
+        .filter(|_| observed_report.state == CodexConfigConsistencyState::ExternalDrift)
+        .ok_or_else(stale_report_error)?;
     let mut prewarmed = false;
     loop {
         let guard = state
@@ -1062,21 +1096,29 @@ async fn resolve_for_command(
             .await;
         let mut prepared = None;
         let current = inspect_with_preparation(state, &mut prepared)?;
+        // Disk repair is scoped to the displayed provider and projection.
+        // Runtime evidence can settle independently of a live config change.
+        if !current.matches_config_evidence(observed_report) {
+            return Err(stale_report_error());
+        }
         if current.reason.as_deref() != Some("takeover_projection_drift") {
-            let applied =
-                apply_inspected_direct_projection(state, &expected_fingerprint, current, prepared)?;
+            let provider_id = current
+                .provider_id
+                .ok_or_else(|| AppError::Config("Codex current provider is missing".to_string()))?;
+            let prepared = prepared.ok_or_else(|| {
+                AppError::Config("Codex expected config is unavailable".to_string())
+            })?;
+            let applied = apply_direct_projection(
+                provider_id,
+                &prepared,
+                Some(observed_live_fingerprint),
+                "drift",
+            )?;
+            clear_acknowledgement(state)?;
             drop(guard);
             return Ok(applied.into_report());
         }
 
-        let actual_fingerprint = current.actual_fingerprint.as_deref().ok_or_else(|| {
-            AppError::Config("Codex live configuration fingerprint is missing".to_string())
-        })?;
-        if actual_fingerprint != expected_fingerprint {
-            return Err(AppError::InvalidInput(
-                "codex_config_consistency_stale_fingerprint".to_string(),
-            ));
-        }
         if prewarmed {
             state
                 .proxy_service
@@ -1181,9 +1223,7 @@ fn apply_direct_projection(
                     owns_official_context,
                 )?;
                 if observed != expected {
-                    return Err(AppError::InvalidInput(
-                        "codex_config_consistency_stale_fingerprint".to_string(),
-                    ));
+                    return Err(stale_report_error());
                 }
             }
             let updated = prepared.replan_if_live_changed(before)?;
@@ -1227,10 +1267,10 @@ pub async fn inspect_codex_config_consistency(
 #[tauri::command]
 pub async fn resolve_codex_config_consistency(
     state: State<'_, AppState>,
-    expected_fingerprint: String,
+    observed_report: CodexConfigConsistencyReport,
     action: CodexConfigConsistencyAction,
 ) -> Result<CodexConfigConsistencyReport, String> {
-    resolve_for_command(&state, expected_fingerprint, action)
+    resolve_for_command(&state, &observed_report, action)
         .await
         .map_err(String::from)
 }
@@ -1297,6 +1337,28 @@ mod tests {
         crate::settings::set_current_provider(&AppType::Codex, Some(&provider.id))
             .expect("set local current provider");
         (crate::store::AppState::new(db), provider.id)
+    }
+
+    fn inspect_with_app_server_start(
+        state: &AppState,
+        start_offset_ms: i64,
+    ) -> CodexConfigConsistencyReport {
+        let receipt = read_managed_activation_receipt()
+            .expect("read managed activation receipt")
+            .expect("managed activation receipt exists");
+        inspect_with_preparation(state, &mut None)
+            .expect("inspect config snapshot")
+            .into_report_with_activation(|fingerprint| {
+                runtime_activation_from_managed_receipt_evidence(
+                    Some(receipt.written_at_ms + start_offset_ms),
+                    Some(receipt.written_at_ms),
+                    Some(&receipt.managed_fingerprint),
+                    fingerprint,
+                    None,
+                    None,
+                    None,
+                )
+            })
     }
 
     #[test]
@@ -1597,8 +1659,7 @@ wire_api = "responses"
             result.changed_keys.is_empty(),
             "an aggregate takeover projection failure is not a semantic field diff"
         );
-        let actual = result.actual_fingerprint.expect("actual fingerprint");
-        let error = resolve_for_command(&state, actual, CodexConfigConsistencyAction::KeepCodex)
+        let error = resolve_for_command(&state, &result, CodexConfigConsistencyAction::KeepCodex)
             .await
             .expect_err("takeover drift cannot be accepted as an external edit");
         assert!(error
@@ -1788,13 +1849,9 @@ wire_api = "responses"
         let before = inspect(&state).expect("inspect unbound catalog");
         assert_eq!(before.state, CodexConfigConsistencyState::ExternalDrift);
         assert_eq!(before.changed_keys, vec!["model_catalog_json"]);
-        let applied = resolve_for_command(
-            &state,
-            before.actual_fingerprint.expect("actual fingerprint"),
-            CodexConfigConsistencyAction::ApplyCcsm,
-        )
-        .await
-        .expect("repair unbound catalog");
+        let applied = resolve_for_command(&state, &before, CodexConfigConsistencyAction::ApplyCcsm)
+            .await
+            .expect("repair unbound catalog");
 
         assert_eq!(applied.state, CodexConfigConsistencyState::Consistent);
         let committed = codex_config::read_codex_config_text().expect("read repaired config");
@@ -1835,28 +1892,24 @@ wire_api = "responses"
         let catalog_path = codex_config::get_codex_model_catalog_path();
         fs::write(&catalog_path, altered.to_string()).expect("replace catalog rows only");
 
-        let report = inspect(&state).expect("inspect altered catalog");
+        let report = inspect_with_app_server_start(&state, 1);
         assert_eq!(report.state, CodexConfigConsistencyState::ExternalDrift);
         assert_eq!(report.changed_keys, vec!["model_catalog_json"]);
-        let fingerprint = report
-            .actual_fingerprint
-            .expect("catalog drift fingerprint");
-
+        assert_eq!(
+            report.runtime_activation.state,
+            CodexConfigRuntimeActivationState::Current,
+            "catalog-content drift must not replace the live TOML activation fingerprint"
+        );
         fs::write(&catalog_path, original.to_string()).expect("restore catalog externally");
-        let stale = resolve_for_command(
-            &state,
-            fingerprint.clone(),
-            CodexConfigConsistencyAction::ApplyCcsm,
-        )
-        .await
-        .expect_err("recheck must reject already resolved drift");
+        let stale = resolve_for_command(&state, &report, CodexConfigConsistencyAction::ApplyCcsm)
+            .await
+            .expect_err("recheck must reject already resolved drift");
         assert!(stale.to_string().contains("stale_fingerprint"));
 
         fs::write(&catalog_path, altered.to_string()).expect("recreate catalog drift");
-        let applied =
-            resolve_for_command(&state, fingerprint, CodexConfigConsistencyAction::ApplyCcsm)
-                .await
-                .expect("repair catalog rows");
+        let applied = resolve_for_command(&state, &report, CodexConfigConsistencyAction::ApplyCcsm)
+            .await
+            .expect("repair catalog rows");
         assert_eq!(applied.state, CodexConfigConsistencyState::Consistent);
         let repaired = codex_config::read_codex_model_catalog_snapshot(&live)
             .expect("validate repaired catalog against original TOML")
@@ -1902,21 +1955,20 @@ wire_api = "responses"
         codex_config::write_codex_live_config_atomic(Some(&drifted.to_string()))
             .expect("write stale global overrides");
 
-        let report = inspect(&state).expect("inspect stale official context");
+        let report = inspect_with_app_server_start(&state, -1);
         assert_eq!(report.state, CodexConfigConsistencyState::ExternalDrift);
         assert_eq!(
             report.changed_keys,
             vec!["model_auto_compact_token_limit", "model_context_window"]
         );
-        let applied = resolve_for_command(
-            &state,
-            report
-                .actual_fingerprint
-                .expect("context drift fingerprint"),
-            CodexConfigConsistencyAction::ApplyCcsm,
-        )
-        .await
-        .expect("remove official global overrides");
+        assert_eq!(
+            report.runtime_activation.state,
+            CodexConfigRuntimeActivationState::RestartRequired,
+            "drift comparison includes stale official context keys outside the activation receipt"
+        );
+        let applied = resolve_for_command(&state, &report, CodexConfigConsistencyAction::ApplyCcsm)
+            .await
+            .expect("remove official global overrides");
         assert_eq!(applied.state, CodexConfigConsistencyState::Consistent);
         let committed = codex_config::read_codex_config_text().expect("read repaired config");
         let repaired = committed
@@ -2005,13 +2057,9 @@ wire_api = "responses"
             vec![format!("model_providers.{provider_alias}.base_url")]
         );
 
-        let applied = resolve_for_command(
-            &state,
-            report.actual_fingerprint.expect("actual fingerprint"),
-            CodexConfigConsistencyAction::ApplyCcsm,
-        )
-        .await
-        .expect("repair endpoint drift");
+        let applied = resolve_for_command(&state, &report, CodexConfigConsistencyAction::ApplyCcsm)
+            .await
+            .expect("repair endpoint drift");
         assert_eq!(applied.state, CodexConfigConsistencyState::Consistent);
         let repaired = codex_config::read_codex_config_text().expect("read repaired config");
         assert_eq!(
@@ -2061,13 +2109,9 @@ wire_api = "responses"
             .clone()
             .expect("actual fingerprint");
 
-        let after = resolve_for_command(
-            &state,
-            actual.clone(),
-            CodexConfigConsistencyAction::KeepCodex,
-        )
-        .await
-        .expect("keep Codex changes");
+        let after = resolve_for_command(&state, &before, CodexConfigConsistencyAction::KeepCodex)
+            .await
+            .expect("keep Codex changes");
 
         assert_eq!(after.state, CodexConfigConsistencyState::ExternalDrift);
         let acknowledgement = read_acknowledgement(&state)
@@ -2092,12 +2136,7 @@ wire_api = "responses"
     async fn later_persists_an_acknowledgement_for_the_same_evidence() {
         let (_home, state, _) = seed_drifted_state();
         let before = inspect(&state).expect("inspect drift");
-        let actual = before
-            .actual_fingerprint
-            .clone()
-            .expect("actual fingerprint");
-
-        resolve_for_command(&state, actual, CodexConfigConsistencyAction::Later)
+        resolve_for_command(&state, &before, CodexConfigConsistencyAction::Later)
             .await
             .expect("defer Codex changes");
 
@@ -2114,20 +2153,105 @@ wire_api = "responses"
 
     #[tokio::test]
     #[serial]
+    async fn keep_codex_accepts_a_report_whose_runtime_evidence_settled() {
+        let (_home, state, _) = seed_drifted_state();
+        let current = inspect(&state).expect("inspect drift");
+        let mut presented = current.clone();
+        presented.runtime_activation = CodexConfigRuntimeActivation {
+            state: CodexConfigRuntimeActivationState::Unknown,
+            app_server_started_at: None,
+            config_modified_at: None,
+            reason: Some("old runtime evidence".to_string()),
+        };
+
+        let after =
+            resolve_for_command(&state, &presented, CodexConfigConsistencyAction::KeepCodex)
+                .await
+                .expect("keep Codex changes after runtime evidence settles");
+
+        assert_eq!(after.runtime_activation, current.runtime_activation);
+        let acknowledgement = read_acknowledgement(&state)
+            .expect("read acknowledgement")
+            .expect("acknowledgement exists");
+        assert_eq!(
+            acknowledgement.app_server_started_at,
+            current.runtime_activation.app_server_started_at
+        );
+        assert_eq!(
+            acknowledgement.config_modified_at,
+            current.runtime_activation.config_modified_at
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn stale_actions_cannot_resolve_a_changed_saved_projection_with_the_same_live_toml() {
+        let (_home, state, provider_id) = seed_drifted_state();
+        let before = inspect(&state).expect("inspect original drift");
+        let mut provider = state
+            .db
+            .get_provider_by_id(&provider_id, AppType::Codex.as_str())
+            .expect("read provider")
+            .expect("provider exists");
+        let mut saved_config = provider.settings_config["config"]
+            .as_str()
+            .expect("saved config")
+            .parse::<toml_edit::DocumentMut>()
+            .expect("parse saved config");
+        saved_config["model_providers"]["ccsm-provider"]["base_url"] =
+            toml_edit::value("https://updated.example.test/v1");
+        provider.settings_config["config"] = json!(saved_config.to_string());
+        state
+            .db
+            .save_provider(AppType::Codex.as_str(), &provider)
+            .expect("save changed projection for the same provider");
+
+        let current = inspect(&state).expect("inspect changed projection");
+        assert_eq!(current.state, CodexConfigConsistencyState::ExternalDrift);
+        assert_eq!(before.actual_fingerprint, current.actual_fingerprint);
+        assert_ne!(before.expected_fingerprint, current.expected_fingerprint);
+        let live_before = read_consistency_live_config().expect("read live TOML");
+        let publications = codex_config::codex_catalog_publication_count();
+        for action in [
+            CodexConfigConsistencyAction::KeepCodex,
+            CodexConfigConsistencyAction::Later,
+            CodexConfigConsistencyAction::ApplyCcsm,
+        ] {
+            let error = resolve_for_command(&state, &before, action)
+                .await
+                .expect_err("only the displayed projection can be resolved");
+            assert_eq!(error.to_string(), stale_report_error().to_string());
+        }
+        assert!(read_acknowledgement(&state)
+            .expect("read acknowledgement")
+            .is_none());
+        assert_eq!(read_consistency_live_config().unwrap(), live_before);
+        assert_eq!(
+            codex_config::codex_catalog_publication_count(),
+            publications,
+        );
+
+        resolve_for_command(&state, &current, CodexConfigConsistencyAction::Later)
+            .await
+            .expect("deferring the reviewed projection succeeds");
+        let acknowledgement = read_acknowledgement(&state)
+            .expect("read acknowledgement")
+            .expect("reviewed projection was acknowledged");
+        assert_eq!(
+            acknowledgement.expected_fingerprint,
+            current.expected_fingerprint,
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn acknowledged_evidence_is_hidden_from_automatic_inspection_but_manual_check_can_show_it(
     ) {
         let (_home, state, _) = seed_drifted_state();
         let before = inspect(&state).expect("inspect drift");
-        resolve_for_command(
-            &state,
-            before
-                .actual_fingerprint
-                .clone()
-                .expect("actual fingerprint"),
-            CodexConfigConsistencyAction::Later,
-        )
-        .await
-        .expect("defer Codex changes");
+        resolve_for_command(&state, &before, CodexConfigConsistencyAction::Later)
+            .await
+            .expect("defer Codex changes");
 
         let hidden = suppress_acknowledged_report(&state, inspect(&state).expect("inspect"), false)
             .expect("suppress acknowledged report");
@@ -2171,14 +2295,10 @@ wire_api = "responses"
         codex_config::write_codex_live_config_atomic(Some(&live.to_string()))
             .expect("write unmanaged live fields");
         let before = inspect(&state).expect("inspect drift");
-        let actual = before
-            .actual_fingerprint
-            .clone()
-            .expect("actual fingerprint");
 
         let publications = codex_config::codex_catalog_publication_count();
         let activation_probes = RUNTIME_ACTIVATION_PROBES.get();
-        let after = resolve_for_command(&state, actual, CodexConfigConsistencyAction::ApplyCcsm)
+        let after = resolve_for_command(&state, &before, CodexConfigConsistencyAction::ApplyCcsm)
             .await
             .expect("apply CCSM config");
 
@@ -2337,17 +2457,14 @@ wire_api = "responses"
     #[serial]
     async fn apply_ccsm_rechecks_the_fingerprint_after_a_concurrent_switch() {
         let (_home, state, _) = seed_drifted_state();
-        let actual = inspect(&state)
-            .expect("inspect drift")
-            .actual_fingerprint
-            .expect("actual fingerprint");
+        let before = inspect(&state).expect("inspect drift");
         let switch_guard = state
             .proxy_service
             .lock_switch_for_app(AppType::Codex.as_str())
             .await;
         let mut apply = std::pin::pin!(resolve_for_command(
             &state,
-            actual,
+            &before,
             CodexConfigConsistencyAction::ApplyCcsm,
         ));
         let publications = codex_config::codex_catalog_publication_count();
@@ -2381,14 +2498,12 @@ wire_api = "responses"
     #[serial]
     async fn apply_ccsm_rejects_a_stale_live_fingerprint_before_writing() {
         let (_home, state, _) = seed_drifted_state();
+        let mut before = inspect(&state).expect("inspect drift");
+        before.actual_fingerprint = Some("stale-fingerprint".to_owned());
         let publications = codex_config::codex_catalog_publication_count();
-        let error = resolve_for_command(
-            &state,
-            "stale-fingerprint".to_string(),
-            CodexConfigConsistencyAction::ApplyCcsm,
-        )
-        .await
-        .expect_err("stale fingerprint must not overwrite Codex changes");
+        let error = resolve_for_command(&state, &before, CodexConfigConsistencyAction::ApplyCcsm)
+            .await
+            .expect_err("stale fingerprint must not overwrite Codex changes");
 
         assert!(error
             .to_string()
@@ -2403,10 +2518,7 @@ wire_api = "responses"
     #[serial]
     async fn apply_ccsm_rechecks_live_config_before_publishing_catalog() {
         let (_home, state, _) = seed_drifted_state();
-        let actual = inspect(&state)
-            .expect("inspect drift")
-            .actual_fingerprint
-            .expect("actual fingerprint");
+        let before = inspect(&state).expect("inspect drift");
         let live_path = codex_config::get_codex_config_path();
         let mut changed = fs::read_to_string(&live_path)
             .expect("read drifted config")
@@ -2417,7 +2529,7 @@ wire_api = "responses"
         let publications = codex_config::codex_catalog_publication_count();
         codex_config::set_test_codex_reconcile_mutations(vec![changed.as_bytes().to_vec()]);
 
-        let error = resolve_for_command(&state, actual, CodexConfigConsistencyAction::ApplyCcsm)
+        let error = resolve_for_command(&state, &before, CodexConfigConsistencyAction::ApplyCcsm)
             .await
             .expect_err("concurrent live edit must invalidate the preview");
 

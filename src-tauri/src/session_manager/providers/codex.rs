@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -16,8 +17,8 @@ use crate::file_revision::FileRevision;
 use crate::session_manager::{SessionMessage, SessionMeta};
 
 use super::utils::{
-    extract_text, parse_timestamp_to_ms, path_basename, read_head_tail_lines,
-    read_open_file_head_tail_lines, truncate_summary, FileCache, TITLE_MAX_CHARS,
+    extract_text, parse_timestamp_to_ms, path_basename, read_head_tail_lines, truncate_summary,
+    FileCache, TITLE_MAX_CHARS,
 };
 
 const PROVIDER_ID: &str = "codex";
@@ -39,8 +40,8 @@ struct SessionIndexEntry {
 }
 
 pub fn scan_sessions() -> Vec<SessionMeta> {
-    let roots = session_roots();
     let config_dir = get_codex_config_dir();
+    let roots = session_roots(&config_dir);
     let config_text = read_codex_config_text().unwrap_or_default();
     let db_paths = codex_state_db_paths(&config_dir, &config_text);
     SESSION_LISTING
@@ -53,16 +54,15 @@ pub fn scan_sessions() -> Vec<SessionMeta> {
         )
 }
 
-pub fn session_roots() -> Vec<PathBuf> {
-    let config_dir = get_codex_config_dir();
+pub fn session_roots(config_dir: &Path) -> Vec<PathBuf> {
     vec![
         config_dir.join("sessions"),
         config_dir.join("archived_sessions"),
     ]
 }
 
-pub(crate) fn archived_session_files() -> Vec<PathBuf> {
-    let archived_root = get_codex_config_dir().join("archived_sessions");
+pub(crate) fn archived_session_files(config_dir: &Path) -> Vec<PathBuf> {
+    let archived_root = config_dir.join("archived_sessions");
     let mut files = Vec::new();
     collect_jsonl_files(&archived_root, &mut files);
     files.sort();
@@ -70,23 +70,15 @@ pub(crate) fn archived_session_files() -> Vec<PathBuf> {
 }
 
 pub(crate) fn session_id_for_delete(path: &Path) -> Option<String> {
-    let (head, _) = read_head_tail_lines(path, 20, 0).ok()?;
-    for line in head {
-        let Ok(value) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        if value.get("type").and_then(Value::as_str) != Some("session_meta") {
-            continue;
-        }
-        if let Some(session_id) = value
-            .pointer("/payload/id")
-            .and_then(Value::as_str)
-            .filter(|value| !value.trim().is_empty())
-        {
-            return Some(session_id.to_string());
-        }
+    // Only the first record owns the file. Later session_meta records can be
+    // copied from a parent in a fork and must never authorize deleting it.
+    let line = open_rollout_reader(path).ok()?.lines().next()?.ok()?;
+    let value: Value = serde_json::from_str(&line).ok()?;
+    if value.get("type").and_then(Value::as_str) != Some("session_meta") {
+        return None;
     }
-    infer_session_id_from_filename(path)
+    let session_id = value.pointer("/payload/id")?.as_str()?;
+    (!session_id.trim().is_empty()).then(|| session_id.to_owned())
 }
 
 pub(crate) fn validate_session_id(path: &Path, session_id: &str) -> Result<(), String> {
@@ -134,12 +126,15 @@ impl SessionListing {
         for root in roots {
             collect_jsonl_files(root, &mut files);
         }
+        files.retain(|path| {
+            !path.to_string_lossy().ends_with(".jsonl.zst") || !logical_rollout_path(path).exists()
+        });
 
         self.sessions.refresh(|cache| {
             files
                 .into_iter()
                 .filter_map(|path| {
-                    let mut meta = cache.read(&path, |file| parse_open_session(&path, file))??;
+                    let mut meta = cache.read_path(&path, parse_session_path)??;
                     if let Some(title) = title_sources
                         .iter()
                         .find_map(|titles| titles.get(&meta.session_id))
@@ -331,8 +326,8 @@ fn load_thread_titles_from_db_snapshot(db_path: &Path) -> Option<LoadedThreadTit
 }
 
 pub fn load_messages(path: &Path) -> Result<Vec<SessionMessage>, String> {
-    let file = File::open(path).map_err(|e| format!("Failed to open session file: {e}"))?;
-    let reader = BufReader::new(file);
+    let reader =
+        open_rollout_reader(path).map_err(|e| format!("Failed to open session file: {e}"))?;
     let mut messages: Vec<SessionMessage> = Vec::new();
 
     for line in reader.lines() {
@@ -420,36 +415,28 @@ pub fn load_messages(path: &Path) -> Result<Vec<SessionMessage>, String> {
     Ok(messages)
 }
 
-pub fn delete_session(_root: &Path, path: &Path, session_id: &str) -> Result<bool, String> {
-    validate_session_id(path, session_id)?;
-
-    std::fs::remove_file(path).map_err(|e| {
-        format!(
-            "Failed to delete Codex session file {}: {e}",
-            path.display()
-        )
-    })?;
-
-    Ok(true)
-}
-
 #[cfg(test)]
 fn parse_session(path: &Path) -> Option<SessionMeta> {
-    parse_open_session(path, &mut File::open(path).ok()?)
-        .ok()
-        .flatten()
+    parse_session_path(path).ok().flatten()
 }
 
-fn parse_open_session(path: &Path, file: &mut File) -> io::Result<Option<SessionMeta>> {
-    let (head, tail) = read_open_file_head_tail_lines(file, 10, 30)?;
+fn parse_session_path(path: &Path) -> io::Result<Option<SessionMeta>> {
+    let (head, tail) = read_rollout_head_tail_lines(path, 10, 30)?;
+    parse_session_lines(path, &head, &tail)
+}
 
+fn parse_session_lines(
+    path: &Path,
+    head: &[String],
+    tail: &[String],
+) -> io::Result<Option<SessionMeta>> {
     let mut session_id: Option<String> = None;
     let mut project_dir: Option<String> = None;
     let mut created_at: Option<i64> = None;
     let mut first_user_message: Option<String> = None;
 
     // Extract metadata and first user message from head lines
-    for line in &head {
+    for line in head {
         let value: Value = match serde_json::from_str(line) {
             Ok(parsed) => parsed,
             Err(_) => continue,
@@ -479,20 +466,11 @@ fn parse_open_session(path: &Path, file: &mut File) -> io::Result<Option<Session
                 }
             }
         }
-        // Extract first user message as title candidate
-        if first_user_message.is_none()
-            && value.get("type").and_then(Value::as_str) == Some("response_item")
-        {
-            if let Some(payload) = value.get("payload") {
-                if payload.get("type").and_then(Value::as_str) == Some("message")
-                    && payload.get("role").and_then(Value::as_str) == Some("user")
-                {
-                    let text = payload.get("content").map(extract_text).unwrap_or_default();
-                    if let Some(title) = title_candidate_from_user_message(&text) {
-                        first_user_message = Some(title);
-                    }
-                }
-            }
+        // Extract the first user message as a title candidate. Newer Codex
+        // rollouts persist authoritative user events as event_msg records,
+        // while older files also contain response_item user messages.
+        if first_user_message.is_none() {
+            first_user_message = title_candidate_from_rollout_value(&value);
         }
         if session_id.is_some()
             && project_dir.is_some()
@@ -517,7 +495,9 @@ fn parse_open_session(path: &Path, file: &mut File) -> io::Result<Option<Session
         }
         if summary.is_none() && value.get("type").and_then(Value::as_str) == Some("response_item") {
             if let Some(payload) = value.get("payload") {
-                if payload.get("type").and_then(Value::as_str) == Some("message") {
+                if payload.get("type").and_then(Value::as_str) == Some("message")
+                    && payload.get("role").and_then(Value::as_str) == Some("assistant")
+                {
                     let text = payload.get("content").map(extract_text).unwrap_or_default();
                     if !text.trim().is_empty() {
                         summary = Some(text);
@@ -563,6 +543,38 @@ fn is_subagent_source(source: Option<&Value>) -> bool {
         .and_then(|value| value.as_object())
         .map(|source| source.contains_key("subagent"))
         .unwrap_or(false)
+}
+
+fn title_candidate_from_rollout_value(value: &Value) -> Option<String> {
+    let payload = value.get("payload")?;
+    match (
+        value.get("type").and_then(Value::as_str),
+        payload.get("type").and_then(Value::as_str),
+    ) {
+        (Some("response_item"), Some("message"))
+            if payload.get("role").and_then(Value::as_str) == Some("user") =>
+        {
+            title_candidate_from_user_message(
+                &payload.get("content").map(extract_text).unwrap_or_default(),
+            )
+        }
+        (Some("event_msg"), Some("user_message")) => payload
+            .get("message")
+            .or_else(|| payload.get("text"))
+            .and_then(Value::as_str)
+            .and_then(title_candidate_from_user_message),
+        (Some("event_msg"), Some("item_completed"))
+            if payload.pointer("/item/type").and_then(Value::as_str) == Some("user_message") =>
+        {
+            title_candidate_from_user_message(
+                &payload
+                    .pointer("/item/content")
+                    .map(extract_text)
+                    .unwrap_or_default(),
+            )
+        }
+        _ => None,
+    }
 }
 
 fn title_candidate_from_user_message(text: &str) -> Option<String> {
@@ -662,10 +674,70 @@ fn collect_jsonl_files(root: &Path, files: &mut Vec<PathBuf>) {
         );
         if is_dir {
             collect_jsonl_files(&path, files);
-        } else if path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
+        } else if is_rollout_file(&path) {
             files.push(path);
         }
     }
+}
+
+fn is_rollout_file(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    name.ends_with(".jsonl") || name.ends_with(".jsonl.zst")
+}
+
+fn logical_rollout_path(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    if let Some(plain_name) = name.strip_suffix(".zst") {
+        return path.with_file_name(plain_name);
+    }
+    path.to_path_buf()
+}
+
+fn read_rollout_head_tail_lines(
+    path: &Path,
+    head_n: usize,
+    tail_n: usize,
+) -> io::Result<(Vec<String>, Vec<String>)> {
+    if !path.to_string_lossy().ends_with(".jsonl.zst") {
+        return read_head_tail_lines(path, head_n, tail_n);
+    }
+
+    let file = File::open(path)?;
+    let decoder = zstd::stream::read::Decoder::new(file)?;
+    let mut reader = BufReader::new(decoder);
+    let mut head = Vec::with_capacity(head_n);
+    let mut tail = VecDeque::with_capacity(tail_n);
+    let mut line = String::new();
+    while reader.read_line(&mut line)? != 0 {
+        let current = line.trim_end_matches(['\r', '\n']).to_owned();
+        if head.len() < head_n {
+            head.push(current.clone());
+        }
+        if tail_n > 0 {
+            if tail.len() == tail_n {
+                tail.pop_front();
+            }
+            tail.push_back(current);
+        }
+        line.clear();
+    }
+    Ok((head, tail.into_iter().collect()))
+}
+
+fn open_rollout_reader(path: &Path) -> io::Result<Box<dyn BufRead>> {
+    let file = File::open(path)?;
+    if path.to_string_lossy().ends_with(".jsonl.zst") {
+        return Ok(Box::new(BufReader::new(zstd::stream::read::Decoder::new(
+            file,
+        )?)));
+    }
+    Ok(Box::new(BufReader::new(file)))
 }
 
 #[cfg(test)]
@@ -685,6 +757,16 @@ mod tests {
             ),
         )
         .expect("write session");
+    }
+
+    fn write_compressed_codex_session(path: &Path, session_id: &str, message: &str) {
+        let temp = tempdir().expect("temporary rollout directory");
+        let plain = temp.path().join("session.jsonl");
+        write_codex_session(&plain, session_id, message);
+        let bytes = std::fs::read(plain).expect("read plain rollout");
+        let compressed =
+            zstd::stream::encode_all(std::io::Cursor::new(bytes), 0).expect("compress rollout");
+        std::fs::write(path, compressed).expect("write compressed rollout");
     }
 
     #[test]
@@ -717,7 +799,45 @@ mod tests {
     }
 
     #[test]
-    fn delete_session_removes_jsonl_file() {
+    fn scan_sessions_reads_compressed_rollouts_and_prefers_plain_siblings() {
+        let temp = tempdir().expect("tempdir");
+        let root = temp.path().join("sessions");
+        std::fs::create_dir_all(&root).expect("session directory");
+        let compressed = root.join("compressed.jsonl.zst");
+        write_compressed_codex_session(&compressed, "compressed-id", "Compressed session");
+
+        let sibling_plain = root.join("sibling.jsonl");
+        write_codex_session(&sibling_plain, "sibling-id", "Plain session");
+        let sibling_compressed = root.join("sibling.jsonl.zst");
+        write_compressed_codex_session(&sibling_compressed, "sibling-id", "Stale compressed");
+
+        let sessions = SessionListing::default().scan(
+            std::slice::from_ref(&root),
+            &temp.path().join(CODEX_SESSION_INDEX_FILENAME),
+            &[],
+        );
+        let ids = sessions
+            .iter()
+            .map(|session| session.session_id.as_str())
+            .collect::<Vec<_>>();
+
+        assert!(ids.contains(&"compressed-id"));
+        assert_eq!(ids.iter().filter(|id| **id == "sibling-id").count(), 1);
+    }
+
+    #[test]
+    fn load_messages_reads_compressed_rollouts() {
+        let temp = tempdir().expect("tempdir");
+        let path = temp.path().join("session.jsonl.zst");
+        write_compressed_codex_session(&path, "compressed-id", "Read compressed history");
+
+        let messages = load_messages(&path).expect("load compressed rollout");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, "Read compressed history");
+    }
+
+    #[test]
+    fn validates_the_selected_chat_from_its_jsonl_header() {
         let temp = tempdir().expect("tempdir");
         let path = temp
             .path()
@@ -731,10 +851,20 @@ mod tests {
         )
         .expect("write session");
 
-        delete_session(temp.path(), &path, "019cc369-bd7c-7891-b371-7b20b4fe0b18")
-            .expect("delete session");
+        validate_session_id(&path, "019cc369-bd7c-7891-b371-7b20b4fe0b18")
+            .expect("match the selected chat");
+        assert!(path.is_file());
+    }
 
-        assert!(!path.exists());
+    #[test]
+    fn validates_the_selected_chat_from_its_compressed_header() {
+        let temp = tempdir().expect("tempdir");
+        let session_id = "019cc369-bd7c-7891-b371-7b20b4fe0b18";
+        let path = temp.path().join(format!("rollout-{session_id}.jsonl.zst"));
+        write_compressed_codex_session(&path, session_id, "hello");
+
+        validate_session_id(&path, session_id).expect("match the compressed rollout's chat");
+        assert!(path.is_file());
     }
 
     #[test]
@@ -1268,6 +1398,59 @@ mod tests {
 
         let meta = parse_session(&path).unwrap();
         assert_eq!(meta.title.as_deref(), Some("Fix the login bug"));
+    }
+
+    #[test]
+    fn parse_session_extracts_event_user_message_as_title() {
+        let temp = tempdir().expect("tempdir");
+        let path = temp.path().join("session.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                "{\"timestamp\":\"2026-03-06T21:50:12Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"test-id\",\"cwd\":\"/tmp/project\"}}\n",
+                "{\"timestamp\":\"2026-03-06T21:50:13Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"Fix the event title\"}}\n"
+            ),
+        )
+        .expect("write");
+
+        let meta = parse_session(&path).unwrap();
+        assert_eq!(meta.title.as_deref(), Some("Fix the event title"));
+    }
+
+    #[test]
+    fn parse_session_extracts_completed_user_message_as_title() {
+        let temp = tempdir().expect("tempdir");
+        let path = temp.path().join("session.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                "{\"timestamp\":\"2026-03-06T21:50:12Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"test-id\",\"cwd\":\"/tmp/project\"}}\n",
+                "{\"timestamp\":\"2026-03-06T21:50:13Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"user_message\",\"content\":\"Fix the completed title\"}}}\n"
+            ),
+        )
+        .expect("write");
+
+        let meta = parse_session(&path).unwrap();
+        assert_eq!(meta.title.as_deref(), Some("Fix the completed title"));
+    }
+
+    #[test]
+    fn parse_session_summary_uses_the_latest_assistant_message() {
+        let temp = tempdir().expect("tempdir");
+        let path = temp.path().join("session.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                "{\"timestamp\":\"2026-03-06T21:50:12Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"test-id\",\"cwd\":\"/tmp/project\"}}\n",
+                "{\"timestamp\":\"2026-03-06T21:50:13Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":\"Summarize this\"}}\n",
+                "{\"timestamp\":\"2026-03-06T21:50:14Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"The assistant summary\"}}\n",
+                "{\"timestamp\":\"2026-03-06T21:50:15Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"developer\",\"content\":\"internal developer text\"}}\n"
+            ),
+        )
+        .expect("write");
+
+        let meta = parse_session(&path).unwrap();
+        assert_eq!(meta.summary.as_deref(), Some("The assistant summary"));
     }
 
     #[test]

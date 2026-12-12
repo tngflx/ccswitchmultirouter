@@ -203,6 +203,81 @@ describe("RequestLogTable", () => {
     ).toHaveTextContent(routedRequest.pricingModel);
   });
 
+  it("shows missing usage for a successful request while preserving measured zeroes", () => {
+    const zeroUsageRequest = {
+      ...routedRequest,
+      requestId: "measured-zero",
+      model: "zero-model",
+      requestModel: "zero-model",
+      inputTokens: 0,
+      outputTokens: 0,
+      totalCostUsd: "0",
+    };
+    useRequestLogsMock.mockReturnValue({
+      data: {
+        data: [
+          {
+            ...zeroUsageRequest,
+            requestId: "unknown-usage",
+            model: "completed-model",
+            requestModel: "completed-model",
+            usageUnavailable: true,
+            firstTokenMs: 200,
+            latencyMs: 900,
+          },
+          zeroUsageRequest,
+        ],
+        total: 2,
+        page: 0,
+        pageSize: 20,
+      },
+      isLoading: false,
+    });
+
+    render(
+      <RequestLogTable
+        range={{ preset: "today" }}
+        rangeLabel="Today"
+        refreshIntervalMs={0}
+      />,
+    );
+
+    const completedRow = within(
+      screen.getByRole("row", { name: /completed-model/ }),
+    );
+    expect(completedRow.getByText("usage.unavailable")).toBeVisible();
+    expect(
+      completedRow.getAllByRole("cell", { name: "usage.unavailable" }),
+    ).toHaveLength(3);
+    expect(completedRow.getAllByText("—")).toHaveLength(2);
+    expect(completedRow.getByRole("cell", { name: "200" })).toBeVisible();
+    expect(completedRow.getByText("0.9s", { exact: false })).toBeVisible();
+    expect(completedRow.getByText("/0.2s")).toBeVisible();
+    const measuredRow = within(screen.getByRole("row", { name: /zero-model/ }));
+    expect(measuredRow.getAllByRole("cell", { name: "0" })).toHaveLength(2);
+    expect(measuredRow.queryByText("usage.unavailable")).toBeNull();
+  });
+
+  it("shows unavailable token and cost values alongside recorded request details", () => {
+    useRequestDetailMock.mockReturnValue({
+      data: { ...routedRequest, usageUnavailable: true, costMultiplier: "2" },
+      isLoading: false,
+    });
+
+    render(
+      <RequestDetailPanel
+        requestId={routedRequest.requestId}
+        onClose={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("usage.unavailable")).toBeVisible();
+    expect(screen.getAllByText("—")).toHaveLength(10);
+    expect(screen.queryByText("×2")).toBeNull();
+    expect(screen.getByText("200")).toBeVisible();
+    expect(screen.getByText("100ms")).toBeVisible();
+  });
+
   it("resets pagination when the dashboard range changes", async () => {
     const initialRange: UsageRangeSelection = { preset: "today" };
     const nextRange: UsageRangeSelection = {

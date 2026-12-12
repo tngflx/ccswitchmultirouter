@@ -238,6 +238,34 @@ export function usesSublyxGptReasoningContract(
   );
 }
 
+/** Gemini is a second Sublyx-maintained contract, separate from GPT. */
+export function usesSublyxGeminiReasoningContract(
+  model: string,
+  identity?: CodexReasoningProviderIdentity | null,
+  capability?: Pick<CodexModelReasoningCapability, "source" | "providerKey">,
+): boolean {
+  return (
+    model.trim().toLowerCase().startsWith("gemini-") &&
+    isSublyxReasoningProvider(
+      capability?.source,
+      identity,
+      capability?.providerKey,
+    )
+  );
+}
+
+/** Both maintained Sublyx families; the GPT helper itself is unchanged. */
+export function usesSublyxReasoningContract(
+  model: string,
+  identity?: CodexReasoningProviderIdentity | null,
+  capability?: Pick<CodexModelReasoningCapability, "source" | "providerKey">,
+): boolean {
+  return (
+    usesSublyxGptReasoningContract(model, identity, capability) ||
+    usesSublyxGeminiReasoningContract(model, identity, capability)
+  );
+}
+
 /** Explicit manual overrides are distinct from scoped automatic detections. */
 export function hasExplicitSublyxNativeEvidence(
   capability: CodexModelReasoningCapability,
@@ -480,7 +508,7 @@ export function normalizeCodexReasoningCapabilityForProvider(
   if (
     !confirmedSupported ||
     !graded ||
-    !usesSublyxGptReasoningContract(model, identity, capability)
+    !usesSublyxReasoningContract(model, identity, capability)
   )
     return capability;
   // A current scoped detection is validated before any manual migration.
@@ -564,8 +592,7 @@ export function normalizeCodexCatalogReasoningForProvider<
 >(row: T, identity?: CodexReasoningProviderIdentity | null): T {
   const model =
     row.upstreamModel?.trim() || row.upstream_model?.trim() || row.model;
-  if (!usesSublyxGptReasoningContract(model, identity, row.reasoning))
-    return row;
+  if (!usesSublyxReasoningContract(model, identity, row.reasoning)) return row;
   const normalizedReasoning = row.reasoning
     ? normalizeCodexReasoningCapabilityForProvider(
         model,

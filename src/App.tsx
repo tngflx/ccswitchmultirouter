@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { invoke } from "@tauri-apps/api/core";
 import { useQueryClient } from "@tanstack/react-query";
 import {
+  Activity,
   Plus,
   Settings,
   ArrowLeft,
@@ -104,6 +105,7 @@ import { LanguageSwitcher } from "@/components/settings/LanguageSwitcher";
 import {
   normalizeSettingsTab,
   OPEN_SETTINGS_TAB_EVENT,
+  openSettingsTab,
   type SettingsTab,
 } from "@/lib/settingsNavigation";
 import { UpdateBadge } from "@/components/UpdateBadge";
@@ -164,6 +166,10 @@ import {
   isRoutingPlan,
   type WorkspaceTab,
 } from "@/components/codex/CodexRouterWorkspacePage";
+import {
+  CockpitDashboardPage,
+  type CockpitDashboardSection,
+} from "@/components/cockpit/CockpitDashboardPage";
 import { CodexUsagePage } from "@/components/codex/CodexUsagePage";
 import { CodexMultiRouterWizard } from "@/components/codex/CodexMultiRouterWizard";
 import { CodexConfigConsistencyDialog } from "@/components/codex/CodexConfigConsistencyDialog";
@@ -185,6 +191,7 @@ type View =
   | "openclawAgents"
   | "hermesMemory"
   | "codexRouter"
+  | "cockpitDashboard"
   | "codexUsage"
   | "openaiApi";
 
@@ -196,7 +203,7 @@ interface SyncStatusUpdatedPayload {
 
 const DEFAULT_DRAG_BAR_HEIGHT = isWindows() || isLinux() ? 0 : 28; // px
 const HEADER_HEIGHT = 64; // px
-const CODEX_RECOVERY_ROW_HEIGHT = 40; // px
+const CODEX_RECOVERY_ROW_HEIGHT = 56; // px
 const WIZARD_CHILD_PANEL_Z_INDEX_CLASS = "z-[140]";
 
 const STORAGE_KEY = "cc-switch-last-app";
@@ -225,16 +232,16 @@ const VALID_VIEWS: View[] = [
   "openclawAgents",
   "hermesMemory",
   "codexRouter",
+  "cockpitDashboard",
   "codexUsage",
   "openaiApi",
 ];
 
-const getInitialView = (): View => {
-  const saved = localStorage.getItem(VIEW_STORAGE_KEY) as View | null;
-  if (saved && VALID_VIEWS.includes(saved)) {
-    return saved;
-  }
-  return "providers";
+export const getInitialView = (
+  storage: Pick<Storage, "getItem"> = localStorage,
+): View => {
+  const saved = storage.getItem(VIEW_STORAGE_KEY);
+  return VALID_VIEWS.find((view) => view === saved) ?? "cockpitDashboard";
 };
 
 function App() {
@@ -390,6 +397,10 @@ function App() {
   const sharedFeatureApp: AppId =
     activeApp === "claude-desktop" ? "claude" : activeApp;
   const [currentView, setCurrentView] = useState<View>(getInitialView);
+  const [initialCockpitSection, setInitialCockpitSection] =
+    useState<CockpitDashboardSection>();
+  const isMainPage =
+    currentView === "cockpitDashboard" || currentView === "providers";
   const [skillsDiscoverySource, setSkillsDiscoverySource] =
     useState<SkillsPageSource>("repos");
   const [settingsDefaultTab, setSettingsDefaultTab] =
@@ -722,44 +733,18 @@ function App() {
     });
   };
 
-  useEffect(() => {
-    let unsubscribe: (() => void) | undefined;
-    let active = true;
-
-    const setupListener = async () => {
-      try {
-        const off = await providersApi.onSwitched(
-          (event: ProviderSwitchEvent) => {
-            if (event.appType === "pi") {
-              void invalidatePiProviderCaches(queryClient).catch(
-                () => undefined,
-              );
-            } else if (event.appType === "codex") {
-              void refreshCodexProviderSelectionAfterSwitch(
-                queryClient,
-                event.providerId,
-              ).catch(() => undefined);
-            } else if (event.appType === activeApp) {
-              void refetchProviderReads().catch(() => undefined);
-            }
-          },
-        );
-        if (!active) {
-          off();
-          return;
-        }
-        unsubscribe = off;
-      } catch (error) {
-        console.error("[App] Failed to subscribe provider switch event", error);
-      }
-    };
-
-    void setupListener();
-    return () => {
-      active = false;
-      unsubscribe?.();
-    };
-  }, [activeApp, queryClient, refetchProviderReads]);
+  useTauriEvent<ProviderSwitchEvent>("provider-switched", (event) => {
+    if (event.appType === "pi") {
+      void invalidatePiProviderCaches(queryClient).catch(() => undefined);
+    } else if (event.appType === "codex") {
+      void refreshCodexProviderSelectionAfterSwitch(
+        queryClient,
+        event.providerId,
+      ).catch(() => undefined);
+    } else if (event.appType === activeApp) {
+      void refetchProviderReads().catch(() => undefined);
+    }
+  });
 
   useTauriEvent("universal-provider-synced", async () => {
     await queryClient.invalidateQueries({ queryKey: ["providers"] });
@@ -876,6 +861,7 @@ function App() {
       try {
         const currentWindow = getCurrentWindow();
         const syncWindowMaximizedState = async () => {
+          if (!active) return;
           const maximized = await currentWindow.isMaximized();
           if (active) {
             setIsWindowMaximized(maximized);
@@ -883,9 +869,15 @@ function App() {
         };
 
         await syncWindowMaximizedState();
-        unlistenResize = await currentWindow.onResized(() => {
+        if (!active) return;
+        const off = await currentWindow.onResized(() => {
           void syncWindowMaximizedState();
         });
+        if (active) {
+          unlistenResize = off;
+        } else {
+          off();
+        }
       } catch (error) {
         console.error("[App] Failed to sync window maximized state", error);
       }
@@ -1032,16 +1024,19 @@ function App() {
   }, [activeApp, currentView]);
 
   useEffect(() => {
-    const openSettingsTab = (event: Event) => {
+    const handleOpenSettingsTab = (event: Event) => {
       const tab = (event as CustomEvent<{ tab?: string }>).detail?.tab;
       setEditingProvider(null);
       setSettingsDefaultTab(normalizeSettingsTab(tab));
       setSettingsNavigationRevision((revision) => revision + 1);
       setCurrentView("settings");
     };
-    window.addEventListener(OPEN_SETTINGS_TAB_EVENT, openSettingsTab);
+    window.addEventListener(OPEN_SETTINGS_TAB_EVENT, handleOpenSettingsTab);
     return () =>
-      window.removeEventListener(OPEN_SETTINGS_TAB_EVENT, openSettingsTab);
+      window.removeEventListener(
+        OPEN_SETTINGS_TAB_EVENT,
+        handleOpenSettingsTab,
+      );
   }, []);
 
   useEffect(() => {
@@ -1513,6 +1508,11 @@ function App() {
     setCurrentView("skillsDiscovery");
   };
 
+  const openCockpitDashboard = (section?: CockpitDashboardSection) => {
+    setInitialCockpitSection(section);
+    setCurrentView("cockpitDashboard");
+  };
+
   const renderContent = () => {
     const content = (() => {
       switch (currentView) {
@@ -1521,6 +1521,7 @@ function App() {
             <SettingsPage
               open={true}
               onOpenChange={() => setCurrentView("providers")}
+              onOpenCockpitDashboard={openCockpitDashboard}
               defaultTab={settingsDefaultTab}
               navigationRevision={settingsNavigationRevision}
             />
@@ -1541,18 +1542,25 @@ function App() {
           return <HermesMemoryPanel />;
         case "openaiApi":
           return <OpenAICompatibleApiPage />;
-        case "codexRouter":
-          if (codexEditorLoading)
-            return (
-              <div role="status" className="flex items-center gap-2 p-6">
+        case "cockpitDashboard":
+          return (
+            <div className="h-full overflow-y-auto px-6 py-4">
+              <CockpitDashboardPage
+                initialSection={initialCockpitSection}
+                onOpenRecoverySettings={() => openSettingsTab("connections")}
+              />
+            </div>
+          );
+        case "codexRouter": {
+          if (codexEditorLoading || codexEditorError) {
+            const providerStatus = codexEditorLoading ? (
+              <div role="status" className="flex items-center gap-2">
                 <Loader2 aria-hidden="true" className="size-4 animate-spin" />
                 {t("common.loading")}
               </div>
-            );
-          if (codexEditorError)
-            return (
-              <div role="alert" className="flex items-center gap-3 p-6">
-                {codexEditorError}
+            ) : (
+              <div role="alert" className="flex flex-wrap items-center gap-3">
+                <span className="min-w-0 break-words">{codexEditorError}</span>
                 <Button
                   variant="outline"
                   size="sm"
@@ -1562,6 +1570,23 @@ function App() {
                 </Button>
               </div>
             );
+            return (
+              <div className="h-full space-y-4 overflow-y-auto px-6 py-4">
+                {providerStatus}
+                {codexRouterWorkspaceTarget.tab === "status" && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => openCockpitDashboard()}
+                    className="gap-2"
+                  >
+                    <Activity className="size-4" aria-hidden="true" />
+                    {t("cockpitDashboard.title")}
+                  </Button>
+                )}
+              </div>
+            );
+          }
           return (
             <CodexRouterWorkspacePage
               providers={codexWizardProviders}
@@ -1573,6 +1598,7 @@ function App() {
               activeProviderId={codexActiveProviderId}
               initialProviderId={codexRouterWorkspaceTarget.providerId}
               initialTab={codexRouterWorkspaceTarget.tab}
+              onOpenCockpitDashboard={() => openCockpitDashboard()}
               onEditProvider={(provider) => {
                 if (isRoutingPlan(provider)) {
                   openCodexRouterWorkspace(provider, "routes");
@@ -1589,6 +1615,7 @@ function App() {
               }
             />
           );
+        }
         case "codexUsage":
           return <CodexUsagePage />;
         case "skills":
@@ -1883,24 +1910,26 @@ function App() {
           >
             {currentView !== "providers" ? (
               <div className="flex items-center gap-2">
-                <Button
-                  variant="outline"
-                  size="icon"
-                  disabled={managementBusy}
-                  onClick={() =>
-                    setCurrentView(
-                      currentView === "skillsDiscovery"
-                        ? "skills"
-                        : "providers",
-                    )
-                  }
-                  className={cn(
-                    "mr-2 rounded-lg",
-                    managementBusy && "disabled:opacity-100",
-                  )}
-                >
-                  <ArrowLeft className="w-4 h-4" />
-                </Button>
+                {currentView !== "cockpitDashboard" && (
+                  <Button
+                    variant="outline"
+                    size="icon"
+                    disabled={managementBusy}
+                    onClick={() =>
+                      setCurrentView(
+                        currentView === "skillsDiscovery"
+                          ? "skills"
+                          : "providers",
+                      )
+                    }
+                    className={cn(
+                      "mr-2 rounded-lg",
+                      managementBusy && "disabled:opacity-100",
+                    )}
+                  >
+                    <ArrowLeft className="w-4 h-4" />
+                  </Button>
+                )}
                 <h1 className="text-lg font-semibold">
                   {currentView === "settings" && t("settings.title")}
                   {currentView === "prompts" &&
@@ -1923,6 +1952,8 @@ function App() {
                     t("openclaw.agents.title")}
                   {currentView === "hermesMemory" && t("hermes.memory.title")}
                   {currentView === "codexRouter" && "Codex multi-model routing"}
+                  {currentView === "cockpitDashboard" &&
+                    t("cockpitDashboard.title")}
                   {currentView === "codexUsage" &&
                     "Codex usage and reset credits"}
                   {currentView === "openaiApi" && "Third-party Agent API"}
@@ -2007,7 +2038,7 @@ function App() {
                       <StreamRetryHeaderToggle
                         onOpenActivity={
                           activeApp === "codex"
-                            ? () => openCodexRouterWorkspace(null, "status")
+                            ? () => openCockpitDashboard("retryActivity")
                             : undefined
                         }
                       />
@@ -2487,6 +2518,35 @@ function App() {
         )}
         {renderContent()}
       </main>
+      {isMainPage && (
+        <nav
+          aria-label={t("cockpitDashboard.mainPages")}
+          className="flex shrink-0 items-center justify-center gap-2 border-t border-border bg-background px-4 pt-3"
+        >
+          <Button
+            type="button"
+            size="sm"
+            variant={currentView === "cockpitDashboard" ? "secondary" : "ghost"}
+            aria-current={
+              currentView === "cockpitDashboard" ? "page" : undefined
+            }
+            onClick={() => openCockpitDashboard()}
+            className="gap-2"
+          >
+            <Activity className="size-4" aria-hidden="true" />
+            {t("cockpitDashboard.title")}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant={currentView === "providers" ? "secondary" : "ghost"}
+            aria-current={currentView === "providers" ? "page" : undefined}
+            onClick={() => setCurrentView("providers")}
+          >
+            {t("cockpitDashboard.providers")}
+          </Button>
+        </nav>
+      )}
 
       <AddProviderDialog
         open={isAddOpen}

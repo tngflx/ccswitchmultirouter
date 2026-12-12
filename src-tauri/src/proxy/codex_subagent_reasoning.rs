@@ -351,7 +351,7 @@ pub(super) fn request_diagnostic_fields(
     ]
 }
 
-fn diagnostic_effort(body: &Value) -> &'static str {
+pub(super) fn diagnostic_effort(body: &Value) -> &'static str {
     let mut resolved = None;
     for path in [
         "/reasoning/effort",

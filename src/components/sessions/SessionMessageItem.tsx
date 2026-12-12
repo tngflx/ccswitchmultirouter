@@ -64,7 +64,10 @@ export const SessionMessageItem = memo(function SessionMessageItem({
           <Button
             variant="ghost"
             size="icon"
-            className="absolute top-2 right-2 size-6 opacity-0 group-hover:opacity-100 transition-opacity"
+            className="absolute top-2 right-2 size-6 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity"
+            aria-label={t("sessionManager.copyMessage", {
+              defaultValue: "Copy message",
+            })}
             onClick={() => onCopy(message.content)}
           >
             <Copy className="size-3" />

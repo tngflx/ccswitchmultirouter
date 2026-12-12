@@ -23,6 +23,7 @@ import type {
 } from "@/lib/api/protocol-compatibility";
 import type {
   CodexApiKeyGroup,
+  CodexApiKeyGroupMode,
   CodexApiFormat,
   CodexCatalogModel,
   CodexChatReasoning,
@@ -459,6 +460,9 @@ function renderCatalogHarness(
 
   function Harness() {
     const [catalog, setCatalog] = useState<CodexCatalogModel[]>(initialCatalog);
+    const [apiKeyGroups, setApiKeyGroups] = useState(options.apiKeyGroups);
+    const [apiKeyGroupMode, setApiKeyGroupMode] =
+      useState<CodexApiKeyGroupMode>("isolated");
     const [codexConfig, setCodexConfig] = useState(options.codexConfig ?? "");
     updateConfig = setCodexConfig;
     updateCatalog = (next) => {
@@ -488,13 +492,13 @@ function renderCatalogHarness(
         codexProviderEditorSnapshot={options.codexProviderEditorSnapshot}
         codexApiKey={options.apiKey ?? "sk-test"}
         onApiKeyChange={vi.fn()}
-        apiKeyGroups={options.apiKeyGroups}
+        apiKeyGroups={apiKeyGroups}
         onApiKeyGroupsChange={
-          options.apiKeyGroups === undefined ? undefined : vi.fn()
+          options.apiKeyGroups === undefined ? undefined : setApiKeyGroups
         }
-        apiKeyGroupMode="isolated"
+        apiKeyGroupMode={apiKeyGroupMode}
         onApiKeyGroupModeChange={
-          options.apiKeyGroups === undefined ? undefined : vi.fn()
+          options.apiKeyGroups === undefined ? undefined : setApiKeyGroupMode
         }
         codexModel={defaultModel}
         onModelChange={
@@ -796,6 +800,117 @@ describe("CodexFormFields local model routing", () => {
     });
     expect(screen.getByLabelText("codexConfig.apiKeyGroupKey")).toHaveValue(
       "sk-one, ",
+    );
+  });
+
+  it("gives a new API key group an unused default ID", () => {
+    renderCatalogHarness([], {
+      openAdvancedOptions: false,
+      apiKeyGroups: [{ id: "group-2", apiKeys: [] }],
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "codexConfig.apiKeyGroupsAdd" }),
+    );
+
+    const groups = screen.getAllByLabelText("codexConfig.apiKeyGroupId");
+    expect(groups[0]).toHaveValue("group-2");
+    expect(groups[1]).toHaveValue("group-3");
+  });
+
+  it("updates catalog coverage as credential groups and their mode change", async () => {
+    const user = userEvent.setup();
+    renderCatalogHarness(
+      [{ model: "picker-gpt", upstreamModel: "gpt-6" }, { model: "other" }],
+      {
+        openAdvancedOptions: false,
+        providerName: "Sublyx",
+        apiKeyGroups: [
+          {
+            id: "work",
+            label: "Work",
+            apiKeys: ["redacted-fixture"],
+            models: ["gpt-6"],
+          },
+        ],
+      },
+    );
+
+    const groupMode = screen.getByRole("combobox", {
+      name: "codexConfig.apiKeyGroupMode",
+    });
+    const label = screen.getByLabelText("Group label (optional)");
+    const strategy = screen.getByRole("combobox", { name: "Key strategy" });
+    expect(groupMode.compareDocumentPosition(label)).toBe(
+      Node.DOCUMENT_POSITION_FOLLOWING,
+    );
+    expect(label).toHaveValue("Work");
+    fireEvent.change(label, { target: { value: "Team" } });
+    expect(label).toHaveValue("Team");
+    expect(strategy).toHaveTextContent("Rotate keys in this group");
+    const alias = "picker-gpt--codex-key-sublyx-work";
+    expect(screen.getByText(alias)).toBeVisible();
+    expect(screen.getByText("Matching catalog models (1)")).toBeVisible();
+    expect(screen.queryByText("redacted-fixture")).toBeNull();
+
+    fireEvent.change(screen.getByLabelText("Exact models, comma separated"), {
+      target: { value: "unmatched" },
+    });
+    expect(screen.getByText("Matching catalog models (0)")).toBeVisible();
+    expect(screen.queryByText(alias)).toBeNull();
+
+    fireEvent.change(screen.getByLabelText("Model prefixes, comma separated"), {
+      target: { value: "gpt-" },
+    });
+    expect(screen.getByText(alias)).toBeVisible();
+
+    fireEvent.keyDown(groupMode, { key: "Enter" });
+    await user.click(
+      await screen.findByRole("option", {
+        name: "codexConfig.apiKeyGroupModeRoundRobin",
+      }),
+    );
+    expect(
+      screen.getByText("Models using pooled keys").nextElementSibling,
+    ).toHaveTextContent("1");
+    expect(screen.queryByRole("combobox", { name: "Key strategy" })).toBeNull();
+    expect(screen.queryByText(alias)).toBeNull();
+  });
+
+  it("keeps saved group bindings during catalog synchronization and edits", async () => {
+    const alias = {
+      model: "picker-gpt--codex-key-old-name-work",
+      upstreamModel: "gpt-6",
+      api_key_group_id: "work",
+      api_key_group_generated: true,
+    };
+    const base = { model: "picker-gpt", upstreamModel: "gpt-6" };
+    const { latestCatalog, updateCatalog } = renderCatalogHarness(
+      [base, alias],
+      {
+        providerName: "Renamed provider",
+        apiKeyGroups: [
+          { id: "work", apiKeys: ["redacted-fixture"], models: ["gpt-6"] },
+        ],
+      },
+    );
+    expect(screen.getByText(alias.model, { selector: "code" })).toBeVisible();
+
+    updateCatalog([base, { ...alias, api_key_group_id: "team" }]);
+    expect(
+      screen.getByText("picker-gpt--codex-key-renamed-provider-work"),
+    ).toBeVisible();
+    fireEvent.click(
+      screen.getByRole("checkbox", { name: `Select ${alias.model}` }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Use only selected" }));
+
+    await waitFor(() =>
+      expect(latestCatalog()[1]).toMatchObject({
+        model: alias.model,
+        apiKeyGroupId: "team",
+        apiKeyGroupGenerated: true,
+      }),
     );
   });
 

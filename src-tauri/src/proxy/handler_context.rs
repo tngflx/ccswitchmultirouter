@@ -5,6 +5,7 @@
 use crate::app_config::AppType;
 use crate::provider::Provider;
 use crate::proxy::{
+    cockpit_effort::CodexEffortTelemetry,
     extract_session_id,
     forwarder::RequestForwarder,
     server::ProxyState,
@@ -12,7 +13,12 @@ use crate::proxy::{
     ProxyError,
 };
 use axum::http::HeaderMap;
-use std::time::Instant;
+use std::{
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+
+pub(super) type CodexEffortSlot = Arc<Mutex<Option<CodexEffortTelemetry>>>;
 
 /// 流式超时配置
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +72,7 @@ pub struct RequestContext {
     pub session_client_provided: bool,
     /// Stable per-request correlation id shared by request health and response usage.
     pub request_health_trace: String,
+    codex_effort: Option<CodexEffortSlot>,
     /// 是否允许保留客户端提供的官方 Codex originator。
     ///
     /// 只有本地 Codex 应用入口可以保留；External API 临时 provider 和其他协议转换
@@ -80,6 +87,16 @@ pub struct RequestContext {
     pub optimizer_config: OptimizerConfig,
     /// Copilot 优化器配置
     pub copilot_optimizer_config: CopilotOptimizerConfig,
+}
+
+fn current_provider_id_for_context(app_type: &AppType, provider: &Provider) -> String {
+    if matches!(app_type, AppType::Codex) {
+        super::providers::codex_route_persistent_provider(provider)
+            .0
+            .to_string()
+    } else {
+        provider.id.clone()
+    }
 }
 
 impl RequestContext {
@@ -168,6 +185,7 @@ impl RequestContext {
         );
 
         let preserve_codex_client_originator = matches!(app_type, AppType::Codex);
+        let codex_effort = preserve_codex_client_originator.then(CodexEffortSlot::default);
         let codex_desktop_reasoning = crate::proxy::providers::is_codex_desktop_reasoning_client(
             headers,
             preserve_codex_client_originator,
@@ -186,6 +204,7 @@ impl RequestContext {
             session_id,
             session_client_provided: session_result.client_provided,
             request_health_trace: uuid::Uuid::new_v4().to_string(),
+            codex_effort,
             preserve_codex_client_originator,
             codex_desktop_reasoning,
             rectifier_config,
@@ -225,7 +244,7 @@ impl RequestContext {
             .to_string();
         let session_result = extract_session_id(headers, body, app_type_str);
         let session_id = session_result.session_id.clone();
-        let current_provider_id = provider.id.clone();
+        let current_provider_id = current_provider_id_for_context(&app_type, &provider);
 
         log::debug!(
             "[{}] External provider: {}, model: {}, session: {}",
@@ -235,6 +254,7 @@ impl RequestContext {
             session_id
         );
 
+        let codex_effort = matches!(app_type, AppType::Codex).then(CodexEffortSlot::default);
         Ok(Self {
             start_time,
             app_config,
@@ -249,6 +269,7 @@ impl RequestContext {
             session_id,
             session_client_provided: session_result.client_provided,
             request_health_trace: uuid::Uuid::new_v4().to_string(),
+            codex_effort,
             preserve_codex_client_originator: false,
             codex_desktop_reasoning: false,
             rectifier_config,
@@ -314,6 +335,16 @@ impl RequestContext {
             max_retries,
             self.app_config.capacity_retry_enabled,
         )
+        .with_codex_effort(
+            self.codex_effort
+                .as_ref()
+                .filter(|_| super::response_processor::usage_logging_enabled(state))
+                .cloned(),
+        )
+    }
+
+    pub(super) fn codex_effort(&self) -> Option<CodexEffortTelemetry> {
+        self.codex_effort.as_ref()?.lock().ok()?.clone()
     }
 
     /// 获取 Provider 列表（用于故障转移）
@@ -445,6 +476,28 @@ mod tests {
     #[test]
     fn extract_model_missing_segment() {
         assert_eq!(extract_gemini_model_from_path("/v1beta/operations"), None);
+    }
+
+    #[test]
+    fn external_codex_context_uses_persistent_router_identity() {
+        let provider = Provider::with_id(
+            "route::official".to_string(),
+            "Official route".to_string(),
+            serde_json::json!({
+                "codexRouterParentProviderId": "codex-router",
+                "codexRouterParentProviderName": "Codex Router"
+            }),
+            None,
+        );
+
+        assert_eq!(
+            current_provider_id_for_context(&AppType::Codex, &provider),
+            "codex-router"
+        );
+        assert_eq!(
+            current_provider_id_for_context(&AppType::Claude, &provider),
+            "route::official"
+        );
     }
 
     #[test]

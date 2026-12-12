@@ -28,7 +28,9 @@ use self::archive::{
 };
 use self::profile::{checked_file, Profile};
 use self::projection::ProjectionScope;
-use self::rollout::{is_session_id, HistoryBase, RolloutSnapshot};
+use self::rollout::{
+    copy_compressed_rollout, copy_rollout, is_session_id, HistoryBase, RolloutSnapshot,
+};
 use self::state::{ThreadCatalog, ThreadMetadata};
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(3);
@@ -150,22 +152,22 @@ fn export_from(
     let mut rollout_ids = HashSet::new();
     for item in items {
         let source = profile.active_path(&item.source_path)?;
-        let name = source
+        let physical_name = source
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or("The selected Codex rollout has an invalid filename.")?;
+        let name = physical_name.strip_suffix(".zst").unwrap_or(physical_name);
         let (date, rollout_id) = rollout_name_parts(name)?;
         if !rollout_ids.insert(rollout_id.to_owned()) {
             return Err("The selected chats contain a duplicate Codex rollout.".into());
         }
         let mut file = File::open(&source)
             .map_err(|error| io_error("Could not open the selected Codex chat", error))?;
-        let size = file
+        let source_size = file
             .metadata()
             .map_err(|error| io_error("Could not read the selected chat size", error))?
             .len();
-        total = total.saturating_add(size);
-        if size > archive::MAX_MEMBER_BYTES || total > archive::MAX_TOTAL_BYTES {
+        if source_size > archive::MAX_MEMBER_BYTES {
             return Err("The selected Codex chats exceed the backup size limit.".into());
         }
         let staged_path = directory.path().join(name);
@@ -173,8 +175,15 @@ fn export_from(
             File::create(&staged_path)
                 .map_err(|error| io_error("Could not stage a Codex rollout", error))?,
         );
-        let mut snapshot =
-            rollout::copy_rollout(&mut file, &mut staged, size, &item.session_id, true)?;
+        let mut snapshot = if physical_name.ends_with(".jsonl.zst") {
+            copy_compressed_rollout(file, &mut staged, &item.session_id, true)?
+        } else {
+            copy_rollout(&mut file, &mut staged, source_size, &item.session_id, true)?
+        };
+        total = total.saturating_add(snapshot.size);
+        if snapshot.size > archive::MAX_MEMBER_BYTES || total > archive::MAX_TOTAL_BYTES {
+            return Err("The selected Codex chats exceed the backup size limit.".into());
+        }
         staged
             .flush()
             .map_err(|error| io_error("Could not save the staged Codex rollout", error))?;
@@ -288,7 +297,7 @@ fn export_from(
     // Codex can append during export. Recheck the saved bytes and both sources of
     // archival status before exposing the package at the chosen filename.
     for (entry, source) in manifest.sessions.iter().zip(&sources) {
-        if hash_prefix(source, entry.digest.size)? != entry.digest.sha256 {
+        if hash_rollout(source, entry.digest.size)? != entry.digest.sha256 {
             return Err(format!(
                 "Chat {} changed during backup. Refresh the list and retry.",
                 entry.session_id
@@ -348,6 +357,34 @@ fn hash_prefix(path: &Path, size: u64) -> Result<String, String> {
         return Err("Saved Codex data became shorter during backup. Refresh and retry.".into());
     }
     Ok(hex::encode(hash.finalize()))
+}
+
+fn hash_rollout(path: &Path, size: u64) -> Result<String, String> {
+    if path.to_string_lossy().ends_with(".jsonl.zst") {
+        let file = File::open(path)
+            .map_err(|error| io_error("Could not open Codex rollout for verification", error))?;
+        let mut decoder = zstd::stream::read::Decoder::new(file).map_err(|error| {
+            format!("Could not decompress Codex rollout for verification: {error}")
+        })?;
+        let mut hash = Sha256::new();
+        let mut buffer = [0u8; 64 * 1024];
+        let mut copied = 0u64;
+        loop {
+            let count = decoder
+                .read(&mut buffer)
+                .map_err(|error| io_error("Could not verify saved Codex data", error))?;
+            if count == 0 {
+                break;
+            }
+            hash.update(&buffer[..count]);
+            copied = copied.saturating_add(count as u64);
+        }
+        if copied != size {
+            return Err("Saved Codex data changed during backup. Refresh and retry.".into());
+        }
+        return Ok(hex::encode(hash.finalize()));
+    }
+    hash_prefix(path, size)
 }
 
 struct Lineage {

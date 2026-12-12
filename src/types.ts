@@ -1,6 +1,12 @@
 import type { CodexSubagentV2Config } from "./types/codexSubagentV2";
 import type { RequestHealthConfig } from "./types/proxy";
 
+export interface CodexStorageHygieneSettings {
+  enabled: boolean;
+  baselineBytes?: number | null;
+  enabledAt?: string | null;
+}
+
 export type ProviderCategory =
   | "official" // 官方
   | "cn_official" // 开源官方（原"国产官方"）
@@ -851,6 +857,8 @@ export interface Settings {
   // Opt in to unlimited eligible pre-output reconnects in aggressive mode.
   streamRetryUnlimitedReconnects?: boolean;
   requestHealth?: RequestHealthConfig;
+  /** Opt-in Codex storage hygiene policy; canonical state is the Rust AppSettings field. */
+  codexStorageHygiene?: CodexStorageHygieneSettings;
   showProfileSwitcher?: boolean;
   // Preserve Codex ChatGPT login in auth.json when switching third-party providers
   preserveCodexOfficialAuthOnSwitch?: boolean;

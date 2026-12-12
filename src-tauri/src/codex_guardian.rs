@@ -706,6 +706,15 @@ fn combine_native_usage_limit_snapshots(
             .extend(snapshot.main_chat_proxy_turns);
         combined.unready_turns.extend(snapshot.unready_turns);
         combined
+            .interrupted_turns
+            .extend(snapshot.interrupted_turns);
+        combined
+            .ready_interrupted_turns
+            .extend(snapshot.ready_interrupted_turns);
+        combined
+            .unloaded_failure_turns
+            .extend(snapshot.unloaded_failure_turns);
+        combined
             .conflicting_thread_ids
             .extend(snapshot.conflicting_thread_ids);
         combined
@@ -750,6 +759,9 @@ fn agreed_completed_proxy_turns(
             snapshot
                 .unready_turns
                 .iter()
+                .chain(&snapshot.interrupted_turns)
+                .chain(&snapshot.ready_interrupted_turns)
+                .chain(&snapshot.unloaded_failure_turns)
                 .map(|turn| turn.thread_id.as_str()),
         );
         // Exact blockers cannot carry over to another turn or observation.
@@ -1646,11 +1658,36 @@ fn renderer_observation_message(observations: &RendererTargetsObservation) -> St
     if observations.installed_target_urls.is_empty() {
         return "CDP 可用但兼容层安装状态尚未核验（可能 target 启动中）".into();
     }
+    let query_pending = observations
+        .picker_verification_issues
+        .iter()
+        .any(|issue| issue == "observer_pending")
+        || observations
+            .picker_diagnostics
+            .as_ref()
+            .is_some_and(|diagnostics| diagnostics.pending_observer_count > 0);
+    let native_visibility_pending = observations.picker_status
+        == CodexModelPickerReadiness::Pending
+        && !query_pending
+        && observations
+            .picker_diagnostics
+            .as_ref()
+            .is_some_and(|diagnostics| {
+                diagnostics.success_observer_count > 0 && diagnostics.pending_observer_count == 0
+            });
+    let follow_up = if query_pending {
+        "守护将继续检查查询状态。"
+    } else if native_visibility_pending {
+        "模型选择器查询已完成读取，守护将继续检查原生菜单可见性和所有权状态。"
+    } else {
+        "守护将继续检查验证状态。"
+    };
     format!(
-        "已安装 {} 个 renderer target 的兼容层；模型选择器查询已核验就绪 {} 个，状态 {:?}。守护将继续检查查询状态。",
+        "已安装 {} 个 renderer target 的兼容层；模型选择器查询已核验就绪 {} 个，状态 {:?}。{}",
         observations.installed_target_urls.len(),
         observations.picker_ready_target_count,
         observations.picker_status,
+        follow_up,
     )
 }
 
@@ -2218,6 +2255,16 @@ mod tests {
             read_at_ms: 3,
         };
         let second = confirmation(&unready.thread_id, &unready.turn_id, 2);
+        let interrupted = UnreadyUsageLimitTurn {
+            thread_id: "interrupted-thread".into(),
+            turn_id: "interrupted-turn".into(),
+            read_at_ms: 4,
+        };
+        let unloaded_failure = UnreadyUsageLimitTurn {
+            thread_id: "unloaded-thread".into(),
+            turn_id: "unloaded-turn".into(),
+            read_at_ms: 5,
+        };
         let combined = combine_native_usage_limit_snapshots(
             vec![
                 Some(NativeUsageLimitSnapshot {
@@ -2228,6 +2275,8 @@ mod tests {
                 Some(NativeUsageLimitSnapshot {
                     main_chat_proxy_turns: vec![second.clone()],
                     unready_turns: vec![unready.clone()],
+                    interrupted_turns: vec![interrupted.clone()],
+                    unloaded_failure_turns: vec![unloaded_failure.clone()],
                     conflicting_thread_ids: vec!["thread-1".into()],
                     scan_in_progress: true,
                     ..Default::default()
@@ -2242,6 +2291,8 @@ mod tests {
         assert!(combined.scan_in_progress);
         assert_eq!(combined.main_chat_proxy_turns, vec![first, second]);
         assert_eq!(combined.unready_turns, vec![unready]);
+        assert_eq!(combined.interrupted_turns, vec![interrupted]);
+        assert_eq!(combined.unloaded_failure_turns, vec![unloaded_failure]);
         assert_eq!(combined.conflicting_thread_ids, vec!["thread-1"]);
     }
 
@@ -2332,6 +2383,19 @@ mod tests {
                 "unready turn",
                 Some(NativeUsageLimitSnapshot {
                     unready_turns: vec![UnreadyUsageLimitTurn {
+                        thread_id: ticket.thread_id.clone(),
+                        turn_id: ticket.turn_id.clone(),
+                        read_at_ms: ticket.observed_at_ms + 1,
+                    }],
+                    ..otherwise_absent()
+                }),
+                true,
+                true,
+            ),
+            (
+                "interrupted turn",
+                Some(NativeUsageLimitSnapshot {
+                    interrupted_turns: vec![UnreadyUsageLimitTurn {
                         thread_id: ticket.thread_id.clone(),
                         turn_id: ticket.turn_id.clone(),
                         read_at_ms: ticket.observed_at_ms + 1,
@@ -3321,6 +3385,29 @@ mod tests {
             &mut inner,
             &observation
         ));
+    }
+
+    #[test]
+    fn renderer_observation_message_names_native_pending_work_separately() {
+        let mut observation = RendererTargetsObservation {
+            installed_target_urls: vec!["renderer".into()],
+            picker_ready_target_count: 0,
+            picker_status: CodexModelPickerReadiness::Pending,
+            picker_diagnostics: Some(CodexModelPickerDiagnosticsCounts {
+                picker_observer_count: 1,
+                success_observer_count: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let message = renderer_observation_message(&observation);
+        assert!(message.contains("查询已完成读取"));
+        assert!(message.contains("原生菜单可见性和所有权状态"));
+        assert!(!message.contains("继续检查查询状态"));
+
+        observation.picker_verification_issues = vec!["observer_pending".into()];
+        let message = renderer_observation_message(&observation);
+        assert!(message.contains("继续检查查询状态"));
     }
 
     #[test]

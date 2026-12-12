@@ -75,10 +75,12 @@ pub(crate) fn compile_provider_probe_candidate_for_model(
     let provider_id = string_field(&provider.settings_config, &["codexRouterParentProviderId"])
         .unwrap_or(provider.id.as_str());
     let route_id = string_field(&provider.settings_config, &["codexResolvedRouteId"]);
-    let request_policy = CodexThirdPartyRequestPolicy::compile_for_model(
+    // Receipt validation and rebinding must reproduce the exact credential used
+    // by the probe without taking a turn in live request rotation.
+    let request_policy = CodexThirdPartyRequestPolicy::compile_for_protocol_probe(
         provider,
-        Some(&public_model),
-        Some(&upstream_model),
+        &public_model,
+        &upstream_model,
     )
     .map_err(|error| error.to_string())?;
 
@@ -131,7 +133,11 @@ pub(crate) fn router_probe_candidates_from_compiled(
         {
             continue;
         }
-        candidates.push(compile_provider_probe_candidate(&effective)?);
+        candidates.push(compile_provider_probe_candidate_for_model(
+            &effective,
+            model.visible_model.clone(),
+            model.upstream_model.clone(),
+        )?);
     }
     Ok(candidates)
 }

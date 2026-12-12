@@ -14,6 +14,66 @@ use std::{
 const BODY_LIMIT: usize = 64 * 1024;
 const FILE_LIMIT: u64 = 2 * 1024 * 1024;
 
+/// A frame larger than the buffer can be inspected before its closing brace
+/// arrives. Only an anchored first `type` field counts: terminal-looking text
+/// inside a model payload must never be mistaken for SSE event metadata.
+fn has_anchored_terminal_type(data: &str) -> bool {
+    let mut rest = data.trim_start();
+    if !rest.starts_with('{') {
+        return false;
+    }
+    rest = rest[1..].trim_start();
+    let prefix = rest.chars().take(64).collect::<String>();
+    let compact = prefix
+        .chars()
+        .filter(|character| !character.is_ascii_whitespace())
+        .collect::<String>();
+    [
+        "\"type\":\"message_stop\"",
+        "\"type\":\"response.completed\"",
+        "\"type\":\"response.done\"",
+        "\"type\":\"response.incomplete\"",
+    ]
+    .iter()
+    .any(|marker| compact.starts_with(marker))
+}
+
+fn oversized_frame_has_terminal_data(buffer: &str) -> bool {
+    for line in buffer.lines() {
+        let Some(data) = super::sse::strip_sse_field(line, "data") else {
+            continue;
+        };
+        let data = data.trim();
+        if data == "[DONE]" {
+            return true;
+        }
+        // Inspect the whole bounded frame as JSON rather than substring-matching
+        // raw payload text. A long answer can legitimately print a terminal-looking
+        // JSON literal, and a real terminal marker can appear after the first few
+        // kilobytes of a single data frame. The buffered body is already bounded,
+        // so this parse stays bounded per oversized frame.
+        let Ok(value) = serde_json::from_str::<Value>(data) else {
+            if has_anchored_terminal_type(data) {
+                return true;
+            }
+            continue;
+        };
+        if value
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|event| {
+                matches!(
+                    event,
+                    "message_stop" | "response.completed" | "response.done" | "response.incomplete"
+                )
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Clone)]
 pub(crate) struct Context(Value);
 
@@ -99,17 +159,11 @@ fn write_record(root: &Path, record: &Value, limit: u64) -> std::io::Result<()> 
     let mut bytes = serde_json::to_vec(record)?;
     bytes.push(b'\n');
     if path.metadata().map(|meta| meta.len()).unwrap_or(0) + bytes.len() as u64 > limit {
-        let oldest = root.join("proxy-errors.2.jsonl");
-        if oldest.exists() {
-            std::fs::remove_file(&oldest)?;
-        }
-        let previous = root.join("proxy-errors.1.jsonl");
-        if previous.exists() {
-            std::fs::rename(&previous, &oldest)?;
-        }
-        if path.exists() {
-            std::fs::rename(&path, &previous)?;
-        }
+        crate::rotation::rotate_with_backups(
+            &root.join("proxy-errors.jsonl"),
+            2,
+            crate::rotation::jsonl_backup_path,
+        )?;
     }
     let mut options = std::fs::OpenOptions::new();
     options.append(true).create(true);
@@ -409,12 +463,13 @@ impl Observer {
                                     | "response.done"
                                     | "response.incomplete"
                             )
-                        });
+                        })
+                        || oversized_frame_has_terminal_data(&buffer);
                     self.skipping = true;
-                    events.push(self.evidence(
-                        "sse_inspection_limit",
-                        json!({"body":null,"limit":BODY_LIMIT}),
-                    ));
+                    // A bounded inspector hitting its limit on a successful
+                    // stream is normal, not a proxy error. Discard the oversized
+                    // frame without journaling a notice: a fixed `body:null`
+                    // record added for every long answer drowns out real errors.
                 }
                 // Discard this event without repeatedly journaling its body
                 // chunks. Keep only a possible delimiter prefix so a split
@@ -802,7 +857,7 @@ mod tests {
     }
 
     #[test]
-    fn journal_reports_one_limit_per_oversized_event_and_keeps_scanning() {
+    fn journal_discards_oversized_events_without_a_limit_notice_and_keeps_scanning() {
         let mut observer = observer(200, "text/event-stream");
         let oversized = format!("data: {{\"delta\":\"{}\"}}\n\n", "x".repeat(BODY_LIMIT * 4));
         let mut records = Vec::new();
@@ -810,21 +865,16 @@ mod tests {
             records.extend(observer.feed(bytes));
             assert!(observer.buffer.len() <= BODY_LIMIT);
         }
-        assert_eq!(
-            records
-                .iter()
-                .filter(|record| record["kind"] == "sse_inspection_limit")
-                .count(),
-            1
+        // Before the fix this produced `sse_inspection_limit` records for every
+        // oversized successful answer, which made up ~84% of the error journal.
+        assert!(
+            records.is_empty(),
+            "bounded inspection must not journal a non-error notice: {records:?}"
         );
         records.extend(observer.feed(oversized.as_bytes()));
-        assert_eq!(
-            records
-                .iter()
-                .filter(|record| record["kind"] == "sse_inspection_limit")
-                .count(),
-            2,
-            "each distinct oversized event must retain its own diagnostic"
+        assert!(
+            records.is_empty(),
+            "a second oversized event must stay silent too: {records:?}"
         );
         records.extend(
             observer
@@ -869,11 +919,10 @@ mod tests {
             observer.delimiter_search_bytes,
             oversized.len() + tail.len()
         );
-        assert_eq!(records.len(), 2);
-        assert_eq!(records[0]["kind"], "sse_inspection_limit");
-        assert_eq!(records[1]["kind"], "upstream_sse_error");
-        assert!(records[1].to_string().contains("café"));
-        assert!(!records[1].to_string().contains("fixture-secret"));
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["kind"], "upstream_sse_error");
+        assert!(records[0].to_string().contains("café"));
+        assert!(!records[0].to_string().contains("fixture-secret"));
     }
 
     #[test]
@@ -928,6 +977,54 @@ mod tests {
         observer.feed(oversized.as_bytes());
         assert!(!observer.terminal);
         assert_eq!(observer.finish(None)[0]["kind"], "sse_eof_without_terminal");
+    }
+
+    #[test]
+    fn journal_recognizes_oversized_terminal_data_without_an_event_field() {
+        let mut observer = observer(200, "text/event-stream");
+        let oversized = format!(
+            "data: {{\"type\":\"response.completed\",\"output\":\"{}\"}}\n\n",
+            "x".repeat(BODY_LIMIT * 2)
+        );
+        for chunk in oversized.as_bytes().chunks(8192) {
+            observer.feed(chunk);
+        }
+        assert!(observer.terminal);
+        assert!(observer.finish(None).is_empty());
+    }
+
+    #[test]
+    fn oversized_delta_text_does_not_prove_a_terminal_event() {
+        let mut observer = observer(200, "text/event-stream");
+        let oversized = format!(
+            "data: {{\"type\":\"response.output_text.delta\",\"delta\":\"{}\"}}\n\n",
+            "the model wrote \\\"type\\\":\\\"response.completed\\\" literally ".repeat(100)
+        );
+        for chunk in oversized.as_bytes().chunks(8192) {
+            observer.feed(chunk);
+        }
+        assert!(
+            !observer.terminal,
+            "payload text containing a terminal-looking literal is not an event"
+        );
+        assert_eq!(observer.finish(None)[0]["kind"], "sse_eof_without_terminal");
+    }
+
+    #[test]
+    fn oversized_terminal_data_after_the_old_prefix_cutoff_is_still_recognized() {
+        let mut observer = observer(200, "text/event-stream");
+        let oversized = format!(
+            "data: {{\"output\":\"{}\",\"type\":\"response.completed\"}}\n\n",
+            "x".repeat(8192)
+        );
+        for chunk in oversized.as_bytes().chunks(8192) {
+            observer.feed(chunk);
+        }
+        assert!(
+            observer.terminal,
+            "terminal marker after 4096 characters was missed"
+        );
+        assert!(observer.finish(None).is_empty());
     }
 
     #[test]

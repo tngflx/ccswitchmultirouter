@@ -1,111 +1,58 @@
-import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  AlertTriangle,
-  CheckCircle2,
-  CircleX,
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import {
+  Activity,
   Clock3,
   DatabaseZap,
-  Info,
   RefreshCw,
   Save,
   ShieldCheck,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import {
+  CockpitDashboard,
+  type CockpitWatchdogOptions,
+} from "@/components/cockpit/CockpitDashboard";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { useRequestHealthOverview } from "@/hooks/useRequestHealthDiagnostics";
 import { proxyApi } from "@/lib/api/proxy";
 import { settingsApi } from "@/lib/api/settings";
 import { cn } from "@/lib/utils";
 import type {
   OpenAIResponsesContractStatus,
   RequestHealthConfig,
-  RequestHealthDiagnostic,
-  RequestHealthFinding,
   RequestHealthSnapshot,
+  ThroughputMinutes,
 } from "@/types/proxy";
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function bytes(value: number): string {
-  if (value < 1024) return `${value} B`;
-  return `${(value / 1024).toFixed(1)} KB`;
-}
-
-type DiagnosticSeverity = "error" | "warning" | "info" | "healthy";
-
-function findingSeverity(finding: RequestHealthFinding): DiagnosticSeverity {
-  if (finding.severity === "error" || finding.severity === "info") {
-    return finding.severity;
-  }
-  return "warning";
-}
-
-function diagnosticSeverity(
-  diagnostic: RequestHealthDiagnostic,
-): DiagnosticSeverity {
-  const findings = diagnostic.anomaly
-    ? [...diagnostic.findings, diagnostic.anomaly]
-    : diagnostic.findings;
-  if (
-    diagnostic.blocked ||
-    diagnostic.tokenLimitExceeded ||
-    findings.some((finding) => findingSeverity(finding) === "error")
-  ) {
-    return "error";
-  }
-  if (
-    diagnostic.thresholdExceeded ||
-    findings.some((finding) => findingSeverity(finding) === "warning")
-  ) {
-    return "warning";
-  }
-  return findings.length > 0 ? "info" : "healthy";
-}
-
-function findingHelpKey(code: string): string {
-  switch (code) {
-    case "responses_field_type":
-      return "settings.requestHealth.findingHelp.schema";
-    case "undeclared_tool_choice":
-    case "tool_choice_without_tools":
-    case "undeclared_web_search_history":
-      return "settings.requestHealth.findingHelp.tools";
-    case "orphaned_tool_output":
-    case "duplicate_tool_call_id":
-    case "conversation_previous_response_conflict":
-    case "additional_tools_role":
-    case "compaction_trigger_not_last":
-      return "settings.requestHealth.findingHelp.history";
-    case "responses_unverified_extension":
-      return "settings.requestHealth.findingHelp.extension";
-    case "large_request":
-    case "large_history_item":
-    case "codex_input_token_limit":
-    case "sustained_request_growth":
-    case "sustained_uncached_input_growth":
-      return "settings.requestHealth.findingHelp.size";
-    default:
-      return "settings.requestHealth.findingHelp.general";
-  }
-}
-
-function findingClass(severity: DiagnosticSeverity): string {
-  if (severity === "error") return "text-red-800 dark:text-red-200";
-  if (severity === "warning") return "text-amber-700 dark:text-amber-300";
-  return "text-muted-foreground";
+function lastContractCheck(
+  contract: OpenAIResponsesContractStatus | undefined,
+): string | null {
+  return contract?.latestCheckFailure?.checkedAt ?? contract?.checkedAt ?? null;
 }
 
 function newerContract(
   current: OpenAIResponsesContractStatus | undefined,
   incoming: OpenAIResponsesContractStatus,
 ): OpenAIResponsesContractStatus {
+  const currentCheck = lastContractCheck(current);
+  const incomingCheck = lastContractCheck(incoming);
   if (
-    current?.checkedAt &&
-    (!incoming.checkedAt ||
-      Date.parse(current.checkedAt) > Date.parse(incoming.checkedAt))
+    current &&
+    currentCheck &&
+    (!incomingCheck || Date.parse(currentCheck) > Date.parse(incomingCheck))
   ) {
     return current;
   }
@@ -133,25 +80,53 @@ export function RequestHealthPanel({
   isRefreshing,
   loadError,
   onRefresh,
+  onOpenStatus,
   onSaved,
   onSaveConfig,
   onSetEnabled,
+  retryActivity,
+  codexCompatibility,
+  codexStorageHygiene,
+  codexAgentActivity,
+  codexGuidelineSignals,
+  agentsTemplate,
+  codexAgentActivityLoading,
+  watchdog,
+  watchdogLoading,
   mode = "full",
 }: {
   snapshot?: RequestHealthSnapshot;
   isRefreshing: boolean;
   loadError?: string | null;
   onRefresh: () => void;
+  onOpenStatus?: () => void;
   onSaved?: (config: RequestHealthConfig) => void;
   onSaveConfig?: (
     config: RequestHealthConfig,
   ) => Promise<RequestHealthConfig | null>;
   onSetEnabled?: (enabled: boolean) => Promise<RequestHealthConfig>;
+  retryActivity?: ReactNode;
+  codexCompatibility?: ReactNode;
+  codexStorageHygiene?: ReactNode;
+  codexAgentActivity?: ReactNode;
+  codexGuidelineSignals?: ReactNode;
+  agentsTemplate?: ReactNode;
+  codexAgentActivityLoading?: boolean;
+  watchdog?: CockpitWatchdogOptions;
+  watchdogLoading?: boolean;
   mode?: "full" | "settings" | "status";
 }) {
   const { t } = useTranslation();
   const showSettings = mode !== "status";
   const showStatus = mode !== "settings";
+  const [throughputMinutes, setThroughputMinutes] =
+    useState<ThroughputMinutes>(1);
+  const overview = useRequestHealthOverview(showStatus, throughputMinutes);
+  const isRefreshingStatus =
+    isRefreshing ||
+    overview.isRefreshing ||
+    Boolean(watchdogLoading) ||
+    Boolean(codexAgentActivityLoading);
   const [draft, setDraft] = useState<RequestHealthConfig | null>(null);
   const [thresholdKb, setThresholdKb] = useState("");
   const [maxTokens, setMaxTokens] = useState("");
@@ -166,6 +141,7 @@ export function RequestHealthPanel({
   const [contractActionError, setContractActionError] = useState<string | null>(
     null,
   );
+  const contractTitleId = useId();
   const saving = useRef(false);
   const settingEnabled = useRef(false);
   const editVersion = useRef(0);
@@ -207,13 +183,13 @@ export function RequestHealthPanel({
   useEffect(() => {
     if (snapshot?.contract) {
       const incoming = snapshot.contract;
+      const incomingCheck = lastContractCheck(incoming);
       setContract((current) => newerContract(current, incoming));
       if (
         !checkingContract.current &&
-        incoming.checkedAt &&
+        incomingCheck &&
         (!contractCheckBaseline.current ||
-          Date.parse(incoming.checkedAt) >
-            Date.parse(contractCheckBaseline.current))
+          Date.parse(incomingCheck) > Date.parse(contractCheckBaseline.current))
       ) {
         setContractActionError(null);
       }
@@ -332,7 +308,7 @@ export function RequestHealthPanel({
   async function checkContract() {
     if (checkingContract.current) return;
     checkingContract.current = true;
-    contractCheckBaseline.current = contract?.checkedAt ?? null;
+    contractCheckBaseline.current = lastContractCheck(contract);
     setIsCheckingContract(true);
     setContractActionError(null);
     try {
@@ -346,39 +322,19 @@ export function RequestHealthPanel({
     }
   }
 
-  const diagnostics =
-    snapshot?.config.enabled === true ? (snapshot?.diagnostics ?? []) : [];
-  const latest = diagnostics[0];
-  const latestAnomaly = latest?.anomaly;
-  const latestFindings = latest
-    ? latestAnomaly &&
-      !latest.findings.some(
-        (finding) =>
-          finding.code === latestAnomaly.code &&
-          finding.detail === latestAnomaly.detail,
-      )
-      ? [...latest.findings, latestAnomaly]
-      : latest.findings
-    : [];
-  const latestSeverity = latest ? diagnosticSeverity(latest) : "healthy";
-  const hasErrors = diagnostics.some(
-    (item) => diagnosticSeverity(item) === "error",
-  );
-  const hasWarnings = diagnostics.some((item) =>
-    ["error", "warning"].includes(diagnosticSeverity(item)),
-  );
-  const severityLabel = {
-    error: t("settings.requestHealth.severityError"),
-    warning: t("settings.requestHealth.severityWarning"),
-    info: t("settings.requestHealth.severityInfo"),
-    healthy: t("settings.requestHealth.severityHealthy"),
-  };
-  const ratio = latest
-    ? Math.min(1, latest.optimizedBytes / Math.max(1, latest.thresholdBytes))
-    : 0;
-  const contractStatus = contractActionError
-    ? "check_failed"
-    : (contract?.status ?? "not_checked");
+  const contractStatus =
+    contractActionError &&
+    contract?.status !== "up_to_date" &&
+    contract?.status !== "drift_detected"
+      ? "check_failed"
+      : contract?.status;
+  const contractFailure =
+    contractActionError ??
+    contract?.latestCheckFailure?.error ??
+    contract?.error;
+  const contractFailureCheckedAt = contractActionError
+    ? null
+    : contract?.latestCheckFailure?.checkedAt;
   const contractStatusLabel =
     contractStatus === "up_to_date"
       ? t("settings.requestHealth.contractStatusCurrent")
@@ -394,42 +350,187 @@ export function RequestHealthPanel({
         ? "border-amber-300/70 bg-amber-50/70 text-amber-900 dark:border-amber-700/50 dark:bg-amber-950/20 dark:text-amber-100"
         : "border-border bg-background/50 text-muted-foreground";
 
-  return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-start justify-between gap-3 rounded-md border border-cyan-200/70 bg-cyan-50/50 p-4 dark:border-cyan-800/50 dark:bg-cyan-950/20">
+  const responsesContract = (
+    <section
+      aria-labelledby={contractTitleId}
+      className="rounded-lg border border-border bg-card p-4"
+    >
+      <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="flex min-w-0 items-start gap-3">
-          <ShieldCheck className="mt-0.5 h-6 w-6 shrink-0 text-cyan-600 dark:text-cyan-300" />
-          <div>
-            <h4 className="text-sm font-semibold">
-              {mode === "settings"
-                ? t("settings.tabRequestHealthSettings")
-                : t("settings.requestHealth.title")}
-            </h4>
+          <ShieldCheck
+            className="mt-0.5 h-5 w-5 shrink-0 text-primary"
+            aria-hidden
+          />
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h4 id={contractTitleId} className="text-sm font-semibold">
+                {t("settings.requestHealth.contractTitle")}
+              </h4>
+              {contractStatus && (
+                <Badge
+                  role="status"
+                  variant="outline"
+                  className={cn("border", contractStatusClass)}
+                >
+                  {contractStatusLabel}
+                </Badge>
+              )}
+            </div>
             <p className="mt-1 max-w-3xl text-xs leading-relaxed text-muted-foreground">
-              {t("settings.requestHealth.description")}
+              {t("settings.requestHealth.contractDescription")}
             </p>
-            {mode === "settings" ? (
-              <p className="mt-2 text-xs text-muted-foreground">
-                {t("settings.requestHealth.statusLocation")}
-              </p>
-            ) : null}
           </div>
         </div>
-        <div className="flex gap-2">
-          {showStatus ? (
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={onRefresh}
-              disabled={isRefreshing}
-            >
-              <RefreshCw
-                className={cn("mr-2 h-4 w-4", isRefreshing && "animate-spin")}
-              />
-              {t("settings.requestHealth.refresh")}
-            </Button>
-          ) : null}
-          {showSettings ? (
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          onClick={() => void checkContract()}
+          disabled={isCheckingContract}
+        >
+          <RefreshCw
+            className={cn("h-4 w-4", isCheckingContract && "animate-spin")}
+            aria-hidden
+          />
+          {t("settings.requestHealth.contractCheck")}
+        </Button>
+      </div>
+      {contract ? (
+        <div className="mt-3 grid gap-2 text-xs sm:grid-cols-2">
+          <div className="rounded-md border border-border/70 px-3 py-2">
+            <div className="text-muted-foreground">
+              {t("settings.requestHealth.contractSnapshot")}
+            </div>
+            <div className="mt-1 font-medium">
+              v{contract.version} · {contract.verifiedAt}
+            </div>
+          </div>
+          <div className="rounded-md border border-border/70 px-3 py-2">
+            <div className="text-muted-foreground">
+              {t(
+                contract.latestCheckFailure
+                  ? "settings.requestHealth.contractLastConclusiveCheck"
+                  : "settings.requestHealth.contractLastChecked",
+              )}
+            </div>
+            <div className="mt-1 flex items-center gap-1 font-medium">
+              <Clock3 className="h-3.5 w-3.5 text-muted-foreground" />
+              {contract.checkedAt ??
+                t("settings.requestHealth.contractNeverChecked")}
+            </div>
+          </div>
+          <div className="rounded-md border border-border/70 px-3 py-2 sm:col-span-2">
+            <div className="text-muted-foreground">
+              {t("settings.requestHealth.contractCoverage")}
+            </div>
+            <div className="mt-1">{contract.coverage}</div>
+            <div className="mt-2 break-all font-mono text-[11px] text-muted-foreground">
+              {contract.source}
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div role="status" className="mt-3 text-xs text-muted-foreground">
+          {t(
+            isRefreshing
+              ? "settings.requestHealth.contractLoading"
+              : "settings.requestHealth.contractUnavailable",
+          )}
+        </div>
+      )}
+      {contract?.changedSections.length ? (
+        <div
+          role="alert"
+          className="mt-3 rounded-md border border-amber-300/70 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-700/50 dark:bg-amber-950/20 dark:text-amber-100"
+        >
+          <div className="font-semibold">
+            {t("settings.requestHealth.contractChanged")}
+          </div>
+          <div className="mt-1">{contract.changedSections.join(", ")}</div>
+        </div>
+      ) : null}
+      {contractStatus === "drift_detected" ? (
+        <p className="mt-3 text-xs leading-relaxed text-muted-foreground">
+          {t("settings.requestHealth.contractDriftHelp")}
+        </p>
+      ) : null}
+      {contractStatus === "drift_detected" && contract?.declarationChanges ? (
+        <details className="mt-3 rounded-md border border-border/70 px-3 py-2 text-xs">
+          <summary className="cursor-pointer font-medium">
+            {t("settings.requestHealth.contractDeclarationDiff", {
+              added: contract.declarationChanges.addedCount,
+              removed: contract.declarationChanges.removedCount,
+            })}
+          </summary>
+          <p className="mt-2 text-muted-foreground">
+            {t("settings.requestHealth.contractDiffScope")}
+          </p>
+          <div className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-all font-mono text-[11px]">
+            {[
+              ...contract.declarationChanges.removed.map((line) => `- ${line}`),
+              ...contract.declarationChanges.added.map((line) => `+ ${line}`),
+            ].map((line, index) => (
+              <div key={index}>{line}</div>
+            ))}
+          </div>
+        </details>
+      ) : null}
+      {contractFailure || contractStatus === "check_failed" ? (
+        <div
+          role="alert"
+          className="mt-3 space-y-1 rounded-md border border-amber-300/70 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-700/50 dark:bg-amber-950/20 dark:text-amber-100"
+        >
+          <div className="flex flex-wrap items-center gap-x-2">
+            <span className="font-semibold">
+              {t("settings.requestHealth.contractLatestCheckFailed")}
+            </span>
+            {contractFailureCheckedAt && (
+              <time dateTime={contractFailureCheckedAt}>
+                {contractFailureCheckedAt}
+              </time>
+            )}
+          </div>
+          {contractFailure && <div>{contractFailure}</div>}
+          <p>{t("settings.requestHealth.contractFailureHelp")}</p>
+        </div>
+      ) : null}
+    </section>
+  );
+
+  return (
+    <div className="space-y-4">
+      {showSettings && (
+        <div className="flex flex-wrap items-start justify-between gap-3 rounded-md border border-cyan-200/70 bg-cyan-50/50 p-4 dark:border-cyan-800/50 dark:bg-cyan-950/20">
+          <div className="flex min-w-0 items-start gap-3">
+            <ShieldCheck className="mt-0.5 h-6 w-6 shrink-0 text-cyan-600 dark:text-cyan-300" />
+            <div>
+              <h4 className="text-sm font-semibold">
+                {mode === "settings"
+                  ? t("settings.tabRequestHealthSettings")
+                  : t("settings.requestHealth.title")}
+              </h4>
+              <p className="mt-1 max-w-3xl text-xs leading-relaxed text-muted-foreground">
+                {t("settings.requestHealth.description")}
+              </p>
+              {mode === "settings" && !onOpenStatus ? (
+                <p className="mt-2 text-xs text-muted-foreground">
+                  {t("settings.requestHealth.statusLocation")}
+                </p>
+              ) : null}
+            </div>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {mode === "settings" && onOpenStatus && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={onOpenStatus}
+              >
+                <Activity className="mr-2 h-4 w-4" aria-hidden="true" />
+                {t("settings.requestHealth.openDashboard")}
+              </Button>
+            )}
             <Button
               size="sm"
               onClick={() => void save()}
@@ -440,11 +541,11 @@ export function RequestHealthPanel({
               <Save className="mr-2 h-4 w-4" />
               {t("settings.requestHealth.save")}
             </Button>
-          ) : null}
+          </div>
         </div>
-      </div>
+      )}
 
-      {loadError ? (
+      {loadError && showSettings ? (
         <div
           role="alert"
           className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-red-300/70 bg-red-50 px-3 py-2 text-xs text-red-800 dark:border-red-700/50 dark:bg-red-950/20 dark:text-red-200"
@@ -654,259 +755,45 @@ export function RequestHealthPanel({
       ) : null}
 
       {showStatus ? (
-        <section className="rounded-md border border-border bg-background/50 p-4">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div className="flex min-w-0 items-start gap-3">
-              <ShieldCheck className="mt-0.5 h-5 w-5 shrink-0 text-cyan-600 dark:text-cyan-300" />
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-2">
-                  <h4 className="text-sm font-semibold">
-                    {t("settings.requestHealth.contractTitle")}
-                  </h4>
-                  <Badge
-                    variant="outline"
-                    className={cn("border", contractStatusClass)}
-                  >
-                    {contractStatusLabel}
-                  </Badge>
-                </div>
-                <p className="mt-1 max-w-3xl text-xs leading-relaxed text-muted-foreground">
-                  {t("settings.requestHealth.contractDescription")}
-                </p>
-              </div>
-            </div>
+        <CockpitDashboard
+          overview={overview.data}
+          overviewRefreshing={overview.isRefreshing}
+          overviewFailed={overview.failed}
+          throughputMinutes={throughputMinutes}
+          onThroughputMinutesChange={setThroughputMinutes}
+          snapshot={snapshot}
+          observationsRefreshing={isRefreshing}
+          observationsFailed={!!loadError}
+          retryActivity={retryActivity}
+          codexCompatibility={codexCompatibility}
+          codexStorageHygiene={codexStorageHygiene}
+          codexAgentActivity={codexAgentActivity}
+          codexGuidelineSignals={codexGuidelineSignals}
+          agentsTemplate={agentsTemplate}
+          responsesContract={responsesContract}
+          watchdog={watchdog}
+          actions={
             <Button
+              type="button"
               size="sm"
               variant="outline"
-              onClick={() => void checkContract()}
-              disabled={isCheckingContract}
+              onClick={() => {
+                onRefresh();
+                void overview.refresh();
+              }}
+              disabled={isRefreshingStatus}
             >
               <RefreshCw
-                className={cn("h-4 w-4", isCheckingContract && "animate-spin")}
-              />
-              {t("settings.requestHealth.contractCheck")}
-            </Button>
-          </div>
-          {contract ? (
-            <div className="mt-3 grid gap-2 text-xs sm:grid-cols-2">
-              <div className="rounded-md border border-border/70 px-3 py-2">
-                <div className="text-muted-foreground">
-                  {t("settings.requestHealth.contractSnapshot")}
-                </div>
-                <div className="mt-1 font-medium">
-                  v{contract.version} · {contract.verifiedAt}
-                </div>
-              </div>
-              <div className="rounded-md border border-border/70 px-3 py-2">
-                <div className="text-muted-foreground">
-                  {t("settings.requestHealth.contractLastChecked")}
-                </div>
-                <div className="mt-1 flex items-center gap-1 font-medium">
-                  <Clock3 className="h-3.5 w-3.5 text-muted-foreground" />
-                  {contract.checkedAt ??
-                    t("settings.requestHealth.contractNeverChecked")}
-                </div>
-              </div>
-              <div className="rounded-md border border-border/70 px-3 py-2 sm:col-span-2">
-                <div className="text-muted-foreground">
-                  {t("settings.requestHealth.contractCoverage")}
-                </div>
-                <div className="mt-1">{contract.coverage}</div>
-                <div className="mt-2 break-all font-mono text-[11px] text-muted-foreground">
-                  {contract.source}
-                </div>
-              </div>
-            </div>
-          ) : (
-            <div className="mt-3 text-xs text-muted-foreground">
-              {t("settings.requestHealth.contractLoading")}
-            </div>
-          )}
-          {contract?.changedSections.length ? (
-            <div
-              role="alert"
-              className="mt-3 rounded-md border border-amber-300/70 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-700/50 dark:bg-amber-950/20 dark:text-amber-100"
-            >
-              <div className="font-semibold">
-                {t("settings.requestHealth.contractChanged")}
-              </div>
-              <div className="mt-1">{contract.changedSections.join(", ")}</div>
-            </div>
-          ) : null}
-          {contractStatus === "drift_detected" ||
-          contractStatus === "check_failed" ? (
-            <p className="mt-3 text-xs leading-relaxed text-muted-foreground">
-              {t(
-                contractStatus === "drift_detected"
-                  ? "settings.requestHealth.contractDriftHelp"
-                  : "settings.requestHealth.contractFailureHelp",
-              )}
-            </p>
-          ) : null}
-          {contractStatus === "drift_detected" &&
-          contract?.declarationChanges ? (
-            <details className="mt-3 rounded-md border border-border/70 px-3 py-2 text-xs">
-              <summary className="cursor-pointer font-medium">
-                {t("settings.requestHealth.contractDeclarationDiff", {
-                  added: contract.declarationChanges.addedCount,
-                  removed: contract.declarationChanges.removedCount,
-                })}
-              </summary>
-              <p className="mt-2 text-muted-foreground">
-                {t("settings.requestHealth.contractDiffScope")}
-              </p>
-              <div className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-all font-mono text-[11px]">
-                {[
-                  ...contract.declarationChanges.removed.map(
-                    (line) => `- ${line}`,
-                  ),
-                  ...contract.declarationChanges.added.map(
-                    (line) => `+ ${line}`,
-                  ),
-                ].map((line, index) => (
-                  <div key={index}>{line}</div>
-                ))}
-              </div>
-            </details>
-          ) : null}
-          {contract?.error || contractActionError ? (
-            <div
-              role="alert"
-              className="mt-3 rounded-md border border-red-300/70 bg-red-50 px-3 py-2 text-xs text-red-800 dark:border-red-700/50 dark:bg-red-950/20 dark:text-red-200"
-            >
-              {contractActionError ?? contract?.error}
-            </div>
-          ) : null}
-        </section>
-      ) : null}
-
-      {showStatus && hasWarnings ? (
-        <div
-          role="status"
-          className={cn(
-            "flex items-start gap-2 rounded-md border px-3 py-3 text-sm",
-            hasErrors
-              ? "border-red-300/70 bg-red-50 text-red-800 dark:border-red-700/50 dark:bg-red-950/20 dark:text-red-200"
-              : "border-amber-300/60 bg-amber-50 text-amber-900 dark:border-amber-700/50 dark:bg-amber-950/20 dark:text-amber-100",
-          )}
-        >
-          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-          {t("settings.requestHealth.historyWarning")}
-        </div>
-      ) : null}
-
-      {showStatus && latest ? (
-        <div className="space-y-3 rounded-md border border-border bg-background/50 p-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-sm font-semibold">
-              <span role="img" aria-label={severityLabel[latestSeverity]}>
-                {latestSeverity === "error" ? (
-                  <CircleX className="h-4 w-4 text-red-600 dark:text-red-300" />
-                ) : latestSeverity === "warning" ? (
-                  <AlertTriangle className="h-4 w-4 text-amber-500" />
-                ) : latestSeverity === "info" ? (
-                  <Info className="h-4 w-4 text-muted-foreground" />
-                ) : (
-                  <CheckCircle2 className="h-4 w-4 text-emerald-500" />
+                className={cn(
+                  "mr-2 size-4",
+                  isRefreshingStatus && "animate-spin",
                 )}
-              </span>
-              {latest.providerName} · {latest.model}
-            </div>
-            <Badge variant="outline">{bytes(latest.optimizedBytes)}</Badge>
-          </div>
-          <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-            <div className="rounded-md border border-border p-3">
-              <div className="text-xs text-muted-foreground">
-                {t("settings.requestHealth.items")}
-              </div>
-              <div className="mt-1 font-semibold">{latest.itemCount}</div>
-            </div>
-            <div className="rounded-md border border-border p-3">
-              <div className="text-xs text-muted-foreground">
-                {t("settings.requestHealth.removed")}
-              </div>
-              <div className="mt-1 font-semibold">
-                {bytes(latest.bytesRemoved)}
-              </div>
-            </div>
-            <div className="rounded-md border border-border p-3">
-              <div className="text-xs text-muted-foreground">
-                {t("settings.requestHealth.estimatedInputTokens")}
-              </div>
-              <div className="mt-1 font-semibold">
-                {latest.estimatedInputTokens.toLocaleString()}
-              </div>
-            </div>
-            <div className="rounded-md border border-border p-3">
-              <div className="text-xs text-muted-foreground">
-                {t("settings.requestHealth.mediaBytes")}
-              </div>
-              <div className="mt-1 font-semibold">
-                {bytes(latest.mediaBytes)}
-              </div>
-            </div>
-          </div>
-          <div className="text-xs text-muted-foreground">
-            {bytes(latest.optimizedBytes)} / {bytes(latest.thresholdBytes)}
-          </div>
-          <div className="h-2 overflow-hidden rounded-full bg-muted">
-            <div
-              className={cn(
-                "h-full rounded-full",
-                ratio >= 1 ? "bg-amber-500" : "bg-cyan-500",
-              )}
-              style={{ width: `${Math.max(3, ratio * 100)}%` }}
-            />
-          </div>
-          {latestFindings.length > 0 ? (
-            <div className="space-y-1 text-xs">
-              {latestFindings.map((finding, index) => (
-                <div
-                  key={`${finding.code}-${index}`}
-                  className={findingClass(findingSeverity(finding))}
-                >
-                  <span className="mr-2 font-semibold">
-                    {severityLabel[findingSeverity(finding)]}
-                  </span>
-                  <strong>{finding.code}</strong>: {finding.detail}
-                  <p className="mt-1 leading-relaxed text-muted-foreground">
-                    {t(findingHelpKey(finding.code))}
-                  </p>
-                </div>
-              ))}
-            </div>
-          ) : null}
-        </div>
-      ) : showStatus ? (
-        <div className="rounded-md border border-dashed border-border p-4 text-sm text-muted-foreground">
-          {t("settings.requestHealth.empty")}
-        </div>
-      ) : null}
-
-      {showStatus && diagnostics.length > 0 ? (
-        <div className="rounded-md border border-border bg-background/50 p-3">
-          <div className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-            {t("settings.requestHealth.timeline")}
-          </div>
-          <div className="space-y-2">
-            {diagnostics.slice(0, 12).map((item) => (
-              <div
-                key={`${item.traceId ?? item.sessionId}-${item.generatedAt}`}
-                className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md border border-border/70 px-3 py-2 text-xs"
-              >
-                <span className="font-mono text-muted-foreground">
-                  {item.generatedAt}
-                </span>
-                <span className="font-medium">
-                  {item.providerName} · {item.model}
-                </span>
-                <span className="text-muted-foreground">
-                  {item.reviewAction ?? t("settings.requestHealth.actionNone")}
-                </span>
-              </div>
-            ))}
-          </div>
-        </div>
+                aria-hidden="true"
+              />
+              {t("settings.requestHealth.refresh")}
+            </Button>
+          }
+        />
       ) : null}
     </div>
   );

@@ -73,7 +73,11 @@ impl Profile {
                 return Err(missing());
             }
         }
-        if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") || !checked_file(&path)? {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        if !(name.ends_with(".jsonl") || name.ends_with(".jsonl.zst")) || !checked_file(&path)? {
             return Err(missing());
         }
         let expected = canonical_root.join(relative);
@@ -274,7 +278,10 @@ fn latest_history_db(directory: &Path) -> Option<PathBuf> {
 }
 
 fn wanted_rollout_id<'a>(name: &'a str, wanted: &HashSet<&str>) -> Option<&'a str> {
-    let body = name.strip_prefix("rollout-")?.strip_suffix(".jsonl")?;
+    let body = name
+        .strip_prefix("rollout-")?
+        .strip_suffix(".jsonl.zst")
+        .or_else(|| name.strip_prefix("rollout-")?.strip_suffix(".jsonl"))?;
     if body.len() != 56 || !wanted.contains(body.get(20..)?) {
         return None;
     }

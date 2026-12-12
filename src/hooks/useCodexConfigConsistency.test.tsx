@@ -76,6 +76,27 @@ const repairablePreflight: CodexRuntimeRefreshPreflight = {
   },
 };
 
+const rendererReady: Awaited<
+  ReturnType<typeof proxyApi.unlockCodexModelPicker>
+> = {
+  attemptedPorts: [9229],
+  debugPort: 9229,
+  targetId: "renderer",
+  targetTitle: "ChatGPT",
+  targetUrl: "app://-/index.html",
+  modelCount: 1,
+  modelNames: ["qwen3.8"],
+  injected: true,
+  launched: false,
+  codexExecutable: "ChatGPT.exe",
+  historySyncRequested: true,
+  historyCatalogComplete: true,
+  historyCatalogCount: 100,
+  allProviderHistoryPatched: true,
+  historyRefreshRequested: true,
+  message: "ready",
+};
+
 function enableFakePollTimers() {
   vi.useFakeTimers({
     toFake: [
@@ -89,7 +110,7 @@ function enableFakePollTimers() {
 }
 
 describe("useCodexConfigConsistency", () => {
-  it("deduplicates the startup event and fallback query by actual fingerprint", async () => {
+  it("deduplicates the startup event and fallback query for the same evidence", async () => {
     vi.mocked(codexConfigConsistencyApi.inspect).mockResolvedValue(drift);
     let onEvent: ((payload: CodexConfigConsistencyReport) => void) | undefined;
     vi.mocked(useTauriEvent).mockImplementation((name, handler) => {
@@ -105,6 +126,142 @@ describe("useCodexConfigConsistency", () => {
     expect(result.current.report).toEqual(drift);
     expect(codexConfigConsistencyApi.inspect).toHaveBeenCalledOnce();
   });
+
+  it("updates the displayed evidence when the desired config or provider changes and submits it", async () => {
+    const newProjection = { ...drift, expectedFingerprint: "new-expected" };
+    const newProvider = { ...newProjection, providerId: "new-router" };
+    vi.mocked(codexConfigConsistencyApi.inspect).mockResolvedValue(drift);
+    vi.mocked(codexConfigConsistencyApi.resolve).mockResolvedValueOnce(
+      consistent,
+    );
+    let onEvent: ((payload: CodexConfigConsistencyReport) => void) | undefined;
+    vi.mocked(useTauriEvent).mockImplementation((name, handler) => {
+      if (name === "codex-config-consistency") {
+        onEvent = handler as (payload: CodexConfigConsistencyReport) => void;
+      }
+    });
+
+    const { result } = renderHook(() => useCodexConfigConsistency());
+    await waitFor(() => expect(result.current.report).toEqual(drift));
+    act(() => onEvent?.(newProjection));
+    expect(result.current.report).toEqual(newProjection);
+    act(() => onEvent?.(newProvider));
+    expect(result.current.report).toEqual(newProvider);
+    act(() => onEvent?.(newProjection));
+    expect(result.current.report).toEqual(newProjection);
+
+    await act(async () => result.current.resolve("apply_ccsm"));
+
+    expect(codexConfigConsistencyApi.resolve).toHaveBeenCalledTimes(1);
+    expect(codexConfigConsistencyApi.resolve).toHaveBeenCalledWith(
+      newProjection,
+      "apply_ccsm",
+    );
+    expect(result.current.report).toBeNull();
+  });
+
+  it("refreshes the report when the backend rejects stale evidence without retrying the action", async () => {
+    const newProjection = { ...drift, expectedFingerprint: "new-expected" };
+    vi.mocked(codexConfigConsistencyApi.inspect)
+      .mockResolvedValue(drift)
+      .mockResolvedValueOnce(drift)
+      .mockResolvedValueOnce(newProjection);
+    vi.mocked(codexConfigConsistencyApi.resolve).mockRejectedValueOnce(
+      "无效输入: codex_config_consistency_stale_fingerprint",
+    );
+
+    const { result } = renderHook(() => useCodexConfigConsistency());
+    await waitFor(() => expect(result.current.report).toEqual(drift));
+
+    await act(async () => result.current.resolve("keep_codex"));
+
+    expect(codexConfigConsistencyApi.resolve).toHaveBeenCalledTimes(1);
+    expect(codexConfigConsistencyApi.resolve).toHaveBeenCalledWith(
+      drift,
+      "keep_codex",
+    );
+    expect(codexConfigConsistencyApi.inspect).toHaveBeenLastCalledWith(true);
+    expect(result.current.report).toEqual(newProjection);
+    expect(result.current.pending).toBe(false);
+    expect(result.current.error).toBeNull();
+  });
+
+  it("keeps a newer config event when an earlier background read completes", async () => {
+    const newer = { ...drift, expectedFingerprint: "new-expected" };
+    let finishPoll!: (report: CodexConfigConsistencyReport) => void;
+    vi.mocked(codexConfigConsistencyApi.inspect).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishPoll = resolve;
+        }),
+    );
+    let onEvent: ((payload: CodexConfigConsistencyReport) => void) | undefined;
+    vi.mocked(useTauriEvent).mockImplementation((name, handler) => {
+      if (name === "codex-config-consistency") {
+        onEvent = handler as (payload: CodexConfigConsistencyReport) => void;
+      }
+    });
+
+    const { result } = renderHook(() => useCodexConfigConsistency());
+    act(() => onEvent?.(newer));
+    expect(result.current.report).toEqual(newer);
+
+    await act(async () => finishPoll(consistent));
+
+    expect(result.current.report).toEqual(newer);
+    expect(
+      codexConfigConsistencyApi.inspectRuntimeRefresh,
+    ).not.toHaveBeenCalled();
+  });
+
+  it.each(["resolve", "recheck"] as const)(
+    "keeps a newer config event when a late %s would close the old report",
+    async (action) => {
+      const newer = { ...drift, expectedFingerprint: "new-expected" };
+      const inspect = vi.mocked(codexConfigConsistencyApi.inspect);
+      inspect.mockResolvedValue(drift);
+      let finishAction!: (report: CodexConfigConsistencyReport) => void;
+      const waitForAction = () =>
+        new Promise<CodexConfigConsistencyReport>((resolve) => {
+          finishAction = resolve;
+        });
+      let onEvent:
+        ((payload: CodexConfigConsistencyReport) => void) | undefined;
+      vi.mocked(useTauriEvent).mockImplementation((name, handler) => {
+        if (name === "codex-config-consistency") {
+          onEvent = handler as (payload: CodexConfigConsistencyReport) => void;
+        }
+      });
+
+      const { result } = renderHook(() => useCodexConfigConsistency());
+      await waitFor(() => expect(result.current.report).toEqual(drift));
+      if (action === "resolve") {
+        vi.mocked(codexConfigConsistencyApi.resolve).mockImplementationOnce(
+          waitForAction,
+        );
+      } else {
+        inspect.mockImplementationOnce(waitForAction);
+      }
+      let complete!: Promise<void>;
+      act(() => {
+        complete =
+          action === "resolve"
+            ? result.current.resolve("apply_ccsm")
+            : result.current.recheck();
+      });
+      expect(result.current.pending).toBe(true);
+      act(() => onEvent?.(newer));
+
+      await act(async () => {
+        finishAction(consistent);
+        await complete;
+      });
+
+      expect(result.current.report).toEqual(newer);
+      expect(result.current.pending).toBe(false);
+      expect(result.current.error).toBeNull();
+    },
+  );
 
   it("surfaces a runtime-only restart requirement even when disk config is consistent", async () => {
     const runtimeStale: CodexConfigConsistencyReport = {
@@ -140,7 +297,7 @@ describe("useCodexConfigConsistency", () => {
     await act(async () => result.current.resolve("later"));
 
     expect(codexConfigConsistencyApi.resolve).toHaveBeenCalledWith(
-      "actual",
+      drift,
       "later",
     );
     expect(result.current.report).toBeNull();
@@ -464,24 +621,7 @@ describe("useCodexConfigConsistency", () => {
     );
     expect(result.current.refresh.phase).toBe("completed");
 
-    vi.mocked(proxyApi.unlockCodexModelPicker).mockResolvedValue({
-      attemptedPorts: [9229],
-      debugPort: 9229,
-      targetId: "renderer",
-      targetTitle: "ChatGPT",
-      targetUrl: "app://-/index.html",
-      modelCount: 1,
-      modelNames: ["qwen3.8"],
-      injected: true,
-      launched: false,
-      codexExecutable: "ChatGPT.exe",
-      historySyncRequested: true,
-      historyCatalogComplete: true,
-      historyCatalogCount: 100,
-      allProviderHistoryPatched: true,
-      historyRefreshRequested: true,
-      message: "ready",
-    });
+    vi.mocked(proxyApi.unlockCodexModelPicker).mockResolvedValue(rendererReady);
     await act(async () => result.current.retryRendererCompatibility());
     expect(result.current.refresh.result?.outcome).toBe("completed");
     expect(result.current.refresh.result?.rendererCompatibilityStatus).toBe(
@@ -675,6 +815,109 @@ describe("useCodexConfigConsistency", () => {
     });
     expect(result.current.refresh.phase).toBe("idle");
     expect(result.current.report).toBeNull();
+  });
+
+  it("does not reopen refresh confirmation after an inspection was dismissed", async () => {
+    vi.mocked(codexConfigConsistencyApi.inspect).mockResolvedValue(drift);
+    const { result } = renderHook(() => useCodexConfigConsistency());
+    await waitFor(() => expect(result.current.report).toEqual(drift));
+
+    let finishInspection!: (preflight: CodexRuntimeRefreshPreflight) => void;
+    vi.mocked(
+      codexConfigConsistencyApi.inspectRuntimeRefresh,
+    ).mockReturnValueOnce(
+      new Promise((resolve) => {
+        finishInspection = resolve;
+      }),
+    );
+    let inspection!: Promise<void>;
+    act(() => {
+      inspection = result.current.inspectRuntimeRefresh();
+    });
+    expect(result.current.refresh.phase).toBe("inspecting");
+
+    act(() => result.current.dismiss());
+    await act(async () => {
+      finishInspection(healthyPreflight);
+      await inspection;
+    });
+    expect(result.current.refresh.phase).toBe("idle");
+    expect(result.current.report).toBeNull();
+  });
+
+  it("preserves the latest status when an older refresh inspection fails", async () => {
+    vi.mocked(codexConfigConsistencyApi.inspect).mockResolvedValue(drift);
+    const { result } = renderHook(() => useCodexConfigConsistency());
+    await waitFor(() => expect(result.current.report).toEqual(drift));
+
+    let failInspection!: (error: Error) => void;
+    vi.mocked(codexConfigConsistencyApi.inspectRuntimeRefresh)
+      .mockReturnValueOnce(
+        new Promise((_resolve, reject) => {
+          failInspection = reject;
+        }),
+      )
+      .mockResolvedValueOnce(healthyPreflight);
+    let inspection!: Promise<void>;
+    act(() => {
+      inspection = result.current.inspectRuntimeRefresh();
+    });
+    await act(async () => result.current.openStatusPanel());
+
+    await act(async () => {
+      failInspection(new Error("inspection failed"));
+      await inspection;
+    });
+    expect(result.current.refresh.phase).toBe("status");
+    expect(result.current.refresh.preflight).toEqual(healthyPreflight);
+    expect(result.current.refresh.error).toBeNull();
+  });
+
+  it("preserves a newer refresh result when a previous renderer retry settles", async () => {
+    vi.mocked(codexConfigConsistencyApi.inspect).mockResolvedValue(drift);
+    vi.mocked(
+      codexConfigConsistencyApi.inspectRuntimeRefresh,
+    ).mockResolvedValue(healthyPreflight);
+    const warningResult: CodexRuntimeRefreshResult = {
+      outcome: "completed_with_warnings",
+      configStatus: "ready",
+      paginatedHistoryStatus: "ready",
+      rendererCompatibilityStatus: "warning",
+      rendererCompatibilityMessage: "renderer check requires attention",
+      forceTerminated: false,
+      closedProcessCount: 2,
+      repairedHistoryRolloutCount: 0,
+      repairedHistoryDuplicateCount: 0,
+    };
+    vi.mocked(codexConfigConsistencyApi.refreshRuntimeState).mockResolvedValue(
+      warningResult,
+    );
+    const { result } = renderHook(() => useCodexConfigConsistency());
+    await waitFor(() => expect(result.current.report).toEqual(drift));
+    await act(async () => result.current.inspectRuntimeRefresh());
+    await act(async () => result.current.confirmRuntimeRefresh());
+
+    let finishRetry!: (result: typeof rendererReady) => void;
+    vi.mocked(proxyApi.unlockCodexModelPicker).mockReturnValueOnce(
+      new Promise((resolve) => {
+        finishRetry = resolve;
+      }),
+    );
+    let retry!: Promise<void>;
+    act(() => {
+      retry = result.current.retryRendererCompatibility();
+    });
+    expect(result.current.refresh.rendererRetryPending).toBe(true);
+
+    act(() => result.current.cancelRuntimeRefresh());
+    await act(async () => result.current.inspectRuntimeRefresh());
+    await act(async () => result.current.confirmRuntimeRefresh());
+    await act(async () => {
+      finishRetry(rendererReady);
+      await retry;
+    });
+    expect(result.current.refresh.phase).toBe("completed");
+    expect(result.current.refresh.result).toEqual(warningResult);
   });
 
   it("opens a persistent status overview with a fresh snapshot despite the background cooldown", async () => {

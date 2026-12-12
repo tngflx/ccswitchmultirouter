@@ -403,35 +403,41 @@ impl TokenUsage {
     pub fn from_codex_stream_events_auto(events: &[Value]) -> Option<Self> {
         log::debug!("[Codex] 智能解析流式事件，共 {} 个事件", events.len());
 
-        // 先尝试 Codex Responses API 格式。
-        //
-        // 标准事件会把完整响应放进 `response.completed.response`，但 ChatGPT Codex
-        // OAuth 的不同模型版本还可能在 `response.done.response` 或 SSE 事件顶层
-        // 回传 usage。后两种格式若只走 OpenAI Chat 解析，会因字段是
-        // input_tokens/output_tokens 而被误判为“没有 usage”，导致新模型统计为 0。
-        for event in events {
-            if let Some(event_type) = event.get("type").and_then(|v| v.as_str()) {
-                if matches!(
-                    event_type,
-                    "response.completed" | "response.done" | "response.failed"
-                ) {
-                    if let Some(response) = event.get("response") {
-                        log::debug!("[Codex] 找到 {event_type} 响应事件");
-                        if let Some(usage) = Self::from_codex_response_auto(response) {
-                            return Some(usage);
-                        }
-                    }
-                }
+        // A failed/incomplete terminal can arrive before the real completed
+        // event (for example when a retry resumes and finishes the turn). Pick
+        // the most authoritative usage instead of the first terminal event:
+        // completed > done > top-level usage > failed/incomplete. For equal
+        // priority the last event wins, since that is the final accounting.
+        let mut best: Option<(u8, usize, TokenUsage)> = None;
+        for (index, event) in events.iter().enumerate() {
+            let mut priority = match event.get("type").and_then(|value| value.as_str()) {
+                Some("response.completed") => Some(3),
+                Some("response.done") => Some(2),
+                Some("response.failed" | "response.incomplete") => Some(0),
+                _ => None,
+            };
+            if priority.is_none() && event.get("usage").is_some() {
+                priority = Some(1);
             }
+            let Some(priority) = priority else { continue };
 
-            // 有些官方/兼容 Responses SSE 在终止事件顶层携带 usage，而不再包一层
-            // response。复用非流式 Codex 解析器，兼容 input_tokens 和
-            // prompt_tokens 两种命名。
-            if event.get("usage").is_some() {
-                if let Some(usage) = Self::from_codex_response_auto(event) {
-                    return Some(usage);
-                }
+            let source = if event.get("response").is_some() && priority != 1 {
+                event.get("response")?
+            } else {
+                event
+            };
+            let Some(usage) = Self::from_codex_response_auto(source) else {
+                continue;
+            };
+            let replace = best.as_ref().is_none_or(|(best_priority, best_index, _)| {
+                priority > *best_priority || (priority == *best_priority && index > *best_index)
+            });
+            if replace {
+                best = Some((priority, index, usage));
             }
+        }
+        if let Some((_, _, usage)) = best {
+            return Some(usage);
         }
 
         // 回退到 OpenAI Chat Completions 格式 (最后一个 chunk 包含 usage)
@@ -1231,6 +1237,31 @@ mod tests {
     }
 
     #[test]
+    fn codex_stream_events_auto_records_nested_usage_on_incomplete() {
+        let events = [json!({
+            "type": "response.incomplete",
+            "response": {
+                "id": "resp_incomplete",
+                "model": "fixture-model",
+                "status": "incomplete",
+                "incomplete_details": { "reason": "max_output_tokens" },
+                "usage": {
+                    "input_tokens": 42,
+                    "output_tokens": 17,
+                    "input_tokens_details": { "cached_tokens": 9 }
+                }
+            }
+        })];
+
+        let usage = TokenUsage::from_codex_stream_events_auto(&events).unwrap();
+        assert_eq!(usage.input_tokens, 42);
+        assert_eq!(usage.output_tokens, 17);
+        assert_eq!(usage.cache_read_tokens, 9);
+        assert_eq!(usage.model.as_deref(), Some("fixture-model"));
+        assert_eq!(usage.message_id.as_deref(), Some("resp_incomplete"));
+    }
+
+    #[test]
     fn test_codex_stream_events_auto_openai_format() {
         // OpenAI Chat Completions 流式格式 (最后一个 chunk 包含 usage)
         let events = vec![
@@ -1279,5 +1310,53 @@ mod tests {
         assert_eq!(usage.output_tokens, 500);
         assert_eq!(usage.cache_read_tokens, 200);
         assert_eq!(usage.model, Some("gpt-5.6-sol".to_string()));
+    }
+
+    #[test]
+    fn codex_stream_usage_prefers_final_completed_over_early_failed_terminal() {
+        let events = [
+            json!({
+                "type": "response.failed",
+                "response": {
+                    "id": "resp_failed",
+                    "usage": { "input_tokens": 100, "output_tokens": 5 }
+                }
+            }),
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_final",
+                    "usage": { "input_tokens": 100, "output_tokens": 270 }
+                }
+            }),
+        ];
+
+        let usage = TokenUsage::from_codex_stream_events_auto(&events).unwrap();
+        assert_eq!(usage.output_tokens, 270);
+        assert_eq!(usage.message_id.as_deref(), Some("resp_final"));
+    }
+
+    #[test]
+    fn codex_stream_usage_uses_last_completed_event_when_repeated() {
+        let events = [
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_first",
+                    "usage": { "input_tokens": 100, "output_tokens": 40 }
+                }
+            }),
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_last",
+                    "usage": { "input_tokens": 100, "output_tokens": 180 }
+                }
+            }),
+        ];
+
+        let usage = TokenUsage::from_codex_stream_events_auto(&events).unwrap();
+        assert_eq!(usage.output_tokens, 180);
+        assert_eq!(usage.message_id.as_deref(), Some("resp_last"));
     }
 }

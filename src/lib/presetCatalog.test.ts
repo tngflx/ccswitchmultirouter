@@ -60,6 +60,35 @@ describe("loadPresetCatalog", () => {
     expect(invokeMock).toHaveBeenCalledTimes(1);
   });
 
+  it("shares a pending startup read with concurrent callers", async () => {
+    const mod = await freshModule(bundle);
+
+    await expect(
+      Promise.all([mod.loadPresetCatalog(), mod.loadPresetCatalog()]),
+    ).resolves.toEqual([bundle, bundle]);
+    expect(invokeMock).toHaveBeenCalledOnce();
+  });
+
+  it("keeps a refreshed catalog when an older startup read finishes last", async () => {
+    const updated = { ...bundle, version: "2026.08.24" };
+    const mod = await freshModule(updated);
+    let resolveStartupRead: (value: typeof bundle) => void = () => {};
+    invokeMock.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveStartupRead = resolve;
+        }),
+    );
+
+    const startupRead = mod.loadPresetCatalog();
+    await expect(mod.loadPresetCatalog(true)).resolves.toEqual(updated);
+    resolveStartupRead(bundle);
+    await startupRead;
+
+    await expect(mod.loadPresetCatalog()).resolves.toEqual(updated);
+    expect(invokeMock).toHaveBeenCalledTimes(2);
+  });
+
   it("returns null when the backend has no bundle", async () => {
     const mod = await freshModule(null);
     const loaded = await mod.loadPresetCatalog();

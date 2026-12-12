@@ -4,15 +4,22 @@
 const codexContinuationIntents = Object.freeze({
   AutoRecovery: "AutoRecovery",
   UsageLimitResume: "UsageLimitResume",
+  InterruptedResume: "InterruptedResume",
   OwnerContinue: "OwnerContinue",
 });
-const codexContinuationOwnData = (value, key) => {
+// One accessor-safe field reader for every renderer runtime fragment.
+// `strictMessage` preserves the stricter owner-remote contract without a
+// second implementation; an accessor descriptor is never invoked.
+const codexContinuationOwnData = (value, key, strictMessage = null) => {
   if (!value || (typeof value !== "object" && typeof value !== "function"))
     return undefined;
   const descriptor = Object.getOwnPropertyDescriptor(value, key);
-  return descriptor && Object.hasOwn(descriptor, "value")
-    ? descriptor.value
-    : undefined;
+  if (!descriptor) return undefined;
+  if (!Object.hasOwn(descriptor, "value")) {
+    if (strictMessage) throw new Error(strictMessage);
+    return undefined;
+  }
+  return descriptor.value;
 };
 const codexUsageLimitThreadOwnership = (thread) => {
   let unreadable = false;
@@ -175,6 +182,25 @@ for (const key of [
 const continuationPeriodUsageLimitMarkers = Object.values(
   continuationTemporaryUsageLimitPolicy.periodLimitMarkers,
 ).flatMap((markers) => markers.map(normalizeContinuationTerminalError));
+const isCodexPeriodLimitBillingNotice = (error) => {
+  const message = codexContinuationOwnData(error, "message");
+  if (
+    codexContinuationOwnData(error, "type") !==
+      continuationTemporaryUsageLimitPolicy.periodLimitBillingType ||
+    typeof message !== "string" ||
+    message.length > 256
+  )
+    return false;
+  const statement = normalizeContinuationTerminalError(message);
+  const limit = statement.replace(/(?:reached|exceeded|exhausted)$/, "");
+  return (
+    limit !== statement &&
+    limit.endsWith("limit") &&
+    continuationPeriodUsageLimitMarkers.some(
+      (marker) => marker === statement || marker === limit,
+    )
+  );
+};
 const continuationCodexPlanCreditSuggestion =
   normalizeContinuationTerminalError("to purchase more credits");
 const codexContinuationTerminalErrorClassification = (
@@ -185,6 +211,7 @@ const codexContinuationTerminalErrorClassification = (
     allowPeriodLimit = false,
     transportError = null,
     inspectQuotaSignal = false,
+    hasBillingNotice = false,
   } = {},
 ) => {
   if (continuationTerminalErrorPolicy.cancelledEvents.includes(eventName))
@@ -209,6 +236,35 @@ const codexContinuationTerminalErrorClassification = (
     .filter((value) => value !== undefined)
     .map((value) => normalizeContinuationTerminalError(JSON.stringify(value)));
   const errorDetails = [...summary, ...serialized];
+  const periodLimitDetails = hasBillingNotice
+    ? sources.flatMap((source) => {
+        const billingNoticePaths =
+          continuationTemporaryUsageLimitPolicy.retryErrorPaths.filter((path) =>
+            isCodexPeriodLimitBillingNotice(
+              continuationTerminalErrorAtPath(source, path),
+            ),
+          );
+        return [
+          ...continuationTerminalErrorPolicy.summaryPaths
+            .filter(
+              (path) =>
+                !path.endsWith("/type") ||
+                !billingNoticePaths.includes(path.slice(0, -5)),
+            )
+            .map((path) => continuationTerminalErrorAtPath(source, path))
+            .filter((value) => typeof value === "string"),
+          ...continuationTerminalErrorPolicy.serializedPaths.flatMap((path) => {
+            const value = continuationTerminalErrorAtPath(source, path);
+            if (value === undefined) return [];
+            if (!billingNoticePaths.includes(path))
+              return [JSON.stringify(value)];
+            return Object.entries(value)
+              .filter(([key]) => key !== "type")
+              .map(([key, entry]) => `${key}:${JSON.stringify(entry)}`);
+          }),
+        ].map(normalizeContinuationTerminalError);
+      })
+    : errorDetails;
   const matchesMarker = (values, markers) =>
     values.some((value) => markers.some((marker) => value.includes(marker)));
   // A retry hint about an overload must not make a separate quota error
@@ -257,7 +313,7 @@ const codexContinuationTerminalErrorClassification = (
     !retryDenied &&
     matchesMarker(summary, continuationPeriodUsageLimitMarkers) &&
     !matchesMarker(
-      errorDetails,
+      periodLimitDetails,
       continuationTemporaryUsageLimitMarkers.periodLimitBlockingMarkers,
     );
   const temporaryUsageLimit =
@@ -315,19 +371,21 @@ const codexContinuationTerminalErrorCode = (eventName, payload) =>
 const codexPlanLimitWithCreditSuggestion =
   /^You['’]ve hit your usage limit\. (?:Upgrade to Pro \(https:\/\/chatgpt\.com\/explore\/pro\), visit |Visit )https:\/\/chatgpt\.com\/settings\/usage to purchase more credits or try again (?:later|at [^.\r\n]+)\.$/;
 const codexUsageLimitTypedError = (error) => {
-  const code = codexContinuationOwnData(error, "code");
-  const type = codexContinuationOwnData(error, "type");
+  const fields = ["code", "type"]
+    .map((field) => codexContinuationOwnData(error, field))
+    .filter((value) => value !== undefined);
   return (
-    codexContinuationOwnData(error, "codexErrorInfo") ===
-      "usageLimitExceeded" ||
-    (code === "usage_limit_reached" && (type === undefined || type === code)) ||
-    (type === "usage_limit_reached" && code === undefined)
+    fields.length > 0 &&
+    fields.every((value) =>
+      continuationTemporaryUsageLimitPolicy.deferredErrorCodes.includes(value),
+    )
   );
 };
 const codexUsageLimitExactCodeError = (error) =>
-  ["code", "type"].some(
-    (field) =>
-      codexContinuationOwnData(error, field) === "USAGE_LIMIT_EXCEEDED",
+  ["code", "type"].some((field) =>
+    continuationTemporaryUsageLimitPolicy.standaloneDeferredErrorCodes.includes(
+      codexContinuationOwnData(error, field),
+    ),
   );
 // Codex may preserve the provider's error body only inside its HTTP error
 // message. Remove the exact status and URL envelope before classifying it.
@@ -423,12 +481,13 @@ const classifyCodexContinuationUsageLimitError = (
   const retryLimitTransport =
     typeof message === "string" &&
     codexRetryLimitTransportPattern.test(message.trim());
-  const hasTypedLimit =
-    codexUsageLimitTypedError(error) ||
-    (wrapped &&
-      [wrapped, wrapped.error, wrapped.response?.error].some(
-        codexUsageLimitTypedError,
-      ));
+  const errors = [
+    error,
+    ...(wrapped ? [wrapped, wrapped.error, wrapped.response?.error] : []),
+  ];
+  const hasTypedLimit = errors.some(codexUsageLimitTypedError);
+  const hasNativeLimit = info === "usageLimitExceeded";
+  const hasBillingNotice = errors.some(isCodexPeriodLimitBillingNotice);
   // Terminal stream errors can lose the provider code and HTTP status. An
   // exact proxy observation can corroborate a plain limit-exhaustion message.
   // Bare context, tool, or recursion limits do not establish quota exhaustion.
@@ -463,7 +522,13 @@ const classifyCodexContinuationUsageLimitError = (
           ),
         ),
       ].some((status) => status === 403 || status === 429));
-  const allowPeriodLimit = !!(hasTypedLimit || hasProxyEvidence);
+  const allowPeriodLimit = !!(
+    hasTypedLimit ||
+    hasNativeLimit ||
+    hasProxyEvidence ||
+    hasBillingNotice ||
+    errors.some(codexUsageLimitExactCodeError)
+  );
   // Only the official Codex plan-reset message may exempt a purchase
   // suggestion from the ordinary hard-limit checks.
   const ignoreCodexPlanCreditSuggestion =
@@ -498,13 +563,15 @@ const classifyCodexContinuationUsageLimitError = (
       allowPeriodLimit,
       transportError,
       inspectQuotaSignal: true,
+      hasBillingNotice,
     },
   );
+  // A native `usageLimitExceeded` is Codex's own authoritative classification.
+  // Like a typed provider code it does not need a reset hint to be deferred.
   const exactTypedLimit =
-    [
-      error,
-      ...(wrapped ? [wrapped, wrapped.error, wrapped.response?.error] : []),
-    ].some(codexUsageLimitExactCodeError) &&
+    (hasTypedLimit ||
+      hasNativeLimit ||
+      errors.some(codexUsageLimitExactCodeError)) &&
     (terminalCode === null ||
       terminalCode === continuationTemporaryUsageLimitPolicy.categoryCode) &&
     !usageLimitBlocked;
@@ -519,6 +586,7 @@ const classifyCodexContinuationUsageLimitError = (
   const quota =
     recoverable ||
     hasTypedLimit ||
+    hasNativeLimit ||
     plainLimitMessage ||
     retryLimitTransport ||
     quotaSignal;
@@ -1385,6 +1453,59 @@ const classifyCodexUsageLimitContinuationThread = (
   }
   return { ...modelBinding, failureKind, provider };
 };
+const classifyCodexInterruptedContinuationThread = (
+  thread,
+  turn,
+  threadId,
+  expectedTurnId,
+  nativeObservation,
+  isMainChat,
+) => {
+  if (!isMainChat)
+    return { ready: false, reason: "The Codex thread is not a main chat" };
+  if (
+    codexContinuationOwnData(thread, "id") !== threadId ||
+    codexContinuationOwnData(turn, "id") !== expectedTurnId
+  )
+    return { ready: false, reason: "The interrupted Codex turn changed" };
+  const statusType = codexContinuationOwnData(
+    codexContinuationOwnData(thread, "status"),
+    "type",
+  );
+  if (statusType !== "idle" && statusType !== "systemError")
+    return {
+      ready: false,
+      reason: "The interrupted Codex thread is still active",
+    };
+  if (!codexOwnerContinuationPendingStateIsClear(thread))
+    return {
+      ready: false,
+      reason: "The interrupted Codex thread has pending work",
+    };
+  if (codexContinuationOwnData(turn, "status") !== "interrupted")
+    return {
+      ready: false,
+      reason: "The latest Codex turn is no longer interrupted",
+    };
+  const error = Object.getOwnPropertyDescriptor(turn, "error");
+  if (error && (!Object.hasOwn(error, "value") || error.value != null))
+    return { ready: false, reason: "The interrupted Codex turn has an error" };
+  const provider = codexContinuationOwnData(thread, "modelProvider");
+  if (!nativeObservation || provider !== nativeObservation.modelProvider)
+    return { ready: false, reason: "The interrupted Codex provider changed" };
+  const threadModel = codexContinuationOwnData(thread, "model");
+  const turnModel = codexContinuationOwnData(turn, "model");
+  if (
+    [threadModel, turnModel].some(
+      (model) =>
+        model != null &&
+        nativeObservation.model != null &&
+        model !== nativeObservation.model,
+    )
+  )
+    return { ready: false, reason: "The interrupted Codex model changed" };
+  return { ready: true, turnId: expectedTurnId, provider };
+};
 const classifyCodexOwnerContinuationThread = (thread, binding) => {
   const unavailable = (reason, blocker = "thread_binding_unavailable") => ({
     ready: false,
@@ -1527,6 +1648,26 @@ const readOwnedCodexContinuationRequest = async (client, method, params) => {
     );
   return { response, request };
 };
+const codexContinuationReadStateIsExplicitlyRead = (descriptor, value) => {
+  if (!descriptor) return false;
+  if (value === null) return true;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const firstUnread = Object.getOwnPropertyDescriptor(value, "firstUnread");
+  if (
+    !firstUnread ||
+    !Object.hasOwn(firstUnread, "value") ||
+    firstUnread.value !== null
+  )
+    return false;
+  const revision = Object.getOwnPropertyDescriptor(value, "revision");
+  return (
+    !!revision &&
+    Object.hasOwn(revision, "value") &&
+    typeof revision.value === "string" &&
+    revision.value.length > 0 &&
+    revision.value.length <= 256
+  );
+};
 const readExactCodexContinuationThread = async (
   client,
   threadId,
@@ -1566,6 +1707,10 @@ const readExactCodexContinuationThread = async (
     ? readStateDescriptor.value
     : fallbackReadState;
   const readStateOmitted = !readStateDescriptor;
+  const readStateIsExplicitlyRead = codexContinuationReadStateIsExplicitlyRead(
+    readStateDescriptor,
+    readState,
+  );
   const anchor = codexContinuationOwnData(readState, "firstUnread");
   const turnId = codexContinuationOwnData(anchor, "turnId");
   const revision = codexContinuationOwnData(readState, "revision");
@@ -1578,7 +1723,13 @@ const readExactCodexContinuationThread = async (
     revision.length <= 256
       ? { turnId, revision }
       : null;
-  return { thread, request, unreadTurn, readStateOmitted };
+  return {
+    thread,
+    request,
+    unreadTurn,
+    readStateOmitted,
+    readStateIsExplicitlyRead,
+  };
 };
 // Read only metadata and the latest turn. Readiness polling must not load
 // conversation items, including when the interrupted thread is still active.
@@ -1789,6 +1940,51 @@ const readCodexNativeUsageLimitObservation = (
     ? observation
     : null;
 };
+const readCodexNativeInterruptedObservation = (
+  threadId,
+  turnId,
+  readAtMs,
+  client,
+) => {
+  const read = codexContinuationOwnData(
+    state,
+    "getCodexNativeInterruptedTurnReceipt",
+  );
+  const observation =
+    typeof read === "function"
+      ? read(threadId, turnId, readAtMs, client)
+      : null;
+  return observation &&
+    observation.threadId === threadId &&
+    observation.turnId === turnId &&
+    Number.isFinite(observation.readAtMs) &&
+    observation.readAtMs >= readAtMs &&
+    codexContinuationActionThreadIdIsValid(observation.modelProvider)
+    ? observation
+    : null;
+};
+const pendingCodexNativeInterruptedObservation = (
+  threadId,
+  turnId,
+  readAtMs,
+  client,
+) => {
+  const current = () =>
+    !!readCodexNativeInterruptedObservation(threadId, turnId, readAtMs, client);
+  const collect = codexContinuationOwnData(
+    state,
+    "collectCodexNativeUsageLimitCandidates",
+  );
+  if (typeof collect !== "function") return undefined;
+  let pending;
+  try {
+    pending = collect();
+  } catch {
+    return undefined;
+  }
+  if (!pending || typeof pending.then !== "function") return undefined;
+  return Promise.resolve(pending).then(current, () => false);
+};
 const pendingCodexNativeUsageLimitObservation = (
   threadId,
   turnId,
@@ -1811,6 +2007,11 @@ const deferUnverifiedCodexNativeUsageLimit = () => ({
   mutationAttempted: false,
   usageLimitDeferred: true,
   reason: "The observed Codex usage-limit interruption is no longer current",
+});
+const deferUnverifiedCodexInterrupted = () => ({
+  submitted: false,
+  mutationAttempted: false,
+  reason: "The interrupted Codex turn is no longer current",
 });
 
 const prepareCodexContinuation = async (
@@ -1835,16 +2036,27 @@ const prepareCodexContinuation = async (
   const isOwner = intent === codexContinuationIntents.OwnerContinue;
   const isUsageLimitResume =
     intent === codexContinuationIntents.UsageLimitResume;
+  const isInterruptedResume =
+    intent === codexContinuationIntents.InterruptedResume;
   const readNativeObservation = (client) =>
-    readCodexNativeUsageLimitObservation(
-      threadId,
-      expectedTurnId,
-      expectedModel,
-      observedAtMs,
-      client,
-    );
+    isInterruptedResume
+      ? readCodexNativeInterruptedObservation(
+          threadId,
+          expectedTurnId,
+          observedAtMs,
+          client,
+        )
+      : readCodexNativeUsageLimitObservation(
+          threadId,
+          expectedTurnId,
+          expectedModel,
+          observedAtMs,
+          client,
+        );
   if (pendingNativeObservation && !(await pendingNativeObservation))
-    return deferUnverifiedCodexNativeUsageLimit();
+    return isInterruptedResume
+      ? deferUnverifiedCodexInterrupted()
+      : deferUnverifiedCodexNativeUsageLimit();
   const nativeObservation = requireNativeObservation
     ? readNativeObservation()
     : null;
@@ -1867,7 +2079,9 @@ const prepareCodexContinuation = async (
     );
   };
   if (requireNativeObservation && !nativeObservation)
-    return deferUnverifiedCodexNativeUsageLimit();
+    return isInterruptedResume
+      ? deferUnverifiedCodexInterrupted()
+      : deferUnverifiedCodexNativeUsageLimit();
   const ownerReferenceIsCurrent = () =>
     !isOwner ||
     (typeof codexOwnerRemoteViewReferenceIsCurrent === "function" &&
@@ -1906,6 +2120,18 @@ const prepareCodexContinuation = async (
         nativeObservation,
         isMainChat,
         allowMissingProxyModel,
+      );
+    if (isInterruptedResume)
+      return classifyCodexInterruptedContinuationThread(
+        thread,
+        codexContinuationOwnData(
+          codexContinuationOwnData(thread, "turns"),
+          "0",
+        ),
+        threadId,
+        expectedTurnId,
+        nativeObservation,
+        isMainChat,
       );
     if (!isMainChat)
       return { ready: false, reason: "The Codex thread is not a main chat" };
@@ -2151,7 +2377,9 @@ const prepareCodexContinuation = async (
             "The user changed or stopped the Codex thread before continuation",
         };
       if (requireNativeObservation && !nativeObservationIsCurrent(client))
-        return deferUnverifiedCodexNativeUsageLimit();
+        return isInterruptedResume
+          ? deferUnverifiedCodexInterrupted()
+          : deferUnverifiedCodexNativeUsageLimit();
       if (
         !codexContinuationClientIsCurrent(client) ||
         codexVerifiedAppServerOriginalRequest(
@@ -2169,7 +2397,7 @@ const prepareCodexContinuation = async (
       return null;
     };
     const confirm = async () => {
-      if (requireNativeObservation) {
+      if (requireNativeObservation && !isInterruptedResume) {
         const pending = pendingCodexNativeUsageLimitObservation(
           threadId,
           expectedTurnId,
@@ -2220,7 +2448,9 @@ const prepareCodexContinuation = async (
             "Codex continuation authorization changed while reading the thread",
         };
       if (requireNativeObservation && !nativeObservationIsCurrent(client))
-        return deferUnverifiedCodexNativeUsageLimit();
+        return isInterruptedResume
+          ? deferUnverifiedCodexInterrupted()
+          : deferUnverifiedCodexNativeUsageLimit();
       const latestReady = classifyThread(latest, client);
       if (
         !latestReady.ready ||
@@ -2418,10 +2648,14 @@ const startCodexContinuationJob = (
   const isAutomatic = intent === codexContinuationIntents.AutoRecovery;
   const isUsageLimitResume =
     intent === codexContinuationIntents.UsageLimitResume;
+  const isInterruptedResume =
+    intent === codexContinuationIntents.InterruptedResume;
   const isTrustedProxyModel =
     isUsageLimitResume && !requireNativeObservation && allowMissingProxyModel;
   const model =
-    isUsageLimitResume && requireNativeObservation && expectedModel === null
+    (isUsageLimitResume || isInterruptedResume) &&
+    requireNativeObservation &&
+    expectedModel === null
       ? null
       : String(expectedModel || "").trim();
   if (!id || !token)
@@ -2430,7 +2664,7 @@ const startCodexContinuationJob = (
       reason: "An exact Codex thread and recovery id are required",
     };
   if (
-    model === "" ||
+    (model === "" && !isInterruptedResume) ||
     model?.toLowerCase() === "unknown" ||
     (isTrustedProxyModel && !codexContinuationProxyRequestModel(expectedModel))
   )
@@ -2445,6 +2679,14 @@ const startCodexContinuationJob = (
     return {
       started: false,
       reason: "The usage-limited Codex turn is required",
+    };
+  if (
+    isInterruptedResume &&
+    !codexContinuationActionThreadIdIsValid(expectedTurnId)
+  )
+    return {
+      started: false,
+      reason: "The interrupted Codex turn is required",
     };
   if (
     isAutomatic &&
@@ -2462,7 +2704,23 @@ const startCodexContinuationJob = (
     };
   let pendingNativeObservation;
   if (
+    isInterruptedResume &&
+    !readCodexNativeInterruptedObservation(id, expectedTurnId, observedAtMs)
+  ) {
+    pendingNativeObservation = pendingCodexNativeInterruptedObservation(
+      id,
+      expectedTurnId,
+      observedAtMs,
+    );
+    if (!pendingNativeObservation)
+      return {
+        started: false,
+        reason: "The interrupted Codex turn is no longer current",
+      };
+  }
+  if (
     requireNativeObservation &&
+    !isInterruptedResume &&
     !readCodexNativeUsageLimitObservation(
       id,
       expectedTurnId,
@@ -2494,7 +2752,7 @@ const startCodexContinuationJob = (
     (existing.expectedModel !== model ||
       existing.observedAtMs !== observedAtMs ||
       (existing.intent || codexContinuationIntents.AutoRecovery) !== intent ||
-      (isAutomatic &&
+      ((isAutomatic || isInterruptedResume) &&
         (existing.expectedBaseTurnId ?? null) !== expectedTurnId) ||
       (isUsageLimitResume &&
         (existing.expectedBaseTurnId !== expectedTurnId ||
@@ -2525,7 +2783,7 @@ const startCodexContinuationJob = (
     ...(intent === codexContinuationIntents.OwnerContinue
       ? { ownerViewReference, expectedBaseTurnId: ownerTarget.latestTurnId }
       : {}),
-    ...(isUsageLimitResume
+    ...(isUsageLimitResume || isInterruptedResume
       ? {
           expectedBaseTurnId: expectedTurnId,
           requireNativeObservation,
@@ -2652,6 +2910,24 @@ state.startCodexUsageLimitContinuation = (
     expectedTurnId,
     requireNativeObservation === true,
     allowMissingProxyModel === true,
+  );
+state.startCodexInterruptedContinuation = (
+  threadId,
+  recoveryId,
+  observedAtMs,
+  expectedTurnId,
+) =>
+  startCodexContinuationJob(
+    threadId,
+    recoveryId,
+    null,
+    observedAtMs,
+    codexContinuationIntents.InterruptedResume,
+    null,
+    null,
+    expectedTurnId,
+    true,
+    true,
   );
 // This prepares only. A future native owner dispatcher must authenticate and
 // reauthorize its canonical transaction before using the shared commit bridge.

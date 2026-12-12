@@ -222,7 +222,9 @@ impl Database {
             duration_ms INTEGER, status_code INTEGER NOT NULL, error_message TEXT, session_id TEXT,
             provider_type TEXT, is_streaming INTEGER NOT NULL DEFAULT 0,
             cost_multiplier TEXT NOT NULL DEFAULT '1.0', created_at INTEGER NOT NULL,
-            data_source TEXT NOT NULL DEFAULT 'proxy'
+            data_source TEXT NOT NULL DEFAULT 'proxy',
+            codex_effort_telemetry TEXT,
+            usage_unavailable INTEGER NOT NULL DEFAULT 0
         )", []).map_err(|e| AppError::Database(e.to_string()))?;
 
         conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_provider ON proxy_request_logs(provider_id, app_type)", [])
@@ -627,6 +629,14 @@ impl Database {
                     26 => {
                         Self::migrate_v26_to_v27(conn)?;
                         Self::set_user_version(conn, 27)?;
+                    }
+                    27 => {
+                        Self::migrate_v27_to_v28(conn)?;
+                        Self::set_user_version(conn, 28)?;
+                    }
+                    28 => {
+                        Self::migrate_v28_to_v29(conn)?;
+                        Self::set_user_version(conn, 29)?;
                     }
                     _ => {
                         return Err(AppError::Database(format!(
@@ -1380,6 +1390,31 @@ impl Database {
                 "INTEGER",
             )?;
             Self::add_column_if_missing(conn, "session_log_sync", "deferred_until", "INTEGER")?;
+        }
+        Ok(())
+    }
+
+    /// v27 -> v28: retain selected Codex effort and response measurements beside usage.
+    fn migrate_v27_to_v28(conn: &Connection) -> Result<(), AppError> {
+        if Self::table_exists(conn, "proxy_request_logs")? {
+            Self::add_column_if_missing(
+                conn,
+                "proxy_request_logs",
+                "codex_effort_telemetry",
+                "TEXT",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn migrate_v28_to_v29(conn: &Connection) -> Result<(), AppError> {
+        if Self::table_exists(conn, "proxy_request_logs")? {
+            Self::add_column_if_missing(
+                conn,
+                "proxy_request_logs",
+                "usage_unavailable",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
         }
         Ok(())
     }
@@ -2186,6 +2221,11 @@ impl Database {
             // not the actual amount billed by a third-party provider.
             ("gpt-6.2-sol", "GPT-6.2 Sol", "2", "10", "0.10", "2.50"),
             ("gpt-6.2-astra", "GPT-6.2 Astra", "8", "40", "0.40", "10"),
+            // `gpt-6-luna` and `gpt-6-terra` intentionally have no seed: no
+            // vendor-published reference rate exists for them in this repo.
+            // A sibling model's rate would mis-bill every log row; missing-price
+            // warnings are deduplicated instead. Add a row only when a rate is
+            // available from an authoritative source.
             // GPT-6 Astra 标准短上下文价（2026-09-07）；超长上下文与
             // Fast/Batch/Flex 倍率由计费模式决定，不折进基础种子。
             ("gpt-6-astra", "GPT-6 Astra", "10", "50", "1", "12.5"),
@@ -4486,6 +4526,61 @@ mod tests {
         )?;
         assert_eq!(cursor, (3, 248, 42, None, None));
         assert_eq!(Database::get_user_version(&conn)?, SCHEMA_VERSION);
+        Ok(())
+    }
+
+    #[test]
+    fn cockpit_effort_v27_upgrade_leaves_historical_usage_unmeasured() -> Result<(), AppError> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE proxy_request_logs (request_id TEXT PRIMARY KEY, total_cost_usd TEXT);
+             INSERT INTO proxy_request_logs VALUES ('legacy', '0.12');",
+        )?;
+        Database::set_user_version(&conn, 27)?;
+        Database::apply_schema_migrations_on_conn(&conn)?;
+
+        assert_eq!(Database::get_user_version(&conn)?, SCHEMA_VERSION);
+        let row: (String, Option<String>) = conn.query_row(
+            "SELECT total_cost_usd, codex_effort_telemetry FROM proxy_request_logs WHERE request_id = 'legacy'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(row, ("0.12".to_string(), None));
+        Ok(())
+    }
+
+    #[test]
+    fn v28_upgrade_preserves_request_usage_and_defaults_imports_to_available(
+    ) -> Result<(), AppError> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE proxy_request_logs (
+                request_id TEXT PRIMARY KEY, output_tokens INTEGER, total_cost_usd TEXT
+             );
+             INSERT INTO proxy_request_logs VALUES ('legacy', 15, '0.12');",
+        )?;
+        Database::set_user_version(&conn, 28)?;
+        Database::apply_schema_migrations_on_conn(&conn)?;
+        conn.execute(
+            "INSERT INTO proxy_request_logs (request_id, output_tokens, total_cost_usd)
+             VALUES ('imported', 0, '0')",
+            [],
+        )?;
+
+        assert_eq!(Database::get_user_version(&conn)?, SCHEMA_VERSION);
+        let legacy: (i64, String, bool) = conn.query_row(
+            "SELECT output_tokens, total_cost_usd, usage_unavailable
+             FROM proxy_request_logs WHERE request_id = 'legacy'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        let imported_unavailable: bool = conn.query_row(
+            "SELECT usage_unavailable FROM proxy_request_logs WHERE request_id = 'imported'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(legacy, (15, "0.12".to_string(), false));
+        assert!(!imported_unavailable);
         Ok(())
     }
 

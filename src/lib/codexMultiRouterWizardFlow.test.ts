@@ -10,6 +10,7 @@ const readyContext: WizardFlowContext = {
   providerCount: 2,
   selectedSourceCount: 1,
   allSelectedSourcesReady: true,
+  hasCredentialRouting: false,
   catalogPrepared: true,
   protocolProbeComplete: true,
   hasVisibleModels: true,
@@ -94,6 +95,28 @@ describe("Codex MultiRouter guided flow", () => {
         planEnabled: true,
       }),
     ).toBe(true);
+  });
+
+  it("adds credential routing before catalogs for selected grouped sources", () => {
+    const grouped = { ...readyContext, hasCredentialRouting: true };
+    expect(buildWizardPageSequence(grouped).slice(3, 6)).toEqual([
+      "sources",
+      "credential-routing",
+      "catalog",
+    ]);
+    expect(canEnterWizardPage("credential-routing", readyContext)).toBe(false);
+    expect(requiredWizardPrerequisite("credential-routing", readyContext)).toBe(
+      "sources",
+    );
+    expect(
+      canEnterWizardPage("credential-routing", {
+        ...grouped,
+        allSelectedSourcesReady: false,
+      }),
+    ).toBe(true);
+    expect(
+      requiredWizardPrerequisite("credential-routing", grouped),
+    ).toBeNull();
   });
 
   it("identifies the prerequisite that makes a preview page read-only", () => {

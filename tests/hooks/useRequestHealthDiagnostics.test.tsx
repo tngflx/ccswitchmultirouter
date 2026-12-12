@@ -2,15 +2,25 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderHook, act, waitFor } from "@testing-library/react";
 import type { PropsWithChildren } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { useRequestHealthDiagnostics } from "@/hooks/useRequestHealthDiagnostics";
-import type { RequestHealthSnapshot } from "@/types/proxy";
+import {
+  useRequestHealthDiagnostics,
+  useRequestHealthOverview,
+} from "@/hooks/useRequestHealthDiagnostics";
+import type {
+  RequestHealthOverview,
+  RequestHealthSnapshot,
+  ThroughputMinutes,
+} from "@/types/proxy";
 
 const getRequestHealthDiagnosticsMock = vi.fn();
+const getRequestHealthOverviewMock = vi.fn();
 
 vi.mock("@/lib/api/proxy", () => ({
   proxyApi: {
     getRequestHealthDiagnostics: (...args: unknown[]) =>
       getRequestHealthDiagnosticsMock(...args),
+    getRequestHealthOverview: (...args: unknown[]) =>
+      getRequestHealthOverviewMock(...args),
   },
 }));
 
@@ -79,6 +89,95 @@ function createWrapper() {
     );
   };
 }
+
+describe("useRequestHealthOverview", () => {
+  const captured: RequestHealthOverview = {
+    capturedAt: "2026-12-06T08:00:00Z",
+    requestLog: { loggingEnabled: false, metrics: null },
+    retries: null,
+    lifecycle: {
+      history: null,
+      recovery: {
+        owner: "rust",
+        enabled: false,
+        restartAttempts: null,
+        windowMinutes: 30,
+      },
+    },
+  };
+
+  beforeEach(() => {
+    getRequestHealthOverviewMock.mockReset();
+  });
+
+  it("loads only in the active view and retains the captured snapshot on refresh failure", async () => {
+    getRequestHealthOverviewMock
+      .mockResolvedValueOnce(captured)
+      .mockRejectedValueOnce(new Error("diagnostics read failed"));
+    const { result, rerender } = renderHook(
+      ({ active }) => useRequestHealthOverview(active),
+      { initialProps: { active: false }, wrapper: createWrapper() },
+    );
+
+    expect(getRequestHealthOverviewMock).not.toHaveBeenCalled();
+    rerender({ active: true });
+    await waitFor(() => expect(result.current.data).toEqual(captured));
+    expect(getRequestHealthOverviewMock).toHaveBeenNthCalledWith(1, 1);
+    await act(async () => {
+      await result.current.refresh();
+    });
+    await waitFor(() => expect(result.current.failed).toBe(true));
+    expect(result.current.data).toEqual(captured);
+    expect(getRequestHealthOverviewMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("requests the selected throughput window and hides prior throughput during the switch", async () => {
+    const coverage = { scannedRows: 0, sampleCapped: false };
+    const minute = {
+      currentMinutes: 1 as const,
+      baselineHours: 24,
+      weekHours: 168,
+      scanLimit: 4096,
+      minimumSamples: 10,
+      slowdownThresholdPercent: 25,
+      minimumOutputTokens: 8,
+      minimumOutputDurationMs: 100,
+      coverage: { current: coverage, baseline: coverage, week: coverage },
+      cohorts: [],
+    };
+    let resolveHour!: (value: RequestHealthOverview) => void;
+    getRequestHealthOverviewMock
+      .mockResolvedValueOnce({ ...captured, throughput: minute })
+      .mockReturnValueOnce(
+        new Promise<RequestHealthOverview>((resolve) => {
+          resolveHour = resolve;
+        }),
+      );
+    const { result, rerender } = renderHook(
+      (minutes: ThroughputMinutes) => useRequestHealthOverview(true, minutes),
+      { initialProps: 1, wrapper: createWrapper() },
+    );
+
+    await waitFor(() =>
+      expect(result.current.data?.throughput?.currentMinutes).toBe(1),
+    );
+    rerender(60);
+    expect(getRequestHealthOverviewMock).toHaveBeenNthCalledWith(2, 60);
+    expect(result.current.isRefreshing).toBe(true);
+    expect(result.current.data?.requestLog).toEqual(captured.requestLog);
+    expect(result.current.data?.throughput).toBeUndefined();
+
+    await act(async () => {
+      resolveHour({
+        ...captured,
+        throughput: { ...minute, currentMinutes: 60 },
+      });
+    });
+    await waitFor(() =>
+      expect(result.current.data?.throughput?.currentMinutes).toBe(60),
+    );
+  });
+});
 
 describe("useRequestHealthDiagnostics", () => {
   beforeEach(() => {

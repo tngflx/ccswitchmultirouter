@@ -111,6 +111,99 @@ test("the source renderer assembler resolves every production slot", async () =>
   assert.match(source, /requestHealthWarningsSuppressed = true/);
 });
 
+test("interrupted continuation receipts keep one current, ordered guard", async () => {
+  const observer = normalizeMonitorSource(
+    await readFile(
+      new URL(
+        "../src-tauri/src/resources/codex_desktop/native_usage_limit_observer.js",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  const assignment = "state.getCodexNativeInterruptedTurnReceipt =";
+  assert.equal(
+    observer.split(assignment).length - 1,
+    1,
+    "the receipt accessor must have one canonical guard",
+  );
+  const begin = observer.indexOf(assignment);
+  const end = observer.indexOf(
+    "state.getCodexNativeUsageLimitCandidate =",
+    begin,
+  );
+  assert.ok(begin >= 0 && end > begin);
+  const context = vm.createContext({
+    state: { runtimeGeneration: 1 },
+    codexNativeInterruptedReceipts: new Map(),
+    codexNativeUsageLimitPendingFreshnessMs: 30_000,
+    codexNativeUsageLimitSourceIsCurrent: () => true,
+    codexNativeUsageLimitActionIsCurrent: () => true,
+  });
+  const source = observer.slice(begin, end);
+  vm.runInContext(source, context);
+  const sourceClient = {};
+  const receipt = {
+    threadId: "thread",
+    turnId: "turn",
+    readAtMs: 100,
+    verifiedAtMs: Date.now(),
+    source: { client: sourceClient },
+    userAction: { localAtMs: 50, persistedAtMs: null },
+  };
+  context.codexNativeInterruptedReceipts.set("thread", receipt);
+  assert.equal(
+    context.state.getCodexNativeInterruptedTurnReceipt(
+      "thread",
+      "turn",
+      100,
+      sourceClient,
+    ),
+    receipt,
+  );
+  assert.equal(
+    context.state.getCodexNativeInterruptedTurnReceipt(
+      "thread",
+      "turn",
+      101,
+      sourceClient,
+    ),
+    null,
+    "a receipt older than the current head read must be rejected",
+  );
+  receipt.userAction.localAtMs = 200;
+  assert.equal(
+    context.state.getCodexNativeInterruptedTurnReceipt(
+      "thread",
+      "turn",
+      100,
+      sourceClient,
+    ),
+    null,
+    "a newer user action must invalidate the receipt",
+  );
+});
+
+test("interrupted continuation reads the latest turn through own-data accessors", async () => {
+  const continuation = normalizeMonitorSource(
+    await readFile(
+      new URL(
+        "../src-tauri/src/resources/codex_desktop/continuation.js",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  assert.doesNotMatch(
+    continuation,
+    /codexContinuationOwnData\(thread, "turns"\)\?\.\[0\]/,
+  );
+  assert.match(
+    continuation,
+    /codexContinuationOwnData\(\s*codexContinuationOwnData\(thread, "turns"\),\s*"0",\s*\)/,
+  );
+});
+
 test("source injection evidence distinguishes fixture prompts from compatibility cache refreshes", async () => {
   const source = await readMonitorSource();
   const begin = source.indexOf("const threadScopeEvidence =");

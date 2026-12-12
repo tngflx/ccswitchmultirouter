@@ -442,6 +442,85 @@ fn recover_partial_replace_move(tmp: &Path, path: &Path, backup: &Path) -> Parti
     }
 }
 
+const STALE_TEMP_SCAN_MAX_DEPTH: usize = 3;
+const STALE_TEMP_SCAN_MAX_ENTRIES: usize = 4096;
+
+fn is_atomic_temp_file_name(name: &str) -> bool {
+    let mut parts = name.rsplitn(4, '.');
+    let Some(counter) = parts.next() else {
+        return false;
+    };
+    let Some(timestamp) = parts.next() else {
+        return false;
+    };
+    let Some(pid) = parts.next() else {
+        return false;
+    };
+    let Some(prefix) = parts.next() else {
+        return false;
+    };
+    !prefix.is_empty()
+        && prefix.ends_with(".tmp")
+        && pid.parse::<u32>().is_ok()
+        && timestamp.parse::<u128>().is_ok()
+        && counter.parse::<u64>().is_ok()
+}
+
+/// Remove abandoned atomic-write temp files older than `max_age`.
+///
+/// A crash between creating `<name>.tmp.<pid>.<timestamp>.<counter>` and the
+/// final rename leaves orphaned files beside persisted state. Clean them once
+/// at startup through the app-owned directory tree. The strict filename check
+/// prevents similarly named user files from being removed, and the bounded
+/// traversal keeps startup work predictable.
+pub fn cleanup_stale_temp_files(root: &Path, max_age: std::time::Duration) -> usize {
+    let now = std::time::SystemTime::now();
+    let mut removed = 0;
+    let mut scanned = 0usize;
+    let mut pending = vec![(root.to_path_buf(), 0usize)];
+
+    while let Some((directory, depth)) = pending.pop() {
+        let Ok(entries) = fs::read_dir(directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            scanned += 1;
+            if scanned > STALE_TEMP_SCAN_MAX_ENTRIES {
+                return removed;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                if depth < STALE_TEMP_SCAN_MAX_DEPTH {
+                    pending.push((entry.path(), depth + 1));
+                }
+                continue;
+            }
+            if !file_type.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !is_atomic_temp_file_name(&name) {
+                continue;
+            }
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            let Ok(modified) = metadata.modified() else {
+                continue;
+            };
+            if now.duration_since(modified).unwrap_or_default() < max_age {
+                continue;
+            }
+            if fs::remove_file(entry.path()).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
 /// 原子写入：写入临时文件后 rename 替换，避免半写状态
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<(), AppError> {
     atomic_write_with_unix_mode(path, data, None)
@@ -673,6 +752,39 @@ fn atomic_write_with_unix_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_temp_cleanup_removes_only_old_atomic_write_files() {
+        let root = tempfile::tempdir().unwrap();
+        let old = root.path().join("state.json.tmp.123.1.1");
+        let fresh = root.path().join("other.json.tmp.123.2.2");
+        let unrelated = root.path().join("notes.tmp.backup");
+        let nested_dir = root.path().join("logs");
+        std::fs::create_dir(&nested_dir).unwrap();
+        let nested_old = nested_dir.join("history.json.tmp.123.3.3");
+        let live = root.path().join("state.json");
+        std::fs::write(&old, "abandoned").unwrap();
+        std::fs::write(&fresh, "in-flight").unwrap();
+        std::fs::write(&nested_old, "abandoned").unwrap();
+        std::fs::write(&unrelated, "live").unwrap();
+        std::fs::write(&live, "live").unwrap();
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600);
+        filetime::set_file_mtime(&old, filetime::FileTime::from_system_time(old_time)).unwrap();
+        filetime::set_file_mtime(&nested_old, filetime::FileTime::from_system_time(old_time))
+            .unwrap();
+        filetime::set_file_mtime(&unrelated, filetime::FileTime::from_system_time(old_time))
+            .unwrap();
+
+        assert_eq!(
+            cleanup_stale_temp_files(root.path(), std::time::Duration::from_secs(24 * 3600)),
+            2
+        );
+        assert!(!old.exists());
+        assert!(!nested_old.exists());
+        assert!(fresh.exists());
+        assert!(unrelated.exists());
+        assert!(live.exists());
+    }
 
     #[test]
     fn automatic_desktop_effects_require_a_normal_non_test_instance() {

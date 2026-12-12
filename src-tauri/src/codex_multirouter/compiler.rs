@@ -1,5 +1,6 @@
 use crate::codex_multirouter::catalog::{
-    catalog_models, lookup_catalog_model, CatalogModelIndex, CatalogModelLookup,
+    catalog_models, has_api_key_group_alias_marker, is_generated_api_key_group_model,
+    lookup_catalog_model, CatalogModelIndex, CatalogModelLookup,
 };
 use crate::codex_multirouter::schema::{
     validate_v2, CodexModelSelection, CodexRouteAuthPolicy, CodexRoutingConfigV2,
@@ -156,6 +157,8 @@ struct ModelCandidate<'a> {
     explicit_aliases: Vec<String>,
 }
 
+type GroupAliasOwners = HashMap<String, Option<(usize, *const Value)>>;
+
 #[cfg(test)]
 thread_local! {
     static ROUTER_COMPILATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -207,10 +210,17 @@ pub fn compile_v2(
         }
     }
     let mut warnings = Vec::new();
-    let candidates = collect_candidates(plan, &providers, &catalogs, &mut warnings)?;
+    let mut group_alias_owners = HashMap::new();
+    let candidates = collect_candidates(
+        plan,
+        &providers,
+        &catalogs,
+        &mut group_alias_owners,
+        &mut warnings,
+    )?;
     let collision_counts = canonical_collision_counts(&candidates);
     let canonical_owners = canonical_owner_counts(&candidates);
-    let mut used_visible = HashSet::new();
+    let mut used_visible: HashSet<_> = group_alias_owners.keys().cloned().collect();
     let mut model_catalog = Vec::new();
     let official_models = crate::codex_config::codex_official_models_snapshot().unwrap_or_default();
     let library = crate::reasoning_capabilities::catalog::global_library();
@@ -321,6 +331,17 @@ pub fn compile_v2(
                 capability_summary,
             };
             let mut project_alias = |requested_visible: &str, mut model: CompiledCodexModel| {
+                let visible_key = requested_visible.trim().to_ascii_lowercase();
+                if group_alias_owners.get(&visible_key).is_some_and(|owner| {
+                    *owner
+                        == Some((
+                            candidate.route_index,
+                            std::ptr::from_ref(candidate.model_entry),
+                        ))
+                }) {
+                    group_alias_owners.remove(&visible_key);
+                    used_visible.remove(&visible_key);
+                }
                 model.visible_model = unique_visible_model(
                     requested_visible,
                     candidate.provider,
@@ -420,6 +441,7 @@ fn collect_candidates<'a>(
     plan: &'a CodexRoutingConfigV2,
     providers: &'a HashMap<String, Provider>,
     catalogs: &HashMap<&str, CatalogModelIndex<'a>>,
+    group_alias_owners: &mut GroupAliasOwners,
     warnings: &mut Vec<CompilerWarning>,
 ) -> Result<Vec<ModelCandidate<'a>>, CodexRoutingCompileError> {
     let mut candidates = Vec::new();
@@ -557,21 +579,44 @@ fn collect_candidates<'a>(
             if alias.is_empty() {
                 continue;
             }
-            let owner = resolve_route_alias_owner(
-                catalog,
-                &selected_rows,
-                &selected_upstreams,
-                alias,
-                target,
-            )
-            .map_err(|()| CodexRoutingCompileError {
-                code: "alias_target_ambiguous".to_string(),
-                message: format!(
+            let group_target = explicit_group_alias_target(catalog, alias, target);
+            let owner = group_target
+                .map(|target| match target {
+                    CatalogModelLookup::Found(row) => {
+                        Ok(selected_rows.get(&std::ptr::from_ref(row)).copied())
+                    }
+                    CatalogModelLookup::Ambiguous => Err(()),
+                    CatalogModelLookup::Missing => Ok(None),
+                })
+                .unwrap_or_else(|| {
+                    resolve_route_alias_owner(
+                        catalog,
+                        &selected_rows,
+                        &selected_upstreams,
+                        alias,
+                        target,
+                    )
+                })
+                .map_err(|()| CodexRoutingCompileError {
+                    code: "alias_target_ambiguous".to_string(),
+                    message: format!(
                     "route {} alias `{alias}` targets ambiguous model `{target}` from provider {}",
                     route_display(route, Some(provider)),
                     provider_display(provider),
                 ),
-            })?;
+                })?;
+            if group_target.is_some() {
+                group_alias_owners
+                    .entry(alias.to_ascii_lowercase())
+                    .or_insert_with(|| {
+                        owner.map(|index| {
+                            (
+                                route_index,
+                                std::ptr::from_ref(selected_candidates[index].model_entry),
+                            )
+                        })
+                    });
+            }
             if let Some(owner) = owner {
                 selected_candidates[owner]
                     .explicit_aliases
@@ -590,6 +635,31 @@ fn collect_candidates<'a>(
         }
     }
     Ok(candidates)
+}
+
+/// A saved explicit credential alias reserves its name for the declared group.
+/// A catalog update can introduce a different public row using that name.
+fn explicit_group_alias_target<'a>(
+    catalog: &CatalogModelIndex<'a>,
+    visible: &str,
+    target: &str,
+) -> Option<CatalogModelLookup<'a>> {
+    let target = target.trim();
+    if visible.eq_ignore_ascii_case(target) || !catalog.has_public_model(visible) {
+        return None;
+    }
+    if catalog.has_public_model(target) {
+        return match catalog.lookup(target) {
+            lookup @ CatalogModelLookup::Found(row) if is_generated_api_key_group_model(row) => {
+                Some(lookup)
+            }
+            lookup @ CatalogModelLookup::Ambiguous if has_api_key_group_alias_marker(target) => {
+                Some(lookup)
+            }
+            _ => None,
+        };
+    }
+    has_api_key_group_alias_marker(target).then_some(CatalogModelLookup::Missing)
 }
 
 /// An alias names one current source row, never every row sharing its wire ID.
@@ -2913,6 +2983,44 @@ mod tests {
                  "contextWindow":128000, "reasoning":{"supportedEfforts":["high"],"defaultEffort":"high"}}
             ]),
         )
+    }
+
+    #[test]
+    fn saved_group_alias_does_not_rebind_when_public_name_appears() {
+        let group = "wire--codex-key-sublyx-first";
+        for group_state in ["enabled", "excluded", "removed"] {
+            let mut rows = vec![json!({"model":"Shared", "upstreamModel":"other-wire"})];
+            if group_state != "removed" {
+                rows.push(json!({
+                    "model": group,
+                    "upstreamModel": "wire",
+                    "apiKeyGroupId": "first",
+                    "enabled": group_state == "enabled",
+                }));
+            }
+            let source = provider("sublyx", "Sublyx", "openai_responses", json!(rows));
+            let mut source_route = route("sublyx-route", &source.id, CodexModelSelection::All);
+            source_route.aliases.insert("shared".into(), group.into());
+            let routing = plan(vec![source_route]);
+            let providers = HashMap::from([(source.id.clone(), source)]);
+            let compiled = compile_v2(&routing, &providers).expect("keep the other eligible rows");
+            let names = compiled
+                .model_catalog
+                .iter()
+                .map(|row| (row.visible_model.as_str(), row.canonical_model.as_str()))
+                .collect::<Vec<_>>();
+            let mut expected = vec![("Shared-sublyx", "Shared")];
+            if group_state == "enabled" {
+                expected.push(("shared", group));
+                assert!(compile_v2_strict(&routing, &providers).is_ok());
+            } else {
+                assert_eq!(
+                    compile_v2_strict(&routing, &providers).unwrap_err().code,
+                    "alias_target_missing"
+                );
+            }
+            assert_eq!(names, expected, "{group_state}");
+        }
     }
 
     #[test]

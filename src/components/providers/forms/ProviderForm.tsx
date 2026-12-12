@@ -174,10 +174,11 @@ import {
   validateCodexOfficialAuthSelection,
 } from "./CodexOfficialAuthSection";
 import { openSettingsTab } from "@/lib/settingsNavigation";
+import { buildCodexApiKeyGroupCatalog } from "./codexApiKeyGroupRouting";
 import {
-  buildCodexApiKeyGroupCatalog,
-  normalizeCodexApiKeyGroupMode,
-} from "./codexApiKeyGroupRouting";
+  codexApiKeyGroupBinding,
+  readCodexApiKeyGroupMode,
+} from "@/lib/codexApiKeyGroup";
 import { isCanonicalCodexOfficialProvider } from "@/utils/providerCapabilities";
 import {
   buildCodexModelReferenceIndex,
@@ -379,6 +380,7 @@ export const normalizeCodexCatalogModelsForSave = (
     normalized.push({
       model,
       ...normalizeModelIdentityMetadata(item),
+      ...codexApiKeyGroupBinding(item),
       ...(item.enabled === false ? { enabled: false } : {}),
       ...(upstreamModel && upstreamModel !== model ? { upstreamModel } : {}),
       ...(displayName ? { displayName } : {}),
@@ -904,15 +906,11 @@ function ProviderFormFull({
 
   const [codexApiKeyGroupMode, setCodexApiKeyGroupMode] =
     useState<CodexApiKeyGroupMode>(() =>
-      normalizeCodexApiKeyGroupMode(
-        initialData?.settingsConfig?.codexApiKeyGroupMode,
-      ),
+      readCodexApiKeyGroupMode(initialData?.settingsConfig),
     );
   useEffect(() => {
     setCodexApiKeyGroupMode(
-      normalizeCodexApiKeyGroupMode(
-        initialData?.settingsConfig?.codexApiKeyGroupMode,
-      ),
+      readCodexApiKeyGroupMode(initialData?.settingsConfig),
     );
   }, [initialData]);
 
@@ -1942,6 +1940,19 @@ function ProviderFormFull({
               .filter(Boolean),
           }))
           .filter((group) => group.id && group.apiKeys.length > 0);
+        const groupIds = new Set<string>();
+        for (const { id } of cleanedApiKeyGroups) {
+          if (groupIds.has(id)) {
+            throw new Error(
+              t("codexConfig.apiKeyGroupDuplicateId", {
+                id,
+                defaultValue:
+                  "More than one API-key group uses “{{id}}”. Give each group a unique ID.",
+              }),
+            );
+          }
+          groupIds.add(id);
+        }
         // Excluded public IDs still own their identity. Filter candidates only
         // after shared reference resolution, never before building its index.
         const baseCatalogIndex = buildCodexModelReferenceIndex(
@@ -1954,6 +1965,7 @@ function ProviderFormFull({
           normalizedCatalogModels,
           normalizedApiKeyGroups,
           codexApiKeyGroupMode,
+          values.name,
         );
         const catalogIndex = buildCodexModelReferenceIndex(
           projectedCatalogModels,

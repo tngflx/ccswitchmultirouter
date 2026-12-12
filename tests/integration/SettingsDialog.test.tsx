@@ -569,6 +569,29 @@ describe("SettingsPage integration", () => {
     ).not.toBeChecked();
   });
 
+  it("opens Cockpit Dashboard even when Request Health settings failed to load", async () => {
+    const openCockpitDashboard = vi.fn();
+    server.use(
+      http.post(
+        "http://tauri.local/get_request_health_diagnostics",
+        () => new HttpResponse("offline", { status: 503 }),
+      ),
+    );
+    renderDialog({
+      defaultTab: "request-health",
+      onOpenCockpitDashboard: openCockpitDashboard,
+    });
+    await screen.findByText("settings.requestHealth.loadFailed");
+
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "settings.requestHealth.openDashboard",
+      }),
+    );
+    expect(openCockpitDashboard).toHaveBeenCalledOnce();
+    expect(openCockpitDashboard).toHaveBeenCalledWith();
+  });
+
   it("recovers from an initial Request Health load failure using Retry", async () => {
     let attempts = 0;
     server.use(

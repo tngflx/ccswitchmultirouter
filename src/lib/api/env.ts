@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { EnvConflict, BackupInfo } from "@/types/env";
 
+const pendingConflictChecks = new Map<string, Promise<EnvConflict[]>>();
+
 /**
  * 环境变量管理 API
  */
@@ -10,10 +12,15 @@ import type { EnvConflict, BackupInfo } from "@/types/env";
  * @param appType 应用类型 ("claude" | "codex" | "gemini" | "grokbuild")
  * @returns 环境变量冲突列表
  */
-export async function checkEnvConflicts(
-  appType: string,
-): Promise<EnvConflict[]> {
-  return invoke<EnvConflict[]>("check_env_conflicts", { app: appType });
+export function checkEnvConflicts(appType: string): Promise<EnvConflict[]> {
+  const pending = pendingConflictChecks.get(appType);
+  if (pending) return pending;
+
+  const request = invoke<EnvConflict[]>("check_env_conflicts", {
+    app: appType,
+  }).finally(() => pendingConflictChecks.delete(appType));
+  pendingConflictChecks.set(appType, request);
+  return request;
 }
 
 /**

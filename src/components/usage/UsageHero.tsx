@@ -357,7 +357,10 @@ export function UsageHero({
 
               <MiniStat
                 icon={<Gauge className="h-3.5 w-3.5" />}
-                label={t("usage.recentInputRate", "Last 5 min input rate")}
+                label={t(
+                  "usage.recentInputRate",
+                  "Last 5 min input traffic rate",
+                )}
                 value={
                   availableRecentRate
                     ? formatTokenRate(availableRecentRate.inputTokensPerSecond)
@@ -368,7 +371,7 @@ export function UsageHero({
                   availableRecentRate
                     ? t(
                         "usage.recentInputRateDetail",
-                        "{{count}} input Tokens in the last 5 minutes (cache-inclusive)",
+                        "{{count}} input Tokens in the last 5 minutes (cache-inclusive wall-clock traffic)",
                         {
                           count: availableRecentRate.inputTokens,
                         },
@@ -379,7 +382,10 @@ export function UsageHero({
 
               <MiniStat
                 icon={<ArrowUpFromLine className="h-3.5 w-3.5" />}
-                label={t("usage.recentOutputRate", "Last 5 min output rate")}
+                label={t(
+                  "usage.recentOutputRate",
+                  "Last 5 min output traffic rate",
+                )}
                 value={
                   availableRecentRate
                     ? formatTokenRate(availableRecentRate.outputTokensPerSecond)
@@ -390,7 +396,7 @@ export function UsageHero({
                   availableRecentRate
                     ? t(
                         "usage.recentOutputRateDetail",
-                        "{{count}} output Tokens in the last 5 minutes",
+                        "{{count}} output Tokens in the last 5 minutes (wall-clock traffic, not per-stream decode speed)",
                         { count: availableRecentRate.outputTokens },
                       )
                     : undefined

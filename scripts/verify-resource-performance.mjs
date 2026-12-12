@@ -45,6 +45,7 @@ export const PERFORMANCE_TEST_FILTERS = Object.freeze([
   "responses_stream_priming_fragmented_work_is_linear",
   "responses_stream_priming_many_lifecycle_frames_are_inspected_once",
   "responses_stream_priming_wrapper_work_is_linear",
+  "reasoning_effort_visible_text_decodes_each_fragmented_event_once",
   "native_usage_scan_cadence_skips_unchanged_sources_until_due",
   "repeated_incomplete_usage_scans_keep_the_normal_work_bound",
   "native_usage_sources_keep_shared_target_ids_and_dedupe_websocket_aliases",

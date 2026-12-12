@@ -656,6 +656,8 @@ vi.mock("@tauri-apps/api/core", () => ({
         };
       case "get_codex_oauth_models":
         return [];
+      case "get_codex_subagent_concurrency":
+        return { effective: 6, configured: null, defaulted: true };
       default:
         throw new Error(
           `Unexpected Tauri command in V2 editor test: ${command}`,

@@ -126,6 +126,20 @@ describe("catalog public identity ownership", () => {
     },
   );
 
+  it("keeps the base row authoritative when credential aliases copy its ID", () => {
+    const base = { model: "base", id: "native-base", upstreamModel: "wire" };
+    const index = buildCodexModelReferenceIndex([
+      { ...base, model: "base--ccg-first" },
+      base,
+      { ...base, model: "base--codex-key-provider-second" },
+    ]);
+    expect(index.resolve("native-base")).toBe("base");
+    expect(index.resolve("base--ccg-first")).toBe("base--ccg-first");
+    expect(index.resolve("base--codex-key-provider-second")).toBe(
+      "base--codex-key-provider-second",
+    );
+  });
+
   it("resolves a generated row's own distinct id and omits its inherited alias", () => {
     const rows = [
       {
@@ -215,6 +229,33 @@ describe("catalog public identity ownership", () => {
 });
 
 describe("route alias public ownership", () => {
+  it.each(["enabled", "excluded", "removed"])(
+    "reserves a saved credential alias against a new exact public row (%s target)",
+    (state) => {
+      const group = "wire--codex-key-sublyx-first";
+      const index = buildCodexModelReferenceIndex([
+        { model: "Shared", upstreamModel: "other-wire" },
+        ...(state === "removed"
+          ? []
+          : [
+              {
+                model: group,
+                apiKeyGroupId: "first",
+                enabled: state === "enabled",
+              },
+            ]),
+      ]);
+      expect(index.lookup("shared")).toBe("Shared");
+      expect(index.reservesGroupAliasName("shared", group)).toBe(true);
+      expect(index.lookupAlias("shared", group)).toBe(
+        state === "enabled" ? group : undefined,
+      );
+      expect(
+        index.lookupAlias("shared", group, new Set(["Shared"])),
+      ).toBeUndefined();
+    },
+  );
+
   it("distinguishes ambiguous selected wire owners from unavailable owners", () => {
     const index = buildCodexModelReferenceIndex([
       { model: "first", upstreamModel: "wire" },

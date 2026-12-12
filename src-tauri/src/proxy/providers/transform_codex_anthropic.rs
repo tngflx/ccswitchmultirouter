@@ -135,6 +135,17 @@ pub(crate) fn map_anthropic_stop_reason_to_status(
     }
 }
 
+pub(super) fn anthropic_reported_text_tokens(usage: &Value) -> Option<u64> {
+    usage
+        .get("visible_output_tokens")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            usage
+                .pointer("/output_tokens_details/text_tokens")
+                .and_then(Value::as_u64)
+        })
+}
+
 /// Builds Responses usage from Anthropic usage.
 ///
 /// Anthropic's `input_tokens` is the cache-excluded fresh input. OpenAI Responses
@@ -184,6 +195,9 @@ pub(crate) fn build_responses_usage_from_anthropic(usage: Option<&Value>) -> Val
         "total_tokens": total_tokens,
         "output_tokens_details": { "reasoning_tokens": reasoning }
     });
+    if let Some(text_tokens) = anthropic_reported_text_tokens(u) {
+        result["output_tokens_details"]["text_tokens"] = json!(text_tokens);
+    }
     if cache_read > 0 || cache_creation > 0 {
         result["input_tokens_details"] = json!({
             "cached_tokens": cache_read,
@@ -1405,6 +1419,7 @@ pub(crate) struct AnthropicMessageAccumulator {
     json_accum: BTreeMap<u64, String>,
     stop_reason: Option<String>,
     delta_usage: Option<serde_json::Map<String, Value>>,
+    reported_text_tokens: Option<u64>,
     saw_message_stop: bool,
     #[cfg(test)]
     pub(crate) parsed_bytes: usize,
@@ -1459,6 +1474,8 @@ impl AnthropicMessageAccumulator {
                     .and_then(|fields| fields.remove("message"))
                     .filter(Value::is_object)
                 {
+                    self.reported_text_tokens =
+                        msg.get("usage").and_then(anthropic_reported_text_tokens);
                     self.message = Some(msg);
                 }
             }
@@ -1544,6 +1561,11 @@ impl AnthropicMessageAccumulator {
                 if let Some(reason) = value.pointer("/delta/stop_reason").and_then(|v| v.as_str()) {
                     self.stop_reason = Some(reason.to_string());
                 }
+                if let Some(text_tokens) =
+                    value.get("usage").and_then(anthropic_reported_text_tokens)
+                {
+                    self.reported_text_tokens = Some(text_tokens);
+                }
                 if let Some(Value::Object(usage)) = value
                     .as_object_mut()
                     .and_then(|fields| fields.remove("usage"))
@@ -1611,6 +1633,9 @@ impl AnthropicMessageAccumulator {
                     usage.insert(key, value);
                 }
             }
+        }
+        if let Some(text_tokens) = self.reported_text_tokens {
+            message["usage"]["visible_output_tokens"] = json!(text_tokens);
         }
 
         Ok(message)
@@ -2575,6 +2600,54 @@ mod tests {
         let result = anthropic_response_to_responses(input).unwrap();
         assert_eq!(result["status"], "incomplete");
         assert_eq!(result["incomplete_details"]["reason"], "max_output_tokens");
+    }
+
+    #[test]
+    fn visible_token_count_anthropic_response_requires_a_reported_unsigned_integer() {
+        for (fields, expected) in [
+            (json!({"visible_output_tokens": 7}), Some(7)),
+            (
+                json!({"output_tokens_details": {"text_tokens": 0}}),
+                Some(0),
+            ),
+            (json!({"output_tokens_details": {"text_tokens": -2}}), None),
+            (
+                json!({"output_tokens_details": {"thinking_tokens": 3}}),
+                None,
+            ),
+        ] {
+            let mut usage = json!({"input_tokens": 4, "output_tokens": 10});
+            usage
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let response = anthropic_response_to_responses(json!({
+                "id": "msg_usage", "model": "fixture-model", "stop_reason": "end_turn",
+                "usage": usage, "content": [{"type": "text", "text": "hello"}]
+            }))
+            .unwrap();
+            let text_tokens = response.pointer("/usage/output_tokens_details/text_tokens");
+            assert_eq!(text_tokens, expected.map(Value::from).as_ref());
+        }
+    }
+
+    #[test]
+    fn visible_token_count_anthropic_buffered_sse_retains_last_reported_value() {
+        let mut accumulator = AnthropicMessageAccumulator::default();
+        for event in [
+            json!({"type": "message_start", "message": {"id": "msg_usage", "model": "fixture-model", "usage": {"input_tokens": 4, "visible_output_tokens": 7}}}),
+            json!({"type": "message_delta", "usage": {"output_tokens_details": {"text_tokens": 0}}}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 11, "output_tokens_details": {"thinking_tokens": 8}}}),
+            json!({"type": "message_stop"}),
+        ] {
+            accumulator.push_event(event).unwrap();
+        }
+        let response = anthropic_response_to_responses(accumulator.finish().unwrap()).unwrap();
+        assert_eq!(response["usage"]["output_tokens"], 11);
+        assert_eq!(
+            response["usage"]["output_tokens_details"],
+            json!({"reasoning_tokens": 8, "text_tokens": 0})
+        );
     }
 
     #[test]

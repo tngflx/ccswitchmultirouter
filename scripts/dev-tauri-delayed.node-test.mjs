@@ -26,9 +26,11 @@ import {
   legacyDevAppIdentityForPlannedStop,
   createDevSupervisorHandoff,
   devAutoRestartDecision,
+  devTerminalNativeCrashOutcome,
   devSessionEnvironment,
   devWorkerCommand,
   devWorkerRestartDecision,
+  shouldEscalateDevWorkerRecovery,
   handoffDetachedDevSupervisor,
   handleDevWorkerDisconnect,
   isManualTakeoverHandoff,
@@ -77,6 +79,10 @@ import {
   windowsProcessStartedAtUtc,
 } from "./dev-tauri-delayed.mjs";
 
+const devRecoveryPolicy = JSON.parse(
+  readFileSync(new URL("./dev-recovery-policy.json", import.meta.url), "utf8"),
+);
+
 test("unexpected Tauri exits record the Windows stack overflow status", () => {
   for (const code of [3221225725, -1073741571]) {
     const events = [];
@@ -99,6 +105,47 @@ test("unexpected Tauri exits record the Windows stack overflow status", () => {
       ],
     ]);
   }
+});
+
+test("a stack overflow with no app identity becomes a terminal build outcome", () => {
+  for (const code of [3221225725, -1073741571]) {
+    assert.deepEqual(
+      devTerminalNativeCrashOutcome({
+        attemptId: "00000000-0000-4000-8000-000000000001",
+        code,
+        buildFingerprint: "a".repeat(64),
+        buildInputsStable: false,
+        appIdentity: undefined,
+      }),
+      {
+        kind: "native-crash",
+        appPid: null,
+        processStartedAtTicks: null,
+        buildFingerprint: null,
+        artifactId: null,
+        nativeStatus: 0xc00000fd,
+        uptimeMs: 0,
+      },
+    );
+  }
+  assert.deepEqual(
+    devTerminalNativeCrashOutcome({
+      attemptId: "00000000-0000-4000-8000-000000000001",
+      code: 3221225725,
+      buildFingerprint: "a".repeat(64),
+      buildInputsStable: true,
+      appIdentity: { pid: 10 },
+    }),
+    {
+      kind: "native-crash",
+      appPid: 10,
+      processStartedAtTicks: null,
+      buildFingerprint: "a".repeat(64),
+      artifactId: null,
+      nativeStatus: 0xc00000fd,
+      uptimeMs: 0,
+    },
+  );
 });
 
 test("failed watchdog marker publication retires the newly launched independent watchdog", () => {
@@ -361,6 +408,14 @@ test("development recovery rebuilds after startup and runtime crashes", () => {
       watchdogEnabled: true,
     }),
     { restart: false, reason: "signal" },
+  );
+});
+
+test("stream reconnect loops stay request-scoped and backend crashes escalate", () => {
+  assert.equal(shouldEscalateDevWorkerRecovery("reconnect-loop"), false);
+  assert.equal(
+    shouldEscalateDevWorkerRecovery("backend-process-crashed"),
+    true,
   );
 });
 
@@ -1017,49 +1072,7 @@ test("development supervisor waits for cleanup before relaunching a full worker"
   assert.equal(await supervising, 0);
 });
 
-test("live reconnect recovery restarts the full dev session after cleanup even with no source rebuilds", async () => {
-  const args = ["--delay", "14400000", "--no-rebuild"];
-  const workers = [];
-  const scheduled = [];
-  const actions = [];
-  let releaseCleanup;
-  const cleanupBarrier = new Promise((resolve) => {
-    releaseCleanup = resolve;
-  });
-  const supervising = superviseDevSessions({
-    spawnSession: () => {
-      assert.deepEqual(devWorkerCommand(args).args.slice(2), args);
-      const child = fakeDevWorker(workers.length + 1);
-      workers.push(child);
-      actions.push(`launch-full-session:${child.pid}`);
-      if (child.pid === 1) {
-        child.recovery = createDevWorkerRecovery({
-          isCurrent: () => child.exitCode === null,
-          readEnabled: () => true,
-          readMarkerPresent: () => true,
-          recover: (reason) => {
-            actions.push(`worker-failure:${reason}`);
-            child.finish(1);
-          },
-          schedule: (callback, delayMs) => {
-            scheduled.push({ callback, delayMs });
-            return scheduled.length;
-          },
-        });
-      }
-      return child;
-    },
-    cleanSession: async (child) => {
-      actions.push(`cleanup-start:${child.pid}`);
-      if (child.pid === 1) await cleanupBarrier;
-      actions.push(`cleanup-done:${child.pid}`);
-    },
-    readEnabled: () => true,
-    waitToRestart: async () => actions.push("supervisor-restart-delay"),
-  });
-
-  assert.equal(parseDelayMs(args, {}), 14_400_000);
-  assert.equal(parseNoRebuild(args, {}), true);
+test("stream reconnect tracking reaches its threshold without restarting the worker", () => {
   const tracker = createDevReconnectTracker();
   for (const [attempt, nowMs] of [
     [1, 0],
@@ -1077,29 +1090,10 @@ test("live reconnect recovery restarts the full dev session after cleanup even w
   }
   const reason = tracker.recoveryReason(60_000);
   assert.equal(reason, "reconnect-loop");
-  assert.equal(workers[0].recovery.request(reason), true);
-  assert.equal(scheduled[0].delayMs, 1_000);
-  scheduled[0].callback();
-  await nextEventLoopTurn();
-  assert.equal(workers.length, 1);
-  assert.deepEqual(actions, [
-    "launch-full-session:1",
-    "worker-failure:reconnect-loop",
-    "cleanup-start:1",
-  ]);
-  releaseCleanup();
-  await nextEventLoopTurn();
-  assert.equal(workers.length, 2);
-  assert.deepEqual(actions.slice(3), [
-    "cleanup-done:1",
-    "supervisor-restart-delay",
-    "launch-full-session:2",
-  ]);
-  workers[1].finish(0);
-  assert.equal(await supervising, 0);
+  assert.equal(shouldEscalateDevWorkerRecovery(reason), false);
 });
 
-test("live reconnect and process crashes share the full-session five-restart limit", async () => {
+test("unexpected exits share the production automatic-restart limit", async () => {
   let launches = 0;
   let cleanups = 0;
   const recoveryReasons = [];
@@ -1130,22 +1124,32 @@ test("live reconnect and process crashes share the full-session five-restart lim
     },
     readEnabled: () => true,
     now: () => 2_000_000,
+    restartLimit: devRecoveryPolicy.maxAutomaticDevRestarts,
     waitToRestart: async () => {},
     onEvent: (decision) => decisions.push(decision.reason),
   });
 
   assert.equal(code, 1);
-  assert.equal(launches, 6);
-  assert.equal(cleanups, 6);
-  assert.deepEqual(recoveryReasons, [
-    "reconnect-loop",
-    "backend-process-crashed",
-    "reconnect-loop",
-    "backend-process-crashed",
-    "reconnect-loop",
-    "backend-process-crashed",
-  ]);
+  assert.equal(launches, devRecoveryPolicy.maxAutomaticDevRestarts + 1);
+  assert.equal(cleanups, launches);
+  assert.deepEqual(recoveryReasons, ["reconnect-loop", "backend-process-crashed"]);
   assert.equal(decisions.at(-1), "rate-limited");
+});
+
+test("CLI help reports the production restart policy and no reconnect-loop escalation", () => {
+  const help = spawnSync(process.execPath, [fileURLToPath(new URL("./dev-tauri-delayed.mjs", import.meta.url)), "--help"], {
+    encoding: "utf8",
+  });
+  assert.equal(help.status, 0, help.stderr);
+  assert.match(
+    help.stdout,
+    new RegExp(
+      `${devRecoveryPolicy.maxAutomaticDevRestarts} automatic restart\\(s\\) per ${devRecoveryPolicy.restartWindowMs / 60_000} minutes`,
+    ),
+  );
+  assert.match(help.stdout, /reconnect loops are recorded as diagnostics/);
+  assert.doesNotMatch(help.stdout, /5 automatic restarts/);
+  assert.doesNotMatch(help.stdout, /recovers unexpected exits and sustained reconnect loops/);
 });
 
 test("replacement supervisors respect persisted worker and launcher restart history", async () => {
@@ -1435,8 +1439,29 @@ test("development supervisor reports budget exhaustion without throwing", async 
   assert.equal(code, 1);
   assert.equal(launches, 1);
   assert.deepEqual(messages, [
-    "[dev watchdog] Restart limit reached (5 in 30 minutes).",
+    "[dev watchdog] Restart limit reached (1 in 30 minutes).",
   ]);
+});
+
+test("development supervisor performs only one automatic restart per window", async () => {
+  let launches = 0;
+  const restartTimesMs = [];
+  const code = await superviseDevSessions({
+    spawnSession: () => {
+      const child = fakeDevWorker(++launches);
+      queueMicrotask(() => child.finish(1));
+      return child;
+    },
+    cleanSession: async () => {},
+    readEnabled: () => true,
+    now: () => 2_000_000,
+    restartTimesMs,
+    restartLimit: 1,
+    waitToRestart: async () => {},
+  });
+  assert.equal(code, 1);
+  assert.equal(launches, 2);
+  assert.deepEqual(restartTimesMs, [2_000_000]);
 });
 
 test("development supervisor cancels a delayed restart when shutting down", async () => {
@@ -1516,6 +1541,18 @@ test("development keeps Cargo cache cleanup outside the supervisor", () => {
     supervisor,
     /\bprune-cargo-target\.mjs\b/,
     "development startup and recovery must preserve Cargo's build cache",
+  );
+});
+
+test("development launcher enables incremental Cargo compilation", () => {
+  const supervisor = readFileSync(
+    new URL("./dev-tauri-delayed.mjs", import.meta.url),
+    "utf8",
+  );
+  assert.match(supervisor, /CARGO_INCREMENTAL:\s*DEV_CARGO_INCREMENTAL/u);
+  assert.match(
+    readFileSync(new URL("../src-tauri/Cargo.toml", import.meta.url), "utf8"),
+    /\[profile\.dev\][^\[]*?\bincremental\s*=\s*true/u,
   );
 });
 
@@ -3433,7 +3470,7 @@ test("detached watchdog relaunches the pnpm dev entry point after supervisor dea
   ]);
 });
 
-test("detached watchdog retries when the replacement pnpm dev supervisor dies before claiming ownership", async () => {
+test("detached watchdog stops when the replacement dies before claiming ownership", async () => {
   const repoRoot = path.resolve(
     path.dirname(fileURLToPath(import.meta.url)),
     "..",
@@ -3459,8 +3496,8 @@ test("detached watchdog retries when the replacement pnpm dev supervisor dies be
     readSession: () => session,
     wait: async () =>
       assert.ok(
-        ++waits <= 3,
-        "watcher should finish after the owned second publication",
+        ++waits <= 2,
+        "watcher should stop after one failed replacement",
       ),
     queryProcesses: (pid) => {
       if (pid === 100) return [];
@@ -3506,13 +3543,9 @@ test("detached watchdog retries when the replacement pnpm dev supervisor dies be
         writeEvent: (event, detail) => events.push({ event, detail }),
       }),
   });
-  assert.equal(
-    launches.length,
-    2,
-    "the old watchdog must stay alive after the first replacement fails",
-  );
-  assert.equal(released, 2);
-  assert.deepEqual(session.restartTimesMs, [nowMs, nowMs]);
+  assert.equal(launches.length, 1);
+  assert.equal(released, 1);
+  assert.deepEqual(session.restartTimesMs, [nowMs]);
   assert.equal(
     events.filter(({ event }) => event === "dev-supervisor-publication-failed")
       .length,
@@ -3520,12 +3553,7 @@ test("detached watchdog retries when the replacement pnpm dev supervisor dies be
   );
   assert.deepEqual(
     events.filter(({ event }) => event === "dev-supervisor-restarted"),
-    [
-      {
-        event: "dev-supervisor-restarted",
-        detail: { oldPid: 100, newPid: 202 },
-      },
-    ],
+    [],
   );
   assert.ok(
     launches.every(
@@ -3536,7 +3564,7 @@ test("detached watchdog retries when the replacement pnpm dev supervisor dies be
   );
 });
 
-test("detached watchdog stops failed replacement launches at the shared restart limit", async () => {
+test("detached watchdog stops failed replacement launches after one automatic restart", async () => {
   const repoRoot = path.resolve(
     path.dirname(fileURLToPath(import.meta.url)),
     "..",
@@ -3578,11 +3606,11 @@ test("detached watchdog stops failed replacement launches at the shared restart 
         writeEvent: (event, detail) => events.push({ event, detail }),
       }),
   });
-  assert.equal(launches, 5);
-  assert.equal(session.restartTimesMs.length, 5);
+  assert.equal(launches, 1);
+  assert.equal(session.restartTimesMs.length, 1);
   assert.deepEqual(events.at(-1), {
     event: "dev-supervisor-restart-skipped",
-    detail: { supervisorPid: 100, reason: "rate-limited", restartCount: 5 },
+    detail: { supervisorPid: 100, reason: "rate-limited", restartCount: 1 },
   });
   assert.equal(
     events.filter(({ event }) => event === "dev-supervisor-restarted").length,
@@ -4824,6 +4852,39 @@ test("detached recovery claim cannot revive an intentional canonical stop", asyn
   assert.equal(f.evidence.writes, 0);
   assert.equal(f.evidence.launches, 0);
   assert.equal(f.evidence.releases, 1);
+});
+
+test("a detached watchdog cannot restart a paused or unsettled build after owner loss", async () => {
+  const attemptId = "00000000-0000-4000-8000-000000000001";
+  for (const [fields, reason] of [
+    [{ pendingWorkerOutcome: attemptId }, "worker-outcome-pending"],
+    [
+      {
+        buildRecovery: {
+          schemaVersion: 1,
+          lastAttemptId: attemptId,
+          state: {
+            buildFingerprint: "a".repeat(64),
+            pauseReason: "repeated-native-crash",
+            lastNativeStatus: 0xc00000fd,
+          },
+        },
+      },
+      "repeated-native-crash",
+    ],
+    [{ buildRecovery: { schemaVersion: 0 } }, "invalid-build-recovery"],
+  ]) {
+    const f = detachedRecoveryClaimFixture();
+    const session = { ...f.read(), ...fields };
+    f.replace(session);
+    f.options.session = session;
+    const result = await handoffDetachedDevSupervisor(f.options);
+    assert.equal(result.restarted, false);
+    assert.equal(result.decision.reason, reason);
+    assert.equal(f.evidence.absenceChecks, 0);
+    assert.equal(f.evidence.writes, 0);
+    assert.equal(f.evidence.launches, 0);
+  }
 });
 
 test("detached recovery claim rejects an older snapshot after another claim charges the canonical budget", async () => {

@@ -5,6 +5,7 @@
 pub mod body_filter;
 pub mod cache_injector;
 pub mod circuit_breaker;
+pub(crate) mod cockpit_effort;
 pub(crate) mod codex_error_capture;
 pub(crate) mod codex_reasoning_controls;
 pub(crate) mod codex_router_log;
@@ -41,6 +42,7 @@ pub mod response_processor;
 pub(crate) mod server;
 pub mod session;
 pub(crate) mod sse;
+pub(crate) mod suspicious_instruction;
 pub(crate) mod switch_lock;
 pub mod thinking_budget_rectifier;
 pub mod thinking_optimizer;

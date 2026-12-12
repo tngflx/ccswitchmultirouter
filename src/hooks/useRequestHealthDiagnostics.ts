@@ -1,10 +1,45 @@
 import { useCallback, useEffect } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { proxyApi } from "@/lib/api/proxy";
-import type { RequestHealthConfig, RequestHealthSnapshot } from "@/types/proxy";
+import type {
+  RequestHealthConfig,
+  RequestHealthSnapshot,
+  ThroughputMinutes,
+} from "@/types/proxy";
 
 const snapshotKey = ["request-health-diagnostics"] as const;
 const snapshotFilter = { queryKey: snapshotKey, exact: true } as const;
+
+export function useRequestHealthOverview(
+  active: boolean,
+  throughputMinutes: ThroughputMinutes = 1,
+) {
+  const { data, isFetching, isError, refetch } = useQuery({
+    queryKey: ["request-health-overview", throughputMinutes],
+    queryFn: ({ signal }) => {
+      signal.throwIfAborted();
+      return proxyApi.getRequestHealthOverview(throughputMinutes);
+    },
+    placeholderData: (previous) =>
+      previous && { ...previous, throughput: undefined },
+    enabled: active,
+    networkMode: "always",
+    retry: false,
+    staleTime: 0,
+    refetchOnMount: true,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    // Keep a long-lived cockpit from triaging against an hours-old capture.
+    refetchInterval: 60_000,
+  });
+
+  return {
+    data,
+    isRefreshing: active && isFetching,
+    failed: isError,
+    refresh: refetch,
+  };
+}
 
 interface UseRequestHealthDiagnosticsResult {
   snapshot?: RequestHealthSnapshot;

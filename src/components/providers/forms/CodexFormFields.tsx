@@ -69,6 +69,7 @@ import {
   CodexKeyGroupModels,
   CommaSeparatedListInput,
 } from "./CodexKeyGroupModels";
+import { buildCodexApiKeyGroupCatalog } from "./codexApiKeyGroupRouting";
 import { CodexCatalogViewport } from "./CodexCatalogViewport";
 import {
   CodexCatalogSyncReview,
@@ -79,6 +80,10 @@ import { CodexModelReasoningEditor } from "./CodexModelReasoningEditor";
 import { CodexModelReasoningSummary } from "./CodexModelReasoningSummary";
 import { CodexOfficialContextRow } from "./CodexOfficialContextRow";
 import { cn } from "@/lib/utils";
+import {
+  codexApiKeyGroupId,
+  summarizeCodexApiKeyGroups,
+} from "@/lib/codexApiKeyGroup";
 import {
   codexReasoningProviderIdentity,
   resolveCodexCatalogUltraDisplay,
@@ -157,6 +162,13 @@ import type {
 } from "@/types/codexSubagentV2";
 
 const EMPTY_CODEX_API_KEY_GROUPS: CodexApiKeyGroup[] = [];
+
+function nextApiKeyGroupId(groups: readonly CodexApiKeyGroup[]): string {
+  const usedIds = new Set(groups.map(({ id }) => id.trim().toLowerCase()));
+  let index = groups.length + 1;
+  while (usedIds.has(`group-${index}`)) index += 1;
+  return `group-${index}`;
+}
 const EMPTY_CODEX_CHAT_REASONING: CodexChatReasoning = {};
 
 interface EndpointCandidate {
@@ -654,6 +666,10 @@ function createCatalogRow(seed?: Partial<CodexCatalogModel>): CodexCatalogRow {
   const inputModalities = seed?.inputModalities ?? seed?.input_modalities;
   const supportsImage =
     seed?.supportsImage ?? seed?.supports_image ?? seed?.vision;
+  const groupId = seed
+    ? codexApiKeyGroupId({ ...seed, model: seed.model ?? "" })
+    : undefined;
+  const generated = seed?.apiKeyGroupGenerated ?? seed?.api_key_group_generated;
   return {
     rowId: crypto.randomUUID(),
     model: seed?.model ?? "",
@@ -683,6 +699,8 @@ function createCatalogRow(seed?: Partial<CodexCatalogModel>): CodexCatalogRow {
       ? { protocolCapability: seed.protocolCapability }
       : {}),
     ...(seed?.codexCache ? { codexCache: seed.codexCache } : {}),
+    ...(groupId ? { apiKeyGroupId: groupId } : {}),
+    ...(generated !== undefined ? { apiKeyGroupGenerated: generated } : {}),
     ...(seed?.enabled !== undefined ? { enabled: seed.enabled } : {}),
     ...(seed?.sortIndex !== undefined ? { sortIndex: seed.sortIndex } : {}),
   };
@@ -748,6 +766,9 @@ function catalogRowsMatchModels(
       | "apiFormat"
       | "protocolCapability"
       | "codexCache"
+      | "apiKeyGroupId"
+      | "api_key_group_id"
+      | "apiKeyGroupGenerated"
       | "enabled"
       | "sortIndex"
     >
@@ -793,6 +814,11 @@ function catalogRowsMatchModels(
         row.codexCache ?? null,
         incoming.codexCache ?? incoming.codex_cache ?? null,
       ) &&
+      codexApiKeyGroupId(row) === codexApiKeyGroupId(incoming) &&
+      (row.apiKeyGroupGenerated ?? null) ===
+        (incoming.apiKeyGroupGenerated ??
+          incoming.api_key_group_generated ??
+          null) &&
       (row.enabled ?? true) === (incoming.enabled ?? true) &&
       (row.sortIndex ?? null) === (incoming.sortIndex ?? null)
     );
@@ -1369,6 +1395,33 @@ export function CodexFormFields({
   const [revealedCatalogRowId, setRevealedCatalogRowId] = useState<string>();
   const apiKeyGroupsRef = useRef(apiKeyGroups);
   apiKeyGroupsRef.current = apiKeyGroups;
+  const apiKeyGroupCoverage = useMemo(() => {
+    if (apiKeyGroups.length === 0) return null;
+    const models = buildCodexApiKeyGroupCatalog(
+      catalogRows,
+      apiKeyGroups,
+      apiKeyGroupMode,
+      providerName ?? "",
+    );
+    const summary = summarizeCodexApiKeyGroups(
+      models,
+      apiKeyGroups,
+      apiKeyGroupMode,
+    );
+    const exampleAliases = new Map<string, string>();
+    for (const model of models) {
+      const groupId = codexApiKeyGroupId(model);
+      if (
+        groupId &&
+        summary.rows.get(model.model.trim().toLowerCase())?.kind ===
+          "isolated" &&
+        !exampleAliases.has(groupId)
+      ) {
+        exampleAliases.set(groupId, model.model);
+      }
+    }
+    return { ...summary, exampleAliases };
+  }, [apiKeyGroups, apiKeyGroupMode, catalogRows, providerName]);
   const hasLegacyMixedProtocolCatalog = useMemo(() => {
     let hasResponses = false;
     let hasChat = false;
@@ -3059,7 +3112,7 @@ export function CodexFormFields({
                 onApiKeyGroupsChange([
                   ...apiKeyGroups,
                   {
-                    id: `group-${apiKeyGroups.length + 1}`,
+                    id: nextApiKeyGroupId(apiKeyGroups),
                     apiKeys: [],
                     strategy: "fixed",
                   },
@@ -3070,108 +3123,246 @@ export function CodexFormFields({
               {t("codexConfig.apiKeyGroupsAdd")}
             </Button>
           </div>
-          {apiKeyGroups.map((group, index) => (
-            <div
-              key={`${group.id}-${index}`}
-              className="space-y-2 rounded-md border p-3"
-            >
-              <div className="grid gap-2 md:grid-cols-[1fr_1fr_auto]">
-                <Input
-                  value={group.id}
-                  aria-label={t("codexConfig.apiKeyGroupId")}
-                  placeholder={t("codexConfig.apiKeyGroupId")}
-                  onChange={(event) => {
-                    const next = [...apiKeyGroups];
-                    next[index] = { ...group, id: event.target.value };
-                    onApiKeyGroupsChange(next);
-                  }}
-                />
-                <CommaSeparatedListInput
-                  type="password"
-                  values={group.apiKeys}
-                  label={t("codexConfig.apiKeyGroupKey")}
-                  onChange={(apiKeys) => {
-                    const next = [...apiKeyGroups];
-                    next[index] = { ...group, apiKeys };
-                    onApiKeyGroupsChange(next);
-                  }}
-                />
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon"
-                  aria-label={t("codexConfig.apiKeyGroupRemove")}
-                  onClick={() =>
-                    onApiKeyGroupsChange(
-                      apiKeyGroups.filter((_, item) => item !== index),
-                    )
+          {apiKeyGroups.length > 0 ? (
+            <div className="space-y-2">
+              {onApiKeyGroupModeChange ? (
+                <Select
+                  value={apiKeyGroupMode}
+                  onValueChange={(value) =>
+                    onApiKeyGroupModeChange(value as CodexApiKeyGroupMode)
                   }
                 >
-                  <Trash2 className="h-4 w-4" />
-                </Button>
-              </div>
-              <CodexKeyGroupModels
-                group={group}
-                baseUrl={codexBaseUrl}
-                isFullUrl={isFullUrl}
-                customUserAgent={customUserAgent}
-                onChange={(nextGroup) => {
-                  const next = apiKeyGroupsRef.current.map((item) =>
-                    item.id === group.id ? nextGroup : item,
-                  );
-                  apiKeyGroupsRef.current = next;
-                  onApiKeyGroupsChange(next);
-                }}
-                onModelsFetched={(models) => {
-                  const { rows } = mergeFetchedModelsIntoCatalogRows(
-                    catalogRowsRef.current,
-                    models,
-                    {
-                      providerId,
-                      providerName,
-                      baseUrl: codexBaseUrl,
-                      websiteUrl,
-                    },
-                  );
-                  commitCatalogRows(() => rows, { repairDefault: true });
-                }}
-              />
-              <div className="flex items-center gap-2">
-                <Switch
-                  checked={group.enabled !== false}
-                  aria-label={t("codexConfig.apiKeyGroupEnabled")}
-                  onCheckedChange={(enabled) => {
-                    const next = [...apiKeyGroups];
-                    next[index] = { ...group, enabled };
+                  <SelectTrigger aria-label={t("codexConfig.apiKeyGroupMode")}>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="isolated">
+                      {t("codexConfig.apiKeyGroupModeIsolated")}
+                    </SelectItem>
+                    <SelectItem value="round_robin">
+                      {t("codexConfig.apiKeyGroupModeRoundRobin")}
+                    </SelectItem>
+                  </SelectContent>
+                </Select>
+              ) : null}
+              <p className="text-sm text-muted-foreground">
+                {apiKeyGroupMode === "isolated"
+                  ? t("codexConfig.apiKeyGroupModeIsolatedDescription", {
+                      defaultValue:
+                        "Each matching group adds a model alias. If a key is rejected, rotation and random selection can retry with another key from that alias’s group. First key uses only the first key.",
+                    })
+                  : t("codexConfig.apiKeyGroupModeRoundRobinDescription", {
+                      defaultValue:
+                        "Codex shows one entry per model. The proxy rotates keys from the strongest matching groups and includes the provider key when configured. If a key is rejected, the proxy can retry with another key from the pool.",
+                    })}
+              </p>
+            </div>
+          ) : null}
+          {apiKeyGroupCoverage ? (
+            <div
+              className="space-y-2 rounded-md border bg-muted/30 p-3 text-sm"
+              aria-live="polite"
+            >
+              <p className="font-medium">
+                {t("codexConfig.apiKeyGroupCoverage", {
+                  defaultValue: "Catalog coverage",
+                })}
+              </p>
+              <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs sm:grid-cols-3">
+                <div>
+                  <dt className="text-muted-foreground">
+                    {t("codexConfig.apiKeyGroupCoverageProviderKey", {
+                      defaultValue: "Provider key rows",
+                    })}
+                  </dt>
+                  <dd>{apiKeyGroupCoverage.counts.provider}</dd>
+                </div>
+                <div>
+                  <dt className="text-muted-foreground">
+                    {apiKeyGroupMode === "isolated"
+                      ? t("codexConfig.apiKeyGroupCoverageAliasCount", {
+                          defaultValue: "Isolated aliases",
+                        })
+                      : t("codexConfig.apiKeyGroupCoveragePool", {
+                          defaultValue: "Models using pooled keys",
+                        })}
+                  </dt>
+                  <dd>
+                    {apiKeyGroupMode === "isolated"
+                      ? apiKeyGroupCoverage.counts.isolated
+                      : apiKeyGroupCoverage.counts.pool}
+                  </dd>
+                </div>
+                {apiKeyGroupCoverage.counts.unavailable > 0 ? (
+                  <div>
+                    <dt className="text-muted-foreground">
+                      {t("codexConfig.apiKeyGroupCoverageNoKey", {
+                        defaultValue: "No matching key",
+                      })}
+                    </dt>
+                    <dd>{apiKeyGroupCoverage.counts.unavailable}</dd>
+                  </div>
+                ) : null}
+              </dl>
+            </div>
+          ) : null}
+          {apiKeyGroups.map((group, index) => {
+            const coverage = apiKeyGroupCoverage?.groups[index];
+            const exampleAlias = apiKeyGroupCoverage?.exampleAliases.get(
+              group.id.trim(),
+            );
+            return (
+              <div
+                key={`${group.id}-${index}`}
+                className="space-y-2 rounded-md border p-3"
+              >
+                <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-2 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]">
+                  <Input
+                    value={group.id}
+                    aria-label={t("codexConfig.apiKeyGroupId")}
+                    placeholder={t("codexConfig.apiKeyGroupId")}
+                    onChange={(event) => {
+                      const next = [...apiKeyGroups];
+                      next[index] = { ...group, id: event.target.value };
+                      onApiKeyGroupsChange(next);
+                    }}
+                  />
+                  <Input
+                    className="col-start-1 row-start-2 md:col-start-2 md:row-start-1"
+                    value={group.label ?? ""}
+                    aria-label={t("codexConfig.apiKeyGroupLabel", {
+                      defaultValue: "Group label (optional)",
+                    })}
+                    placeholder={t("codexConfig.apiKeyGroupLabel", {
+                      defaultValue: "Group label (optional)",
+                    })}
+                    onChange={(event) => {
+                      const next = [...apiKeyGroups];
+                      next[index] = { ...group, label: event.target.value };
+                      onApiKeyGroupsChange(next);
+                    }}
+                  />
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="col-start-2 row-start-1 md:col-start-3"
+                    aria-label={t("codexConfig.apiKeyGroupRemove")}
+                    onClick={() =>
+                      onApiKeyGroupsChange(
+                        apiKeyGroups.filter((_, item) => item !== index),
+                      )
+                    }
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </Button>
+                </div>
+                <div className="grid gap-2 md:grid-cols-2">
+                  <CommaSeparatedListInput
+                    type="password"
+                    values={group.apiKeys}
+                    label={t("codexConfig.apiKeyGroupKey")}
+                    onChange={(apiKeys) => {
+                      const next = [...apiKeyGroups];
+                      next[index] = { ...group, apiKeys };
+                      onApiKeyGroupsChange(next);
+                    }}
+                  />
+                  {apiKeyGroupMode === "isolated" ? (
+                    <Select
+                      value={group.strategy ?? "round_robin"}
+                      onValueChange={(value) => {
+                        const next = [...apiKeyGroups];
+                        next[index] = {
+                          ...group,
+                          strategy: value as CodexApiKeyGroup["strategy"],
+                        };
+                        onApiKeyGroupsChange(next);
+                      }}
+                    >
+                      <SelectTrigger
+                        aria-label={t("codexConfig.apiKeyGroupStrategy", {
+                          defaultValue: "Key strategy",
+                        })}
+                      >
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="fixed">
+                          {t("codexConfig.apiKeyGroupStrategyFixed", {
+                            defaultValue: "First key",
+                          })}
+                        </SelectItem>
+                        <SelectItem value="round_robin">
+                          {t("codexConfig.apiKeyGroupStrategyRoundRobin", {
+                            defaultValue: "Rotate keys in this group",
+                          })}
+                        </SelectItem>
+                        <SelectItem value="random">
+                          {t("codexConfig.apiKeyGroupStrategyRandom", {
+                            defaultValue: "Random key",
+                          })}
+                        </SelectItem>
+                      </SelectContent>
+                    </Select>
+                  ) : null}
+                </div>
+                <CodexKeyGroupModels
+                  group={group}
+                  baseUrl={codexBaseUrl}
+                  isFullUrl={isFullUrl}
+                  customUserAgent={customUserAgent}
+                  onChange={(nextGroup) => {
+                    if (apiKeyGroupsRef.current[index] !== group) return;
+                    const next = [...apiKeyGroupsRef.current];
+                    next[index] = nextGroup;
+                    apiKeyGroupsRef.current = next;
                     onApiKeyGroupsChange(next);
                   }}
+                  onModelsFetched={(models) => {
+                    const { rows } = mergeFetchedModelsIntoCatalogRows(
+                      catalogRowsRef.current,
+                      models,
+                      {
+                        providerId,
+                        providerName,
+                        baseUrl: codexBaseUrl,
+                        websiteUrl,
+                      },
+                    );
+                    commitCatalogRows(() => rows, { repairDefault: true });
+                  }}
                 />
-                <span className="text-xs text-muted-foreground">
-                  {t("codexConfig.apiKeyGroupEnabled")}
-                </span>
+                <div className="flex items-center gap-2">
+                  <Switch
+                    checked={group.enabled !== false}
+                    aria-label={t("codexConfig.apiKeyGroupEnabled")}
+                    onCheckedChange={(enabled) => {
+                      const next = [...apiKeyGroups];
+                      next[index] = { ...group, enabled };
+                      onApiKeyGroupsChange(next);
+                    }}
+                  />
+                  <span className="text-xs text-muted-foreground">
+                    {t("codexConfig.apiKeyGroupEnabled")}
+                  </span>
+                </div>
+                {coverage?.enabled ? (
+                  <div className="space-y-1 text-xs text-muted-foreground">
+                    <p>
+                      {t("codexConfig.apiKeyGroupCoverageMatchCount", {
+                        count: coverage.modelCount,
+                        defaultValue: "Matching catalog models ({{count}})",
+                      })}
+                    </p>
+                    {exampleAlias ? (
+                      <code className="block break-all">{exampleAlias}</code>
+                    ) : null}
+                  </div>
+                ) : null}
               </div>
-            </div>
-          ))}
-          {apiKeyGroups.length > 0 && onApiKeyGroupModeChange ? (
-            <Select
-              value={apiKeyGroupMode}
-              onValueChange={(value) =>
-                onApiKeyGroupModeChange(value as CodexApiKeyGroupMode)
-              }
-            >
-              <SelectTrigger aria-label={t("codexConfig.apiKeyGroupMode")}>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="isolated">
-                  {t("codexConfig.apiKeyGroupModeIsolated")}
-                </SelectItem>
-                <SelectItem value="round_robin">
-                  {t("codexConfig.apiKeyGroupModeRoundRobin")}
-                </SelectItem>
-              </SelectContent>
-            </Select>
-          ) : null}
+            );
+          })}
         </section>
       ) : null}
 

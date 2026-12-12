@@ -2,7 +2,10 @@ import {
   codexCatalogFallbackIdentityValues,
   type ModelIdentityShape,
 } from "@/lib/modelIdentities";
-import { isGeneratedCodexApiKeyGroupModel } from "@/lib/codexApiKeyGroup";
+import {
+  codexApiKeyGroupAliasBase,
+  isGeneratedCodexApiKeyGroupModel,
+} from "@/lib/codexApiKeyGroup";
 import type {
   CodexApiKeyGroup,
   CodexCatalogModel,
@@ -18,6 +21,8 @@ export interface CodexModelReferenceIndex {
   /** Return the inventory owner, including excluded rows, or null for ambiguity. */
   lookup(value: unknown): string | null | undefined;
   resolve(value: unknown): string | undefined;
+  /** A credential alias reserves the public name even if its target was removed. */
+  reservesGroupAliasName(visible: unknown, target: unknown): boolean;
   /** Return a selected alias owner, or null for ambiguity. */
   lookupAlias(
     visible: unknown,
@@ -57,8 +62,10 @@ export function buildCodexModelReferenceIndex(
   models: CodexCatalogModel[],
 ): CodexModelReferenceIndex {
   const exactByIdentity = new Map<string, string | null>();
+  const generatedIds = new Map<string, string | null>();
   const fallbackByIdentity = new Map<string, string | null>();
   const canonicalIdentities = new Set<string>();
+  const groupCanonicals = new Set<string>();
   const enabledCanonicals = new Set<string>();
   const upstreamByCanonical = new Map<string, string>();
   const canonicalsByUpstream = new Map<string, Set<string>>();
@@ -71,13 +78,19 @@ export function buildCodexModelReferenceIndex(
     const key = normalized(canonical);
     canonicalIdentities.add(key);
     const metadata: ModelIdentityShape = model;
-    const exactIdentities = new Set([key, normalized(metadata.id)]);
+    const id = normalized(metadata.id);
+    const generated = isGeneratedCodexApiKeyGroupModel(model);
+    if (generated) groupCanonicals.add(key);
+    const exactIdentities = new Set([key, generated ? "" : id]);
     for (const identity of exactIdentities) {
       if (!identity) continue;
       exactByIdentity.set(
         identity,
         exactByIdentity.has(identity) ? null : canonical,
       );
+    }
+    if (generated && id && id !== key) {
+      generatedIds.set(id, generatedIds.has(id) ? null : canonical);
     }
   }
 
@@ -114,9 +127,9 @@ export function buildCodexModelReferenceIndex(
 
   const lookup = (value: unknown): string | null | undefined => {
     const key = normalized(value);
-    return exactByIdentity.has(key)
-      ? exactByIdentity.get(key)
-      : fallbackByIdentity.get(key);
+    if (exactByIdentity.has(key)) return exactByIdentity.get(key);
+    if (generatedIds.has(key)) return generatedIds.get(key);
+    return fallbackByIdentity.get(key);
   };
   const resolve = (value: unknown): string | undefined => {
     const canonical = lookup(value);
@@ -125,6 +138,20 @@ export function buildCodexModelReferenceIndex(
       : undefined;
   };
 
+  const reservesGroupAliasName: CodexModelReferenceIndex["reservesGroupAliasName"] =
+    (visible, target) => {
+      const visibleKey = normalized(visible);
+      const targetKey = normalized(target);
+      return (
+        visibleKey !== targetKey &&
+        canonicalIdentities.has(visibleKey) &&
+        (groupCanonicals.has(targetKey) ||
+          ((!canonicalIdentities.has(targetKey) ||
+            exactByIdentity.get(targetKey) === null) &&
+            codexApiKeyGroupAliasBase(targetKey) !== undefined))
+      );
+    };
+
   const lookupAlias: CodexModelReferenceIndex["lookupAlias"] = (
     visible,
     target,
@@ -132,9 +159,11 @@ export function buildCodexModelReferenceIndex(
   ) => {
     const isSelected = (canonical: string): boolean =>
       !selectedCanonicalModels || selectedCanonicalModels.has(canonical);
-    // Public identities reserve ownership even when excluded, duplicated,
-    // or outside the selection. Metadata aliases never override this tier.
-    for (const publicIdentity of [visible, target]) {
+    // A saved credential alias belongs to its group even when a later
+    // discovery adds an exact public match for its visible name.
+    const reservedGroupAlias = reservesGroupAliasName(visible, target);
+    const publicIdentities = reservedGroupAlias ? [target] : [visible, target];
+    for (const publicIdentity of publicIdentities) {
       const key = normalized(publicIdentity);
       if (!canonicalIdentities.has(key)) continue;
       const canonical = exactByIdentity.get(key);
@@ -145,6 +174,7 @@ export function buildCodexModelReferenceIndex(
         ? canonical
         : undefined;
     }
+    if (reservedGroupAlias) return undefined;
     // Unlike selection references, an explicit route alias binds against
     // already-selected wire owners, matching the production compiler.
     const owners = Array.from(
@@ -159,6 +189,7 @@ export function buildCodexModelReferenceIndex(
     },
     lookup,
     resolve,
+    reservesGroupAliasName,
     lookupAlias,
     resolveAlias(visible, target, selectedCanonicalModels) {
       return lookupAlias(visible, target, selectedCanonicalModels) ?? undefined;

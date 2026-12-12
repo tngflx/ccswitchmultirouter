@@ -10,6 +10,9 @@ if (
   recoveryPolicy.restartWindowMs <= 0 ||
   !Number.isSafeInteger(recoveryPolicy.maxRestarts) ||
   recoveryPolicy.maxRestarts <= 0 ||
+  !Number.isSafeInteger(recoveryPolicy.maxAutomaticDevRestarts) ||
+  recoveryPolicy.maxAutomaticDevRestarts <= 0 ||
+  recoveryPolicy.maxAutomaticDevRestarts > recoveryPolicy.maxRestarts ||
   typeof recoveryPolicy.recoveryLaunchFlag !== "string" ||
   !/^--ccsm-dev-[a-z-]+$/.test(recoveryPolicy.recoveryLaunchFlag) ||
   ![
@@ -59,6 +62,17 @@ export function recentDevRestartTimesMs(history, nowMs = Date.now()) {
   );
 }
 
+export function normalizeNativeStatus(value) {
+  if (!Number.isInteger(value) || value < -0x8000_0000 || value > 0xffff_ffff) {
+    return null;
+  }
+  return value >>> 0;
+}
+
+export function isNativeStackOverflowStatus(value) {
+  return normalizeNativeStatus(value) === 0xc00000fd;
+}
+
 // All dev recovery owners apply this policy after their own process/marker
 // observations establish whether the exit was intentional.
 export function devRestartDecision({
@@ -67,15 +81,18 @@ export function devRestartDecision({
   watchdogEnabled,
   nowMs,
   restartTimesMs,
+  maxRestarts = DEV_RECOVERY_POLICY.maxRestarts,
 }) {
+  if (!Number.isSafeInteger(maxRestarts) || maxRestarts <= 0) {
+    throw new TypeError(
+      "Development recovery requires a positive restart limit",
+    );
+  }
   if (intentionalExitReason)
     return { restart: false, reason: intentionalExitReason };
   if (!watchdogEnabled) return { restart: false, reason: "disabled" };
   if (cleanExit) return { restart: false, reason: "clean-exit" };
-  if (
-    recentDevRestartTimesMs(restartTimesMs, nowMs).length >=
-    DEV_RECOVERY_POLICY.maxRestarts
-  ) {
+  if (recentDevRestartTimesMs(restartTimesMs, nowMs).length >= maxRestarts) {
     return { restart: false, reason: "rate-limited" };
   }
   return { restart: true, reason: "unexpected-exit" };
@@ -98,6 +115,7 @@ export function devBuildCircuitBreakerDecision({
   watchdogEnabled,
   nowMs,
   restartTimesMs,
+  maxRestarts = DEV_RECOVERY_POLICY.maxRestarts,
 }) {
   if (!Number.isSafeInteger(nowMs)) {
     throw new TypeError("Development build recovery requires an integer nowMs");
@@ -120,6 +138,7 @@ export function devBuildCircuitBreakerDecision({
     watchdogEnabled,
     nowMs,
     restartTimesMs,
+    maxRestarts,
   });
   const result = (
     restart,
@@ -160,17 +179,28 @@ export function devBuildCircuitBreakerDecision({
     return result(false, state.pauseReason);
   }
 
+  const normalizedNativeStatus = normalizeNativeStatus(nativeStatus);
+  // A stack overflow is fatal evidence. Retrying it would rebuild the same
+  // crashing process and hide the incident behind generic restart churn.
+  if (
+    kind === "native-crash" &&
+    isNativeStackOverflowStatus(normalizedNativeStatus)
+  ) {
+    return result(false, "native-stack-overflow", {
+      buildFingerprint,
+      pauseReason: "native-stack-overflow",
+      lastNativeStatus: normalizedNativeStatus,
+    });
+  }
   if (
     kind !== "native-crash" ||
     buildFingerprint === null ||
-    !Number.isInteger(nativeStatus) ||
-    nativeStatus === 0 ||
-    nativeStatus < -0x8000_0000 ||
-    nativeStatus > 0xffff_ffff
+    normalizedNativeStatus === null ||
+    normalizedNativeStatus === 0
   ) {
     return result(bounded.restart, bounded.reason);
   }
-  const lastNativeStatus = nativeStatus >>> 0;
+  const lastNativeStatus = normalizedNativeStatus;
   if (sameBuild) {
     return result(false, "repeated-native-crash", {
       buildFingerprint,

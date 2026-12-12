@@ -1,11 +1,41 @@
 #![allow(non_snake_case)]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::UpdaterExt;
 
 const UPDATER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 static SETTINGS_SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+// Both commands can hand off this process to a replacement.
+static APP_RESTART_SCHEDULED: AtomicBool = AtomicBool::new(false);
+
+struct AppRestartClaim<'a> {
+    reservation: Option<&'a AtomicBool>,
+}
+
+impl<'a> AppRestartClaim<'a> {
+    fn acquire(reservation: &'a AtomicBool) -> Option<Self> {
+        reservation
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self {
+                reservation: Some(reservation),
+            })
+    }
+
+    fn commit(mut self) {
+        self.reservation = None;
+    }
+}
+
+impl Drop for AppRestartClaim<'_> {
+    fn drop(&mut self) {
+        if let Some(reservation) = self.reservation {
+            reservation.store(false, Ordering::Release);
+        }
+    }
+}
 
 /// Tauri Updater 使用自己的 HTTP client，不会自动继承代理转发器的 client。
 /// 因此显式复用用户已保存的全局代理，避免模型能访问外网而更新器直连超时。
@@ -511,6 +541,10 @@ pub async fn restore_codex_unified_history() -> Result<CodexUnifyHistoryRestoreR
 /// 重启应用程序（当 app_config_dir 变更后使用）
 #[tauri::command]
 pub async fn restart_app(app: AppHandle) -> Result<bool, String> {
+    let Some(claim) = AppRestartClaim::acquire(&APP_RESTART_SCHEDULED) else {
+        log::debug!("应用重启已排队，忽略重复重启请求");
+        return Ok(false);
+    };
     crate::save_window_state_before_exit(&app);
 
     // 在后台延迟重启，让函数有时间返回响应
@@ -522,6 +556,7 @@ pub async fn restart_app(app: AppHandle) -> Result<bool, String> {
         // Live 备份，无法恢复被接管的 Live 配置。因此必须趁旧实例的事件循环
         // 仍存活，在这里同步完成恢复（保留代理状态，新实例启动时自动重新接管）。
         crate::cleanup_before_exit(&app).await;
+        claim.commit();
         app.restart();
     });
     Ok(true)
@@ -534,6 +569,12 @@ pub async fn restart_app(app: AppHandle) -> Result<bool, String> {
 /// 这里把退出清理、安装和重启串在同一个后端流程中，避免依赖旧前端继续执行。
 #[tauri::command]
 pub async fn install_update_and_restart(app: AppHandle) -> Result<bool, String> {
+    let Some(claim) = AppRestartClaim::acquire(&APP_RESTART_SCHEDULED) else {
+        log::debug!("应用更新或重启已在进行中，合并重复更新请求");
+        // The active command owns the operation and reports any error to its
+        // caller. A false result would display "up to date" for this request.
+        return Ok(true);
+    };
     let updater = updater_builder_with_runtime_proxy(&app)
         .build()
         .map_err(|e| format!("初始化更新器失败: {e}"))?;
@@ -585,6 +626,7 @@ pub async fn install_update_and_restart(app: AppHandle) -> Result<bool, String> 
                 "Windows 更新安装失败: {e}。已执行退出前清理，代理或 Live 接管可能已暂停；请重启应用或重新开启代理后再试。"
             )
         })?;
+        claim.commit();
         Ok(true)
     }
 
@@ -594,6 +636,7 @@ pub async fn install_update_and_restart(app: AppHandle) -> Result<bool, String> 
         update
             .install(bytes)
             .map_err(|e| format!("安装更新失败: {e}"))?;
+        claim.commit();
 
         crate::save_window_state_before_exit(&app);
         crate::cleanup_before_exit(&app).await;
@@ -686,10 +729,24 @@ pub async fn set_auto_launch(enabled: bool) -> Result<bool, String> {
 mod tests {
     use super::{
         apply_settings_patch, build_app_update_info, merge_settings_for_save,
-        restore_codex_history_unify_settings, settings_save_effects, SettingsPatch,
-        SettingsSaveEffects,
+        restore_codex_history_unify_settings, settings_save_effects, AppRestartClaim,
+        SettingsPatch, SettingsSaveEffects,
     };
     use crate::settings::{CodexEgressTimezoneMode, CodexEgressTimezoneSettings};
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn restart_claim_excludes_overlapping_operations_until_released_or_committed() {
+        let reservation = AtomicBool::new(false);
+        let update = AppRestartClaim::acquire(&reservation).expect("first update owns restart");
+        assert!(AppRestartClaim::acquire(&reservation).is_none());
+        assert!(AppRestartClaim::acquire(&reservation).is_none());
+        drop(update);
+
+        let restart = AppRestartClaim::acquire(&reservation).expect("failed update released claim");
+        restart.commit();
+        assert!(AppRestartClaim::acquire(&reservation).is_none());
+    }
 
     #[test]
     fn window_preference_does_not_schedule_runtime_reconciliation() {

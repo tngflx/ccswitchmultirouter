@@ -1,9 +1,9 @@
-//! Best-effort Codex app-server coordination for persisted thread deletion.
+//! Codex app-server coordination for persisted thread deletion.
 
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
@@ -15,12 +15,15 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Permanently delete persisted Codex threads through an app-server. Every
 /// thread is attempted even when an earlier deletion fails.
-pub(crate) fn delete_threads_blocking(thread_ids: &[String]) -> Vec<Result<(), String>> {
+pub(crate) fn delete_threads_blocking(
+    codex_home: &Path,
+    thread_ids: &[String],
+) -> Vec<Result<(), String>> {
     if thread_ids.is_empty() {
         return Vec::new();
     }
 
-    let mut client = match AppServerClient::start().and_then(|mut client| {
+    let mut client = match AppServerClient::start(codex_home).and_then(|mut client| {
         client.initialize()?;
         Ok(client)
     }) {
@@ -50,7 +53,13 @@ fn delete_threads_with_client(
                     "thread/delete",
                     json!({"threadId": thread_id}),
                 )
-                .map(|_| ())
+                .and_then(|response| {
+                    if response.get("result").is_some_and(Value::is_object) {
+                        Ok(())
+                    } else {
+                        Err("Codex app-server did not confirm thread deletion".to_string())
+                    }
+                })
         })
         .collect()
 }
@@ -66,10 +75,10 @@ struct AppServerClient {
 }
 
 impl AppServerClient {
-    fn start() -> Result<Self, String> {
+    fn start(codex_home: &Path) -> Result<Self, String> {
         let mut errors = Vec::new();
         for executable in codex_executable_candidates() {
-            match Self::start_with_executable(&executable) {
+            match Self::start_with_executable(&executable, codex_home) {
                 Ok(client) => return Ok(client),
                 Err(error) => errors.push(error),
             }
@@ -80,10 +89,11 @@ impl AppServerClient {
         ))
     }
 
-    fn start_with_executable(executable: &PathBuf) -> Result<Self, String> {
+    fn start_with_executable(executable: &Path, codex_home: &Path) -> Result<Self, String> {
         let mut command = Command::new(executable);
         command
             .args(["app-server", "--stdio"])
+            .env("CODEX_HOME", codex_home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());

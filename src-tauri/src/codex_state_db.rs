@@ -10,6 +10,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use rusqlite::OptionalExtension;
 use toml_edit::DocumentMut;
 
 use crate::config::get_home_dir;
@@ -19,12 +20,21 @@ use crate::proxy::providers::codex_reasoning::CodexReasoningEffort;
 /// number across releases; update this single source of truth when a new state
 /// DB version ships.
 pub(crate) const CODEX_STATE_DB_FILENAME: &str = "state_5.sqlite";
+pub(crate) const CODEX_THREAD_HISTORY_DB_FILENAME: &str = "thread_history_1.sqlite";
 
 /// Env var that overrides the Codex SQLite state directory.
 const CODEX_SQLITE_HOME_ENV: &str = "CODEX_SQLITE_HOME";
 const SESSION_META_HEAD_BYTES: u64 = 1024 * 1024;
 const ROLLOUT_READ_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_TURN_CONTEXT_LINE_BYTES: usize = 1024 * 1024;
+const SAVED_INTERRUPTION_SCAN_LIMIT: i64 = 256;
+const SAVED_INTERRUPTION_RESULT_LIMIT: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SavedInterruptedThread {
+    pub(crate) thread_id: uuid::Uuid,
+    pub(crate) turn_id: uuid::Uuid,
+}
 
 /// Resolve every candidate `state_5.sqlite` path: the config-dir DB plus, when
 /// Codex is configured to keep its SQLite state elsewhere, that DB too.
@@ -150,6 +160,211 @@ fn open_read_only(db_path: &Path) -> Option<rusqlite::Connection> {
     .ok()?;
     let _ = conn.busy_timeout(std::time::Duration::from_millis(250));
     Some(conn)
+}
+
+fn open_saved_thread_history_db(
+    config_dir: &Path,
+    state_db_path: &Path,
+) -> Option<rusqlite::Connection> {
+    let state_parent = state_db_path.parent().unwrap_or(config_dir);
+    let history_path = state_parent.join(CODEX_THREAD_HISTORY_DB_FILENAME);
+    open_read_only(&history_path)
+}
+
+fn canonical_uuid(value: &str) -> Option<uuid::Uuid> {
+    let id = uuid::Uuid::parse_str(value).ok()?;
+    (id.hyphenated().to_string() == value).then_some(id)
+}
+
+/// Read settled interrupted turns from Codex's local metadata projections.
+///
+/// The state DB supplies the bounded set of visible, main-thread candidates.
+/// Each row is then checked by a point lookup in `thread_history_1.sqlite`.
+/// A turn is returned only when it is the latest projected turn, has explicit
+/// `interrupted` status, has a persisted rollout end, and the projection
+/// cursor has advanced past that end. EOF alone is deliberately insufficient.
+pub(crate) fn read_saved_interrupted_threads() -> Result<Vec<SavedInterruptedThread>, String> {
+    let Some((config_dir, state_db_path)) = active_codex_state_db() else {
+        return Ok(Vec::new());
+    };
+    let Some(state_db) = open_read_only(&state_db_path) else {
+        return Ok(Vec::new());
+    };
+    let Some(history_db) = open_saved_thread_history_db(&config_dir, &state_db_path) else {
+        return Ok(Vec::new());
+    };
+    read_saved_interrupted_from_dbs(&config_dir, &state_db, &history_db)
+}
+
+/// Recheck one exact saved interruption without enumerating the state DB.
+pub(crate) fn read_saved_interrupted_thread(
+    thread_id: uuid::Uuid,
+) -> Result<Option<SavedInterruptedThread>, String> {
+    let Some((config_dir, state_db_path)) = active_codex_state_db() else {
+        return Ok(None);
+    };
+    let Some(state_db) = open_read_only(&state_db_path) else {
+        return Ok(None);
+    };
+    let Some(history_db) = open_saved_thread_history_db(&config_dir, &state_db_path) else {
+        return Ok(None);
+    };
+    read_saved_interrupted_point(&config_dir, &state_db, &history_db, thread_id)
+}
+
+fn read_saved_interrupted_from_dbs(
+    config_dir: &Path,
+    state_db: &rusqlite::Connection,
+    history_db: &rusqlite::Connection,
+) -> Result<Vec<SavedInterruptedThread>, String> {
+    let mut statement = state_db
+        .prepare(
+            "SELECT id FROM threads
+             WHERE archived = 0
+               AND attached_thread_parent_id IS NULL
+               AND (agent_role IS NULL OR agent_role = '')
+               AND (agent_nickname IS NULL OR agent_nickname = '')
+               AND (thread_source IS NULL OR thread_source = '' OR thread_source = 'user')
+               AND source IN ('cli', 'vscode', '{\"custom\":\"atlas\"}', '{\"custom\":\"chatgpt\"}')
+             ORDER BY COALESCE(recency_at_ms, updated_at_ms, created_at_ms, 0) DESC, id DESC
+             LIMIT ?1",
+        )
+        .map_err(|error| format!("Could not read Codex thread metadata: {error}"))?;
+    let ids: Vec<String> = statement
+        .query_map([SAVED_INTERRUPTION_SCAN_LIMIT], |row| {
+            row.get::<_, String>(0)
+        })
+        .map_err(|error| format!("Could not enumerate Codex thread metadata: {error}"))?
+        .collect::<Result<_, _>>()
+        .map_err(|error| format!("Could not read Codex thread metadata row: {error}"))?;
+    drop(statement);
+    let mut result = Vec::new();
+    for id in ids {
+        let Some(thread_id) = canonical_uuid(&id) else {
+            continue;
+        };
+        if let Some(turn) =
+            read_saved_interrupted_point(config_dir, state_db, history_db, thread_id)?
+        {
+            result.push(turn);
+            if result.len() == SAVED_INTERRUPTION_RESULT_LIMIT {
+                break;
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn read_saved_interrupted_point(
+    config_dir: &Path,
+    state_db: &rusqlite::Connection,
+    history_db: &rusqlite::Connection,
+    thread_id: uuid::Uuid,
+) -> Result<Option<SavedInterruptedThread>, String> {
+    let thread_id = thread_id.hyphenated().to_string();
+    let rollout_path = state_db
+        .query_row(
+            "SELECT rollout_path FROM threads
+             WHERE id = ?1 AND archived = 0
+               AND attached_thread_parent_id IS NULL
+               AND (agent_role IS NULL OR agent_role = '')
+               AND (agent_nickname IS NULL OR agent_nickname = '')
+               AND (thread_source IS NULL OR thread_source = '' OR thread_source = 'user')
+               AND source IN ('cli', 'vscode', '{\"custom\":\"atlas\"}', '{\"custom\":\"chatgpt\"}')",
+            [&thread_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|error| format!("Could not verify Codex thread ownership: {error}"))?;
+    let Some(rollout_path) = rollout_path else {
+        return Ok(None);
+    };
+    let Some(rollout_path) = validated_saved_rollout_path(config_dir, &rollout_path, &thread_id)
+    else {
+        return Ok(None);
+    };
+    let latest = history_db
+        .query_row(
+            "SELECT turn_id, status, completed_at, rollout_end_ordinal, rollout_end_byte_offset
+             FROM thread_turns
+             WHERE thread_id = ?1
+             ORDER BY rollout_ordinal DESC, turn_id DESC
+             LIMIT 1",
+            [&thread_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|error| format!("Could not read Codex saved turn metadata: {error}"))?;
+    let Some((turn_id, status, completed_at, end_ordinal, end_offset)) = latest else {
+        return Ok(None);
+    };
+    if status != "interrupted"
+        || completed_at.is_none()
+        || end_ordinal.is_none()
+        || end_offset.is_none()
+    {
+        return Ok(None);
+    }
+    let Some(turn_id) = canonical_uuid(&turn_id) else {
+        return Ok(None);
+    };
+    let cursor = history_db
+        .query_row(
+            "SELECT next_rollout_ordinal, next_rollout_byte_offset
+             FROM thread_history_projection_state WHERE thread_id = ?1",
+            [&thread_id],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()
+        .map_err(|error| format!("Could not read Codex projection cursor: {error}"))?;
+    let Some((next_ordinal, next_offset)) = cursor else {
+        return Ok(None);
+    };
+    if next_ordinal <= end_ordinal.unwrap_or_default()
+        || next_offset <= end_offset.unwrap_or_default()
+    {
+        return Ok(None);
+    }
+    let Ok(rollout_length) = fs::metadata(&rollout_path).map(|metadata| metadata.len()) else {
+        return Ok(None);
+    };
+    if rollout_length != u64::try_from(next_offset).unwrap_or_default() {
+        return Ok(None);
+    }
+    Ok(Some(SavedInterruptedThread {
+        thread_id: uuid::Uuid::parse_str(&thread_id).unwrap(),
+        turn_id,
+    }))
+}
+
+fn validated_saved_rollout_path(
+    config_dir: &Path,
+    raw_path: &str,
+    thread_id: &str,
+) -> Option<PathBuf> {
+    let config_root = config_dir.canonicalize().ok()?;
+    let sessions = config_dir.join("sessions").canonicalize().ok()?;
+    if !sessions.starts_with(&config_root) || sessions == config_root {
+        return None;
+    }
+    let raw_path = Path::new(raw_path);
+    if !raw_path.is_absolute() || !is_rollout_file_name(raw_path) {
+        return None;
+    }
+    let rollout = raw_path.canonicalize().ok()?;
+    if !rollout.starts_with(&sessions) || !is_rollout_file_name(&rollout) || !rollout.is_file() {
+        return None;
+    }
+    let mut file = File::open(&rollout).ok()?;
+    (read_rollout_session_id(&mut file)?.as_str() == thread_id).then_some(rollout)
 }
 
 /// Read the recorded logical effort for one exact turn from its active rollout.
@@ -936,6 +1151,208 @@ mod tests {
         assert_eq!(
             read_turn_context_effort(open(), "recent", MODEL),
             Some(CodexReasoningEffort::Max)
+        );
+    }
+
+    fn interrupted_projection_fixture(
+        directory: &Path,
+        rows: &[(&str, &str, &str, &str, i64, i64, i64)],
+    ) -> (rusqlite::Connection, rusqlite::Connection) {
+        let state = rusqlite::Connection::open(directory.join(CODEX_STATE_DB_FILENAME)).unwrap();
+        state
+            .execute_batch(
+                "CREATE TABLE threads (
+                    id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL,
+                    archived INTEGER NOT NULL DEFAULT 0,
+                    attached_thread_parent_id TEXT, agent_role TEXT, agent_nickname TEXT,
+                    thread_source TEXT, source TEXT, recency_at_ms INTEGER,
+                    updated_at_ms INTEGER, created_at_ms INTEGER
+                );",
+            )
+            .unwrap();
+        let history =
+            rusqlite::Connection::open(directory.join(CODEX_THREAD_HISTORY_DB_FILENAME)).unwrap();
+        history
+            .execute_batch(
+                "CREATE TABLE thread_turns (
+                    thread_id TEXT NOT NULL, turn_id TEXT NOT NULL,
+                    rollout_ordinal INTEGER NOT NULL, status TEXT NOT NULL,
+                    completed_at INTEGER,
+                    rollout_end_ordinal INTEGER, rollout_end_byte_offset INTEGER
+                );
+                 CREATE TABLE thread_history_projection_state (
+                    thread_id TEXT PRIMARY KEY, next_rollout_byte_offset INTEGER NOT NULL,
+                    next_rollout_ordinal INTEGER NOT NULL
+                );",
+            )
+            .unwrap();
+        let sessions = directory.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        for (thread, turn, source, thread_source, end_ordinal, end_offset, next_ordinal) in rows {
+            let rollout_path = sessions.join(format!("rollout-{thread}.jsonl"));
+            let session_meta = serde_json::json!({
+                "type": "session_meta",
+                "payload": { "id": thread },
+            })
+            .to_string()
+                + "\n";
+            let mut rollout = session_meta.into_bytes();
+            rollout.resize((*end_offset as usize) + 1, b'x');
+            fs::write(&rollout_path, rollout).unwrap();
+            state
+                .execute(
+                    "INSERT INTO threads
+                     (id, rollout_path, source, thread_source, recency_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    rusqlite::params![
+                        thread,
+                        rollout_path.to_str().unwrap(),
+                        source,
+                        thread_source,
+                        next_ordinal
+                    ],
+                )
+                .unwrap();
+            history
+                .execute(
+                    "INSERT INTO thread_turns
+                     (thread_id, turn_id, rollout_ordinal, status, completed_at,
+                      rollout_end_ordinal, rollout_end_byte_offset)
+                     VALUES (?1, ?2, ?3, 'interrupted', ?4, ?5, ?6)",
+                    rusqlite::params![thread, turn, next_ordinal - 1, 1, end_ordinal, end_offset],
+                )
+                .unwrap();
+            history
+                .execute(
+                    "INSERT INTO thread_history_projection_state
+                     (thread_id, next_rollout_byte_offset, next_rollout_ordinal)
+                     VALUES (?1, ?2, ?3)",
+                    rusqlite::params![thread, end_offset + 1, next_ordinal],
+                )
+                .unwrap();
+        }
+        (state, history)
+    }
+
+    #[test]
+    fn saved_interrupted_reader_returns_bounded_main_rows_and_exact_rechecks() {
+        let temp = tempdir().unwrap();
+        let rows: Vec<_> = (1..=6)
+            .map(|index| {
+                let thread = format!("019c0000-0000-7000-8000-{index:012x}");
+                let turn = format!("019c0000-0001-7000-8000-{index:012x}");
+                (thread, turn)
+            })
+            .collect();
+        let fixture: Vec<_> = rows
+            .iter()
+            .map(|(thread, turn)| {
+                (
+                    thread.as_str(),
+                    turn.as_str(),
+                    "vscode",
+                    "user",
+                    10,
+                    100,
+                    11,
+                )
+            })
+            .collect();
+        let (state, history) = interrupted_projection_fixture(temp.path(), &fixture);
+        let read = read_saved_interrupted_from_dbs(temp.path(), &state, &history).unwrap();
+        assert_eq!(read.len(), 6);
+        let exact = read_saved_interrupted_point(
+            temp.path(),
+            &state,
+            &history,
+            uuid::Uuid::parse_str(&rows[2].0).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(exact.unwrap().turn_id.to_string(), rows[2].1);
+    }
+
+    #[test]
+    fn saved_interrupted_reader_skips_active_stale_and_worker_rows() {
+        let temp = tempdir().unwrap();
+        let main = "019c0000-0000-7000-8000-000000000011";
+        let active = "019c0000-0000-7000-8000-000000000012";
+        let worker = "019c0000-0000-7000-8000-000000000013";
+        let main_turn = "019c0000-0001-7000-8000-000000000011";
+        let active_turn = "019c0000-0001-7000-8000-000000000012";
+        let worker_turn = "019c0000-0001-7000-8000-000000000013";
+        let (state, history) = interrupted_projection_fixture(
+            temp.path(),
+            &[
+                (main, main_turn, "cli", "user", 4, 100, 5),
+                (active, active_turn, "cli", "user", 4, 100, 5),
+                (
+                    worker,
+                    worker_turn,
+                    "{\"subagent\":true}",
+                    "subagent",
+                    4,
+                    100,
+                    5,
+                ),
+            ],
+        );
+        history
+            .execute(
+                "UPDATE thread_turns SET status='inProgress' WHERE thread_id=?1",
+                [active],
+            )
+            .unwrap();
+        let read = read_saved_interrupted_from_dbs(temp.path(), &state, &history).unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].thread_id.to_string(), main);
+    }
+
+    #[test]
+    fn saved_interrupted_reader_requires_projection_cursor_after_rollout_end() {
+        let temp = tempdir().unwrap();
+        let thread = "019c0000-0000-7000-8000-000000000021";
+        let turn = "019c0000-0001-7000-8000-000000000021";
+        let (state, history) = interrupted_projection_fixture(
+            temp.path(),
+            &[(thread, turn, "cli", "user", 4, 100, 5)],
+        );
+        history
+            .execute(
+                "UPDATE thread_history_projection_state
+                 SET next_rollout_ordinal=5, next_rollout_byte_offset=100
+                 WHERE thread_id=?1",
+                [thread],
+            )
+            .unwrap();
+        assert!(
+            read_saved_interrupted_from_dbs(temp.path(), &state, &history)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn saved_interrupted_reader_rejects_rollouts_outside_the_sessions_root() {
+        let temp = tempdir().unwrap();
+        let thread = "019c0000-0000-7000-8000-000000000031";
+        let turn = "019c0000-0001-7000-8000-000000000031";
+        let (state, history) = interrupted_projection_fixture(
+            temp.path(),
+            &[(thread, turn, "cli", "user", 4, 100, 5)],
+        );
+        let outside = temp.path().join("rollout-outside.jsonl");
+        fs::write(&outside, vec![b'x'; 101]).unwrap();
+        state
+            .execute(
+                "UPDATE threads SET rollout_path=?1 WHERE id=?2",
+                rusqlite::params![outside.to_str().unwrap(), thread],
+            )
+            .unwrap();
+
+        assert!(
+            read_saved_interrupted_from_dbs(temp.path(), &state, &history)
+                .unwrap()
+                .is_empty()
         );
     }
 }

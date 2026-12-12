@@ -65,7 +65,7 @@ flate2 = "1"
 filetime = "0.2"
 brotli = "8"
 zstd = "0.14"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync"] }
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt-multi-thread", "time", "sync"] }
 tokio-tungstenite = "0.30"
 futures = "0.3"
 async-stream = "0.3"
@@ -149,10 +149,11 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = ["NSColor"] }
 
 # This crate is large enough that Windows incremental state and PDB generations
-# grow by multiple gigabytes per build. Keep local development bounded;
-# temporarily opt into symbols with CARGO_PROFILE_DEV_DEBUG=1 when needed.
+# grow by multiple gigabytes per build. Keep local development debuggable while
+# allowing later edits to reuse unchanged work. Use the repository Cargo-cache
+# cleanup command when the development target grows beyond its normal budget.
 [profile.dev]
-incremental = false
+incremental = true
 debug = 0
 
 [profile.test]

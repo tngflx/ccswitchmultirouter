@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SettingsFormState } from "@/hooks/useSettings";
-import { watchdogApi, type WatchdogStatus } from "@/lib/api/watchdog";
+import { watchdogApi } from "@/lib/api/watchdog";
 import {
   CrashRecoverySettings,
   useCrashRecoveryController,
@@ -17,19 +17,6 @@ vi.mock("@/lib/api/watchdog", () => ({
 const baseSettings = (watchdogEnabled?: boolean) =>
   ({ watchdogEnabled }) as SettingsFormState;
 
-const healthy: WatchdogStatus = {
-  enabled: true,
-  supervisorMode: "rust",
-  appPid: 4242,
-  supervisorPid: 5151,
-  supervisorAlive: true,
-  restartsInWindow: 1,
-  port: 15721,
-  portReady: true,
-  portDiagnosis: "",
-  recentEvents: [],
-};
-
 function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (reason: Error) => void;
@@ -43,39 +30,40 @@ function deferred<T>() {
 function RecoveryHarness({
   settings,
   onChange,
+  onOpenWatchdog,
 }: {
   settings: SettingsFormState;
   onChange: (updates: Partial<SettingsFormState>) => Promise<boolean>;
+  onOpenWatchdog?: () => void;
 }) {
   const controller = useCrashRecoveryController(onChange);
-  return <CrashRecoverySettings settings={settings} controller={controller} />;
+  return (
+    <CrashRecoverySettings
+      settings={settings}
+      controller={controller}
+      onOpenWatchdog={onOpenWatchdog}
+    />
+  );
 }
 
 const toggle = () =>
   screen.getByRole("switch", { name: "settings.watchdogEnabled" });
-
-const statusLabel = (enabled: boolean) =>
-  enabled ? "settings.watchdogStateRunning" : "settings.watchdogStateDisabled";
 
 describe("CrashRecoverySettings", () => {
   beforeEach(() => vi.resetAllMocks());
   afterEach(() => vi.restoreAllMocks());
 
   it.each([true, false])(
-    "persists the canonical setting from %s and refreshes native status only after success",
+    "persists the canonical setting from %s without reading live status",
     async (initialEnabled) => {
       const save = deferred<boolean>();
       const onChange = vi.fn().mockReturnValue(save.promise);
-      vi.mocked(watchdogApi.getStatus)
-        .mockResolvedValueOnce({ ...healthy, enabled: initialEnabled })
-        .mockResolvedValueOnce({ ...healthy, enabled: !initialEnabled });
       const { rerender } = render(
         <RecoveryHarness
           settings={baseSettings(initialEnabled)}
           onChange={onChange}
         />,
       );
-      await screen.findByText(statusLabel(initialEnabled));
       expect(toggle()).toHaveAttribute("aria-checked", String(initialEnabled));
 
       fireEvent.click(toggle());
@@ -95,49 +83,43 @@ describe("CrashRecoverySettings", () => {
       expect(
         screen.getByText("settings.crashRecoverySaving"),
       ).toBeInTheDocument();
-      expect(screen.getByText(statusLabel(initialEnabled))).toBeInTheDocument();
-      expect(screen.queryByText(statusLabel(!initialEnabled))).toBeNull();
-      expect(watchdogApi.getStatus).toHaveBeenCalledTimes(1);
+      expect(watchdogApi.getStatus).not.toHaveBeenCalled();
 
       await act(async () => save.resolve(true));
 
-      await screen.findByText(statusLabel(!initialEnabled));
-      expect(watchdogApi.getStatus).toHaveBeenCalledTimes(2);
+      expect(watchdogApi.getStatus).not.toHaveBeenCalled();
       expect(toggle()).not.toBeDisabled();
       expect(screen.queryByText("settings.crashRecoverySaving")).toBeNull();
       expect(screen.queryByText("settings.crashRecoverySaveFailed")).toBeNull();
     },
   );
 
-  it("treats an absent persisted value as enabled without writing a default", async () => {
+  it("treats an absent persisted value as enabled without writing a default", () => {
     const onChange = vi.fn();
-    vi.mocked(watchdogApi.getStatus).mockResolvedValue(healthy);
     render(<RecoveryHarness settings={baseSettings()} onChange={onChange} />);
 
     expect(toggle()).toHaveAttribute("aria-checked", "true");
-    await screen.findByText("settings.watchdogStateRunning");
     expect(onChange).not.toHaveBeenCalled();
+    expect(watchdogApi.getStatus).not.toHaveBeenCalled();
     expect(
       screen.getAllByRole("switch", { name: "settings.watchdogEnabled" }),
     ).toHaveLength(1);
   });
 
   it.each(["unsuccessful", "rejected"])(
-    "keeps prior native evidence and shows only a generic error for an %s save",
+    "restores the saved switch and shows a generic error for an %s save",
     async (outcome) => {
       const save = deferred<boolean>();
       const onChange = vi.fn().mockReturnValue(save.promise);
       const log = vi.spyOn(console, "error").mockImplementation(() => {});
-      vi.mocked(watchdogApi.getStatus).mockResolvedValue(healthy);
       const { rerender } = render(
         <RecoveryHarness settings={baseSettings(true)} onChange={onChange} />,
       );
-      await screen.findByText("settings.watchdogStateRunning");
       fireEvent.click(toggle());
       rerender(
         <RecoveryHarness settings={baseSettings(false)} onChange={onChange} />,
       );
-      expect(screen.queryByText("settings.watchdogStateDisabled")).toBeNull();
+      expect(toggle()).toHaveAttribute("aria-checked", "false");
 
       await act(async () => {
         // The existing SettingsPage callback rolls its optimistic form value back.
@@ -151,13 +133,9 @@ describe("CrashRecoverySettings", () => {
       expect(await screen.findByRole("alert")).toHaveTextContent(
         "settings.crashRecoverySaveFailed",
       );
-      expect(
-        screen.getByText("settings.watchdogStateRunning"),
-      ).toBeInTheDocument();
-      expect(screen.queryByText("settings.watchdogStateDisabled")).toBeNull();
       expect(screen.queryByText(/private-save-exception/)).toBeNull();
       expect(log).not.toHaveBeenCalled();
-      expect(watchdogApi.getStatus).toHaveBeenCalledTimes(1);
+      expect(watchdogApi.getStatus).not.toHaveBeenCalled();
       expect(toggle()).toHaveAttribute("aria-checked", "true");
       expect(toggle()).not.toBeDisabled();
     },
@@ -170,14 +148,9 @@ describe("CrashRecoverySettings", () => {
       .fn()
       .mockReturnValueOnce(firstSave.promise)
       .mockReturnValueOnce(secondSave.promise);
-    vi.mocked(watchdogApi.getStatus)
-      .mockResolvedValueOnce(healthy)
-      .mockResolvedValueOnce({ ...healthy, enabled: false })
-      .mockResolvedValueOnce(healthy);
     const { rerender } = render(
       <RecoveryHarness settings={baseSettings(true)} onChange={onChange} />,
     );
-    await screen.findByText("settings.watchdogStateRunning");
 
     act(() => {
       fireEvent.click(toggle());
@@ -189,7 +162,6 @@ describe("CrashRecoverySettings", () => {
       <RecoveryHarness settings={baseSettings(false)} onChange={onChange} />,
     );
     await act(async () => firstSave.resolve(true));
-    await screen.findByText("settings.watchdogStateDisabled");
 
     fireEvent.click(toggle());
     expect(onChange).toHaveBeenCalledTimes(2);
@@ -198,55 +170,74 @@ describe("CrashRecoverySettings", () => {
       <RecoveryHarness settings={baseSettings(true)} onChange={onChange} />,
     );
     await act(async () => secondSave.resolve(true));
-    await screen.findByText("settings.watchdogStateRunning");
-    expect(watchdogApi.getStatus).toHaveBeenCalledTimes(3);
+    expect(watchdogApi.getStatus).not.toHaveBeenCalled();
     expect(toggle()).not.toBeDisabled();
   });
 
   it("does not refresh after the controller owner unmounts with an outstanding save", async () => {
     const save = deferred<boolean>();
-    vi.mocked(watchdogApi.getStatus).mockResolvedValue(healthy);
     const { unmount } = render(
       <RecoveryHarness
         settings={baseSettings(true)}
         onChange={vi.fn().mockReturnValue(save.promise)}
       />,
     );
-    await screen.findByText("settings.watchdogStateRunning");
     fireEvent.click(toggle());
     unmount();
 
     await act(async () => save.resolve(true));
 
-    expect(watchdogApi.getStatus).toHaveBeenCalledTimes(1);
+    expect(watchdogApi.getStatus).not.toHaveBeenCalled();
   });
 
-  it("explains recovery triggers and independence from remote access without changing settings", async () => {
+  it("links to watchdog diagnostics and explains independence from remote access", () => {
     const onChange = vi.fn();
-    vi.mocked(watchdogApi.getStatus).mockResolvedValue(healthy);
+    const onOpenWatchdog = vi.fn();
     render(
-      <RecoveryHarness settings={baseSettings(true)} onChange={onChange} />,
+      <RecoveryHarness
+        settings={baseSettings(true)}
+        onChange={onChange}
+        onOpenWatchdog={onOpenWatchdog}
+      />,
     );
-    await screen.findByText("settings.watchdogStateRunning");
-
-    fireEvent.click(screen.getByText("settings.crashRecoveryWhenTitle"));
 
     expect(
       screen.getByText("settings.crashRecoveryIndependent"),
     ).toBeInTheDocument();
     expect(
-      screen.getByText("settings.crashRecoveryUnexpected"),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByText("settings.crashRecoveryManualQuit"),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByText("settings.crashRecoveryRateLimit"),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByText("settings.crashRecoveryDevOutput"),
-    ).toBeInTheDocument();
+      screen.queryByText("settings.crashRecoveryWhenTitle"),
+    ).not.toBeInTheDocument();
+    fireEvent.click(
+      screen.getByRole("button", { name: "cockpitDashboard.openWatchdog" }),
+    );
+    expect(onOpenWatchdog).toHaveBeenCalledOnce();
     expect(onChange).not.toHaveBeenCalled();
-    expect(watchdogApi.getStatus).toHaveBeenCalledTimes(1);
+    expect(watchdogApi.getStatus).not.toHaveBeenCalled();
+  });
+
+  it("waits for the watchdog policy save before allowing navigation to the cockpit", async () => {
+    const save = deferred<boolean>();
+    const onOpenWatchdog = vi.fn();
+    render(
+      <RecoveryHarness
+        settings={baseSettings(true)}
+        onChange={vi.fn().mockReturnValue(save.promise)}
+        onOpenWatchdog={onOpenWatchdog}
+      />,
+    );
+    const shortcut = screen.getByRole("button", {
+      name: "cockpitDashboard.openWatchdog",
+    });
+
+    fireEvent.click(toggle());
+    expect(shortcut).toBeDisabled();
+    fireEvent.click(shortcut);
+    expect(onOpenWatchdog).not.toHaveBeenCalled();
+
+    await act(async () => save.resolve(true));
+
+    expect(shortcut).toBeEnabled();
+    fireEvent.click(shortcut);
+    expect(onOpenWatchdog).toHaveBeenCalledOnce();
   });
 });

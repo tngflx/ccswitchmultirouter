@@ -26,8 +26,8 @@ pub struct WatchdogStatus {
     pub supervisor_alive: bool,
     /// 守护进程可执行文件路径（校验用）。
     pub supervisor_path: Option<String>,
-    /// 重启窗口内已发生的自动拉起次数。
-    pub restarts_in_window: usize,
+    /// Number of restarts in the current window, or null if the owner's ledger is unreadable.
+    pub restarts_in_window: Option<usize>,
     /// 代理监听端口。
     pub port: u16,
     /// 端口当前监听者 PID。
@@ -131,8 +131,42 @@ pub async fn get_watchdog_status(
 #[cfg(test)]
 mod tests {
     use super::super::run_command_blocking;
-    use super::listener_belongs_to_app;
+    use super::{listener_belongs_to_app, WatchdogStatus};
     use std::time::Duration;
+
+    #[test]
+    fn watchdog_restart_count_serializes_unknown_and_known_zero() {
+        let mut status = WatchdogStatus {
+            enabled: true,
+            configured_enabled: true,
+            enabled_override: None,
+            supervisor_mode: "pnpm-dev".into(),
+            app_pid: 42,
+            supervisor_pid: None,
+            supervisor_alive: false,
+            supervisor_path: None,
+            restarts_in_window: None,
+            port: 0,
+            listener_pid: None,
+            listener_path: None,
+            port_ready: false,
+            port_diagnosis: String::new(),
+            recent_events: Vec::new(),
+        };
+        let missing = serde_json::to_value(&status).unwrap();
+        assert_eq!(
+            missing.get("restartsInWindow"),
+            Some(&serde_json::Value::Null)
+        );
+        status.restarts_in_window = Some(0);
+        let empty = serde_json::to_value(&status).unwrap();
+        assert_eq!(
+            empty
+                .get("restartsInWindow")
+                .and_then(serde_json::Value::as_u64),
+            Some(0)
+        );
+    }
 
     #[test]
     fn recovery_status_requires_exact_app_listener_identity() {

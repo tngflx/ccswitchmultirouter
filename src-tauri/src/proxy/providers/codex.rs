@@ -8,6 +8,7 @@
 use super::codex_reasoning::{CapabilityConfidence, CodexReasoningEffort};
 use super::{AuthInfo, AuthStrategy, ProviderAdapter};
 use crate::codex_multirouter::catalog::{
+    has_api_key_group_alias_marker, is_generated_api_key_group_model,
     lookup_provider_catalog_model, provider_catalog_models, CatalogModelLookup,
 };
 use crate::codex_multirouter::compiler::{
@@ -29,7 +30,6 @@ use crate::proxy::providers::codex_oauth_auth::{CodexAccountPoolPolicy, NATIVE_C
 use crate::{
     database::Database,
     protocol_compatibility::{
-        compile_provider_probe_candidate_for_model, compile_provider_probe_candidates,
         HistoryReplay, ProbeCandidate, ProbeReadiness, ProbeStageStatus, ProbeTargetKey,
         ProtocolCompatibilityRecord, ReasoningProjection, ToolSchemaDialect, ToolSchemaEvidence,
         TransportKind, PROBE_PROFILE_VERSION,
@@ -54,16 +54,32 @@ const CODEX_NATIVE_AUTH_PASSTHROUGH: &str = "codexNativeAuthPassthrough";
 pub(crate) const CODEX_ACCOUNT_POOL_ENABLED: &str = "codexAccountPoolEnabled";
 const QWEN_VLLM_MIN_OUTPUT_TOKENS: u64 = 2_048;
 const RETIRED_QWEN_VLLM_DEFAULT_OUTPUT_TOKENS: u64 = 32_768;
-const CODEX_API_KEY_GROUP_ALIAS_MARKER: &str = "--ccg-";
 
 static CODEX_API_KEY_GROUP_CURSORS: LazyLock<Mutex<HashMap<String, usize>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum CodexGroupedKey {
+enum CodexGroupedKeys {
     NotScoped,
-    Resolved(String),
+    Resolved(Vec<String>),
     Unresolvable(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CodexCredentialSelection {
+    Request { include_alternates: bool },
+    ProtocolProbe,
+    ProtocolLookup,
+}
+
+impl CodexCredentialSelection {
+    fn includes_alternates(self) -> bool {
+        matches!(
+            self,
+            Self::Request {
+                include_alternates: true
+            }
+        )
+    }
 }
 
 /// Codex Desktop 看到的 MultiRouter 认证门面。
@@ -1158,6 +1174,18 @@ pub fn materialize_codex_official_auth(
     materialized
 }
 
+/// Keep the managed OAuth facade after an external route is materialized again
+/// by the retry/forwarder layer.
+pub fn apply_external_managed_codex_auth(mut provider: Provider) -> Provider {
+    if let Some(settings) = provider.settings_config.as_object_mut() {
+        settings.remove(CODEX_NATIVE_AUTH_PASSTHROUGH);
+        settings.remove("codexExternalManagedAuth");
+    }
+    let meta = provider.meta.get_or_insert_with(ProviderMeta::default);
+    meta.provider_type = Some("codex_oauth".to_string());
+    provider
+}
+
 fn apply_codex_v2_auth_policy(
     policy: &CodexRouteAuthPolicy,
     settings: &mut Map<String, JsonValue>,
@@ -1942,6 +1970,7 @@ pub(crate) fn resolve_codex_request_compatibility(
     transport: TransportKind,
     db: &Database,
     now: i64,
+    policy: Option<&super::codex_request::CodexThirdPartyRequestPolicy>,
 ) -> CodexRequestCompatibility {
     let base_url = provider_codex_base_url(provider);
     let endpoint_is_moonshot = base_url.as_deref().is_some_and(
@@ -1953,9 +1982,19 @@ pub(crate) fn resolve_codex_request_compatibility(
         && !public_model.trim().is_empty()
         && !upstream_model.trim().is_empty()
     {
-        if let Ok(candidate) =
-            compile_provider_probe_candidate_for_request(provider, public_model, upstream_model)
-        {
+        let candidate = match policy {
+            Some(policy) => codex_probe_candidate_with_policy(
+                provider,
+                public_model,
+                upstream_model,
+                transport,
+                policy.clone(),
+            ),
+            None => {
+                compile_provider_probe_candidate_for_request(provider, public_model, upstream_model)
+            }
+        };
+        if let Ok(candidate) = candidate {
             if let Ok(target) = candidate.target_key(transport) {
                 if let Some(record) =
                     resolve_route_or_equivalent_provider_profile(provider, &target, db, |record| {
@@ -2041,22 +2080,40 @@ fn compile_provider_probe_candidate_for_request(
     public_model: &str,
     upstream_model: &str,
 ) -> Result<ProbeCandidate, String> {
-    let mut request_model = serde_json::json!({"model": public_model});
-    let resolved_upstream_model = apply_codex_upstream_model(provider, &mut request_model)
-        .unwrap_or_else(|| upstream_model.to_string());
-    if let Ok(candidates) = compile_provider_probe_candidates(provider) {
-        if let Some(candidate) = candidates.into_iter().find(|candidate| {
-            candidate.public_model == public_model
-                && candidate.upstream_model == resolved_upstream_model
-        }) {
-            return Ok(candidate);
-        }
-    }
-    compile_provider_probe_candidate_for_model(
+    let model = resolve_codex_upstream_model(provider, Some(public_model));
+    let upstream_model = model.as_deref().unwrap_or(upstream_model);
+    let policy = super::codex_request::CodexThirdPartyRequestPolicy::compile_for_protocol_lookup(
         provider,
-        public_model.to_string(),
-        resolved_upstream_model,
+        public_model,
+        upstream_model,
     )
+    .map_err(|error| error.to_string())?;
+    let transport = if codex_provider_uses_chat_completions(provider) {
+        TransportKind::OpenAiChat
+    } else {
+        TransportKind::OpenAiResponses
+    };
+    codex_probe_candidate_with_policy(provider, public_model, upstream_model, transport, policy)
+}
+
+fn codex_probe_candidate_with_policy(
+    provider: &Provider,
+    public_model: &str,
+    upstream_model: &str,
+    transport: TransportKind,
+    policy: super::codex_request::CodexThirdPartyRequestPolicy,
+) -> Result<ProbeCandidate, String> {
+    let (provider_id, _) = codex_route_persistent_provider(provider);
+    let route_id = provider.settings_config["codexResolvedRouteId"].as_str();
+    ProbeCandidate::from_request_policy(
+        Some(provider_id),
+        route_id,
+        public_model,
+        upstream_model,
+        transport,
+        policy,
+    )
+    .map_err(|error| error.to_string())
 }
 
 fn endpoint_request_compatibility(
@@ -3329,6 +3386,18 @@ pub fn is_codex_official_provider(provider: &Provider) -> bool {
                     .unwrap_or(false)))
 }
 
+/// Whether a Codex route is backed by OpenAI's official Responses service.
+///
+/// Managed Codex OAuth providers can have arbitrary user-facing IDs, and
+/// schema-v2 routes retain their route ID after materialization. Consumers
+/// that need to explain OpenAI status therefore use the effective provider
+/// identity instead of matching the built-in `codex-official` ID.
+pub fn is_openai_official_codex_provider(provider: &Provider) -> bool {
+    provider.id == crate::database::CODEX_OFFICIAL_PROVIDER_ID
+        || provider_is_managed_codex_oauth(provider)
+        || is_codex_official_provider(provider)
+}
+
 /// 判断 effective provider 是否明确由来向 Codex Desktop 登录态提供凭据。
 ///
 /// `is_codex_official_provider` 还承担协议/目录识别，账号池 managed candidate 也会
@@ -3455,7 +3524,9 @@ pub(crate) fn validate_codex_catalog_request_model(
     provider: &Provider,
     request_model: &str,
 ) -> Result<(), ProxyError> {
-    match lookup_provider_catalog_model(provider, request_model) {
+    let catalog_model =
+        codex_route_canonical_model_for_request(provider, request_model).unwrap_or(request_model);
+    match lookup_provider_catalog_model(provider, catalog_model) {
         CatalogModelLookup::Ambiguous => Err(ProxyError::ConfigError(format!(
             "Codex model `{}` has an ambiguous catalog identity; select a unique public model",
             request_model.trim()
@@ -3565,6 +3636,24 @@ pub(crate) fn codex_route_owns_request_model(provider: &Provider) -> bool {
             .get("codexResolvedRouteId")
             .and_then(JsonValue::as_str)
             .is_some_and(|id| !id.is_empty())
+}
+
+fn codex_route_canonical_model_for_request<'a>(
+    provider: &'a Provider,
+    model: &str,
+) -> Option<&'a str> {
+    let settings = &provider.settings_config;
+    if !codex_route_owns_request_model(provider)
+        || !settings["codexResolvedVisibleModel"]
+            .as_str()
+            .is_some_and(|visible| visible.trim().eq_ignore_ascii_case(model.trim()))
+    {
+        return None;
+    }
+    settings["codexResolvedCanonicalModel"]
+        .as_str()
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
 }
 
 /// Apply route or catalog model mapping for every converted Codex protocol.
@@ -3817,7 +3906,61 @@ pub(crate) fn prepare_codex_native_responses_model(
             .and_then(JsonValue::as_str)
             .map(str::to_string));
     }
-    Ok(apply_codex_upstream_model(provider, body))
+    let upstream_model = apply_codex_upstream_model(provider, body);
+    apply_sublyx_gemini_effort_to_wire_model(provider, body);
+    Ok(upstream_model)
+}
+
+/// Sublyx publishes Gemini effort levels as model-ID variants
+/// (`gemini-4-carbon-low`, `-medium`, `-high`, `-xhigh`) rather than through a
+/// `reasoning.effort` wire control. This rewrite is scoped to that exact case:
+/// the provider platform must be Sublyx, the final wire model must be a Gemini
+/// family id, and the selected effort must be in the Gemini ladder. GPT rows on
+/// the same provider and every OpenRouter row keep their existing wire body.
+fn apply_sublyx_gemini_effort_to_wire_model(provider: &Provider, body: &mut JsonValue) {
+    if crate::reasoning_capabilities::provider_metadata::detect_platform(provider) != Some("sublyx")
+    {
+        return;
+    }
+    let Some(effort) = body
+        .get("reasoning")
+        .and_then(|reasoning| reasoning.get("effort"))
+        .and_then(JsonValue::as_str)
+    else {
+        return;
+    };
+    if !matches!(effort, "low" | "medium" | "high" | "xhigh") {
+        return;
+    }
+    let Some(model) = body.get("model").and_then(JsonValue::as_str) else {
+        return;
+    };
+    let normalized = model.trim().to_ascii_lowercase();
+    let upstream = normalized.strip_suffix("-sublyx").unwrap_or(&normalized);
+    if !upstream.starts_with("gemini-") {
+        return;
+    }
+    let base = ["-low", "-medium", "-high", "-xhigh"]
+        .iter()
+        .find_map(|suffix| upstream.strip_suffix(suffix))
+        .unwrap_or(upstream);
+    let wire_model = format!("{base}-{effort}");
+    if wire_model != normalized {
+        body["model"] = JsonValue::String(wire_model);
+    }
+    // The variant is the control on this family; do not also send the Responses
+    // effort parameter. Keep every other reasoning control (summary, tools).
+    let reasoning_is_empty = body
+        .get_mut("reasoning")
+        .and_then(JsonValue::as_object_mut)
+        .is_some_and(|reasoning| {
+            reasoning.remove("effort");
+            reasoning.is_empty()
+        });
+    if reasoning_is_empty {
+        body.as_object_mut()
+            .map(|object| object.remove("reasoning"));
+    }
 }
 
 /// 把 Qwen/vLLM 运行时安全默认（输出预算下限）应用到能力派生配置。
@@ -4696,32 +4839,17 @@ impl CodexAdapter {
             .unwrap_or("isolated")
     }
 
-    fn catalog_api_key_group_id<'a>(
-        provider: &'a Provider,
-        request_model: &str,
-    ) -> Option<&'a str> {
-        crate::codex_multirouter::catalog::provider_catalog_models(provider)
-            .and_then(|models| {
-                models.iter().find(|model| {
-                    model
-                        .get("model")
-                        .and_then(JsonValue::as_str)
-                        .is_some_and(|candidate| {
-                            candidate.trim().eq_ignore_ascii_case(request_model.trim())
-                        })
-                })
-            })
-            .and_then(|model| {
-                model
-                    .get("apiKeyGroupId")
-                    .or_else(|| model.get("api_key_group_id"))
-            })
+    fn catalog_api_key_group_id(model: &JsonValue) -> Option<&str> {
+        model
+            .get("apiKeyGroupId")
+            .or_else(|| model.get("api_key_group_id"))
             .and_then(JsonValue::as_str)
             .map(str::trim)
             .filter(|group_id| !group_id.is_empty())
     }
 
     fn group_keys(group: &JsonValue) -> Vec<&str> {
+        let mut seen = HashSet::new();
         group
             .get("apiKeys")
             .or_else(|| group.get("api_keys"))
@@ -4730,39 +4858,61 @@ impl CodexAdapter {
                 keys.iter()
                     .filter_map(JsonValue::as_str)
                     .map(str::trim)
-                    .filter(|key| !key.is_empty())
+                    .filter(|key| !key.is_empty() && seen.insert(*key))
                     .collect()
             })
             .unwrap_or_default()
     }
 
-    fn select_key_from_group(
+    fn order_isolated_group_keys(
         provider: &Provider,
         group: &JsonValue,
-        keys: &[&str],
-    ) -> Option<String> {
+        mut keys: Vec<&str>,
+        selection: CodexCredentialSelection,
+    ) -> CodexGroupedKeys {
+        let strategy = group
+            .get("strategy")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("round_robin");
+        if keys.len() == 1
+            || strategy.eq_ignore_ascii_case("fixed")
+            || selection == CodexCredentialSelection::ProtocolProbe
+        {
+            return CodexGroupedKeys::Resolved(vec![keys[0].to_string()]);
+        }
+        if selection == CodexCredentialSelection::ProtocolLookup {
+            return Self::rotating_key_requires_request();
+        }
+
         let group_id = group
             .get("id")
             .and_then(JsonValue::as_str)
             .filter(|value| !value.trim().is_empty())
             .unwrap_or("default");
-        let strategy = group
-            .get("strategy")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("round_robin");
-        let index = if strategy.eq_ignore_ascii_case("fixed") || keys.len() == 1 {
-            0
-        } else if strategy.eq_ignore_ascii_case("random") {
+        let index = if strategy.eq_ignore_ascii_case("random") {
             (Uuid::new_v4().as_u128() as usize) % keys.len()
         } else {
             let cursor_key = format!("{}:{group_id}", provider.id);
-            let mut cursors = CODEX_API_KEY_GROUP_CURSORS.lock().ok()?;
-            let cursor = cursors.entry(cursor_key).or_insert(0);
-            let index = *cursor % keys.len();
-            *cursor = cursor.wrapping_add(1);
+            let Some(index) = Self::advance_key_cursor(cursor_key, keys.len()) else {
+                return CodexGroupedKeys::Unresolvable(format!(
+                    "could not select an API key from group `{group_id}`"
+                ));
+            };
             index
         };
-        keys.get(index).map(|key| (*key).to_string())
+        if !selection.includes_alternates() {
+            return CodexGroupedKeys::Resolved(vec![keys[index].to_string()]);
+        }
+        keys.rotate_left(index);
+        CodexGroupedKeys::Resolved(keys.into_iter().map(str::to_string).collect())
+    }
+
+    fn advance_key_cursor(cursor_key: String, count: usize) -> Option<usize> {
+        let mut cursors = CODEX_API_KEY_GROUP_CURSORS.lock().ok()?;
+        let cursor = cursors.entry(cursor_key).or_insert(0);
+        let index = *cursor % count;
+        *cursor = cursor.wrapping_add(1);
+        Some(index)
     }
 
     fn grouped_match_specificity(group: &JsonValue, model: &str) -> usize {
@@ -4802,37 +4952,59 @@ impl CodexAdapter {
             .unwrap_or(0)
     }
 
-    fn extract_grouped_key(
+    fn extract_grouped_keys(
         &self,
         provider: &Provider,
         request_model: &str,
         outbound_model: &str,
-    ) -> CodexGroupedKey {
-        let Some(groups) = provider
+        selection: CodexCredentialSelection,
+    ) -> CodexGroupedKeys {
+        let groups = provider
             .settings_config
             .get("codexApiKeyGroups")
             .or_else(|| provider.settings_config.get("codex_api_key_groups"))
             .and_then(JsonValue::as_array)
-        else {
-            return CodexGroupedKey::NotScoped;
-        };
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         let request_model = request_model.trim();
         let outbound_model = outbound_model.trim();
         if request_model.is_empty() || outbound_model.is_empty() {
-            return CodexGroupedKey::NotScoped;
+            return CodexGroupedKeys::NotScoped;
         }
 
         if Self::grouped_key_mode(provider) == "isolated" {
-            let Some(group_id) = Self::catalog_api_key_group_id(provider, request_model) else {
-                if request_model
-                    .to_ascii_lowercase()
-                    .contains(CODEX_API_KEY_GROUP_ALIAS_MARKER)
+            // The compiled route owns the binding for its visible alias. Several
+            // isolated rows can have the same wire model and different keys.
+            let canonical_model = codex_route_canonical_model_for_request(provider, request_model);
+            let catalog_model = canonical_model.unwrap_or(request_model);
+            let row = match lookup_provider_catalog_model(provider, catalog_model) {
+                CatalogModelLookup::Found(row)
+                    if row.get("enabled").and_then(JsonValue::as_bool) != Some(false) =>
                 {
-                    return CodexGroupedKey::Unresolvable(format!(
+                    Some(row)
+                }
+                CatalogModelLookup::Missing
+                    if canonical_model
+                        .is_none_or(|canonical| canonical.eq_ignore_ascii_case(request_model)) =>
+                {
+                    None
+                }
+                _ => {
+                    return CodexGroupedKeys::Unresolvable(format!(
+                        "model `{request_model}` does not resolve to one enabled catalog row for credential selection"
+                    ));
+                }
+            };
+            let Some(group_id) = row.and_then(Self::catalog_api_key_group_id) else {
+                if has_api_key_group_alias_marker(request_model)
+                    || has_api_key_group_alias_marker(catalog_model)
+                    || row.is_some_and(is_generated_api_key_group_model)
+                {
+                    return CodexGroupedKeys::Unresolvable(format!(
                         "model `{request_model}` is a key-group-scoped catalog alias but its catalog row has no `apiKeyGroupId`; refusing to fall back to the provider API key"
                     ));
                 }
-                return CodexGroupedKey::NotScoped;
+                return CodexGroupedKeys::NotScoped;
             };
             let mut matches = groups.iter().filter(|group| {
                 group
@@ -4841,69 +5013,65 @@ impl CodexAdapter {
                     .is_some_and(|candidate| candidate.trim() == group_id)
             });
             let Some(group) = matches.next() else {
-                return CodexGroupedKey::Unresolvable(format!(
+                return CodexGroupedKeys::Unresolvable(format!(
                     "model `{request_model}` is bound to key group `{group_id}`, but that group no longer exists"
                 ));
             };
             if matches.next().is_some() {
-                return CodexGroupedKey::Unresolvable(format!(
+                return CodexGroupedKeys::Unresolvable(format!(
                     "model `{request_model}` is bound to key group `{group_id}`, but duplicate groups share that id"
                 ));
             }
             if group.get("enabled").and_then(JsonValue::as_bool) == Some(false) {
-                return CodexGroupedKey::Unresolvable(format!(
+                return CodexGroupedKeys::Unresolvable(format!(
                     "model `{request_model}` is bound to key group `{group_id}`, but that group is disabled"
                 ));
             }
             let keys = Self::group_keys(group);
             if keys.is_empty() {
-                return CodexGroupedKey::Unresolvable(format!(
+                return CodexGroupedKeys::Unresolvable(format!(
                     "model `{request_model}` is bound to key group `{group_id}`, but that group has no API keys"
                 ));
             }
-            return Self::select_key_from_group(provider, group, &keys)
-                .map(CodexGroupedKey::Resolved)
-                .unwrap_or_else(|| {
-                    CodexGroupedKey::Unresolvable(format!(
-                        "model `{request_model}` is bound to key group `{group_id}`, but no usable key was selected"
-                    ))
-                });
+            return Self::order_isolated_group_keys(provider, group, keys, selection);
         }
 
         let mut selected_specificity = 0;
-        let mut selected_groups = Vec::new();
+        let mut selected_keys = Vec::new();
         for group in groups {
-            if group.get("enabled").and_then(JsonValue::as_bool) == Some(false)
-                || Self::group_keys(group).is_empty()
-            {
+            if group.get("enabled").and_then(JsonValue::as_bool) == Some(false) {
                 continue;
             }
             let specificity = Self::grouped_match_specificity(group, outbound_model);
-            if specificity == 0 {
+            if specificity == 0 || specificity < selected_specificity {
+                continue;
+            }
+            let keys = Self::group_keys(group);
+            if keys.is_empty() {
                 continue;
             }
             if specificity > selected_specificity {
                 selected_specificity = specificity;
-                selected_groups.clear();
-                selected_groups.push(group);
-            } else if specificity == selected_specificity {
-                selected_groups.push(group);
+                selected_keys.clear();
             }
+            selected_keys.extend(keys);
         }
-        if selected_groups.is_empty() {
-            return CodexGroupedKey::NotScoped;
+        if selected_keys.is_empty() {
+            return CodexGroupedKeys::NotScoped;
         }
-        let mut keys = self.extract_key(provider).into_iter().collect::<Vec<_>>();
-        keys.extend(
-            selected_groups
-                .iter()
-                .flat_map(|group| Self::group_keys(group))
-                .map(ToString::to_string),
-        );
+        let provider_key = self.extract_key(provider);
         let mut seen = HashSet::new();
-        keys.retain(|key| seen.insert(key.clone()));
-        if keys.is_empty() {
-            return CodexGroupedKey::NotScoped;
+        let mut keys = provider_key
+            .as_deref()
+            .into_iter()
+            .chain(selected_keys)
+            .filter(|key| seen.insert(*key))
+            .collect::<Vec<_>>();
+        if keys.len() == 1 || selection == CodexCredentialSelection::ProtocolProbe {
+            return CodexGroupedKeys::Resolved(vec![keys[0].to_string()]);
+        }
+        if selection == CodexCredentialSelection::ProtocolLookup {
+            return Self::rotating_key_requires_request();
         }
         let cursor_key = format!(
             "{}:pooled:{}:{}",
@@ -4911,13 +5079,14 @@ impl CodexAdapter {
             selected_specificity,
             outbound_model.to_ascii_lowercase()
         );
-        let Ok(mut cursors) = CODEX_API_KEY_GROUP_CURSORS.lock() else {
-            return CodexGroupedKey::NotScoped;
+        let Some(index) = Self::advance_key_cursor(cursor_key, keys.len()) else {
+            return CodexGroupedKeys::NotScoped;
         };
-        let cursor = cursors.entry(cursor_key).or_insert(0);
-        let index = *cursor % keys.len();
-        *cursor = cursor.wrapping_add(1);
-        CodexGroupedKey::Resolved(keys[index].clone())
+        if !selection.includes_alternates() {
+            return CodexGroupedKeys::Resolved(vec![keys[index].to_string()]);
+        }
+        keys.rotate_left(index);
+        CodexGroupedKeys::Resolved(keys.into_iter().map(str::to_string).collect())
     }
 
     pub(crate) fn resolve_auth_for_request_model(
@@ -4926,21 +5095,98 @@ impl CodexAdapter {
         request_model: Option<&str>,
         outbound_model: Option<&str>,
     ) -> Result<Option<AuthInfo>, ProxyError> {
-        if let (Some(request_model), Some(outbound_model)) = (request_model, outbound_model) {
-            match self.extract_grouped_key(provider, request_model, outbound_model) {
-                CodexGroupedKey::Resolved(key) => {
-                    return Ok(Some(AuthInfo::new(
-                        key,
-                        Self::third_party_auth_strategy(provider),
-                    )));
+        self.resolve_auth_candidates_for_model(
+            provider,
+            request_model,
+            outbound_model,
+            CodexCredentialSelection::Request {
+                include_alternates: false,
+            },
+        )
+        .map(|candidates| candidates.into_iter().next())
+    }
+
+    /// Select one starting credential per logical request, then list the
+    /// remaining eligible keys in request-local order.
+    pub(crate) fn resolve_auth_candidates_for_request_model(
+        &self,
+        provider: &Provider,
+        request_model: Option<&str>,
+        outbound_model: Option<&str>,
+    ) -> Result<Vec<AuthInfo>, ProxyError> {
+        self.resolve_auth_candidates_for_model(
+            provider,
+            request_model,
+            outbound_model,
+            CodexCredentialSelection::Request {
+                include_alternates: true,
+            },
+        )
+    }
+
+    pub(super) fn resolve_auth_for_protocol_probe(
+        &self,
+        provider: &Provider,
+        request_model: &str,
+        outbound_model: &str,
+    ) -> Result<Option<AuthInfo>, ProxyError> {
+        self.resolve_auth_candidates_for_model(
+            provider,
+            Some(request_model),
+            Some(outbound_model),
+            CodexCredentialSelection::ProtocolProbe,
+        )
+        .map(|candidates| candidates.into_iter().next())
+    }
+
+    pub(super) fn resolve_auth_for_protocol_lookup(
+        &self,
+        provider: &Provider,
+        request_model: &str,
+        outbound_model: &str,
+    ) -> Result<Option<AuthInfo>, ProxyError> {
+        self.resolve_auth_candidates_for_model(
+            provider,
+            Some(request_model),
+            Some(outbound_model),
+            CodexCredentialSelection::ProtocolLookup,
+        )
+        .map(|candidates| candidates.into_iter().next())
+    }
+
+    fn rotating_key_requires_request() -> CodexGroupedKeys {
+        CodexGroupedKeys::Unresolvable(
+            "A rotating API-key group requires the selected request credential for protocol lookup"
+                .to_string(),
+        )
+    }
+
+    fn resolve_auth_candidates_for_model(
+        &self,
+        provider: &Provider,
+        request_model: Option<&str>,
+        outbound_model: Option<&str>,
+        selection: CodexCredentialSelection,
+    ) -> Result<Vec<AuthInfo>, ProxyError> {
+        if !provider.uses_managed_account_auth() && !is_codex_official_provider(provider) {
+            if let (Some(request_model), Some(outbound_model)) = (request_model, outbound_model) {
+                match self.extract_grouped_keys(provider, request_model, outbound_model, selection)
+                {
+                    CodexGroupedKeys::Resolved(keys) => {
+                        let strategy = Self::third_party_auth_strategy(provider);
+                        return Ok(keys
+                            .into_iter()
+                            .map(|key| AuthInfo::new(key, strategy))
+                            .collect());
+                    }
+                    CodexGroupedKeys::Unresolvable(message) => {
+                        return Err(ProxyError::ConfigError(message));
+                    }
+                    CodexGroupedKeys::NotScoped => {}
                 }
-                CodexGroupedKey::Unresolvable(message) => {
-                    return Err(ProxyError::ConfigError(message));
-                }
-                CodexGroupedKey::NotScoped => {}
             }
         }
-        Ok(self.extract_auth(provider))
+        Ok(self.extract_auth(provider).into_iter().collect())
     }
 }
 
@@ -5129,11 +5375,31 @@ fn provider_is_managed_codex_oauth(provider: &Provider) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol_compatibility::compile_provider_probe_candidate_for_model;
     use crate::proxy::providers::codex_oauth_auth::{
         CodexAccountPoolEntry, CodexAccountPoolPolicy, NATIVE_CODEX_ACCOUNT_ID,
     };
     use serde_json::json;
     use std::collections::HashMap;
+
+    fn resolve_codex_request_compatibility(
+        provider: &Provider,
+        public_model: &str,
+        upstream_model: &str,
+        transport: TransportKind,
+        db: &Database,
+        now: i64,
+    ) -> CodexRequestCompatibility {
+        super::resolve_codex_request_compatibility(
+            provider,
+            public_model,
+            upstream_model,
+            transport,
+            db,
+            now,
+            None,
+        )
+    }
 
     #[test]
     fn desktop_reasoning_classification_is_trusted_and_narrow() {
@@ -9840,6 +10106,52 @@ wire_api = "chat"
     }
 
     #[test]
+    fn gemini_effort_suffix_is_scoped_to_sublyx_and_never_changes_gpt_or_openrouter() {
+        let sublyx = create_provider(json!({
+            "baseUrl": "https://api.sublyx.org/v1",
+            "modelCatalog": {"models": [
+                {"model": "gemini-4-carbon"},
+                {"model": "gpt-6.1-sol"}
+            ]}
+        }));
+        let mut gemini = json!({
+            "model": "gemini-4-carbon", "input": "hello", "reasoning": {"effort": "high"}
+        });
+        prepare_codex_native_responses_model(&sublyx, &mut gemini).expect("native Gemini mapping");
+        assert_eq!(gemini["model"], json!("gemini-4-carbon-high"));
+        assert!(gemini.get("reasoning").is_none());
+
+        // Same provider, different family: GPT wire body is unchanged.
+        let mut gpt = json!({
+            "model": "gpt-6.1-sol", "input": "hello", "reasoning": {"effort": "high"}
+        });
+        prepare_codex_native_responses_model(&sublyx, &mut gpt).expect("native GPT mapping");
+        assert_eq!(gpt["model"], json!("gpt-6.1-sol"));
+        assert!(gpt["reasoning"].is_object());
+
+        // Same model name, different provider: OpenRouter wire body is unchanged.
+        let openrouter = create_provider(json!({
+            "baseUrl": "https://openrouter.ai/api/v1",
+            "modelCatalog": {"models": [{"model": "gemini-4-carbon"}]}
+        }));
+        let mut other = json!({
+            "model": "gemini-4-carbon", "input": "hello", "reasoning": {"effort": "high"}
+        });
+        prepare_codex_native_responses_model(&openrouter, &mut other)
+            .expect("native OpenRouter mapping");
+        assert_eq!(other["model"], json!("gemini-4-carbon"));
+        assert!(other["reasoning"].is_object());
+
+        // Re-selecting the same effort on an already-suffixed id must not double up.
+        let mut suffixed = json!({
+            "model": "gemini-4-carbon-high", "input": "hello", "reasoning": {"effort": "high"}
+        });
+        prepare_codex_native_responses_model(&sublyx, &mut suffixed)
+            .expect("native Gemini mapping");
+        assert_eq!(suffixed["model"], json!("gemini-4-carbon-high"));
+    }
+
+    #[test]
     fn sublyx_native_and_chat_requests_use_provider_scoped_reasoning_contract() {
         let provider = create_provider(json!({
             "baseUrl": "https://sublyx.org/v1",
@@ -10595,6 +10907,41 @@ wire_api = "responses"
         );
         assert!(effective.settings_config.get("auth").is_none());
         assert!(effective.settings_config.get("codexRouting").is_none());
+    }
+
+    #[test]
+    fn external_managed_auth_survives_forwarder_rematerialization() {
+        let mut provider = v2_target_provider(
+            "codex-official-route",
+            "openai_responses",
+            json!([{"model": "gpt-6.2-sol"}]),
+        );
+        provider.settings_config.as_object_mut().unwrap().insert(
+            "codexNativeAuthPassthrough".to_string(),
+            JsonValue::Bool(true),
+        );
+        provider.settings_config.as_object_mut().unwrap().insert(
+            "codexExternalManagedAuth".to_string(),
+            JsonValue::Bool(true),
+        );
+
+        let effective = apply_external_managed_codex_auth(provider);
+
+        assert_eq!(
+            effective
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.provider_type.as_deref()),
+            Some("codex_oauth")
+        );
+        assert!(effective
+            .settings_config
+            .get(CODEX_NATIVE_AUTH_PASSTHROUGH)
+            .is_none());
+        assert!(effective
+            .settings_config
+            .get("codexExternalManagedAuth")
+            .is_none());
     }
 
     #[test]
@@ -12272,27 +12619,121 @@ wire_api = "responses"
 
     #[test]
     fn isolated_group_alias_without_binding_fails_closed() {
-        let provider = create_provider(json!({
-            "auth": {"OPENAI_API_KEY": "fallback-key"},
-            "codexApiKeyGroups": [{
-                "id": "astra",
-                "strategy": "fixed",
-                "apiKeys": ["astra-key"]
-            }],
-            "modelCatalog": {"models": [{
-                "model": "visible--ccg-astra",
-                "upstreamModel": "upstream/astra"
-            }]}
-        }));
+        for visible in ["visible--ccg-astra", "visible--codex-key-astra"] {
+            let provider = create_provider(json!({
+                "auth": {"OPENAI_API_KEY": "fixture-default"},
+                "modelCatalog": {"models": [{
+                    "model": visible,
+                    "upstreamModel": "upstream/astra"
+                }]}
+            }));
 
-        let error = CodexAdapter::new()
-            .resolve_auth_for_request_model(
-                &provider,
-                Some("visible--ccg-astra"),
-                Some("upstream/astra"),
-            )
-            .expect_err("orphaned scoped alias must not use the fallback key");
-        assert!(error.to_string().contains("apiKeyGroupId"));
+            let error = CodexAdapter::new()
+                .resolve_auth_for_request_model(&provider, Some(visible), Some("upstream/astra"))
+                .expect_err("an orphaned scoped alias cannot use the provider key");
+            assert!(error.to_string().contains("apiKeyGroupId"));
+        }
+    }
+
+    #[test]
+    fn v2_route_alias_uses_its_own_isolated_key_group_for_a_shared_wire_model() {
+        let mut route = v2_route("grouped", "grouped", json!({"mode": "all"}));
+        route["aliases"] = json!({
+            "picker-a": "wire--ccg-a",
+            "wire--codex-key-b-grouped": "wire--codex-key-b",
+            "picker-default": "wire"
+        });
+        let router = v2_router(json!([route]), "grouped");
+        let mut target = v2_target_provider(
+            "grouped",
+            "openai_responses",
+            json!([
+                {"model": "wire"},
+                {"model": "wire--ccg-a", "upstreamModel": "wire", "apiKeyGroupId": "a"},
+                {"model": "wire--codex-key-b", "upstreamModel": "wire", "apiKeyGroupId": "b"}
+            ]),
+        );
+        target.settings_config["auth"] = json!({"OPENAI_API_KEY": "fixture-default"});
+        target.settings_config["codexApiKeyGroups"] = json!([
+            {"id": "a", "apiKeys": ["fixture-a"]},
+            {"id": "b", "apiKeys": ["fixture-b"]}
+        ]);
+        let providers = v2_providers([target]);
+
+        for (visible, canonical, expected) in [
+            ("picker-a", "wire--ccg-a", "fixture-a"),
+            (
+                "wire--codex-key-b-grouped",
+                "wire--codex-key-b",
+                "fixture-b",
+            ),
+            ("picker-default", "wire", "fixture-default"),
+        ] {
+            let resolved =
+                resolve_codex_v2_routed_provider(&router, &json!({"model": visible}), &providers)
+                    .unwrap()
+                    .expect("visible alias routes through Schema V2");
+            assert_eq!(resolved.canonical_model, canonical);
+            assert_eq!(resolved.upstream_model, "wire");
+            let mut provider = resolved.into_effective_provider();
+            crate::codex_multirouter::catalog::share_provider_catalog(&mut provider);
+            crate::codex_multirouter::catalog::take_catalog_row_visits();
+            let auth = CodexAdapter::new()
+                .resolve_auth_for_request_model(&provider, Some(visible), Some("wire"))
+                .expect("the canonical catalog row has valid credentials")
+                .expect("credentials are present");
+            assert!(auth.api_key == expected, "unexpected group for {visible}");
+            assert_eq!(
+                crate::codex_multirouter::catalog::take_catalog_row_visits(),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn isolated_route_credentials_require_a_unique_enabled_row_and_group() {
+        let scoped = json!({
+            "model": "wire--codex-key-a", "upstreamModel": "wire", "apiKeyGroupId": "a"
+        });
+        let group = json!({"id": "a", "apiKeys": ["fixture-a"]});
+        for (row, groups, expected) in [
+            (json!([]), json!([group.clone()]), "one enabled catalog row"),
+            (
+                json!([{"model": "wire--codex-key-a", "enabled": false}]),
+                json!([group.clone()]),
+                "one enabled catalog row",
+            ),
+            (
+                json!([scoped.clone(), scoped.clone()]),
+                json!([group.clone()]),
+                "one enabled catalog row",
+            ),
+            (json!([scoped.clone()]), JsonValue::Null, "no longer exists"),
+            (
+                json!([scoped.clone()]),
+                json!([group.clone(), group]),
+                "duplicate groups",
+            ),
+            (
+                json!([scoped]),
+                json!([{"id": "a", "enabled": false, "apiKeys": ["fixture-a"]}]),
+                "is disabled",
+            ),
+        ] {
+            let provider = create_provider(json!({
+                "auth": {"OPENAI_API_KEY": "fixture-default"},
+                "codexApiKeyGroups": groups,
+                "codexResolvedRouteId": "grouped",
+                "codexResolvedRouteMatched": true,
+                "codexResolvedVisibleModel": "picker-a",
+                "codexResolvedCanonicalModel": "wire--codex-key-a",
+                "modelCatalog": {"models": row}
+            }));
+            let error = CodexAdapter::new()
+                .resolve_auth_for_request_model(&provider, Some("picker-a"), Some("wire"))
+                .expect_err("invalid isolated routes cannot use the provider key");
+            assert!(error.to_string().contains(expected));
+        }
     }
 
     #[test]
@@ -12334,6 +12775,107 @@ wire_api = "responses"
             HashSet::from(["fallback-key".to_string(), "exact-key".to_string()])
         );
         assert!(!selected.contains("prefix-key"));
+    }
+
+    #[test]
+    fn isolated_request_key_candidates_are_distinct_and_stay_in_the_bound_group() {
+        let mut provider = create_provider(json!({
+            "auth": {"OPENAI_API_KEY": "fixture-provider"},
+            "codexApiKeyGroupMode": "isolated",
+            "codexApiKeyGroups": [
+                {
+                    "id": "first",
+                    "apiKeys": ["fixture-a", " fixture-a ", "fixture-b"]
+                },
+                {"id": "sibling", "apiKeys": ["fixture-sibling"]}
+            ],
+            "modelCatalog": {"models": [
+                {"model": "wire", "upstreamModel": "wire"},
+                {
+                    "model": "wire--codex-key-sublyx-first",
+                    "upstreamModel": "wire",
+                    "apiKeyGroupId": "first",
+                    "apiKeyGroupGenerated": true
+                },
+                {
+                    "model": "wire--ccg-sibling",
+                    "upstreamModel": "wire",
+                    "apiKeyGroupId": "sibling",
+                    "apiKeyGroupGenerated": true
+                }
+            ]}
+        }));
+        provider.id = "isolated-request-key-candidates".to_string();
+        let adapter = CodexAdapter::new();
+        let candidates = |provider: &Provider, model: &str| {
+            adapter
+                .resolve_auth_candidates_for_request_model(provider, Some(model), Some("wire"))
+                .unwrap()
+                .into_iter()
+                .map(|auth| auth.api_key)
+                .collect::<Vec<_>>()
+        };
+
+        let model = "wire--codex-key-sublyx-first";
+        assert_eq!(candidates(&provider, model), ["fixture-a", "fixture-b"]);
+        assert_eq!(
+            candidates(&provider, "wire--ccg-sibling"),
+            ["fixture-sibling"]
+        );
+        assert_eq!(candidates(&provider, "wire"), ["fixture-provider"]);
+        assert_eq!(candidates(&provider, model), ["fixture-b", "fixture-a"]);
+        assert_eq!(candidates(&provider, model), ["fixture-a", "fixture-b"]);
+
+        provider.settings_config["codexApiKeyGroups"][0]["strategy"] = json!("fixed");
+        assert_eq!(candidates(&provider, model), ["fixture-a"]);
+
+        provider.settings_config["auth"] = json!({});
+        assert!(candidates(&provider, "wire").is_empty());
+    }
+
+    #[test]
+    fn pooled_request_key_candidates_use_all_strongest_matches_and_the_provider_key() {
+        let mut provider = create_provider(json!({
+            "auth": {"OPENAI_API_KEY": "fixture-provider"},
+            "codexApiKeyGroupMode": "round_robin",
+            "codexApiKeyGroups": [
+                {"id": "prefix", "prefixes": ["upstream/"], "apiKeys": ["fixture-prefix"]},
+                {
+                    "id": "first",
+                    "models": ["upstream/model"],
+                    "apiKeys": ["fixture-provider", "fixture-a"]
+                },
+                {
+                    "id": "disabled",
+                    "enabled": false,
+                    "models": ["upstream/model"],
+                    "apiKeys": ["fixture-disabled"]
+                },
+                {
+                    "id": "second",
+                    "models": ["UPSTREAM/MODEL"],
+                    "apiKeys": ["fixture-a", "fixture-b"]
+                }
+            ]
+        }));
+        provider.id = "pooled-request-key-candidates".to_string();
+        let adapter = CodexAdapter::new();
+        let candidates = || {
+            adapter
+                .resolve_auth_candidates_for_request_model(
+                    &provider,
+                    Some("visible"),
+                    Some("upstream/model"),
+                )
+                .unwrap()
+                .into_iter()
+                .map(|auth| auth.api_key)
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(candidates(), ["fixture-provider", "fixture-a", "fixture-b"]);
+        assert_eq!(candidates(), ["fixture-a", "fixture-b", "fixture-provider"]);
+        assert_eq!(candidates(), ["fixture-b", "fixture-provider", "fixture-a"]);
     }
 
     #[test]

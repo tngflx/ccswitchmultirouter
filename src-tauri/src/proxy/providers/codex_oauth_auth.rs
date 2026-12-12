@@ -27,7 +27,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
 };
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{watch, Mutex, RwLock};
 use uuid::Uuid;
 
 use super::codex_oauth_pool::{CodexPoolAttemptOutcome, CodexPoolRuntimeState};
@@ -64,7 +64,7 @@ const POLLING_SAFETY_MARGIN_SECS: u64 = 3;
 const CODEX_USER_AGENT: &str = "cc-switch-codex-oauth";
 
 /// Codex OAuth 错误
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum CodexOAuthError {
     #[error("等待用户授权中")]
     AuthorizationPending,
@@ -185,7 +185,11 @@ struct PendingDeviceCode {
     target_account_id: Option<String>,
     /// 同一个本地账号只允许最新启动的重新认证 flow 提交。
     target_generation: Option<u64>,
+    /// Concurrent callers share the result of the currently running poll.
+    poll_result: Option<watch::Receiver<Option<DevicePollResult>>>,
 }
+
+type DevicePollResult = Result<Option<CodexManagedAccount>, CodexOAuthError>;
 
 #[derive(Debug, Clone, Default)]
 struct AccountLoginContext {
@@ -623,6 +627,7 @@ impl CodexOAuthManager {
                 expires_at_ms,
                 target_account_id,
                 target_generation,
+                poll_result: None,
             },
         );
         Ok(())
@@ -644,25 +649,54 @@ impl CodexOAuthManager {
         &self,
         device_code: &str,
     ) -> Result<Option<CodexManagedAccount>, CodexOAuthError> {
-        let entry = {
-            let pending = self.pending_device_codes.read().await;
-            pending.get(device_code).cloned()
-        };
+        self.poll_for_token_with(device_code, |user_code| {
+            self.poll_for_token_once(device_code, user_code)
+        })
+        .await
+    }
 
-        let entry = entry.ok_or_else(|| {
+    async fn poll_for_token_with<Fut: std::future::Future<Output = DevicePollResult>>(
+        &self,
+        device_code: &str,
+        poll: impl FnOnce(String) -> Fut,
+    ) -> DevicePollResult {
+        let mut pending = self.pending_device_codes.write().await;
+        let entry = pending.get_mut(device_code).ok_or_else(|| {
             CodexOAuthError::TokenFetchFailed(
                 "未找到对应的 user_code，请重新启动登录流程".to_string(),
             )
         })?;
 
         if entry.expires_at_ms <= chrono::Utc::now().timestamp_millis() {
-            let mut pending = self.pending_device_codes.write().await;
             pending.remove(device_code);
             return Err(CodexOAuthError::ExpiredToken);
         }
 
-        let user_code = entry.user_code;
+        if let Some(active_poll) = entry
+            .poll_result
+            .as_ref()
+            .filter(|poll| poll.has_changed().is_ok())
+        {
+            let mut active_poll = active_poll.clone();
+            drop(pending);
+            let result = active_poll
+                .wait_for(Option::is_some)
+                .await
+                .map_err(|_| CodexOAuthError::AuthorizationPending)?;
+            return result.as_ref().expect("poll result published").clone();
+        }
 
+        let (result_tx, result_rx) = watch::channel(None);
+        entry.poll_result = Some(result_rx);
+        let user_code = entry.user_code.clone();
+        drop(pending);
+
+        let result = poll(user_code).await;
+        result_tx.send_replace(Some(result.clone()));
+        result
+    }
+
+    async fn poll_for_token_once(&self, device_code: &str, user_code: String) -> DevicePollResult {
         log::debug!("[CodexOAuth] 轮询 Device Code");
 
         let poll_response = crate::proxy::http_client::get()
@@ -698,6 +732,19 @@ impl CodexOAuthManager {
             .json()
             .await
             .map_err(|e| CodexOAuthError::ParseError(e.to_string()))?;
+
+        let flow_is_pending = self
+            .pending_device_codes
+            .read()
+            .await
+            .get(device_code)
+            .is_some_and(|entry| {
+                entry.user_code == user_code
+                    && entry.expires_at_ms > chrono::Utc::now().timestamp_millis()
+            });
+        if !flow_is_pending {
+            return Err(CodexOAuthError::ExpiredToken);
+        }
 
         log::info!("[CodexOAuth] 用户已授权，正在换取 OAuth Token");
 
@@ -2282,6 +2329,157 @@ mod tests {
     use std::sync::atomic::Ordering;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[tokio::test]
+    async fn concurrent_device_polls_share_one_request_and_result_per_code() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = CodexOAuthManager::new(temp.path().to_path_buf());
+        let expires_at = chrono::Utc::now().timestamp_millis() + 60_000;
+        for device_code in ["first-test-device", "second-test-device"] {
+            manager
+                .register_pending_device_code(
+                    device_code.to_string(),
+                    "TEST-CODE".to_string(),
+                    expires_at,
+                    0,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+
+        let (finish, in_flight) = tokio::sync::oneshot::channel();
+        let fixture_manager = &manager;
+        let first = manager.poll_for_token_with("first-test-device", |user_code| async move {
+            assert_eq!(user_code, "TEST-CODE");
+            in_flight.await.unwrap();
+            fixture_manager
+                .pending_device_codes
+                .write()
+                .await
+                .remove("first-test-device");
+            Ok(Some(CodexManagedAccount {
+                id: "test-account".to_string(),
+                login: "test-account".to_string(),
+                avatar_url: None,
+                authenticated_at: 1,
+                github_domain: "test.invalid".to_string(),
+                requires_reauth: false,
+            }))
+        });
+        let duplicate = manager.poll_for_token_with("first-test-device", |_| async {
+            panic!("duplicate device poll dispatched another request");
+        });
+        tokio::pin!(first, duplicate);
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        assert!(futures::poll!(duplicate.as_mut()).is_pending());
+
+        let independent = manager.poll_for_token_with("second-test-device", |_| async {
+            Err(CodexOAuthError::AuthorizationPending)
+        });
+        tokio::pin!(independent);
+        assert!(matches!(
+            futures::poll!(independent.as_mut()),
+            std::task::Poll::Ready(Err(CodexOAuthError::AuthorizationPending))
+        ));
+
+        finish.send(()).unwrap();
+        assert_eq!(first.await.unwrap().unwrap().id, "test-account");
+        assert_eq!(duplicate.await.unwrap().unwrap().id, "test-account");
+        assert!(matches!(
+            manager
+                .poll_for_token_with("first-test-device", |_| async {
+                    panic!("a consumed device code dispatched another request");
+                })
+                .await,
+            Err(CodexOAuthError::TokenFetchFailed(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn completed_pending_poll_allows_the_next_poll_request() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = CodexOAuthManager::new(temp.path().to_path_buf());
+        let device_code = "pending-then-retry-device";
+        manager
+            .register_pending_device_code(
+                device_code.to_string(),
+                "TEST-CODE".to_string(),
+                chrono::Utc::now().timestamp_millis() + 60_000,
+                0,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let first_calls = Arc::clone(&calls);
+        assert!(matches!(
+            manager
+                .poll_for_token_with(device_code, move |_| {
+                    first_calls.fetch_add(1, Ordering::Relaxed);
+                    async { Err(CodexOAuthError::AuthorizationPending) }
+                })
+                .await,
+            Err(CodexOAuthError::AuthorizationPending)
+        ));
+
+        let second_calls = Arc::clone(&calls);
+        assert!(matches!(
+            manager
+                .poll_for_token_with(device_code, move |_| {
+                    second_calls.fetch_add(1, Ordering::Relaxed);
+                    async { Err(CodexOAuthError::NetworkError("retry".to_string())) }
+                })
+                .await,
+            Err(CodexOAuthError::NetworkError(_))
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn dropping_an_in_flight_poll_does_not_strand_waiters_or_block_a_later_poll() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = CodexOAuthManager::new(temp.path().to_path_buf());
+        let device_code = "test-device";
+        manager
+            .register_pending_device_code(
+                device_code.to_string(),
+                "TEST-CODE".to_string(),
+                chrono::Utc::now().timestamp_millis() + 60_000,
+                0,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let mut first = Box::pin(
+            manager
+                .poll_for_token_with(device_code, |_| std::future::pending::<DevicePollResult>()),
+        );
+        let waiter = manager.poll_for_token_with(device_code, |_| async {
+            panic!("the waiter must not send its own request");
+        });
+        tokio::pin!(waiter);
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        assert!(futures::poll!(waiter.as_mut()).is_pending());
+        drop(first);
+        assert!(matches!(
+            futures::poll!(waiter.as_mut()),
+            std::task::Poll::Ready(Err(CodexOAuthError::AuthorizationPending))
+        ));
+
+        let new_poll = manager.poll_for_token_with(device_code, |_| async {
+            Err(CodexOAuthError::NetworkError("test failure".to_string()))
+        });
+        tokio::pin!(new_poll);
+        assert!(matches!(
+            futures::poll!(new_poll.as_mut()),
+            std::task::Poll::Ready(Err(CodexOAuthError::NetworkError(_)))
+        ));
+    }
     fn identity_test_jwt(subject: &str, workspace: &str, email: &str) -> String {
         let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"none"}"#);
         let payload = URL_SAFE_NO_PAD.encode(
@@ -4074,6 +4272,7 @@ mod tests {
                 expires_at_ms: chrono::Utc::now().timestamp_millis() + 60_000,
                 target_account_id: Some("acc-remove-race".to_string()),
                 target_generation: Some(1),
+                poll_result: None,
             },
         );
 
@@ -4154,6 +4353,7 @@ mod tests {
                 expires_at_ms: chrono::Utc::now().timestamp_millis() + 60_000,
                 target_account_id: Some("acc-cancel-race".to_string()),
                 target_generation: Some(1),
+                poll_result: None,
             },
         );
 

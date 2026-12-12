@@ -51,7 +51,7 @@ async function stopOwnedFixture(child) {
 }
 
 test(
-  "detached dev watchdog retries a real failed replacement after its supervisor exits",
+  "detached dev watchdog stops after one failed replacement",
   { skip: process.platform !== "win32", timeout: 30_000 },
   async (context) => {
     const deadline = Date.now() + 20_000;
@@ -164,17 +164,10 @@ test(
               assert.equal(specification.markerPath, markerPath);
               requestedLaunches.push(specification);
               assert.ok(
-                requestedLaunches.length <= 2,
+                requestedLaunches.length <= 1,
                 "recovery must be bounded",
               );
-              if (requestedLaunches.length === 1) {
-                return startFixture("process.exitCode = 1;");
-              }
-              return startFixture(publishingFixture, [
-                markerPath,
-                devModuleUrl,
-                queryModuleUrl,
-              ]);
+              return startFixture("process.exitCode = 1;");
             },
             writeEvent: (event, detail) => {
               if (event === "dev-supervisor-restarted") {
@@ -197,12 +190,12 @@ test(
 
       const current = JSON.parse(await readFile(markerPath, "utf8"));
       assert.equal(observedOldSupervisorAlive, true);
-      assert.equal(requestedLaunches.length, 2);
+      assert.equal(requestedLaunches.length, 1);
       assert.equal(fixtures[1].exitCode, 1);
-      assert.equal(current.supervisorPid, fixtures[2].pid);
-      assert.equal(current.restartTimesMs.length, 2);
+      assert.equal(current.supervisorPid, oldSupervisor.pid);
+      assert.equal(current.restartTimesMs.length, 1);
       assert.ok(current.restartTimesMs.every(Number.isSafeInteger));
-      assert.equal(secondReplacementPublished, true);
+      assert.equal(secondReplacementPublished, false);
       assert.equal(watcherReturned, true);
       assert.equal(
         events.filter(
@@ -213,7 +206,7 @@ test(
       assert.equal(
         events.filter(({ event }) => event === "dev-supervisor-restarted")
           .length,
-        1,
+        0,
       );
       assert.equal(
         events.filter(({ event }) => event === "dev-watchdog-iteration-failed")

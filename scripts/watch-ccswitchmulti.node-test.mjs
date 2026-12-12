@@ -69,6 +69,7 @@ function fixture(t, overrides = {}) {
     CommandLine: `node "${script}" --delay 0`,
   };
   const runtime = {
+    withLaunchLock: async (_options, action) => action(() => {}),
     watchdogEnabled: () => state.enabled,
     isMaintenance: () => state.maintenance,
     getListenerOwner: () => state.listener,
@@ -174,6 +175,7 @@ test("guardian CLI requires explicit development opt-in and preserves PowerShell
 test("guardian compatibility budget follows the canonical dev watchdog policy", () => {
   const plan = parseGuardianArgs([]);
   assert.equal(plan.MaxRestartsPerWindow, 5);
+  assert.equal(plan.MaxAutomaticDevRestarts, 1);
   assert.equal(plan.RestartWindowMinutes, 30);
 });
 
@@ -460,6 +462,36 @@ test("live supervisor defers explicit development recovery", async (t) => {
   assert.ok(
     f.events.some(({ event }) => event === "dev-session-recovery-deferred"),
   );
+});
+
+test("development guardian reports a durable pause before launching", async (t) => {
+  const f = fixture(t, { DevelopmentMode: true });
+  f.writeSession({
+    ...f.session,
+    buildRecovery: {
+      schemaVersion: 1,
+      lastAttemptId: "00000000-0000-4000-8000-000000000001",
+      state: {
+        buildFingerprint: "a".repeat(64),
+        pauseReason: "repeated-native-crash",
+        lastNativeStatus: 0xc00000fd,
+      },
+    },
+  });
+  await f.policy({
+    runtime: {
+      ...f.runtime,
+      withLaunchLock: () => assert.fail("paused build must not enter launch"),
+    },
+  });
+  assert.deepEqual(f.launches, []);
+  assert.deepEqual(f.events, [
+    {
+      level: "warning",
+      event: "dev-session-restart-paused",
+      detail: { Reason: "repeated-native-crash" },
+    },
+  ]);
 });
 
 for (const case_ of ["missing", "nonrecoverable-without-fallback-guard"])

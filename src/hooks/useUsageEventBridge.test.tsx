@@ -1,6 +1,13 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, waitFor } from "@testing-library/react";
+import {
+  QueryClient,
+  QueryClientProvider,
+  useQuery,
+} from "@tanstack/react-query";
+import { act, render, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { usageApi } from "@/lib/api";
+import { useUsageQuery } from "@/lib/query/queries";
+import { usageKeys } from "@/lib/query/usage";
 import { useUsageEventBridge } from "./useUsageEventBridge";
 
 type EventHandler = (event: { payload: unknown }) => void;
@@ -33,6 +40,7 @@ function renderBridge(queryClient = new QueryClient()) {
 
 describe("useUsageEventBridge", () => {
   afterEach(() => {
+    vi.restoreAllMocks();
     listeners.clear();
     unlisten.mockReset();
     listenMock.mockReset();
@@ -106,6 +114,44 @@ describe("useUsageEventBridge", () => {
     });
     expect(usageRefresh?.(status)).toBe(false);
     expect(usageRefresh?.(stats)).toBe(true);
+  });
+
+  it("refreshes local usage after each recorded log without rerunning an active provider quota script", async () => {
+    const queryClient = new QueryClient();
+    const queryQuota = vi
+      .spyOn(usageApi, "query")
+      .mockResolvedValue({ success: true, data: [] });
+    const queryRecentRate = vi.fn().mockResolvedValue(0);
+    const scriptKey = usageKeys.script("summary", "codex");
+    const recentRateKey = usageKeys.recentRate("codex");
+
+    function ActiveQueries() {
+      useUsageQuery("summary", "codex");
+      useQuery({ queryKey: recentRateKey, queryFn: queryRecentRate });
+      return <Bridge />;
+    }
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ActiveQueries />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(queryClient.getQueryState(scriptKey)?.status).toBe("success");
+      expect(queryClient.getQueryState(recentRateKey)?.status).toBe("success");
+      expect(queryQuota).toHaveBeenCalledOnce();
+      expect(queryRecentRate).toHaveBeenCalledOnce();
+    });
+
+    const publish = listeners.get("usage-log-recorded")!;
+    for (const expectedLocalQueries of [2, 3]) {
+      await act(async () => publish({ payload: null }));
+      await waitFor(() =>
+        expect(queryRecentRate).toHaveBeenCalledTimes(expectedLocalQueries),
+      );
+      expect(queryQuota).toHaveBeenCalledOnce();
+    }
   });
 
   it("unsubscribes an asynchronously resolved listener after unmount", async () => {

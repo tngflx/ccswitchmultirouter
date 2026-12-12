@@ -45,7 +45,6 @@ import {
   SelectTrigger,
 } from "@/components/ui/select";
 import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
-import { ScrollArea } from "@/components/ui/scroll-area";
 import {
   Collapsible,
   CollapsibleContent,
@@ -59,7 +58,6 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { extractErrorMessage } from "@/utils/errorUtils";
-import { isMac } from "@/lib/platform";
 import { ProviderIcon } from "@/components/ProviderIcon";
 import { CodexHistoryRepairPanel } from "./CodexHistoryRepairPanel";
 import { CodexSessionBackupDialog } from "./CodexSessionBackupDialog";
@@ -116,10 +114,14 @@ type SessionGroupExpansionState = {
 
 const readInitialSessionListViewMode = (): SessionListViewMode => {
   if (typeof window === "undefined") return "flat";
-  const stored = window.localStorage.getItem(
-    SESSION_LIST_VIEW_MODE_STORAGE_KEY,
-  );
-  return stored === "grouped" || stored === "flat" ? stored : "flat";
+  try {
+    const stored = window.localStorage.getItem(
+      SESSION_LIST_VIEW_MODE_STORAGE_KEY,
+    );
+    return stored === "grouped" || stored === "flat" ? stored : "flat";
+  } catch {
+    return "flat";
+  }
 };
 
 const readInitialSessionGroupExpansionState =
@@ -209,7 +211,13 @@ export function SessionManagerPage({
 }) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
-  const { data, isLoading, refetch } = useSessionsQuery();
+  const {
+    data,
+    isLoading,
+    isError: isSessionsError,
+    error: sessionsError,
+    refetch,
+  } = useSessionsQuery();
   const sessions = data ?? [];
   const piSessionDiscovery = useQuery({
     queryKey: piKeys.sessionDiscovery,
@@ -235,8 +243,10 @@ export function SessionManagerPage({
   const [purgeArchivedDialogOpen, setPurgeArchivedDialogOpen] = useState(false);
   const [selectionMode, setSelectionMode] = useState(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const sessionListScrollRef = useRef<HTMLDivElement | null>(null);
 
-  const [search, setSearch] = useState("");
+  const [listSearch, setListSearch] = useState("");
+  const [transcriptSearch, setTranscriptSearch] = useState("");
   const [providerFilter, setProviderFilter] = useState<ProviderFilter>(
     appId as ProviderFilter,
   );
@@ -244,6 +254,11 @@ export function SessionManagerPage({
   const [showCodexHistoryRepair, setShowCodexHistoryRepair] = useState(false);
   const [showCodexHistoryRepairGuide, setShowCodexHistoryRepairGuide] =
     useState(false);
+  const [isCreatingHandover, setIsCreatingHandover] = useState(false);
+  const [handoverResult, setHandoverResult] = useState<{
+    sourceThreadId: string;
+    newThreadId: string;
+  } | null>(null);
   const isCodexManager = appId === "codex";
   const [listViewMode, setListViewMode] = useState<SessionListViewMode>(
     readInitialSessionListViewMode,
@@ -269,8 +284,8 @@ export function SessionManagerPage({
   });
 
   const filteredSessions = useMemo(() => {
-    return searchSessions(search);
-  }, [searchSessions, search]);
+    return searchSessions(listSearch);
+  }, [searchSessions, listSearch]);
 
   const groupedSessions = useMemo(
     () =>
@@ -296,20 +311,28 @@ export function SessionManagerPage({
   );
 
   useEffect(() => {
-    window.localStorage.setItem(
-      SESSION_LIST_VIEW_MODE_STORAGE_KEY,
-      listViewMode,
-    );
+    try {
+      window.localStorage.setItem(
+        SESSION_LIST_VIEW_MODE_STORAGE_KEY,
+        listViewMode,
+      );
+    } catch {
+      // Persisted view preferences are optional.
+    }
   }, [listViewMode]);
 
   useEffect(() => {
-    window.localStorage.setItem(
-      SESSION_GROUP_EXPANSION_STORAGE_KEY,
-      serializeSessionGroupExpansionState(
-        expandedProviderGroups,
-        expandedDirectoryGroups,
-      ),
-    );
+    try {
+      window.localStorage.setItem(
+        SESSION_GROUP_EXPANSION_STORAGE_KEY,
+        serializeSessionGroupExpansionState(
+          expandedProviderGroups,
+          expandedDirectoryGroups,
+        ),
+      );
+    } catch {
+      // Persisted group expansion is optional.
+    }
   }, [expandedDirectoryGroups, expandedProviderGroups]);
 
   useEffect(() => {
@@ -374,11 +397,16 @@ export function SessionManagerPage({
           defaultValue: "List",
         });
 
-  const { data: messages = [], isLoading: isLoadingMessages } =
-    useSessionMessagesQuery(
-      selectedSession?.providerId,
-      selectedSession?.sourcePath,
-    );
+  const {
+    data: messages = [],
+    isLoading: isLoadingMessages,
+    isError: isMessagesError,
+    error: messagesError,
+    refetch: refetchMessages,
+  } = useSessionMessagesQuery(
+    selectedSession?.providerId,
+    selectedSession?.sourcePath,
+  );
   const deleteSessionMutation = useDeleteSessionMutation();
   const isDeleting =
     deleteSessionMutation.isPending || isBatchDeleting || isPurgingArchived;
@@ -402,13 +430,6 @@ export function SessionManagerPage({
         toast.success(
           t("sessionManager.purgeArchivedSuccess", {
             count: result.deleted,
-          }),
-        );
-      }
-      if (result.indexCleanupWarnings > 0) {
-        toast.error(
-          t("sessionManager.purgeArchivedWarnings", {
-            count: result.indexCleanupWarnings,
           }),
         );
       }
@@ -441,10 +462,20 @@ export function SessionManagerPage({
     gap: 12,
   });
 
+  const sessionListVirtualizer = useVirtualizer({
+    count: filteredSessions.length,
+    getScrollElement: () => sessionListScrollRef.current,
+    estimateSize: () => 72,
+    overscan: 8,
+    gap: 4,
+  });
+
   useEffect(() => {
     if (scrollContainerRef.current) {
       scrollContainerRef.current.scrollTop = 0;
     }
+    setTranscriptSearch("");
+    setHandoverResult(null);
   }, [selectedKey]);
 
   useEffect(() => {
@@ -466,6 +497,11 @@ export function SessionManagerPage({
   }, [sessions]);
 
   const isCodexSession = selectedSession?.providerId === "codex";
+  const canCreateHandover = Boolean(
+    selectedSession &&
+    isCodexSession &&
+    !isArchivedCodexSession(selectedSession),
+  );
 
   // 提取用户消息用于目录
   const userMessagesToc = useMemo(() => {
@@ -525,14 +561,6 @@ export function SessionManagerPage({
   const handleResume = async () => {
     if (!selectedSession?.resumeCommand) return;
 
-    if (!isMac()) {
-      await handleCopy(
-        selectedSession.resumeCommand,
-        t("sessionManager.resumeCommandCopied"),
-      );
-      return;
-    }
-
     try {
       await sessionsApi.launchTerminal({
         command: selectedSession.resumeCommand,
@@ -543,6 +571,37 @@ export function SessionManagerPage({
       const fallback = selectedSession.resumeCommand;
       await handleCopy(fallback, t("sessionManager.resumeFallbackCopied"));
       toast.error(extractErrorMessage(error) || t("sessionManager.openFailed"));
+    }
+  };
+
+  const handleCreateHandover = async () => {
+    if (!selectedSession || !canCreateHandover) return;
+
+    setIsCreatingHandover(true);
+    setHandoverResult(null);
+    try {
+      const result = await sessionsApi.createCodexSessionHandover(
+        selectedSession.sessionId,
+      );
+      setHandoverResult({
+        sourceThreadId: selectedSession.sessionId,
+        newThreadId: result.newThreadId,
+      });
+      await queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      toast.success(
+        t("sessionManager.handoverSuccess", {
+          defaultValue: "Created a new Codex handover session",
+        }),
+      );
+    } catch (error) {
+      toast.error(
+        t("sessionManager.handoverFailed", {
+          defaultValue: "Failed to create a Codex handover session",
+        }),
+        { description: extractErrorMessage(error) },
+      );
+    } finally {
+      setIsCreatingHandover(false);
     }
   };
 
@@ -560,16 +619,21 @@ export function SessionManagerPage({
 
     if (targets.length === 1) {
       const [target] = targets;
-      await deleteSessionMutation.mutateAsync({
-        providerId: target.providerId,
-        sessionId: target.sessionId,
-        sourcePath: target.sourcePath!,
-      });
-      setSelectedSessionKeys((current) => {
-        const next = new Set(current);
-        next.delete(getSessionKey(target));
-        return next;
-      });
+      try {
+        await deleteSessionMutation.mutateAsync({
+          providerId: target.providerId,
+          sessionId: target.sessionId,
+          sourcePath: target.sourcePath!,
+        });
+        setSelectedSessionKeys((current) => {
+          const next = new Set(current);
+          next.delete(getSessionKey(target));
+          return next;
+        });
+      } catch {
+        // The mutation owns the error toast. Keep the session visible so the
+        // user can retry after a failed or unconfirmed deletion.
+      }
       return;
     }
 
@@ -757,30 +821,6 @@ export function SessionManagerPage({
     });
   };
 
-  const toggleProviderGroup = (providerId: string) => {
-    setExpandedProviderGroups((current) => {
-      const next = new Set(current);
-      if (next.has(providerId)) {
-        next.delete(providerId);
-      } else {
-        next.add(providerId);
-      }
-      return next;
-    });
-  };
-
-  const toggleDirectoryGroup = (directoryKey: string) => {
-    setExpandedDirectoryGroups((current) => {
-      const next = new Set(current);
-      if (next.has(directoryKey)) {
-        next.delete(directoryKey);
-      } else {
-        next.add(directoryKey);
-      }
-      return next;
-    });
-  };
-
   const handleCollapseAllGroups = () => {
     setExpandedProviderGroups(new Set());
     setExpandedDirectoryGroups(new Set());
@@ -796,7 +836,7 @@ export function SessionManagerPage({
         session={session}
         isSelected={isSelected}
         selectionMode={selectionMode}
-        searchQuery={search}
+        searchQuery={listSearch}
         isChecked={selectedSessionKeys.has(sessionKey)}
         isCheckDisabled={!session.sourcePath}
         onSelect={setSelectedKey}
@@ -957,19 +997,19 @@ export function SessionManagerPage({
                       <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 size-3.5 text-muted-foreground" />
                       <Input
                         ref={searchInputRef}
-                        value={search}
-                        onChange={(event) => setSearch(event.target.value)}
+                        value={listSearch}
+                        onChange={(event) => setListSearch(event.target.value)}
                         placeholder={t("sessionManager.searchPlaceholder")}
                         className="h-8 pl-8 pr-8 text-sm"
                         autoFocus
                         onKeyDown={(e) => {
                           if (e.key === "Escape") {
                             setIsSearchOpen(false);
-                            setSearch("");
+                            setListSearch("");
                           }
                         }}
                         onBlur={() => {
-                          if (search.trim() === "") {
+                          if (listSearch.trim() === "") {
                             setIsSearchOpen(false);
                           }
                         }}
@@ -978,9 +1018,12 @@ export function SessionManagerPage({
                         variant="ghost"
                         size="icon"
                         className="absolute right-1 top-1/2 -translate-y-1/2 size-6"
+                        aria-label={t("common.close", {
+                          defaultValue: "Close",
+                        })}
                         onClick={() => {
                           setIsSearchOpen(false);
-                          setSearch("");
+                          setListSearch("");
                         }}
                       >
                         <X className="size-3" />
@@ -1183,6 +1226,9 @@ export function SessionManagerPage({
                               variant="ghost"
                               size="icon"
                               className="size-7"
+                              aria-label={t("sessionManager.searchSessions", {
+                                defaultValue: "Search sessions",
+                              })}
                               onClick={() => {
                                 setIsSearchOpen(true);
                                 setTimeout(
@@ -1311,6 +1357,16 @@ export function SessionManagerPage({
                                 <span>Gemini CLI</span>
                               </div>
                             </SelectItem>
+                            <SelectItem value="hermes">
+                              <div className="flex items-center gap-2">
+                                <ProviderIcon
+                                  icon="hermes"
+                                  name="hermes"
+                                  size={14}
+                                />
+                                <span>Hermes</span>
+                              </div>
+                            </SelectItem>
                             <SelectItem value="pi">
                               <div className="flex items-center gap-2">
                                 <ProviderIcon icon="pi" name="pi" size={14} />
@@ -1326,6 +1382,9 @@ export function SessionManagerPage({
                               variant="ghost"
                               size="icon"
                               className="size-7"
+                              aria-label={t("common.refresh", {
+                                defaultValue: "Refresh",
+                              })}
                               onClick={() => void refetch()}
                             >
                               <RefreshCw className="size-3.5" />
@@ -1446,11 +1505,37 @@ export function SessionManagerPage({
                 )}
               </CardHeader>
               <CardContent className="flex-1 min-h-0 p-0">
-                <ScrollArea className="h-full">
+                <div
+                  ref={sessionListScrollRef}
+                  className="h-full overflow-y-auto"
+                >
                   <div className="p-2">
                     {isLoading ? (
                       <div className="flex items-center justify-center py-12">
                         <RefreshCw className="size-5 animate-spin text-muted-foreground" />
+                      </div>
+                    ) : isSessionsError ? (
+                      <div
+                        role="alert"
+                        className="flex flex-col items-center justify-center gap-3 py-12 text-center"
+                      >
+                        <AlertTriangle className="size-8 text-destructive/70" />
+                        <p className="text-sm text-muted-foreground">
+                          {t("sessionManager.sessionsLoadFailed", {
+                            defaultValue: "Sessions could not be loaded.",
+                          })}
+                        </p>
+                        <p className="max-w-full truncate px-4 text-xs text-muted-foreground">
+                          {extractErrorMessage(sessionsError)}
+                        </p>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() => void refetch()}
+                        >
+                          {t("common.retry", { defaultValue: "Retry" })}
+                        </Button>
                       </div>
                     ) : filteredSessions.length === 0 ? (
                       <div className="flex flex-col items-center justify-center py-12 text-center">
@@ -1477,8 +1562,16 @@ export function SessionManagerPage({
                             <Collapsible
                               key={providerGroup.providerId}
                               open={providerOpen}
-                              onOpenChange={() =>
-                                toggleProviderGroup(providerGroup.providerId)
+                              onOpenChange={(open) =>
+                                setExpandedProviderGroups((current) => {
+                                  const next = new Set(current);
+                                  if (open) {
+                                    next.add(providerGroup.providerId);
+                                  } else {
+                                    next.delete(providerGroup.providerId);
+                                  }
+                                  return next;
+                                })
                               }
                             >
                               <div className="flex w-full items-center gap-2 rounded-md border bg-muted/40 px-2.5 py-2 transition-colors hover:bg-muted">
@@ -1539,9 +1632,17 @@ export function SessionManagerPage({
                                       <Collapsible
                                         key={directoryGroup.key}
                                         open={directoryOpen}
-                                        onOpenChange={() =>
-                                          toggleDirectoryGroup(
-                                            directoryGroup.key,
+                                        onOpenChange={(open) =>
+                                          setExpandedDirectoryGroups(
+                                            (current) => {
+                                              const next = new Set(current);
+                                              if (open) {
+                                                next.add(directoryGroup.key);
+                                              } else {
+                                                next.delete(directoryGroup.key);
+                                              }
+                                              return next;
+                                            },
                                           )
                                         }
                                       >
@@ -1616,14 +1717,56 @@ export function SessionManagerPage({
                         })}
                       </div>
                     ) : (
-                      <div className="space-y-1">
-                        {filteredSessions.map((session) =>
-                          renderSessionItem(session),
-                        )}
+                      <div
+                        style={{
+                          height: Math.max(
+                            sessionListVirtualizer.getTotalSize(),
+                            sessionListVirtualizer.getVirtualItems().length ===
+                              0
+                              ? filteredSessions.length * 76
+                              : 0,
+                          ),
+                          position: "relative",
+                        }}
+                      >
+                        {sessionListVirtualizer.getVirtualItems().length > 0
+                          ? sessionListVirtualizer
+                              .getVirtualItems()
+                              .map((virtualRow) => (
+                                <div
+                                  key={virtualRow.key}
+                                  data-index={virtualRow.index}
+                                  ref={sessionListVirtualizer.measureElement}
+                                  style={{
+                                    position: "absolute",
+                                    top: 0,
+                                    left: 0,
+                                    width: "100%",
+                                    transform: `translateY(${virtualRow.start}px)`,
+                                  }}
+                                >
+                                  {renderSessionItem(
+                                    filteredSessions[virtualRow.index],
+                                  )}
+                                </div>
+                              ))
+                          : filteredSessions
+                              .slice(0, 64)
+                              .map((session, index) => (
+                                <div
+                                  key={getSessionKey(session)}
+                                  data-index={index}
+                                  style={{
+                                    width: "100%",
+                                  }}
+                                >
+                                  {renderSessionItem(session)}
+                                </div>
+                              ))}
                       </div>
                     )}
                   </div>
-                </ScrollArea>
+                </div>
               </CardContent>
             </Card>
 
@@ -1659,6 +1802,25 @@ export function SessionManagerPage({
                   <>
                     {/* 详情头部 */}
                     <CardHeader className="py-3 px-4 border-b shrink-0">
+                      {handoverResult &&
+                        handoverResult.sourceThreadId ===
+                          selectedSession.sessionId && (
+                          <div className="mb-3 rounded-md border border-primary/30 bg-primary/5 px-3 py-2 text-xs">
+                            <div className="font-medium">
+                              {t("sessionManager.handoverRibbon", {
+                                defaultValue:
+                                  "Handover session created from this thread",
+                              })}
+                            </div>
+                            <div className="mt-1 text-muted-foreground">
+                              {t("sessionManager.handoverThreadIds", {
+                                defaultValue: "Source {{source}} → New {{new}}",
+                                source: handoverResult.sourceThreadId,
+                                new: handoverResult.newThreadId,
+                              })}
+                            </div>
+                          </div>
+                        )}
                       <div className="flex items-start justify-between gap-4">
                         {/* 左侧：会话信息 */}
                         <div className="min-w-0 flex-1">
@@ -1769,36 +1931,73 @@ export function SessionManagerPage({
 
                         {/* 右侧：操作按钮组 */}
                         <div className="flex items-center gap-2 shrink-0">
-                          {isMac() && (
+                          {canCreateHandover && (
                             <Tooltip>
                               <TooltipTrigger asChild>
                                 <Button
                                   size="sm"
+                                  variant="outline"
                                   className="gap-1.5"
-                                  onClick={() => void handleResume()}
-                                  disabled={!selectedSession.resumeCommand}
+                                  aria-label={t(
+                                    "sessionManager.createHandover",
+                                    {
+                                      defaultValue: "Create handover session",
+                                    },
+                                  )}
+                                  onClick={() => void handleCreateHandover()}
+                                  disabled={isCreatingHandover}
                                 >
-                                  <Play className="size-3.5" />
+                                  <RefreshCw
+                                    className={`size-3.5 ${isCreatingHandover ? "animate-spin" : ""}`}
+                                  />
                                   <span className="hidden sm:inline">
-                                    {t("sessionManager.resume", {
-                                      defaultValue: "Restore session",
-                                    })}
+                                    {isCreatingHandover
+                                      ? t("sessionManager.handoverCreating", {
+                                          defaultValue: "Creating…",
+                                        })
+                                      : t("sessionManager.createHandover", {
+                                          defaultValue:
+                                            "Create handover session",
+                                        })}
                                   </span>
                                 </Button>
                               </TooltipTrigger>
                               <TooltipContent>
-                                {selectedSession.resumeCommand
-                                  ? t("sessionManager.resumeTooltip", {
-                                      defaultValue:
-                                        "Restore this session in a terminal",
-                                    })
-                                  : t("sessionManager.noResumeCommand", {
-                                      defaultValue:
-                                        "This session cannot be restored",
-                                    })}
+                                {t("sessionManager.handoverTooltip", {
+                                  defaultValue:
+                                    "Summarize this thread and create a fresh Codex session after the current turn finishes",
+                                })}
                               </TooltipContent>
                             </Tooltip>
                           )}
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <Button
+                                size="sm"
+                                className="gap-1.5"
+                                onClick={() => void handleResume()}
+                                disabled={!selectedSession.resumeCommand}
+                              >
+                                <Play className="size-3.5" />
+                                <span className="hidden sm:inline">
+                                  {t("sessionManager.resume", {
+                                    defaultValue: "Restore session",
+                                  })}
+                                </span>
+                              </Button>
+                            </TooltipTrigger>
+                            <TooltipContent>
+                              {selectedSession.resumeCommand
+                                ? t("sessionManager.resumeTooltip", {
+                                    defaultValue:
+                                      "Restore this session in a terminal",
+                                  })
+                                : t("sessionManager.noResumeCommand", {
+                                    defaultValue:
+                                      "This session cannot be restored",
+                                  })}
+                            </TooltipContent>
+                          </Tooltip>
                           <Tooltip>
                             <TooltipTrigger asChild>
                               <Button
@@ -1846,6 +2045,9 @@ export function SessionManagerPage({
                                 variant="ghost"
                                 size="icon"
                                 className="size-7 shrink-0"
+                                aria-label={t("sessionManager.copyCommand", {
+                                  defaultValue: "Copy command",
+                                })}
                                 onClick={() =>
                                   void handleCopy(
                                     selectedSession.resumeCommand!,
@@ -1882,6 +2084,27 @@ export function SessionManagerPage({
                               <Badge variant="secondary" className="text-xs">
                                 {messages.length}
                               </Badge>
+                              <Input
+                                type="search"
+                                value={transcriptSearch}
+                                onChange={(event) =>
+                                  setTranscriptSearch(event.target.value)
+                                }
+                                onKeyDown={(event) => {
+                                  if (event.key === "Escape") {
+                                    setTranscriptSearch("");
+                                  }
+                                }}
+                                placeholder={t(
+                                  "sessionManager.searchTranscript",
+                                  { defaultValue: "Search transcript" },
+                                )}
+                                aria-label={t(
+                                  "sessionManager.searchTranscript",
+                                  { defaultValue: "Search transcript" },
+                                )}
+                                className="ml-auto h-8 max-w-[12rem] text-xs"
+                              />
                             </div>
                           </div>
                           <div
@@ -1891,6 +2114,30 @@ export function SessionManagerPage({
                             {isLoadingMessages ? (
                               <div className="flex items-center justify-center py-12">
                                 <RefreshCw className="size-5 animate-spin text-muted-foreground" />
+                              </div>
+                            ) : isMessagesError ? (
+                              <div
+                                role="alert"
+                                className="flex flex-col items-center justify-center gap-3 py-12 text-center"
+                              >
+                                <AlertTriangle className="size-8 text-destructive/70" />
+                                <p className="text-sm text-muted-foreground">
+                                  {t("sessionManager.messagesLoadFailed", {
+                                    defaultValue:
+                                      "This transcript could not be loaded.",
+                                  })}
+                                </p>
+                                <p className="max-w-full truncate px-4 text-xs text-muted-foreground">
+                                  {extractErrorMessage(messagesError)}
+                                </p>
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  onClick={() => void refetchMessages()}
+                                >
+                                  {t("common.retry", { defaultValue: "Retry" })}
+                                </Button>
                               </div>
                             ) : messages.length === 0 ? (
                               <div className="flex flex-col items-center justify-center py-12 text-center">
@@ -1927,7 +2174,7 @@ export function SessionManagerPage({
                                           activeMessageIndex ===
                                           virtualRow.index
                                         }
-                                        searchQuery={search}
+                                        searchQuery={transcriptSearch}
                                         onCopy={handleMessageCopy}
                                       />
                                     </div>

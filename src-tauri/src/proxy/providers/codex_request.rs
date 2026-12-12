@@ -100,8 +100,6 @@ pub(crate) struct CodexThirdPartyRequestPolicy {
     credential_fingerprint: String,
     fingerprint: String,
     is_full_url: bool,
-    request_model: Option<String>,
-    outbound_model: Option<String>,
 }
 
 impl CodexThirdPartyRequestPolicy {
@@ -113,6 +111,44 @@ impl CodexThirdPartyRequestPolicy {
         provider: &Provider,
         request_model: Option<&str>,
         outbound_model: Option<&str>,
+    ) -> Result<Self, ProxyError> {
+        Self::compile_with_auth(provider, request_model, |adapter| {
+            adapter.resolve_auth_for_request_model(provider, request_model, outbound_model)
+        })
+    }
+
+    pub(crate) fn compile_for_selected_auth(
+        provider: &Provider,
+        request_model: Option<&str>,
+        auth: super::AuthInfo,
+    ) -> Result<Self, ProxyError> {
+        Self::compile_with_auth(provider, request_model, |_| Ok(Some(auth)))
+    }
+
+    pub(super) fn compile_for_protocol_lookup(
+        provider: &Provider,
+        request_model: &str,
+        outbound_model: &str,
+    ) -> Result<Self, ProxyError> {
+        Self::compile_with_auth(provider, Some(request_model), |adapter| {
+            adapter.resolve_auth_for_protocol_lookup(provider, request_model, outbound_model)
+        })
+    }
+
+    pub(crate) fn compile_for_protocol_probe(
+        provider: &Provider,
+        request_model: &str,
+        outbound_model: &str,
+    ) -> Result<Self, ProxyError> {
+        Self::compile_with_auth(provider, Some(request_model), |adapter| {
+            adapter.resolve_auth_for_protocol_probe(provider, request_model, outbound_model)
+        })
+    }
+
+    fn compile_with_auth(
+        provider: &Provider,
+        request_model: Option<&str>,
+        resolve_auth: impl FnOnce(&CodexAdapter) -> Result<Option<super::AuthInfo>, ProxyError>,
     ) -> Result<Self, ProxyError> {
         if provider.uses_managed_account_auth()
             || provider.category.as_deref() == Some("official")
@@ -132,13 +168,9 @@ impl CodexThirdPartyRequestPolicy {
         Url::parse(&base_url).map_err(|_| {
             ProxyError::ConfigError("Codex Provider base_url must be an absolute URL".to_string())
         })?;
-        let auth = adapter
-            .resolve_auth_for_request_model(provider, request_model, outbound_model)?
-            .ok_or_else(|| {
-                ProxyError::ConfigError(
-                    "Codex Provider is missing third-party authentication".into(),
-                )
-            })?;
+        let auth = resolve_auth(&adapter)?.ok_or_else(|| {
+            ProxyError::ConfigError("Codex Provider is missing third-party authentication".into())
+        })?;
         let authentication_kind = format!("{:?}", auth.strategy).to_ascii_lowercase();
         let credential_fingerprint =
             sha256_hex(format!("{}:{}", authentication_kind, auth.api_key.trim()).as_bytes());
@@ -152,6 +184,23 @@ impl CodexThirdPartyRequestPolicy {
             .as_ref()
             .and_then(|meta| meta.is_full_url)
             .unwrap_or(false);
+        let fingerprint = Self::policy_fingerprint(provider, &credential_fingerprint)?;
+
+        Ok(Self {
+            provider: provider.clone(),
+            base_url,
+            auth_headers,
+            authentication_kind,
+            credential_fingerprint,
+            fingerprint,
+            is_full_url,
+        })
+    }
+
+    fn policy_fingerprint(
+        provider: &Provider,
+        credential_fingerprint: &str,
+    ) -> Result<String, ProxyError> {
         let provider_value = serde_json::to_value(provider).map_err(|error| {
             ProxyError::Internal(format!(
                 "Failed to fingerprint Codex Provider policy: {error}"
@@ -164,31 +213,19 @@ impl CodexThirdPartyRequestPolicy {
             "probeBudget": crate::protocol_compatibility::PROBE_MAX_OUTPUT_TOKENS,
             "probeCorpusVersion": 4,
         });
-        let fingerprint = sha256_hex(canonical_json_string(&fingerprint_material).as_bytes());
-
-        Ok(Self {
-            provider: provider.clone(),
-            base_url,
-            auth_headers,
-            authentication_kind,
-            credential_fingerprint,
-            fingerprint,
-            is_full_url,
-            request_model: request_model.map(ToString::to_string),
-            outbound_model: outbound_model.map(ToString::to_string),
-        })
+        Ok(sha256_hex(
+            canonical_json_string(&fingerprint_material).as_bytes(),
+        ))
     }
 
     pub(crate) fn with_full_url(mut self, is_full_url: bool) -> Result<Self, ProxyError> {
+        self.is_full_url = is_full_url;
         self.provider
             .meta
             .get_or_insert_with(ProviderMeta::default)
             .is_full_url = Some(is_full_url);
-        Self::compile_for_model(
-            &self.provider,
-            self.request_model.as_deref(),
-            self.outbound_model.as_deref(),
-        )
+        self.fingerprint = Self::policy_fingerprint(&self.provider, &self.credential_fingerprint)?;
+        Ok(self)
     }
 
     pub(crate) fn prepare(
@@ -606,16 +643,26 @@ fn ends_with_version_segment(path: &str) -> bool {
 }
 
 fn redacted_url(raw: &str) -> String {
-    let Ok(mut parsed) = Url::parse(raw) else {
+    // Keep the invalid-input marker; use the shared policy for every valid URL
+    // so userinfo, query and fragment are stripped in exactly one place.
+    if Url::parse(raw).is_err() {
         return "<invalid-url>".to_string();
-    };
-    let _ = parsed.set_username("");
-    let _ = parsed.set_password(None);
-    parsed.set_query(None);
-    parsed.set_fragment(None);
-    parsed.to_string()
+    }
+    crate::redact_url_for_log(raw)
 }
 
 fn sha256_hex(value: &[u8]) -> String {
     hex::encode(Sha256::digest(value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacted_url_uses_the_shared_url_policy() {
+        let redacted = redacted_url("https://user:secret@api.example.test/v1?token=secret#frag");
+        assert_eq!(redacted, "https://api.example.test/v1");
+        assert_eq!(redacted_url("not a url"), "<invalid-url>");
+    }
 }

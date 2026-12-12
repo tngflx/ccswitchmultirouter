@@ -4,6 +4,7 @@ export type WizardPageKey =
   | "first-provider"
   | "readiness"
   | "sources"
+  | "credential-routing"
   | "catalog"
   | "protocol"
   | "models"
@@ -20,6 +21,7 @@ export interface WizardFlowContext {
   providerCount: number;
   selectedSourceCount: number;
   allSelectedSourcesReady: boolean;
+  hasCredentialRouting: boolean;
   catalogPrepared: boolean;
   protocolProbeComplete: boolean;
   hasVisibleModels: boolean;
@@ -32,6 +34,7 @@ const BEFORE_SOURCE_PAGES: WizardPageKey[] = ["welcome", "inventory"];
 const AFTER_SOURCE_PAGES: WizardPageKey[] = [
   "readiness",
   "sources",
+  "credential-routing",
   "catalog",
   "protocol",
   "models",
@@ -46,9 +49,17 @@ const AFTER_SOURCE_PAGES: WizardPageKey[] = [
 export function buildWizardPageSequence(
   context: WizardFlowContext,
 ): WizardPageKey[] {
-  return context.providerCount === 0
-    ? [...BEFORE_SOURCE_PAGES, "first-provider", ...AFTER_SOURCE_PAGES]
-    : [...BEFORE_SOURCE_PAGES, ...AFTER_SOURCE_PAGES];
+  const pages =
+    context.providerCount === 0
+      ? [
+          ...BEFORE_SOURCE_PAGES,
+          "first-provider" as const,
+          ...AFTER_SOURCE_PAGES,
+        ]
+      : [...BEFORE_SOURCE_PAGES, ...AFTER_SOURCE_PAGES];
+  return pages.filter(
+    (page) => page !== "credential-routing" || context.hasCredentialRouting,
+  );
 }
 
 export function canEnterWizardPage(
@@ -64,6 +75,8 @@ export function canEnterWizardPage(
     case "readiness":
     case "sources":
       return context.providerCount > 0;
+    case "credential-routing":
+      return context.hasCredentialRouting && context.selectedSourceCount > 0;
     case "catalog":
       return context.selectedSourceCount > 0 && context.allSelectedSourcesReady;
     case "protocol":
@@ -106,6 +119,7 @@ export function requiredWizardPrerequisite(
     case "readiness":
     case "sources":
       return "first-provider";
+    case "credential-routing":
     case "catalog":
       return "sources";
     case "protocol":

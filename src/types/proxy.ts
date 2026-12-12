@@ -132,6 +132,196 @@ export interface RequestHealthSnapshot {
   contract?: OpenAIResponsesContractStatus;
 }
 
+export interface RequestHealthThroughputWindow {
+  sampleCount: number;
+  outputTokensPerSecondP50: number | null;
+  ttftP50Ms: number | null;
+  ttftP95Ms: number | null;
+  inputTokensP50: number | null;
+}
+
+export interface RequestHealthThroughputSignals {
+  rateLimited: number;
+  upstreamUnavailable: number;
+  streamInterrupted: number;
+}
+
+export interface RequestHealthThroughputCohort {
+  scope: {
+    appType: string;
+    providerId: string | null;
+    providerName: string | null;
+    model: string | null;
+    openAiOfficial: boolean;
+  };
+  current: RequestHealthThroughputWindow;
+  baseline: RequestHealthThroughputWindow;
+  week: RequestHealthThroughputWindow;
+  signals: {
+    current: RequestHealthThroughputSignals;
+    baseline: RequestHealthThroughputSignals;
+  };
+  comparison: {
+    baselineRatio: number | null;
+    weekRatio: number | null;
+    slowdownPercent: number | null;
+    status: "insufficient_data" | "within_baseline" | "slower";
+  };
+}
+
+export type ThroughputMinutes = 1 | 60;
+
+export interface RequestHealthThroughputMetrics {
+  currentMinutes: ThroughputMinutes;
+  baselineHours: number;
+  weekHours: number;
+  scanLimit: number;
+  minimumSamples: number;
+  slowdownThresholdPercent: number;
+  minimumOutputTokens: number;
+  minimumOutputDurationMs: number;
+  coverage: Record<
+    "current" | "baseline" | "week",
+    { scannedRows: number; sampleCapped: boolean }
+  >;
+  cohorts: RequestHealthThroughputCohort[];
+}
+
+/** Sanitized tripwire hit: category bits only, never detected text. */
+export interface SuspiciousInstructionActivity {
+  timestamp: string;
+  providerId: string;
+  model: string;
+  flags: number;
+}
+
+export type CockpitEffortWindow = 24 | 168;
+
+export interface CockpitEffortRow {
+  requestedEffort: string | null;
+  forwardedEffort: string | null;
+  forwardedThinking?:
+    | { mode: "enabled"; budgetTokens: number | null }
+    | { mode: "disabled" | "adaptive" }
+    | null;
+  isSubagent: boolean;
+  requests: number;
+  successfulRequests: number;
+  pricedRequests: number;
+  meanCostUsd: number | null;
+  p95LatencyMs: number | null;
+  p95FirstVisibleMs: number | null;
+  firstVisibleSamples: number;
+  medianVisibleTokensPerSecond: number | null;
+  visibleSpeedSamples: number;
+  medianReasoningTokens: number | null;
+  reasoningTokenSamples: number;
+}
+
+export interface CockpitEffortCohort {
+  providerId: string;
+  providerName: string | null;
+  model: string;
+  protocol: string;
+  serviceTier: string | null;
+  rows: CockpitEffortRow[];
+}
+
+export interface CockpitEffortReport {
+  windowHours: CockpitEffortWindow;
+  sampledRequests: number;
+  sampleCapped: boolean;
+  cohorts: CockpitEffortCohort[];
+}
+
+export type OpenAIComponentStatus =
+  "operational" | "degraded" | "outage" | "maintenance" | "unknown";
+
+export interface RequestHealthOpenAIIncident {
+  id: string;
+  title: string;
+  reportedAt: string;
+  resolvedAt: string | null;
+  status:
+    "investigating" | "identified" | "monitoring" | "resolved" | "unknown";
+}
+
+export interface RequestHealthOpenAIStatus {
+  checkedAt: string;
+  sourceAvailable: boolean;
+  codexApi: OpenAIComponentStatus;
+  responses: OpenAIComponentStatus;
+  incidentHistoryCheckedAt: string;
+  incidentHistoryAvailable: boolean;
+  incidents: RequestHealthOpenAIIncident[];
+}
+
+export interface RequestHealthOverview {
+  capturedAt: string;
+  throughput?: RequestHealthThroughputMetrics | null;
+  requestLog: {
+    loggingEnabled: boolean | null;
+    metrics: {
+      windowHours: number;
+      scanLimit: number;
+      sampleCapped: boolean;
+      logged: number;
+      hourlyLogged?: number[];
+      usageUnavailable?: number;
+      failed: number;
+      rateLimited: number;
+      serverErrors: number;
+      latencyP95Ms: number | null;
+      firstTokenP95Ms: number | null;
+      recentFailures: {
+        requestId: string | null;
+        appType: string;
+        at: string;
+        statusCode: number;
+        recordedError: boolean;
+        streaming: boolean;
+        latencyMs: number;
+      }[];
+    } | null;
+  };
+  retries: {
+    streamScheduled: number;
+    streamDispatched: number;
+    streamExhausted: number;
+    transportRetries: number;
+    latestAt: string | null;
+  } | null;
+  lifecycle: {
+    history: {
+      starts: number;
+      runtimeReady: number;
+      uncleanExits: number;
+      forcedExits: number;
+      latestStartAt: string | null;
+      latestReadyAt: string | null;
+      latestStartupMs: number | null;
+      recentEvents: {
+        at: string;
+        kind:
+          | "startup"
+          | "runtime_ready"
+          | "unclean_exit"
+          | "forced_exit"
+          | "panic";
+        durationMs: number | null;
+      }[];
+      oldestAt: string | null;
+      historyTruncated: boolean;
+    } | null;
+    recovery: {
+      owner: "rust" | "pnpm-dev";
+      enabled: boolean;
+      restartAttempts: number | null;
+      windowMinutes: number;
+    };
+  };
+}
+
 export type OpenAIResponsesContractStatusKind =
   "not_checked" | "up_to_date" | "drift_detected" | "check_failed";
 
@@ -150,6 +340,7 @@ export interface OpenAIResponsesContractStatus {
   declarationsSha256: string;
   status: OpenAIResponsesContractStatusKind;
   checkedAt: string | null;
+  latestCheckFailure?: { checkedAt: string; error: string };
   changedSections: string[];
   declarationChanges?: OpenAIContractDeclarationChanges;
   error: string | null;

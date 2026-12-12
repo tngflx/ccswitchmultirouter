@@ -696,7 +696,7 @@ describe("useProviderActions", () => {
       queryKey: ["orchestration", "projection"],
     });
     expect(invalidateSpy).toHaveBeenCalledWith({
-      queryKey: ["usage", provider.id, "codex"],
+      queryKey: ["provider-usage-script", provider.id, "codex"],
     });
     expect(invalidateSpy).toHaveBeenCalledWith({
       queryKey: ["subscription", "quota", "codex"],

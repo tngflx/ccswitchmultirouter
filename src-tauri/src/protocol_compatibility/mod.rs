@@ -370,6 +370,14 @@ impl ProbeCandidate {
             .map_err(|error| error.to_string())
     }
 
+    fn logical_request_model(&self) -> &str {
+        if self.request_policy.is_some() {
+            &self.public_model
+        } else {
+            &self.upstream_model
+        }
+    }
+
     pub(crate) fn prepared_endpoint(&self, transport: TransportKind) -> Result<String, String> {
         self.request_policy
             .as_ref()
@@ -428,7 +436,7 @@ impl ProbeCandidate {
             ] {
                 let logical = build_logical_probe_request(
                     case,
-                    &self.upstream_model,
+                    self.logical_request_model(),
                     "ccsm-policy-fingerprint",
                 );
                 let Ok(prepared) = policy.prepare(
@@ -638,15 +646,7 @@ fn fingerprint_endpoint(endpoint: &str) -> Result<Url, url::ParseError> {
 }
 
 fn redacted_endpoint_for_debug(endpoint: &Url) -> String {
-    let mut redacted = endpoint.clone();
-    redacted
-        .set_username("")
-        .expect("parsed URL username is mutable");
-    redacted
-        .set_password(None)
-        .expect("parsed URL password is mutable");
-    redacted.set_query(None);
-    redacted.to_string()
+    crate::redact_url_for_log(endpoint.as_str())
 }
 
 pub fn build_logical_probe_request(case: ProbeCase, model: &str, nonce: &str) -> Value {

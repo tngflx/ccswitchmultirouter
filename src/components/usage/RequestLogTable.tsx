@@ -53,6 +53,7 @@ export function RequestLogTable({
   onRangeChange,
 }: RequestLogTableProps) {
   const { t, i18n } = useTranslation();
+  const usageUnavailableLabel = t("usage.unavailable");
 
   // 应用/Provider/模型筛选已上移到 Dashboard 顶栏（全局生效）；
   // 这里只保留日志特有的状态码筛选。
@@ -210,6 +211,12 @@ export function RequestLogTable({
                 ) : (
                   logs.map((log) => {
                     const unpriced = isUnpricedUsage(log);
+                    const usageUnavailable = log.usageUnavailable === true;
+                    const freshInput = getFreshInputTokens(log);
+                    const isCacheInclusive = log.inputTokens !== freshInput;
+                    const costMultiplier = parseFiniteNumber(
+                      log.costMultiplier,
+                    );
                     return (
                       <TableRow key={log.requestId}>
                         <TableCell className="text-center whitespace-nowrap text-xs px-1.5">
@@ -241,57 +248,71 @@ export function RequestLogTable({
                             )}
                         </TableCell>
                         <TableCell className="text-center px-1.5">
-                          {(() => {
-                            const freshInput = getFreshInputTokens(log);
-                            const isCacheInclusive =
-                              log.inputTokens !== freshInput;
-                            return (
-                              <div
-                                className="tabular-nums"
-                                title={
-                                  isCacheInclusive
-                                    ? `Raw: ${log.inputTokens.toLocaleString()}`
-                                    : undefined
-                                }
-                              >
-                                {fmtInt(freshInput, locale)}
-                              </div>
-                            );
-                          })()}
-                          {(log.cacheReadTokens > 0 ||
-                            log.cacheCreationTokens > 0) && (
-                            <div className="text-[10px] text-muted-foreground whitespace-nowrap">
-                              {[
-                                log.cacheReadTokens > 0 &&
-                                  `R${fmtInt(log.cacheReadTokens, locale)}`,
-                                log.cacheCreationTokens > 0 &&
-                                  `W${fmtInt(log.cacheCreationTokens, locale)}`,
-                              ]
-                                .filter(Boolean)
-                                .join("·")}
+                          {usageUnavailable ? (
+                            <span className="text-xs text-muted-foreground">
+                              {usageUnavailableLabel}
+                            </span>
+                          ) : (
+                            <div
+                              className="tabular-nums"
+                              title={
+                                isCacheInclusive
+                                  ? `Raw: ${log.inputTokens.toLocaleString()}`
+                                  : undefined
+                              }
+                            >
+                              {fmtInt(freshInput, locale)}
                             </div>
                           )}
+                          {!usageUnavailable &&
+                            (log.cacheReadTokens > 0 ||
+                              log.cacheCreationTokens > 0) && (
+                              <div className="text-[10px] text-muted-foreground whitespace-nowrap">
+                                {[
+                                  log.cacheReadTokens > 0 &&
+                                    `R${fmtInt(log.cacheReadTokens, locale)}`,
+                                  log.cacheCreationTokens > 0 &&
+                                    `W${fmtInt(log.cacheCreationTokens, locale)}`,
+                                ]
+                                  .filter(Boolean)
+                                  .join("·")}
+                              </div>
+                            )}
                         </TableCell>
-                        <TableCell className="text-center">
-                          {fmtInt(log.outputTokens, locale)}
+                        <TableCell
+                          className="text-center"
+                          aria-label={
+                            usageUnavailable ? usageUnavailableLabel : undefined
+                          }
+                        >
+                          {usageUnavailable
+                            ? "—"
+                            : fmtInt(log.outputTokens, locale)}
                         </TableCell>
-                        <TableCell className="text-center px-1.5">
+                        <TableCell
+                          className="text-center px-1.5"
+                          aria-label={
+                            usageUnavailable ? usageUnavailableLabel : undefined
+                          }
+                        >
                           <div
                             className={`font-medium tabular-nums ${
-                              unpriced ? "text-muted-foreground" : ""
+                              usageUnavailable || unpriced
+                                ? "text-muted-foreground"
+                                : ""
                             }`}
                           >
-                            {unpriced
-                              ? t("usage.unpriced", "未定价")
-                              : fmtUsd(log.totalCostUsd, 4)}
+                            {usageUnavailable
+                              ? "—"
+                              : unpriced
+                                ? t("usage.unpriced", "未定价")
+                                : fmtUsd(log.totalCostUsd, 4)}
                           </div>
-                          {parseFiniteNumber(log.costMultiplier) != null &&
-                            parseFiniteNumber(log.costMultiplier) !== 1 && (
+                          {!usageUnavailable &&
+                            costMultiplier != null &&
+                            costMultiplier !== 1 && (
                               <div className="text-[11px] text-muted-foreground">
-                                ×
-                                {parseFiniteNumber(log.costMultiplier)?.toFixed(
-                                  2,
-                                )}
+                                ×{costMultiplier.toFixed(2)}
                               </div>
                             )}
                         </TableCell>

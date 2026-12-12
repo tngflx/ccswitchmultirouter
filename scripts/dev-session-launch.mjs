@@ -2,6 +2,10 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import {
+  devBuildRecoveryPauseReason,
+  readDevBuildRecovery,
+} from "./dev-build-recovery.mjs";
 import { inspectCanonicalDevWatchdog } from "./dev-watchdog-identity.mjs";
 import {
   DEV_RECOVERY_POLICY,
@@ -26,6 +30,9 @@ function startedAtMilliseconds(identity) {
 }
 
 const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const validLaunchCount = (value) =>
+  value === undefined ||
+  (Number.isSafeInteger(value) && value >= 0 && value <= 1_000_000_000);
 
 function supervisorCommandMatches(identity, { scriptPath, repoRoot }) {
   const command = String(identity.CommandLine ?? "").replaceAll("/", "\\");
@@ -54,14 +61,18 @@ function markerMatches(session, { repoRoot, scriptPath, executable }) {
     Number.isFinite(Date.parse(session.supervisorStartedAtUtc)) &&
     Array.isArray(session.args) &&
     session.args.every((arg) => typeof arg === "string") &&
-    Array.isArray(session.roots)
+    Array.isArray(session.roots) &&
+    validLaunchCount(session.supervisorLaunchCount) &&
+    validLaunchCount(session.workerLaunchCount)
   );
 }
 
 function supervisorMatches(identity, session, ownership) {
   if (!identity) return false;
   const expectedName = path.basename(ownership.executable).toLowerCase();
-  const observedName = String(identity.Name ?? "").trim().toLowerCase();
+  const observedName = String(identity.Name ?? "")
+    .trim()
+    .toLowerCase();
   // A reused PID can belong to a protected Windows service whose executable
   // metadata is unavailable. Its process name is still enough to prove that
   // it is not our Node supervisor, so stale session cleanup may proceed.
@@ -83,12 +94,46 @@ function supervisorMatches(identity, session, ownership) {
 
 function isForeignSupervisorProcess(identity, ownership) {
   const expectedName = path.basename(ownership.executable).toLowerCase();
-  const observedName = String(identity?.Name ?? "").trim().toLowerCase();
+  const observedName = String(identity?.Name ?? "")
+    .trim()
+    .toLowerCase();
   return (
     (observedName && observedName !== expectedName) ||
     (typeof identity?.ExecutablePath === "string" &&
       !samePath(identity.ExecutablePath, ownership.executable))
   );
+}
+
+function verifyBetweenWorkers(session, processes, supervisor, executable) {
+  if (
+    Object.hasOwn(session, "workerPid") ||
+    Object.hasOwn(session, "workerIdentity")
+  ) {
+    return false;
+  }
+  const couldBeWorker = (process) => {
+    if (Number(process.ParentProcessId) !== Number(supervisor.ProcessId))
+      return false;
+    const executableName = path.basename(executable).toLowerCase();
+    const name = String(process.Name ?? "")
+      .trim()
+      .toLowerCase();
+    if (
+      (name && name !== executableName) ||
+      (process.ExecutablePath && !samePath(process.ExecutablePath, executable))
+    )
+      return false;
+    return (
+      !process.CommandLine ||
+      /(?:^|\s)--ccsm-dev-worker(?:\s|$)/i.test(process.CommandLine)
+    );
+  };
+  if (session.roots.length > 0 || processes.some(couldBeWorker)) {
+    throw new Error(
+      "Development worker absence could not be verified for takeover.",
+    );
+  }
+  return true;
 }
 
 function ownedWatchdogs(processes, supervisor, ownership, session) {
@@ -231,6 +276,13 @@ export async function prepareDevSessionLaunch({
       "Automatic development recovery cannot resume an intentionally stopping session.",
     );
   }
+  const blocked = devBuildRecoveryPauseReason(previous);
+  const buildRecovery = readDevBuildRecovery(previous);
+  if (mode === "recovery" && blocked) {
+    throw new Error(
+      `Automatic development recovery is blocked for this build (${blocked}).`,
+    );
+  }
   const processes = queryProcesses();
   let plannedCleanupComplete = false;
   const supervisor = processes.find(
@@ -276,17 +328,23 @@ export async function prepareDevSessionLaunch({
       );
     }
     assertLaunchHeld();
-    const handoffOwner = {
-      supervisorPid: current.supervisorPid,
-      supervisorStartedAtUtc: current.supervisorStartedAtUtc,
-      workerPid: current.workerPid,
-      workerIdentity: current.workerIdentity,
-    };
+    // A replacement holds the launch lock during takeover. If the old worker
+    // has already settled, neither a new worker nor its IPC ACK can arrive.
+    const betweenWorkers =
+      current.handoffProtocolVersion === 1 &&
+      verifyBetweenWorkers(current, processes, supervisor, executable);
+    const handoffOwner = betweenWorkers
+      ? undefined
+      : {
+          supervisorPid: current.supervisorPid,
+          supervisorStartedAtUtc: current.supervisorStartedAtUtc,
+          workerPid: current.workerPid,
+          workerIdentity: current.workerIdentity,
+        };
     const handoffSession = {
       ...current,
       state: "stopping",
-      handoffIntent: "manual_takeover",
-      handoffOwner,
+      ...(handoffOwner && { handoffIntent: "manual_takeover", handoffOwner }),
     };
     // The native boundary publishes this intent only after retaining and
     // validating all old owner handles, and before terminating any of them.
@@ -296,14 +354,19 @@ export async function prepareDevSessionLaunch({
       session: current,
       supervisor,
       watchdogs,
-      handoffIntent: "manual_takeover",
+      handoffIntent: handoffOwner ? "manual_takeover" : undefined,
       handoffOwner,
+      requireNoWorker: betweenWorkers,
       markStopping: () => {
         assertLaunchHeld();
         persistSession(handoffSession);
       },
     };
-    if (beforeOwnerStop && current.handoffProtocolVersion === 1) {
+    if (
+      beforeOwnerStop &&
+      current.handoffProtocolVersion === 1 &&
+      !betweenWorkers
+    ) {
       // Windows ancestor job teardown can destroy the entire worker/app tree
       // before IPC disconnect runs. Retire and clean it while the owner lives.
       await prepareOwnedSession(stopOptions);
@@ -337,11 +400,16 @@ export async function prepareDevSessionLaunch({
       }
     }
   }
+  if (mode === "recovery" && supervisor) {
+    throw new Error(
+      "Automatic development recovery requires the previous supervisor PID to be absent.",
+    );
+  }
   return {
     previous,
     plannedCleanupComplete,
     restartTimesMs:
-      mode === "recovery"
+      mode === "recovery" || buildRecovery
         ? recentDevRestartTimesMs(
             Array.isArray(previous.restartTimesMs)
               ? previous.restartTimesMs
@@ -361,6 +429,7 @@ export function stopOwnedWindowsDevSession({
   handoffOwner,
   phase = "stop",
   requireRunning = false,
+  requireNoWorker = false,
 }) {
   if (!["prepare", "stop"].includes(phase))
     throw new Error("Invalid development owner stop phase.");
@@ -374,6 +443,7 @@ export function stopOwnedWindowsDevSession({
       handoffOwner,
       phase,
       requireRunning,
+      requireNoWorker,
     }),
   ).toString("base64");
   // PowerShell 7.5+ keeps canonical timestamp strings intact with DateKind.
@@ -426,6 +496,11 @@ try {
   }
   if ($proof.requireRunning -and $marker.state -cne 'running') {
     throw 'Development handoff refresh was superseded by an intentional stop.'
+  }
+  if ($proof.requireNoWorker -and
+      ($marker.PSObject.Properties['workerPid'] -or $marker.PSObject.Properties['workerIdentity'] -or
+       $marker.roots.Count -ne 0)) {
+    throw 'Development worker ownership changed before stopping.'
   }
   if ($proof.handoffIntent) {
     if ($proof.handoffIntent -cne 'manual_takeover' -or

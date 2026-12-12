@@ -1,13 +1,26 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { COCKPIT_CARD_ORDER_KEY } from "@/components/cockpit/CockpitCardLayout";
 import { RequestHealthPanel } from "@/components/settings/RequestHealthPanel";
+import { useRequestHealthOverview } from "@/hooks/useRequestHealthDiagnostics";
 import { proxyApi } from "@/lib/api/proxy";
 import { settingsApi } from "@/lib/api/settings";
-import type { RequestHealthConfig, RequestHealthSnapshot } from "@/types/proxy";
+import type {
+  RequestHealthConfig,
+  RequestHealthDiagnostic,
+  RequestHealthOverview,
+  RequestHealthSnapshot,
+} from "@/types/proxy";
 
 vi.mock("react-i18next", () => ({
-  useTranslation: () => ({ t: (key: string) => key }),
+  useTranslation: () => ({
+    t: (key: string, values?: { code?: number; card?: string }) => {
+      if (key === "cockpitDashboard.statusCode") return `HTTP ${values?.code}`;
+      if (key === "cockpitDashboard.moveCard") return `${key} ${values?.card}`;
+      return key;
+    },
+  }),
 }));
 
 const toastMock = vi.hoisted(() => ({
@@ -28,6 +41,18 @@ vi.mock("@/lib/api/settings", () => ({
 
 vi.mock("@/lib/api/proxy", () => ({
   proxyApi: { checkOpenAIResponsesContract: vi.fn() },
+}));
+
+vi.mock("@/hooks/useRequestHealthDiagnostics", () => ({
+  useRequestHealthOverview: vi.fn(),
+}));
+
+vi.mock("@/components/cockpit/CockpitReasoningEffort", () => ({
+  CockpitReasoningEffort: () => <h4>Reasoning effort</h4>,
+}));
+
+vi.mock("@/components/cockpit/CockpitOpenAIStatusCard", () => ({
+  CockpitOpenAIStatusCard: () => <h4>requestHealthThroughput.publicTitle</h4>,
 }));
 
 const snapshot: RequestHealthSnapshot = {
@@ -95,8 +120,68 @@ const snapshot: RequestHealthSnapshot = {
   ],
 };
 
+const overview = {
+  capturedAt: "2026-12-06T03:00:00Z",
+  requestLog: {
+    loggingEnabled: false,
+    metrics: {
+      windowHours: 24,
+      scanLimit: 4096,
+      sampleCapped: true,
+      logged: 4096,
+      failed: 3,
+      rateLimited: 1,
+      serverErrors: 1,
+      latencyP95Ms: 400,
+      firstTokenP95Ms: null,
+      recentFailures: [
+        {
+          requestId: "safe-test-request",
+          appType: "codex",
+          at: "2026-12-06T02:59:00Z",
+          statusCode: 200,
+          recordedError: true,
+          streaming: true,
+          latencyMs: 400,
+        },
+      ],
+    },
+  },
+  retries: null,
+  lifecycle: {
+    history: {
+      starts: 3,
+      runtimeReady: 2,
+      uncleanExits: 1,
+      forcedExits: 0,
+      latestStartAt: "2026-12-06T01:59:00Z",
+      latestReadyAt: "2026-12-06T01:59:01Z",
+      latestStartupMs: 1000,
+      recentEvents: [
+        { at: "2026-12-06T01:59:01Z", kind: "runtime_ready", durationMs: 1000 },
+      ],
+      oldestAt: "2026-12-05T10:00:00Z",
+      historyTruncated: false,
+    },
+    recovery: {
+      owner: "pnpm-dev",
+      enabled: true,
+      restartAttempts: null,
+      windowMinutes: 30,
+    },
+  },
+} satisfies RequestHealthOverview;
+
 describe("RequestHealthPanel", () => {
+  afterEach(() => window.localStorage.removeItem(COCKPIT_CARD_ORDER_KEY));
+
   beforeEach(() => {
+    vi.mocked(useRequestHealthOverview).mockReset().mockReturnValue({
+      data: undefined,
+      isRefreshing: false,
+      failed: false,
+      refresh: vi.fn(),
+    });
     vi.mocked(settingsApi.get).mockReset();
     vi.mocked(settingsApi.save).mockReset();
     vi.mocked(settingsApi.saveRequestHealthConfig).mockReset();
@@ -106,6 +191,92 @@ describe("RequestHealthPanel", () => {
     vi.mocked(proxyApi.checkOpenAIResponsesContract).mockReset();
     toastMock.success.mockReset();
     toastMock.error.mockReset();
+  });
+
+  it.each([
+    { layout: "the default order", savedOrder: null },
+    { layout: "an existing order", savedOrder: ["timeline", "openai-status"] },
+  ])("places one contract card first in $layout", ({ savedOrder }) => {
+    if (savedOrder) {
+      window.localStorage.setItem(
+        COCKPIT_CARD_ORDER_KEY,
+        JSON.stringify(savedOrder),
+      );
+    }
+    render(
+      <RequestHealthPanel
+        mode="status"
+        snapshot={snapshot}
+        isRefreshing={false}
+        onRefresh={vi.fn()}
+      />,
+    );
+
+    const title = "settings.requestHealth.contractTitle";
+    const cards = within(
+      screen.getByRole("region", { name: "cockpitDashboard.cards" }),
+    );
+    expect(cards.getByRole("region", { name: title })).toBeVisible();
+    expect(screen.getAllByRole("heading", { name: title })).toHaveLength(1);
+    const handles = cards.getAllByRole("button", {
+      name: /^cockpitDashboard\.moveCard /,
+    });
+    expect(handles[0]).toHaveAccessibleName(
+      `cockpitDashboard.moveCard ${title}`,
+    );
+    if (savedOrder) {
+      expect(handles[1]).toHaveAccessibleName(
+        "cockpitDashboard.moveCard settings.requestHealth.timeline",
+      );
+      expect(handles[2]).toHaveAccessibleName(
+        "cockpitDashboard.moveCard requestHealthThroughput.publicTitle",
+      );
+    }
+  });
+
+  it("distinguishes a loading report from an unavailable report", () => {
+    const onRefresh = vi.fn();
+    const { rerender } = render(
+      <RequestHealthPanel mode="status" isRefreshing onRefresh={onRefresh} />,
+    );
+    const card = within(
+      screen.getByRole("region", {
+        name: "settings.requestHealth.contractTitle",
+      }),
+    );
+    expect(card.getByRole("status")).toHaveTextContent(
+      "settings.requestHealth.contractLoading",
+    );
+    expect(
+      card.queryByText("settings.requestHealth.contractStatusNotChecked"),
+    ).not.toBeInTheDocument();
+
+    rerender(
+      <RequestHealthPanel
+        mode="status"
+        isRefreshing={false}
+        onRefresh={onRefresh}
+      />,
+    );
+    expect(card.getByRole("status")).toHaveTextContent(
+      "settings.requestHealth.contractUnavailable",
+    );
+  });
+
+  it("keeps the dashboard refresh disabled while watchdog diagnostics are loading", () => {
+    render(
+      <RequestHealthPanel
+        mode="status"
+        snapshot={snapshot}
+        isRefreshing={false}
+        watchdogLoading
+        onRefresh={vi.fn()}
+      />,
+    );
+
+    expect(
+      screen.getByRole("button", { name: "settings.requestHealth.refresh" }),
+    ).toBeDisabled();
   });
 
   it("renders the latest diagnostic and controls", () => {
@@ -119,8 +290,8 @@ describe("RequestHealthPanel", () => {
     );
 
     expect(
-      screen.getAllByText("Codex MultiRouter · gpt-5.6-sol").length,
-    ).toBeGreaterThan(0);
+      screen.getByText("Codex MultiRouter · gpt-5.6-sol"),
+    ).toBeInTheDocument();
     expect(
       screen.getByText("settings.requestHealth.reviewMode"),
     ).toBeInTheDocument();
@@ -413,8 +584,9 @@ describe("RequestHealthPanel", () => {
         ).toBeInTheDocument();
       } else {
         expect(
-          screen.queryByText("settings.requestHealth.timeline"),
+          screen.queryByText("Codex MultiRouter · gpt-5.6-sol"),
         ).not.toBeInTheDocument();
+        expect(screen.getByText("cockpitDashboard.advisoryOff")).toBeVisible();
       }
     },
   );
@@ -702,12 +874,299 @@ describe("RequestHealthPanel", () => {
     expect(
       screen.queryByText("Codex MultiRouter · gpt-5.6-sol"),
     ).not.toBeInTheDocument();
+    expect(screen.queryByRole("searchbox")).not.toBeInTheDocument();
     expect(
-      screen.queryByText("settings.requestHealth.timeline"),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.getByText("settings.requestHealth.empty"),
+      screen.getByText("cockpitDashboard.advisoryOff"),
     ).toBeInTheDocument();
+  });
+
+  it("shows the cockpit readings together and opens their matching evidence", async () => {
+    window.localStorage.setItem(
+      COCKPIT_CARD_ORDER_KEY,
+      JSON.stringify(["timeline", "lifecycle", "request-log"]),
+    );
+    vi.mocked(useRequestHealthOverview).mockReturnValue({
+      data: {
+        ...overview,
+        retries: {
+          streamScheduled: 5,
+          streamDispatched: 4,
+          streamExhausted: 1,
+          transportRetries: 2,
+          latestAt: null,
+        },
+      },
+      isRefreshing: false,
+      failed: false,
+      refresh: vi.fn(),
+    });
+    render(
+      <RequestHealthPanel
+        mode="status"
+        snapshot={snapshot}
+        isRefreshing={false}
+        onRefresh={vi.fn()}
+      />,
+    );
+
+    const summary = within(
+      screen.getByRole("region", { name: "cockpitDashboard.summary" }),
+    );
+    expect(summary.getAllByRole("button")).toHaveLength(4);
+    expect(
+      summary.getByRole("button", { name: /cockpitDashboard.failed 3/ }),
+    ).toBeVisible();
+    expect(
+      summary.getByRole("button", {
+        name: /cockpitDashboard.streamDispatched 4/,
+      }),
+    ).toBeVisible();
+    expect(
+      summary.getByRole("button", { name: /cockpitDashboard.starts 3/ }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("region", { name: "cockpitDashboard.requestOutcomes" }),
+    ).toBeVisible();
+
+    const cards = within(
+      screen.getByRole("region", { name: "cockpitDashboard.cards" }),
+    );
+    const [contractCard, publicStatusCard, timelineCard] =
+      cards.getAllByRole("listitem");
+    expect(
+      within(contractCard).getByRole("heading", {
+        name: "settings.requestHealth.contractTitle",
+      }),
+    ).toBeVisible();
+    expect(
+      within(publicStatusCard).getByRole("button", {
+        name: "cockpitDashboard.moveCard requestHealthThroughput.publicTitle",
+      }),
+    ).toBeVisible();
+    expect(
+      within(timelineCard).getByRole("heading", {
+        name: "settings.requestHealth.timeline",
+      }),
+    ).toBeVisible();
+
+    const user = userEvent.setup();
+    await user.click(
+      summary.getByRole("button", { name: /cockpitDashboard.failed 3/ }),
+    );
+    expect(
+      screen.getByRole("heading", { name: "cockpitDashboard.proxyTitle" }),
+    ).toHaveFocus();
+    await user.click(
+      summary.getByRole("button", { name: /cockpitDashboard.starts 3/ }),
+    );
+    expect(
+      screen.getByRole("heading", { name: "cockpitDashboard.lifecycleTitle" }),
+    ).toHaveFocus();
+    await user.click(
+      screen.getByRole("button", {
+        name: /cockpitDashboard.requestFindings/,
+      }),
+    );
+    expect(
+      screen.getByRole("heading", { name: "settings.requestHealth.timeline" }),
+    ).toHaveFocus();
+  });
+
+  it("renders failures with a 2xx status, lifecycle and stale metrics even when Request Health is off", async () => {
+    const refreshOverview = vi.fn();
+    const refreshObservations = vi.fn();
+    vi.mocked(useRequestHealthOverview).mockReturnValue({
+      data: overview,
+      isRefreshing: false,
+      failed: true,
+      refresh: refreshOverview,
+    });
+    render(
+      <RequestHealthPanel
+        mode="status"
+        snapshot={{
+          ...snapshot,
+          config: { ...snapshot.config, enabled: false },
+        }}
+        isRefreshing={false}
+        onRefresh={refreshObservations}
+      />,
+    );
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "cockpitDashboard.stale",
+    );
+    expect(screen.getByText("cockpitDashboard.capturedAt")).toBeVisible();
+    const requestOutcomes = within(
+      screen.getByRole("region", { name: "cockpitDashboard.requestOutcomes" }),
+    );
+    expect(
+      requestOutcomes.getByText("cockpitDashboard.proxyCapped"),
+    ).toBeVisible();
+    expect(
+      requestOutcomes.getByText("cockpitDashboard.loggingOff"),
+    ).toBeVisible();
+    expect(screen.getByText("HTTP 200")).toBeVisible();
+    expect(screen.getByText("cockpitDashboard.recordedError")).toBeVisible();
+    expect(screen.getByText("safe-test-request")).toBeVisible();
+    expect(screen.queryByText("usage.unavailable")).toBeNull();
+    expect(
+      screen.getByText("cockpitDashboard.event.runtime_ready"),
+    ).toBeVisible();
+    expect(screen.getByText("cockpitDashboard.retryOff")).toBeVisible();
+    expect(screen.getByText("cockpitDashboard.advisoryOff")).toBeVisible();
+
+    await userEvent.click(
+      screen.getByRole("button", { name: "settings.requestHealth.refresh" }),
+    );
+    expect(refreshOverview).toHaveBeenCalledOnce();
+    expect(refreshObservations).toHaveBeenCalledOnce();
+  });
+
+  it.each([0, 2])(
+    "shows %i unavailable usage records separately from failures",
+    (usageUnavailable) => {
+      vi.mocked(useRequestHealthOverview).mockReturnValue({
+        data: {
+          ...overview,
+          requestLog: {
+            ...overview.requestLog,
+            metrics: { ...overview.requestLog.metrics, usageUnavailable },
+          },
+        },
+        isRefreshing: false,
+        failed: false,
+        refresh: vi.fn(),
+      });
+      render(
+        <RequestHealthPanel
+          mode="status"
+          snapshot={snapshot}
+          isRefreshing={false}
+          onRefresh={vi.fn()}
+        />,
+      );
+
+      const usageLabel = screen.getByText("usage.unavailable", {
+        selector: "dt",
+      });
+      expect(usageLabel.nextElementSibling).toHaveTextContent(
+        String(usageUnavailable),
+      );
+      const metrics = within(usageLabel.closest("dl")!);
+      expect(
+        metrics.getByText("cockpitDashboard.failed", { selector: "dt" })
+          .nextElementSibling,
+      ).toHaveTextContent(/^3$/);
+    },
+  );
+
+  it("filters retained abnormal requests beyond the short timeline and expands their findings", async () => {
+    const recent = snapshot.diagnostics[0];
+    const older: RequestHealthDiagnostic = {
+      ...recent,
+      traceId: "older-trace",
+      providerName: "Older provider",
+      tokenLimitExceeded: false,
+      findings: [
+        {
+          code: "large_history_item",
+          severity: "warning",
+          detail: "Older payload detail",
+          count: 1,
+        },
+      ],
+    };
+    render(
+      <RequestHealthPanel
+        mode="status"
+        snapshot={{
+          ...snapshot,
+          diagnostics: [
+            ...Array.from({ length: 15 }, (_, index) => ({
+              ...recent,
+              traceId: `test-trace-${index}`,
+            })),
+            older,
+          ],
+        }}
+        isRefreshing={false}
+        onRefresh={vi.fn()}
+      />,
+    );
+    const user = userEvent.setup();
+    expect(screen.queryByRole("button", { name: /Older provider/ })).toBeNull();
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "cockpitDashboard.severity" }),
+      "warning",
+    );
+    const row = screen.getByRole("button", { name: /Older provider/ });
+    expect(row).toHaveAttribute("aria-expanded", "false");
+    await user.type(screen.getByRole("searchbox"), "older-trace");
+    expect(row).toBeVisible();
+    await user.click(row);
+    expect(row).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("Older payload detail")).toBeVisible();
+    expect(screen.getByText("older-trace")).toBeVisible();
+    await user.type(screen.getByRole("searchbox"), "-no-match");
+    expect(screen.getByText("cockpitDashboard.noFilterMatches")).toBeVisible();
+  });
+
+  it("uses one timeline for healthy requests and abnormal request details", async () => {
+    const abnormal = snapshot.diagnostics[0];
+    const healthy = {
+      ...abnormal,
+      traceId: "healthy-trace",
+      providerName: "Healthy route",
+      thresholdExceeded: false,
+      tokenLimitExceeded: false,
+      blocked: false,
+      findings: [],
+    };
+    render(
+      <RequestHealthPanel
+        mode="status"
+        snapshot={{ ...snapshot, diagnostics: [abnormal, healthy] }}
+        isRefreshing={false}
+        onRefresh={vi.fn()}
+      />,
+    );
+    expect(
+      screen.getByRole("heading", { name: "settings.requestHealth.timeline" }),
+    ).toBeVisible();
+    expect(screen.getByText("Codex MultiRouter · gpt-5.6-sol")).toBeVisible();
+    expect(screen.getByRole("button", { name: /Healthy route/ })).toBeVisible();
+
+    const user = userEvent.setup();
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "cockpitDashboard.severity" }),
+      "abnormal",
+    );
+    expect(screen.queryByRole("button", { name: /Healthy route/ })).toBeNull();
+    expect(screen.getByText("Codex MultiRouter · gpt-5.6-sol")).toBeVisible();
+  });
+
+  it("shows unavailable data instead of empty history when both initial reads fail", () => {
+    vi.mocked(useRequestHealthOverview).mockReturnValue({
+      data: undefined,
+      isRefreshing: false,
+      failed: true,
+      refresh: vi.fn(),
+    });
+    render(
+      <RequestHealthPanel
+        mode="status"
+        isRefreshing={false}
+        loadError="detail that should stay out of the cockpit"
+        onRefresh={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("cockpitDashboard.unavailable")).toBeVisible();
+    expect(
+      screen.getByText("cockpitDashboard.advisoryUnavailable"),
+    ).toBeVisible();
+    expect(screen.queryByText("cockpitDashboard.noObservations")).toBeNull();
+    expect(screen.queryByText(/detail that should stay/)).toBeNull();
   });
 
   it("keeps diagnostics visible when only Windows notifications are disabled", () => {
@@ -1125,6 +1584,78 @@ describe("RequestHealthPanel", () => {
       screen.queryByText("settings.requestHealth.contractStatusNotChecked"),
     ).not.toBeInTheDocument();
   });
+
+  it.each([
+    { status: "drift_detected", badge: "contractStatusDrift" },
+    { status: "up_to_date", badge: "contractStatusCurrent" },
+  ] as const)(
+    "keeps $status and its evidence visible after a failed recheck",
+    async ({ status, badge }) => {
+      const evidence = {
+        ...snapshot.contract!,
+        status,
+        checkedAt: "2026-10-09T00:00:00Z",
+        changedSections: status === "drift_detected" ? ["declarations"] : [],
+      };
+      const failure = {
+        checkedAt: "2026-10-10T00:00:00Z",
+        error: "Official reference unavailable",
+      };
+      vi.mocked(proxyApi.checkOpenAIResponsesContract).mockResolvedValue({
+        ...evidence,
+        latestCheckFailure: failure,
+      });
+      const user = userEvent.setup();
+      const originalSnapshot = { ...snapshot, contract: evidence };
+      const onRefresh = vi.fn();
+      const { rerender } = render(
+        <RequestHealthPanel
+          mode="status"
+          snapshot={originalSnapshot}
+          isRefreshing={false}
+          onRefresh={onRefresh}
+        />,
+      );
+      const card = within(
+        screen.getByRole("region", {
+          name: "settings.requestHealth.contractTitle",
+        }),
+      );
+      await user.click(
+        card.getByRole("button", {
+          name: "settings.requestHealth.contractCheck",
+        }),
+      );
+
+      expect(await card.findByText(failure.error)).toBeVisible();
+      // A diagnostics read started before the check finished has the same
+      // conclusive timestamp, but is missing the more recent failed attempt.
+      rerender(
+        <RequestHealthPanel
+          mode="status"
+          snapshot={{ ...originalSnapshot, contract: { ...evidence } }}
+          isRefreshing={false}
+          onRefresh={onRefresh}
+        />,
+      );
+      expect(card.getByText(`settings.requestHealth.${badge}`)).toBeVisible();
+      expect(
+        card.queryByText("settings.requestHealth.contractStatusFailed"),
+      ).toBeNull();
+      expect(
+        card.getByText("settings.requestHealth.contractLatestCheckFailed"),
+      ).toBeVisible();
+      expect(card.getByText(evidence.checkedAt)).toBeVisible();
+      expect(card.getByText(failure.checkedAt)).toBeVisible();
+      expect(card.getByText(failure.error)).toBeVisible();
+      if (status === "drift_detected") {
+        expect(card.getByText("declarations")).toBeVisible();
+        expect(
+          card.getByText("settings.requestHealth.contractDriftHelp"),
+        ).toBeVisible();
+      }
+    },
+  );
 
   it("shows the latest manual contract failure instead of an older backend error", async () => {
     const user = userEvent.setup();

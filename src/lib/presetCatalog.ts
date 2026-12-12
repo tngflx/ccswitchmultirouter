@@ -25,6 +25,7 @@ export interface PresetTableBundle {
 }
 
 let cache: PresetTableBundle | null | undefined = undefined;
+let pendingLoad: Promise<PresetTableBundle | null> | undefined;
 
 /**
  * 加载预设表（带模块级缓存）。
@@ -34,13 +35,23 @@ let cache: PresetTableBundle | null | undefined = undefined;
 export async function loadPresetCatalog(
   force = false,
 ): Promise<PresetTableBundle | null> {
-  if (cache !== undefined && !force) return cache;
-  try {
-    cache = await invoke<PresetTableBundle | null>("preset_catalog_get");
-  } catch {
-    cache = null;
+  if (!force) {
+    if (cache !== undefined) return cache;
+    if (pendingLoad) return pendingLoad;
   }
-  return cache;
+
+  const load = Promise.resolve()
+    .then(() => invoke<PresetTableBundle | null>("preset_catalog_get"))
+    .catch(() => null)
+    .then((bundle) => {
+      if (pendingLoad === load) {
+        cache = bundle;
+        pendingLoad = undefined;
+      }
+      return bundle;
+    });
+  pendingLoad = load;
+  return load;
 }
 
 function entryContext(

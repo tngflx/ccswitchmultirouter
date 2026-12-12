@@ -27,8 +27,9 @@ use crate::proxy::providers::codex_reasoning::{
     builtin_reasoning_capability_for_model, capability_fingerprint,
     normalize_sublyx_reasoning_capability_for_model, official_reasoning_capability_for_model,
     reasoning_capability_from_model_entry, reasoning_capability_from_provider_model_entry,
-    sublyx_reasoning_capability_for_model, CapabilityConfidence, CodexModelReasoningCapability,
-    CodexModelReasoningUpstream, ReasoningControlKind, ReasoningSupportStatus,
+    sublyx_gemini_reasoning_capability_for_model, sublyx_reasoning_capability_for_model,
+    CapabilityConfidence, CodexModelReasoningCapability, CodexModelReasoningUpstream,
+    ReasoningControlKind, ReasoningSupportStatus,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1132,11 +1133,13 @@ fn resolve_codex_model_capability_core_for_catalog(
         }
     }
 
-    // 7. Sublyx GPT fallback.  This is deliberately gated by the detected
+    // 7. Sublyx maintained GPT/Gemini fallback.  This is deliberately gated by the detected
     // provider platform; a model suffix such as `-sublyx` on OpenRouter (or
     // any other aggregator) must not inherit the Sublyx wire contract.
     if platform == Some("sublyx") {
-        if let Some(capability) = sublyx_reasoning_capability_for_model(wire_model) {
+        if let Some(capability) = sublyx_reasoning_capability_for_model(wire_model)
+            .or_else(|| sublyx_gemini_reasoning_capability_for_model(wire_model))
+        {
             return resolved_with_catalog_ultra_setting(
                 catalog,
                 model,

@@ -35,6 +35,9 @@
     "categoryCode": "insufficient_quota",
     "usageMarkers": ["usage limit"],
     "retryErrorPaths": ["/response/error", "/error", ""],
+    "deferredErrorCodes": ["usage_limit_reached", "USAGE_LIMIT_EXCEEDED"],
+    "standaloneDeferredErrorCodes": ["USAGE_LIMIT_EXCEEDED"],
+    "periodLimitBillingType": "billing_error",
     "retryMarkers": ["try again", "retry", "reset", "wait", "available in"],
     "retryDenialMarkers": [
       "do not retry",
@@ -80,6 +83,7 @@
     "periodLimitBlockingMarkers": [
       "billing",
       "payment required",
+      "insufficient account balance",
       "insufficient credit",
       "insufficient balance",
       "credit balance",

@@ -5,6 +5,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import {
   focusManager,
@@ -853,9 +854,16 @@ describe("StreamRetryHeaderToggle", () => {
         screen.getByTestId("codex-usage-limit-resume-count"),
       ).toHaveTextContent("0"),
     );
+    expect(screen.getByTestId("codex-usage-limit-resume-control")).toHaveClass(
+      "min-h-16",
+      "py-4",
+    );
     expect(
       screen.getByTestId("codex-usage-limit-resume-count"),
     ).toHaveAccessibleName("streamRetry.usageLimitResume.countLabel");
+    expect(
+      screen.queryByTestId("codex-usage-limit-interrupted-count"),
+    ).not.toBeInTheDocument();
 
     await user.click(
       screen.getByRole("button", {
@@ -868,6 +876,582 @@ describe("StreamRetryHeaderToggle", () => {
     expect(
       screen.getByText("streamRetry.usageLimitResume.detailsDescription"),
     ).toBeInTheDocument();
+  });
+
+  it.each([
+    { complete: true, scanState: "complete", readyCount: "0" },
+    { complete: false, scanState: "partial", readyCount: "…" },
+  ])(
+    "shows interrupted chats and native Play guidance for a $scanState scan without batch candidates",
+    async ({ complete, scanState, readyCount }) => {
+      invoke.mockResolvedValue({
+        count: 0,
+        interruptedCount: 3,
+        complete,
+        scanState,
+      });
+      const user = userEvent.setup();
+      renderCodexHeader();
+
+      expect(
+        await screen.findByTestId("codex-usage-limit-interrupted-count"),
+      ).toBeVisible();
+      expect(translate).toHaveBeenCalledWith(
+        "streamRetry.usageLimitResume.interruptedStatus",
+        { count: 3 },
+      );
+      expect(
+        screen.getByTestId("codex-usage-limit-resume-count"),
+      ).toHaveTextContent(readyCount);
+      expect(
+        screen.queryByTestId("codex-usage-limit-resume-button"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.getByText("streamRetry.usageLimitResume.nativePlayAction"),
+      ).toBeVisible();
+      expect(
+        screen.getByTestId("codex-usage-limit-refresh-button"),
+      ).toBeEnabled();
+      const statusKey = complete ? "emptyStatus" : "partialEmptyStatus";
+      expect(
+        screen.getByTestId("codex-usage-limit-resume-status-text"),
+      ).toHaveTextContent(`streamRetry.usageLimitResume.${statusKey}`);
+
+      const details = screen.getByRole("button", {
+        name: "streamRetry.usageLimitResume.details",
+      });
+      expect(details).toHaveAccessibleDescription(
+        "streamRetry.usageLimitResume.nativePlayHelp",
+      );
+      await user.click(details);
+      expect(
+        screen.getByText("streamRetry.usageLimitResume.interruptedLabel")
+          .parentElement,
+      ).toHaveTextContent("3");
+      expect(
+        within(screen.getByRole("dialog")).getByText(
+          "streamRetry.usageLimitResume.nativePlayHelp",
+        ),
+      ).toBeVisible();
+      expect(invoke).not.toHaveBeenCalledWith(
+        "resume_codex_usage_limited_turns",
+      );
+    },
+  );
+
+  it("sends Continue to every displayed live interrupted head", async () => {
+    const interruptedHeads = Array.from({ length: 6 }, (_, index) => ({
+      threadId: `00000000-0000-4000-8000-00000000000${index + 1}`,
+      turnId: `10000000-0000-4000-8000-00000000000${index + 1}`,
+      readAtMs: 10_000 + index,
+    }));
+    const eligibility = {
+      count: 0,
+      interruptedCount: 6,
+      interruptedHeads,
+      complete: true,
+    };
+    const result = {
+      candidateCount: 6,
+      submitted: 6,
+      deferred: 0,
+      skipped: 0,
+      uncertain: 0,
+    };
+    invoke
+      .mockResolvedValueOnce(eligibility)
+      .mockResolvedValueOnce(result)
+      .mockResolvedValue(eligibility);
+    const user = userEvent.setup();
+    renderCodexHeader();
+
+    const action = await screen.findByRole("button", {
+      name: "streamRetry.usageLimitResume.interruptedAction",
+    });
+    expect(action).toBeEnabled();
+    await user.click(action);
+
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("resume_codex_interrupted_turns", {
+        heads: interruptedHeads,
+      }),
+    );
+    expect(showInfo).toHaveBeenCalledWith(
+      "streamRetry.usageLimitResume.interruptedResult",
+    );
+  });
+
+  it("shows the interruption list for mixed ready and passive heads while batching ready heads only", async () => {
+    const ready = {
+      threadId: "00000000-0000-4000-8000-000000000101",
+      turnId: "10000000-0000-4000-8000-000000000101",
+      readAtMs: 10_001,
+    };
+    const passive = {
+      threadId: "00000000-0000-4000-8000-000000000102",
+      turnId: "10000000-0000-4000-8000-000000000102",
+    };
+    const eligibility = {
+      count: 0,
+      interruptedCount: 2,
+      interruptedHeads: [ready],
+      openInterruptedHeads: [passive],
+      complete: true,
+    };
+    invoke
+      .mockResolvedValueOnce(eligibility)
+      .mockResolvedValueOnce({
+        candidateCount: 1,
+        submitted: 1,
+        deferred: 0,
+        skipped: 0,
+        uncertain: 0,
+      })
+      .mockResolvedValue(eligibility);
+    const user = userEvent.setup();
+    renderCodexHeader();
+
+    const list = await screen.findByRole("button", {
+      name: "streamRetry.usageLimitResume.interruptedListAction",
+    });
+    await user.click(list);
+    expect(
+      within(screen.getByRole("dialog")).getAllByRole("button", {
+        name: "streamRetry.usageLimitResume.interruptedOpenAction",
+      }),
+    ).toHaveLength(2);
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "streamRetry.usageLimitResume.interruptedAction",
+      }),
+    );
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("resume_codex_interrupted_turns", {
+        heads: [ready],
+      }),
+    );
+  });
+
+  it("labels only verified heads as ready when passive interruptions raise the total", async () => {
+    const ready = {
+      threadId: "00000000-0000-4000-8000-000000000105",
+      turnId: "10000000-0000-4000-8000-000000000105",
+      readAtMs: 10_004,
+    };
+    const passive = Array.from({ length: 5 }, (_, index) => ({
+      threadId: `00000000-0000-4000-8000-00000000010${6 + index}`,
+      turnId: `10000000-0000-4000-8000-00000000010${6 + index}`,
+    }));
+    invoke.mockResolvedValue({
+      count: 0,
+      interruptedCount: 6,
+      interruptedHeads: [ready],
+      openInterruptedHeads: passive,
+      complete: true,
+    });
+    renderCodexHeader();
+
+    expect(
+      await screen.findByTestId("codex-usage-limit-interrupted-count"),
+    ).toHaveTextContent("streamRetry.usageLimitResume.interruptedStatus");
+    expect(translate).toHaveBeenCalledWith(
+      "streamRetry.usageLimitResume.interruptedStatus",
+      { count: 6 },
+    );
+    expect(
+      screen.getByTestId("codex-usage-limit-resume-status-text"),
+    ).toHaveTextContent(
+      "streamRetry.usageLimitResume.interruptedReadyStatusOne",
+    );
+    expect(
+      screen.getByText("streamRetry.usageLimitResume.nativePlayAction"),
+    ).toBeVisible();
+  });
+
+  it("reports an unavailable saved interruption read without disabling live recovery", async () => {
+    const ready = {
+      threadId: "00000000-0000-4000-8000-000000000103",
+      turnId: "10000000-0000-4000-8000-000000000103",
+      readAtMs: 10_002,
+    };
+    invoke.mockResolvedValue({
+      count: 0,
+      interruptedCount: 1,
+      interruptedHeads: [ready],
+      savedInterruptedUnavailable: true,
+      complete: true,
+    });
+    const user = userEvent.setup();
+    renderCodexHeader();
+
+    const action = await screen.findByRole("button", {
+      name: "streamRetry.usageLimitResume.interruptedAction",
+    });
+    expect(action).toBeEnabled();
+    await user.click(
+      screen.getByRole("button", {
+        name: "streamRetry.usageLimitResume.details",
+      }),
+    );
+    expect(
+      screen.getByText(
+        "streamRetry.usageLimitResume.savedInterruptedUnavailable",
+      ),
+    ).toBeVisible();
+  });
+
+  it("shows a localized version mismatch when interrupted resume is unsupported", async () => {
+    const head = {
+      threadId: "00000000-0000-4000-8000-000000000104",
+      turnId: "10000000-0000-4000-8000-000000000104",
+      readAtMs: 10_003,
+    };
+    invoke
+      .mockResolvedValueOnce({
+        count: 0,
+        interruptedCount: 1,
+        interruptedHeads: [head],
+        complete: true,
+      })
+      .mockRejectedValueOnce("Command resume_codex_interrupted_turns not found")
+      .mockResolvedValue({
+        count: 0,
+        interruptedCount: 1,
+        interruptedHeads: [head],
+        complete: true,
+      });
+    const user = userEvent.setup();
+    renderCodexHeader();
+    await user.click(
+      await screen.findByRole("button", {
+        name: "streamRetry.usageLimitResume.interruptedAction",
+      }),
+    );
+
+    await waitFor(() =>
+      expect(showError).toHaveBeenCalledWith(
+        "streamRetry.usageLimitResume.errors.interruptedResumeUnsupported.status",
+        {
+          description:
+            "streamRetry.usageLimitResume.errors.interruptedResumeUnsupported.description",
+        },
+      ),
+    );
+    await user.click(
+      screen.getByRole("button", {
+        name: "streamRetry.usageLimitResume.details",
+      }),
+    );
+    expect(
+      screen.getByText(
+        "streamRetry.usageLimitResume.errors.interruptedResumeUnsupported.description",
+      ),
+    ).toBeVisible();
+  });
+
+  it("opens a saved interrupted chat from the details list when it has no live head", async () => {
+    const saved = {
+      threadId: "00000000-0000-4000-8000-000000000001",
+      turnId: "10000000-0000-4000-8000-000000000001",
+    };
+    invoke
+      .mockResolvedValueOnce({
+        count: 0,
+        interruptedCount: 1,
+        savedInterruptedHeads: [saved],
+        complete: true,
+      })
+      .mockResolvedValueOnce(true);
+    const user = userEvent.setup();
+    renderCodexHeader();
+
+    const list = await screen.findByRole("button", {
+      name: "streamRetry.usageLimitResume.interruptedListAction",
+    });
+    await user.click(list);
+    const dialog = within(screen.getByRole("dialog"));
+    const open = dialog.getByRole("button", {
+      name: "streamRetry.usageLimitResume.interruptedOpenAction",
+    });
+    expect(open).toBeEnabled();
+    await user.click(open);
+
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("open_codex_interrupted_chat", saved),
+    );
+  });
+
+  it("opens UUIDv7 Codex thread ids from the details list", async () => {
+    const saved = {
+      threadId: "019cc369-bd7c-7891-8e2f-7a5b6c4d3e2f",
+      turnId: "019cc369-bd7c-7892-8e2f-7a5b6c4d3e2f",
+    };
+    invoke
+      .mockResolvedValueOnce({
+        count: 0,
+        interruptedCount: 1,
+        savedInterruptedHeads: [saved],
+        complete: true,
+      })
+      .mockResolvedValueOnce(true);
+    const user = userEvent.setup();
+    renderCodexHeader();
+
+    const list = await screen.findByRole("button", {
+      name: "streamRetry.usageLimitResume.interruptedListAction",
+    });
+    await user.click(list);
+    const dialog = within(screen.getByRole("dialog"));
+    const open = dialog.getByRole("button", {
+      name: "streamRetry.usageLimitResume.interruptedOpenAction",
+    });
+    expect(open).toBeEnabled();
+    await user.click(open);
+
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("open_codex_interrupted_chat", saved),
+    );
+  });
+
+  it("gates saved interrupted chat actions until both ids are canonical UUIDs", async () => {
+    const savedHeads = [
+      {
+        threadId: "00000000-0000-4000-8000-000000000001",
+        turnId: "not-a-uuid",
+      },
+      {
+        threadId: "not-a-uuid",
+        turnId: "10000000-0000-4000-8000-000000000001",
+      },
+    ];
+    invoke.mockResolvedValueOnce({
+      count: 0,
+      interruptedCount: savedHeads.length,
+      savedInterruptedHeads: savedHeads,
+      complete: true,
+    });
+    const user = userEvent.setup();
+    renderCodexHeader();
+
+    await user.click(
+      await screen.findByRole("button", {
+        name: "streamRetry.usageLimitResume.interruptedListAction",
+      }),
+    );
+    const opens = within(screen.getByRole("dialog")).getAllByRole("button", {
+      name: "streamRetry.usageLimitResume.interruptedOpenAction",
+    });
+    expect(opens).toHaveLength(savedHeads.length);
+    expect(opens.every((button) => button.hasAttribute("disabled"))).toBe(true);
+    expect(invoke).not.toHaveBeenCalledWith(
+      "open_codex_interrupted_chat",
+      expect.anything(),
+    );
+  });
+
+  it("keeps Send Continue and both kinds of manual guidance visible in a mixed scan", async () => {
+    invoke.mockResolvedValue({
+      count: 1,
+      interruptedCount: 3,
+      unloadedFailureCount: 2,
+      complete: true,
+    });
+    renderCodexHeader();
+
+    await screen.findByTestId("codex-usage-limit-interrupted-count");
+    const action = screen.getByTestId("codex-usage-limit-resume-button");
+    expect(action).toBeEnabled();
+    expect(action).toHaveAccessibleName("streamRetry.usageLimitResume.action");
+    expect(
+      screen.getByTestId("codex-usage-limit-resume-status-text"),
+    ).toHaveTextContent("streamRetry.usageLimitResume.readyStatus");
+    expect(
+      screen.getByTestId("codex-usage-limit-resume-count"),
+    ).toHaveTextContent(/^1$/);
+    expect(
+      screen.getByTestId("codex-usage-limit-unloaded-failure-count"),
+    ).toBeVisible();
+    expect(translate).toHaveBeenCalledWith(
+      "streamRetry.usageLimitResume.unloadedFailureStatus",
+      { count: 2 },
+    );
+    expect(
+      screen.getByText("streamRetry.usageLimitResume.nativePlayAction"),
+    ).toBeVisible();
+    expect(
+      screen.getByText("streamRetry.usageLimitResume.openChatAction"),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", {
+        name: "streamRetry.usageLimitResume.details",
+      }),
+    ).toHaveAccessibleDescription(
+      "streamRetry.usageLimitResume.nativePlayHelp streamRetry.usageLimitResume.openChatHelp",
+    );
+  });
+
+  it("shows how to open saved failed chats when none can receive Continue", async () => {
+    invoke.mockResolvedValue({
+      count: 0,
+      interruptedCount: 0,
+      unloadedFailureCount: 2,
+      complete: true,
+    });
+    const user = userEvent.setup();
+    renderCodexHeader();
+
+    expect(
+      await screen.findByTestId("codex-usage-limit-unloaded-failure-count"),
+    ).toBeVisible();
+    expect(translate).toHaveBeenCalledWith(
+      "streamRetry.usageLimitResume.unloadedFailureStatus",
+      { count: 2 },
+    );
+    expect(
+      screen.getByText("streamRetry.usageLimitResume.openChatAction"),
+    ).toBeVisible();
+    expect(
+      screen.queryByText("streamRetry.usageLimitResume.nativePlayAction"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("codex-usage-limit-resume-button"),
+    ).not.toBeInTheDocument();
+
+    const details = screen.getByRole("button", {
+      name: "streamRetry.usageLimitResume.details",
+    });
+    expect(details).toHaveAccessibleDescription(
+      "streamRetry.usageLimitResume.openChatHelp",
+    );
+    await user.tab();
+    expect(details).toHaveFocus();
+    await user.keyboard("{Enter}");
+    const dialog = within(screen.getByRole("dialog"));
+    expect(
+      dialog.getByText("streamRetry.usageLimitResume.unloadedFailureLabel")
+        .parentElement,
+    ).toHaveTextContent("2");
+    expect(
+      dialog.getByText("streamRetry.usageLimitResume.openChatHelp"),
+    ).toBeVisible();
+    expect(invoke).not.toHaveBeenCalledWith("resume_codex_usage_limited_turns");
+  });
+
+  it("opens the latest proxy failure with an unverified Desktop observer", async () => {
+    let finishOpen!: (opened: boolean) => void;
+    const opening = new Promise<boolean>((resolve) => {
+      finishOpen = resolve;
+    });
+    invoke
+      .mockResolvedValueOnce({
+        count: 0,
+        proxyFailureCount: 2,
+        complete: false,
+        scanState: "unverified",
+      })
+      .mockReturnValueOnce(opening);
+    const user = userEvent.setup();
+    renderCodexHeader();
+
+    const openChat = await screen.findByRole("button", {
+      name: "streamRetry.usageLimitResume.proxyFailureOpenAction",
+    });
+    expect(openChat).toBeEnabled();
+    expect(openChat).toHaveAccessibleDescription(
+      "streamRetry.usageLimitResume.proxyFailureHelp",
+    );
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "streamRetry.usageLimitResume.proxyFailureStatus",
+    );
+    expect(translate).toHaveBeenCalledWith(
+      "streamRetry.usageLimitResume.proxyFailureStatus",
+      { count: 2 },
+    );
+    expect(screen.queryByTestId("codex-usage-limit-resume-button")).toBeNull();
+    await user.tab();
+    expect(openChat).toHaveFocus();
+    await user.keyboard("{Enter}");
+    expect(openChat).toBeDisabled();
+    expect(invoke.mock.calls).toEqual([
+      ["get_codex_usage_limit_resume_count"],
+      ["open_latest_codex_proxy_failure"],
+    ]);
+
+    await act(async () => finishOpen(true));
+    expect(showInfo).toHaveBeenCalledWith(
+      "streamRetry.usageLimitResume.proxyFailureOpenRequested",
+    );
+    expect(openChat).toBeEnabled();
+  });
+
+  it("refreshes the local count when the latest proxy failure expires", async () => {
+    invoke
+      .mockResolvedValueOnce({
+        count: 0,
+        proxyFailureCount: 1,
+        complete: false,
+        scanState: "unverified",
+      })
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce({
+        count: 0,
+        proxyFailureCount: 0,
+        complete: false,
+        scanState: "unverified",
+      });
+    const user = userEvent.setup();
+    renderCodexHeader();
+
+    const openChat = await screen.findByRole("button", {
+      name: "streamRetry.usageLimitResume.proxyFailureOpenAction",
+    });
+    await user.click(openChat);
+    await waitFor(() => expect(openChat).not.toBeInTheDocument());
+    expect(showInfo).toHaveBeenCalledWith(
+      "streamRetry.usageLimitResume.proxyFailureExpired",
+    );
+    expect(showError).not.toHaveBeenCalled();
+    expect(invoke.mock.calls).toEqual([
+      ["get_codex_usage_limit_resume_count"],
+      ["open_latest_codex_proxy_failure"],
+      ["get_codex_usage_limit_resume_count"],
+    ]);
+  });
+
+  it("reports a failed chat opening and retains verified recovery controls", async () => {
+    invoke
+      .mockResolvedValueOnce({
+        count: 1,
+        interruptedCount: 2,
+        proxyFailureCount: 1,
+        complete: false,
+        scanState: "unverified",
+      })
+      .mockRejectedValueOnce(new Error("test opener error"));
+    const user = userEvent.setup();
+    renderCodexHeader();
+
+    const openChat = await screen.findByRole("button", {
+      name: "streamRetry.usageLimitResume.proxyFailureOpenAction",
+    });
+    const resume = screen.getByRole("button", {
+      name: "streamRetry.usageLimitResume.action",
+    });
+    expect(resume).toBeEnabled();
+    expect(
+      screen.getByText("streamRetry.usageLimitResume.nativePlayAction"),
+    ).toBeVisible();
+    await user.click(openChat);
+    expect(showError).toHaveBeenCalledWith(
+      "streamRetry.usageLimitResume.proxyFailureOpenFailed",
+    );
+    expect(openChat).toBeEnabled();
+    expect(resume).toBeEnabled();
+    expect(invoke.mock.calls).toEqual([
+      ["get_codex_usage_limit_resume_count"],
+      ["open_latest_codex_proxy_failure"],
+    ]);
   });
 
   it("distinguishes an unverified observer and incomplete results from a running scan", async () => {

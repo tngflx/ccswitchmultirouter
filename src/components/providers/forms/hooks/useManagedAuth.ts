@@ -27,9 +27,7 @@ export function useManagedAuth(
     useState<ManagedAuthDeviceCodeResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const pollingIntervalRef = useRef<ReturnType<typeof setInterval> | null>(
-    null,
-  );
+  const nextPollRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pollingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const flowGenerationRef = useRef(0);
   const flowActiveRef = useRef(false);
@@ -53,9 +51,9 @@ export function useManagedAuth(
   });
 
   const stopPolling = useCallback(() => {
-    if (pollingIntervalRef.current) {
-      clearInterval(pollingIntervalRef.current);
-      pollingIntervalRef.current = null;
+    if (nextPollRef.current !== null) {
+      clearTimeout(nextPollRef.current);
+      nextPollRef.current = null;
     }
     if (pollingTimeoutRef.current) {
       clearTimeout(pollingTimeoutRef.current);
@@ -169,12 +167,14 @@ export function useManagedAuth(
       } catch (e) {
         console.debug("[ManagedAuth] Failed to copy user code:", e);
       }
+      if (flowGeneration !== flowGenerationRef.current) return;
 
       try {
         await settingsApi.openExternal(response.verification_uri);
       } catch (e) {
         console.debug("[ManagedAuth] Failed to open browser:", e);
       }
+      if (flowGeneration !== flowGenerationRef.current) return;
 
       // Add a small buffer on top of GitHub's suggested interval to avoid
       // hitting slow_down responses too aggressively during device polling.
@@ -182,7 +182,12 @@ export function useManagedAuth(
       const expiresAt = Date.now() + response.expires_in * 1000;
 
       const pollOnce = async () => {
-        if (flowGeneration !== flowGenerationRef.current) return;
+        if (
+          flowGeneration !== flowGenerationRef.current ||
+          expirationCheckRef.current
+        ) {
+          return;
+        }
         if (Date.now() > expiresAt) {
           await finishExpiredFlow(flowGeneration);
           return;
@@ -206,6 +211,7 @@ export function useManagedAuth(
             }
             setPollingState("idle");
             setDeviceCode(null);
+            return;
           }
         } catch (e) {
           if (flowGeneration !== flowGenerationRef.current) return;
@@ -214,18 +220,28 @@ export function useManagedAuth(
             !errorMessage.includes("pending") &&
             !errorMessage.includes("slow_down")
           ) {
-            stopPolling();
+            if (!finishFlow(flowGeneration)) return;
+            void cancelBackendFlow(response.device_code);
             setPollingState("error");
             setError(errorMessage);
+            return;
           }
+        }
+
+        // Schedule from completion so one slow IPC call cannot overlap the
+        // next request for the same device code.
+        if (
+          flowGeneration === flowGenerationRef.current &&
+          !expirationCheckRef.current
+        ) {
+          nextPollRef.current = setTimeout(pollOnce, interval);
         }
       };
 
-      void pollOnce();
-      pollingIntervalRef.current = setInterval(pollOnce, interval);
       pollingTimeoutRef.current = setTimeout(() => {
         void finishExpiredFlow(flowGeneration);
       }, response.expires_in * 1000);
+      void pollOnce();
     },
     onError: (e, request) => {
       if (!finishFlow(request.flowGeneration)) return;

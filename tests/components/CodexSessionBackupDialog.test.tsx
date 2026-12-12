@@ -50,6 +50,12 @@ const withoutSource: SessionMeta = {
   title: "Missing source",
   sourcePath: undefined,
 };
+const compressed: SessionMeta = {
+  ...first,
+  sessionId: "compressed",
+  title: "Compressed fix",
+  sourcePath: "C:\\profile\\.codex\\sessions\\compressed.jsonl.zst",
+};
 
 const file = "E:\\backups\\test.ccswitch-codex-backup";
 const setup = async (
@@ -118,6 +124,15 @@ describe("CodexSessionBackupDialog", () => {
         items: [{ sessionId: second.sessionId, sourcePath: second.sourcePath }],
       }),
     );
+  });
+
+  it("explains why compressed Codex sessions are excluded from backup", async () => {
+    const { dialog } = await setup([compressed]);
+
+    expect(dialog.getByText(/compressed Codex session/)).toBeVisible();
+    expect(
+      dialog.getByText("No unarchived Codex sessions are available."),
+    ).toBeVisible();
   });
 
   it("retains eligible selections when a refresh moves a checked session to archives", async () => {

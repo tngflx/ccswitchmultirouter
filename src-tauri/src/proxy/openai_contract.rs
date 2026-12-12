@@ -4,16 +4,24 @@
 //! fetches the public OpenAI reference when the user explicitly asks the UI to
 //! check for changes.
 
-use chrono::Utc;
-use serde::Serialize;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::sync::{Mutex, OnceLock};
+use std::fs::File;
+use std::future::Future;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
+use tokio::sync::Mutex;
 
 const OFFICIAL_SOURCE: &str =
     "https://developers.openai.com/api/reference/resources/responses/methods/create.md";
+const EMBEDDED_CONTRACT: &str = include_str!("../../../contracts/openai-responses.v1.json");
 const MAX_REFERENCE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_STORED_CHECK_BYTES: usize = 64 * 1024;
+static CHECK_LOCK: Mutex<()> = Mutex::const_new(());
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,15 +37,43 @@ pub struct OpenAIResponsesContractStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub declaration_changes: Option<OpenAIContractDeclarationChanges>,
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_check_failure: Option<OpenAIContractCheckFailure>,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenAIContractDeclarationChanges {
     pub added_count: usize,
     pub removed_count: usize,
     pub added: Vec<String>,
     pub removed: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenAIContractCheckFailure {
+    checked_at: DateTime<Utc>,
+    error: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ContractComparison {
+    changed_sections: Vec<String>,
+    declaration_changes: Option<OpenAIContractDeclarationChanges>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ConclusiveCheck {
+    checked_at: DateTime<Utc>,
+    comparison: ContractComparison,
+}
+
+#[derive(Deserialize, Serialize)]
+struct StoredCheck {
+    baseline_sha256: String,
+    last_conclusive: Option<ConclusiveCheck>,
+    latest_failure: Option<OpenAIContractCheckFailure>,
 }
 
 /// Only reviewed public declarations and freshly extracted public documentation
@@ -104,14 +140,18 @@ fn declaration_changes(
 fn embedded_snapshot() -> &'static Value {
     static SNAPSHOT: OnceLock<Value> = OnceLock::new();
     SNAPSHOT.get_or_init(|| {
-        serde_json::from_str(include_str!("../../../contracts/openai-responses.v1.json"))
+        serde_json::from_str(EMBEDDED_CONTRACT)
             .expect("reviewed OpenAI Responses contract must be valid JSON")
     })
 }
 
-fn last_check() -> &'static Mutex<Option<OpenAIResponsesContractStatus>> {
-    static LAST_CHECK: OnceLock<Mutex<Option<OpenAIResponsesContractStatus>>> = OnceLock::new();
-    LAST_CHECK.get_or_init(|| Mutex::new(None))
+fn baseline_sha256() -> &'static str {
+    static BASELINE_SHA256: OnceLock<String> = OnceLock::new();
+    BASELINE_SHA256.get_or_init(|| hex::encode(Sha256::digest(EMBEDDED_CONTRACT.as_bytes())))
+}
+
+fn stored_check_path() -> PathBuf {
+    crate::config::get_app_config_dir().join("openai-responses-contract-check.json")
 }
 
 fn embedded_status() -> OpenAIResponsesContractStatus {
@@ -146,22 +186,93 @@ fn embedded_status() -> OpenAIResponsesContractStatus {
         changed_sections: Vec::new(),
         declaration_changes: None,
         error: None,
+        latest_check_failure: None,
     }
 }
 
-pub(crate) fn status() -> OpenAIResponsesContractStatus {
-    last_check()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone()
+impl StoredCheck {
+    fn status(self) -> OpenAIResponsesContractStatus {
+        let mut result = embedded_status();
+        if let Some(check) = self.last_conclusive {
+            result.checked_at = Some(check.checked_at.to_rfc3339());
+            result.status = if check.comparison.changed_sections.is_empty() {
+                "up_to_date"
+            } else {
+                "drift_detected"
+            }
+            .to_string();
+            result.changed_sections = check.comparison.changed_sections;
+            result.declaration_changes = check.comparison.declaration_changes;
+            result.latest_check_failure = self.latest_failure;
+        } else if let Some(failure) = self.latest_failure {
+            result.status = "check_failed".to_string();
+            result.checked_at = Some(failure.checked_at.to_rfc3339());
+            result.error = Some(failure.error);
+        }
+        result
+    }
+}
+
+fn load_check(path: &Path) -> io::Result<Option<StoredCheck>> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_STORED_CHECK_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_STORED_CHECK_BYTES {
+        return Ok(None);
+    }
+    Ok(serde_json::from_slice::<StoredCheck>(&bytes)
+        .ok()
+        .filter(|check| check.baseline_sha256 == baseline_sha256()))
+}
+
+fn status_at(path: &Path) -> OpenAIResponsesContractStatus {
+    load_check(path)
+        .ok()
+        .flatten()
+        .map(StoredCheck::status)
         .unwrap_or_else(embedded_status)
 }
 
-fn set_last_check(value: OpenAIResponsesContractStatus) -> OpenAIResponsesContractStatus {
-    *last_check()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(value.clone());
-    value
+pub(crate) fn status() -> OpenAIResponsesContractStatus {
+    status_at(&stored_check_path())
+}
+
+fn record_check(
+    path: &Path,
+    checked_at: DateTime<Utc>,
+    outcome: Result<ContractComparison, String>,
+) -> Result<OpenAIResponsesContractStatus, String> {
+    let mut stored = load_check(path)
+        .map_err(|_| "Could not read the saved Responses contract check".to_string())?
+        .unwrap_or_else(|| StoredCheck {
+            baseline_sha256: baseline_sha256().to_string(),
+            last_conclusive: None,
+            latest_failure: None,
+        });
+    match outcome {
+        Ok(comparison) => {
+            stored.last_conclusive = Some(ConclusiveCheck {
+                checked_at,
+                comparison,
+            });
+            stored.latest_failure = None;
+        }
+        Err(error) => {
+            stored.latest_failure = Some(OpenAIContractCheckFailure { checked_at, error })
+        }
+    }
+    let save_error = || "Could not save the Responses contract check".to_string();
+    let bytes = serde_json::to_vec(&stored).map_err(|_| save_error())?;
+    if bytes.len() > MAX_STORED_CHECK_BYTES {
+        return Err(save_error());
+    }
+    crate::config::atomic_write(path, &bytes).map_err(|_| save_error())?;
+    Ok(stored.status())
 }
 
 fn top_level_signatures(body: &str) -> Vec<(String, String, usize)> {
@@ -336,12 +447,12 @@ async fn fetch_reference() -> Result<String, String> {
         .timeout(Duration::from_secs(30))
         .user_agent("CCSwitchMulti/contract-health")
         .build()
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.without_url().to_string())?;
     let response = client
         .get(OFFICIAL_SOURCE)
         .send()
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.without_url().to_string())?;
     if !response.status().is_success() {
         return Err(format!(
             "Official reference returned HTTP {}",
@@ -359,7 +470,11 @@ async fn read_reference_response(mut response: reqwest::Response) -> Result<Stri
         return Err("Official reference exceeded the 2 MiB limit".to_string());
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| error.without_url().to_string())?
+    {
         if chunk.len() > MAX_REFERENCE_BYTES.saturating_sub(bytes.len()) {
             return Err("Official reference exceeded the 2 MiB limit".to_string());
         }
@@ -370,54 +485,199 @@ async fn read_reference_response(mut response: reqwest::Response) -> Result<Stri
         .map_err(|error| error.to_string())
 }
 
-pub(crate) async fn check() -> OpenAIResponsesContractStatus {
-    let mut result = embedded_status();
-    result.checked_at = Some(Utc::now().to_rfc3339());
-
-    let outcome = async {
-        let markdown = fetch_reference().await?;
-        let current = extract_contract(&markdown)?;
-        let snapshot = embedded_snapshot();
-        let changes = changed_sections(snapshot, &current);
+fn compare_reference(markdown: &str) -> Result<ContractComparison, String> {
+    let current = extract_contract(markdown)?;
+    let snapshot = embedded_snapshot();
+    let declaration_changes =
         if snapshot.get("declarations_sha256") != current.get("declarations_sha256") {
-            result.declaration_changes = declaration_changes(snapshot, &current);
-        }
-        let invariants_changed = snapshot
-            .get("invariants")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|item| item.get("evidence").and_then(Value::as_str))
-            .any(|evidence| !markdown.contains(evidence));
-        let mut all_changes = changes;
-        if invariants_changed {
-            all_changes.push("reviewed invariants".to_string());
-        }
-        all_changes.sort();
-        all_changes.dedup();
-        Ok::<Vec<String>, String>(all_changes)
+            declaration_changes(snapshot, &current)
+        } else {
+            None
+        };
+    let invariants_changed = snapshot
+        .get("invariants")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.get("evidence").and_then(Value::as_str))
+        .any(|evidence| !markdown.contains(evidence));
+    let mut changed_sections = changed_sections(snapshot, &current);
+    if invariants_changed {
+        changed_sections.push("reviewed invariants".to_string());
     }
-    .await;
+    changed_sections.sort();
+    changed_sections.dedup();
+    Ok(ContractComparison {
+        changed_sections,
+        declaration_changes,
+    })
+}
 
-    match outcome {
-        Ok(changes) if changes.is_empty() => {
-            result.status = "up_to_date".to_string();
-        }
-        Ok(changes) => {
-            result.status = "drift_detected".to_string();
-            result.changed_sections = changes;
-        }
-        Err(error) => {
-            result.status = "check_failed".to_string();
-            result.error = Some(error);
-        }
-    }
-    set_last_check(result)
+async fn check_at(
+    path: PathBuf,
+    lock: &'static Mutex<()>,
+    compare: impl Future<Output = Result<ContractComparison, String>>,
+) -> Result<OpenAIResponsesContractStatus, String> {
+    let guard = lock.lock().await;
+    let checked_at = Utc::now();
+    let outcome = compare.await;
+    tokio::task::spawn_blocking(move || {
+        // Hold the serialization guard through publication, even if the caller drops the future.
+        let _guard = guard;
+        record_check(&path, checked_at, outcome)
+    })
+    .await
+    .map_err(|_| "Could not finish the Responses contract check".to_string())?
+}
+
+pub(crate) async fn check() -> Result<OpenAIResponsesContractStatus, String> {
+    check_at(stored_check_path(), &CHECK_LOCK, async {
+        let markdown = fetch_reference().await?;
+        compare_reference(&markdown)
+    })
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_rechecks_preserve_the_last_conclusive_result_on_disk() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("contract-check.json");
+        let time = |second| {
+            "2026-10-19T12:00:00Z".parse::<DateTime<Utc>>().unwrap()
+                + chrono::Duration::seconds(second)
+        };
+        let error = "Official reference returned HTTP 503";
+
+        assert_eq!(status_at(&path).status, "not_checked");
+        record_check(&path, time(1), Err(error.to_string())).unwrap();
+        let first_failure = status_at(&path);
+        assert_eq!(first_failure.status, "check_failed");
+        assert_eq!(first_failure.checked_at, Some(time(1).to_rfc3339()));
+        assert_eq!(first_failure.error.as_deref(), Some(error));
+        assert!(first_failure.latest_check_failure.is_none());
+
+        let diff = declaration_changes(
+            &json!({"declarations":["0:field: string"]}),
+            &json!({"declarations":["0:field: number"]}),
+        )
+        .unwrap();
+        let drift = record_check(
+            &path,
+            time(2),
+            Ok(ContractComparison {
+                changed_sections: vec!["declarations".to_string()],
+                declaration_changes: Some(diff.clone()),
+            }),
+        )
+        .unwrap();
+        assert_eq!(drift.status, "drift_detected");
+        assert!(drift.latest_check_failure.is_none());
+        for second in [3, 4] {
+            record_check(&path, time(second), Err(error.to_string())).unwrap();
+        }
+
+        let after_reopen = status_at(&path);
+        assert_eq!(after_reopen.status, "drift_detected");
+        assert_eq!(after_reopen.checked_at, Some(time(2).to_rfc3339()));
+        assert_eq!(after_reopen.changed_sections, ["declarations"]);
+        assert_eq!(after_reopen.declaration_changes.as_ref(), Some(&diff));
+        assert!(after_reopen.error.is_none());
+        assert_eq!(
+            serde_json::to_value(after_reopen).unwrap()["latestCheckFailure"],
+            json!({"checkedAt": time(4), "error": error})
+        );
+
+        record_check(
+            &path,
+            time(5),
+            Ok(ContractComparison {
+                changed_sections: Vec::new(),
+                declaration_changes: None,
+            }),
+        )
+        .unwrap();
+        let current = status_at(&path);
+        assert_eq!(current.status, "up_to_date");
+        assert_eq!(current.checked_at, Some(time(5).to_rfc3339()));
+        assert!(current.changed_sections.is_empty());
+        assert!(current.declaration_changes.is_none());
+        assert!(current.latest_check_failure.is_none());
+    }
+
+    #[test]
+    fn a_different_embedded_baseline_or_invalid_record_restores_unchecked_status() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("contract-check.json");
+        record_check(
+            &path,
+            Utc::now(),
+            Ok(ContractComparison {
+                changed_sections: Vec::new(),
+                declaration_changes: None,
+            }),
+        )
+        .unwrap();
+        let mut old_snapshot = embedded_snapshot().clone();
+        old_snapshot["coverage"] = json!("Different reviewed coverage");
+        assert_eq!(old_snapshot["version"], embedded_snapshot()["version"]);
+        assert_eq!(
+            old_snapshot["declarations_sha256"],
+            embedded_snapshot()["declarations_sha256"]
+        );
+        let mut stored = load_check(&path).unwrap().unwrap();
+        stored.baseline_sha256 =
+            hex::encode(Sha256::digest(serde_json::to_vec(&old_snapshot).unwrap()));
+        std::fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
+        assert_eq!(status_at(&path).status, "not_checked");
+
+        record_check(&path, Utc::now(), Err("new check failed".to_string())).unwrap();
+        let status = status_at(&path);
+        assert_eq!(status.status, "check_failed");
+        assert_eq!(status.error.as_deref(), Some("new check failed"));
+        std::fs::write(&path, b"truncated").unwrap();
+        assert_eq!(status_at(&path).status, "not_checked");
+        std::fs::write(&path, vec![b' '; MAX_STORED_CHECK_BYTES + 1]).unwrap();
+        assert_eq!(status_at(&path).status, "not_checked");
+    }
+
+    #[tokio::test]
+    async fn concurrent_rechecks_run_in_order_through_publication() {
+        static LOCK: Mutex<()> = Mutex::const_new(());
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("contract-check.json");
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let first = check_at(path.clone(), &LOCK, async {
+            wait.await.unwrap();
+            Ok(ContractComparison {
+                changed_sections: vec!["top-level fields".to_string()],
+                declaration_changes: None,
+            })
+        });
+        let mut first = std::pin::pin!(first);
+        assert!(futures::poll!(&mut first).is_pending());
+
+        let second = check_at(path.clone(), &LOCK, async {
+            assert_eq!(status_at(&path).status, "drift_detected");
+            Err("retry timed out".to_string())
+        });
+        let mut second = std::pin::pin!(second);
+        assert!(futures::poll!(&mut second).is_pending());
+        release.send(()).unwrap();
+        let (first, second) = tokio::join!(first, second);
+        let first = first.unwrap();
+        let second = second.unwrap();
+        assert_eq!(first.status, "drift_detected");
+        assert_eq!(second.status, first.status);
+        assert_eq!(second.checked_at, first.checked_at);
+        assert_eq!(
+            second.latest_check_failure.unwrap().error,
+            "retry timed out"
+        );
+    }
 
     #[test]
     fn public_declaration_diffs_preserve_counts_and_bound_samples() {

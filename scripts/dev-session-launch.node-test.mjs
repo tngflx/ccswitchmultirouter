@@ -59,6 +59,23 @@ function fixture(overrides = {}) {
   return { session, identity, actions, options, nowMs };
 }
 
+function liveWorkerFixture() {
+  const f = fixture({ handoffProtocolVersion: 1 });
+  const workerIdentity = {
+    Name: path.basename(f.options.executable),
+    ProcessId: 4244,
+    ParentProcessId: f.session.supervisorPid,
+    ExecutablePath: f.options.executable,
+    CreationDate: "2026-10-21T23:59:01.1234567Z",
+    CommandLine: `"${f.options.executable}" "${f.options.scriptPath}" --ccsm-dev-worker`,
+  };
+  Object.assign(f.session, {
+    workerPid: workerIdentity.ProcessId,
+    workerIdentity,
+  });
+  return f;
+}
+
 test("explicit launcher preserves user arguments and recovery strips only its own prefix", () => {
   const args = ["--delay", "0", "value with spaces"];
   assert.deepEqual(parseDevSupervisorLaunchArgs(args), {
@@ -99,6 +116,27 @@ test("manual launch starts a fresh restart budget after a dead owned session", a
   const f = fixture();
   const prepared = await prepareDevSessionLaunch(f.options);
   assert.deepEqual(prepared.restartTimesMs, []);
+  assert.equal(prepared.previous, f.session);
+  assert.deepEqual(f.actions, []);
+});
+
+test("manual launch preserves only recent restart history from a valid build recovery ledger", async () => {
+  const f = fixture({
+    buildRecovery: {
+      schemaVersion: 1,
+      lastAttemptId: "00000000-0000-4000-8000-000000000001",
+      state: {
+        buildFingerprint: "a".repeat(64),
+        pauseReason: "repeated-native-crash",
+        lastNativeStatus: 0xc00000fd,
+      },
+    },
+  });
+  const recent = f.session.restartTimesMs.slice();
+  f.session.restartTimesMs.unshift(f.nowMs - 31 * 60_000);
+
+  const prepared = await prepareDevSessionLaunch(f.options);
+  assert.deepEqual(prepared.restartTimesMs, recent);
   assert.equal(prepared.previous, f.session);
   assert.deepEqual(f.actions, []);
 });
@@ -390,6 +428,110 @@ test("automatic launch cannot restart an intentionally stopping session", async 
   assert.deepEqual(f.actions, []);
 });
 
+test("malformed launch counters block ownership before process probing", async () => {
+  const f = fixture({ supervisorLaunchCount: -1 });
+  let queried = false;
+  await assert.rejects(
+    prepareDevSessionLaunch({
+      ...f.options,
+      queryProcesses: () => {
+        queried = true;
+        return [];
+      },
+    }),
+    /different repository or has invalid ownership metadata/,
+  );
+  assert.equal(queried, false);
+  assert.deepEqual(f.actions, []);
+});
+
+for (const [pauseReason, buildFingerprint, lastNativeStatus, expected] of [
+  [
+    "repeated-native-crash",
+    "a".repeat(64),
+    0xc00000fd,
+    "repeated-native-crash",
+  ],
+  ["native-stack-overflow", null, 0xc00000fd, "native-stack-overflow"],
+  ["compile-failure", null, null, "compile-failure"],
+  [null, "a".repeat(64), 0xc00000fd, "native-crash-retry-reserved"],
+]) {
+  test(`automatic launch honors ${expected} while explicit launch can inspect it`, async () => {
+    const f = fixture({
+      buildRecovery: {
+        schemaVersion: 1,
+        lastAttemptId: "00000000-0000-4000-8000-000000000001",
+        state: { buildFingerprint, pauseReason, lastNativeStatus },
+      },
+    });
+    await assert.rejects(
+      prepareDevSessionLaunch({
+        ...f.options,
+        mode: "recovery",
+        expectedSupervisorPid: f.session.supervisorPid,
+        queryProcesses: () => assert.fail("blocked launch must not probe"),
+      }),
+      new RegExp(expected),
+    );
+    const prepared = await prepareDevSessionLaunch(f.options);
+    assert.equal(prepared.previous, f.session);
+    assert.deepEqual(f.actions, []);
+  });
+}
+
+test("launch rejects malformed build recovery before process probing or takeover", async () => {
+  const f = fixture({ buildRecovery: { invalid: true } });
+  let queried = false;
+  for (const mode of ["explicit", "recovery"]) {
+    await assert.rejects(
+      prepareDevSessionLaunch({
+        ...f.options,
+        mode,
+        expectedSupervisorPid: f.session.supervisorPid,
+        queryProcesses: () => {
+          queried = true;
+          return [];
+        },
+      }),
+      /Development build recovery record is invalid/,
+    );
+  }
+  assert.equal(queried, false);
+  assert.deepEqual(f.actions, []);
+});
+
+test("automatic launch waits for an unresolved worker outcome", async () => {
+  const f = fixture({
+    pendingWorkerOutcome: "00000000-0000-4000-8000-000000000001",
+  });
+  await assert.rejects(
+    prepareDevSessionLaunch({
+      ...f.options,
+      mode: "recovery",
+      expectedSupervisorPid: f.session.supervisorPid,
+      queryProcesses: () => assert.fail("pending worker must not be replaced"),
+    }),
+    /worker-outcome-pending/,
+  );
+  assert.deepEqual(f.actions, []);
+});
+
+test("automatic launch refuses a reused supervisor PID", async () => {
+  const f = fixture();
+  await assert.rejects(
+    prepareDevSessionLaunch({
+      ...f.options,
+      mode: "recovery",
+      expectedSupervisorPid: f.session.supervisorPid,
+      queryProcesses: () => [
+        { ProcessId: f.session.supervisorPid, Name: "other.exe" },
+      ],
+    }),
+    /previous supervisor PID to be absent/,
+  );
+  assert.deepEqual(f.actions, []);
+});
+
 test("automatic launch cannot claim a missing or newer owner and never terminates one", async () => {
   const f = fixture();
   for (const readSession of [
@@ -480,7 +622,7 @@ test("manual takeover publishes exact handoff ownership before native owner term
 });
 
 test("updated manual takeover finishes app cleanup before stopping its live owner", async () => {
-  const f = fixture({ handoffProtocolVersion: 1 });
+  const f = liveWorkerFixture();
   const events = [];
   let stopped = false;
   const result = await prepareDevSessionLaunch({
@@ -508,12 +650,71 @@ test("updated manual takeover finishes app cleanup before stopping its live owne
   ]);
 });
 
+test("manual takeover during a retry delay skips IPC after verifying worker absence", async () => {
+  const f = fixture({ handoffProtocolVersion: 1 });
+  let stopped = false;
+  const result = await prepareDevSessionLaunch({
+    ...f.options,
+    queryProcesses: () => (stopped ? [] : [f.identity]),
+    prepareOwnedSession: () => assert.fail("no worker requires preparation"),
+    beforeOwnerStop: () => assert.fail("no worker can acknowledge takeover"),
+    stopOwnedSession: ({ handoffIntent, requireNoWorker, markStopping }) => {
+      assert.equal(requireNoWorker, true);
+      assert.equal(handoffIntent, undefined);
+      markStopping();
+      assert.equal(f.actions[0][1].state, "stopping");
+      stopped = true;
+    },
+  });
+  assert.equal(stopped, true);
+  assert.equal(result.plannedCleanupComplete, false);
+});
+
+test("manual takeover cannot prove worker absence through an active or unreadable child", async () => {
+  const f = liveWorkerFixture();
+  const { workerIdentity } = f.session;
+  delete f.session.workerPid;
+  delete f.session.workerIdentity;
+  for (const child of [
+    workerIdentity,
+    { ...workerIdentity, CommandLine: null },
+  ]) {
+    await assert.rejects(
+      prepareDevSessionLaunch({
+        ...f.options,
+        queryProcesses: () => [f.identity, child],
+        beforeOwnerStop: () =>
+          assert.fail("an unrecorded worker cannot acknowledge takeover"),
+      }),
+      /Development (?:child process ownership is incomplete|worker absence could not be verified)/,
+    );
+    assert.deepEqual(f.actions, []);
+  }
+});
+
+test("manual takeover cannot prove worker absence with recorded roots still present", async () => {
+  const f = fixture({
+    handoffProtocolVersion: 1,
+    roots: [{ pid: 4244, role: "vite" }],
+  });
+  await assert.rejects(
+    prepareDevSessionLaunch({
+      ...f.options,
+      queryProcesses: () => [f.identity],
+      beforeOwnerStop: () =>
+        assert.fail("an unrecorded worker cannot acknowledge takeover"),
+    }),
+    /Development worker absence could not be verified/,
+  );
+  assert.deepEqual(f.actions, []);
+});
+
 test("missing readiness or failed app cleanup leaves the old owner alive and blocks publication", async () => {
   for (const failure of [
     "missing exact worker acknowledgement",
     "owned listener cleanup failed",
   ]) {
-    const f = fixture({ handoffProtocolVersion: 1 });
+    const f = liveWorkerFixture();
     let stops = 0;
     await assert.rejects(
       prepareDevSessionLaunch({
@@ -536,7 +737,7 @@ test("missing readiness or failed app cleanup leaves the old owner alive and blo
 });
 
 test("lost publication refresh requires running again at the native mutation boundary", async () => {
-  const f = fixture({ handoffProtocolVersion: 1 });
+  const f = liveWorkerFixture();
   const guards = [];
   let stopped = false;
   await prepareDevSessionLaunch({

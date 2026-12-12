@@ -1072,13 +1072,13 @@ fn prepare_case_request(
 ) -> Result<reqwest::RequestBuilder, ProbeCaptureError> {
     let logical = match continuation {
         Some((tool_call, exchange)) => build_continuation_request(
-            &candidate.upstream_model,
+            candidate.logical_request_model(),
             nonce,
             transport,
             tool_call,
             exchange,
         ),
-        None => build_logical_probe_request(case, &candidate.upstream_model, nonce),
+        None => build_logical_probe_request(case, candidate.logical_request_model(), nonce),
     };
     let mut prepared = candidate
         .prepare_request_with_options(transport, logical, options)

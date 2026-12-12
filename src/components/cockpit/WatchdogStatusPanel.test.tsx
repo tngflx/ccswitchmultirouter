@@ -66,7 +66,15 @@ describe("WatchdogStatusPanel", () => {
     ).toBeDisabled();
   });
 
-  it("refreshes authoritative status when the completed save version changes", async () => {
+  it("reports its in-flight probe so the dashboard can hold page refresh", () => {
+    const onLoadingChange = vi.fn();
+    vi.mocked(watchdogApi.getStatus).mockReturnValue(new Promise(() => {}));
+    render(<WatchdogStatusPanel onLoadingChange={onLoadingChange} />);
+
+    expect(onLoadingChange).toHaveBeenLastCalledWith(true);
+  });
+
+  it("refreshes authoritative status when the dashboard refreshes", async () => {
     vi.mocked(watchdogApi.getStatus)
       .mockResolvedValueOnce(healthy)
       .mockResolvedValueOnce({ ...healthy, enabled: false });
@@ -79,23 +87,32 @@ describe("WatchdogStatusPanel", () => {
     expect(watchdogApi.getStatus).toHaveBeenCalledTimes(2);
   });
 
-  it("ignores an older read that resolves after the post-save refresh", async () => {
-    const beforeSave = deferred<WatchdogStatus>();
-    const afterSave = deferred<WatchdogStatus>();
+  it("shares an in-flight native probe across dashboard and section refreshes", async () => {
+    const pendingRefresh = deferred<WatchdogStatus>();
     vi.mocked(watchdogApi.getStatus)
-      .mockReturnValueOnce(beforeSave.promise)
-      .mockReturnValueOnce(afterSave.promise);
+      .mockResolvedValueOnce(healthy)
+      .mockReturnValueOnce(pendingRefresh.promise)
+      .mockResolvedValueOnce(healthy);
     const { rerender } = render(<WatchdogStatusPanel refreshVersion={0} />);
+    await screen.findByText("settings.watchdogStateRunning");
+
+    const refresh = screen.getByRole("button", {
+      name: "settings.watchdogRefresh",
+    });
+    fireEvent.click(refresh);
     rerender(<WatchdogStatusPanel refreshVersion={1} />);
-    await act(async () => afterSave.resolve({ ...healthy, enabled: false }));
+    rerender(<WatchdogStatusPanel refreshVersion={2} />);
+
+    expect(watchdogApi.getStatus).toHaveBeenCalledTimes(2);
+    expect(refresh).toBeDisabled();
+    await act(async () =>
+      pendingRefresh.resolve({ ...healthy, enabled: false }),
+    );
     await screen.findByText("settings.watchdogStateDisabled");
 
-    await act(async () => beforeSave.resolve(healthy));
-
-    expect(
-      screen.getByText("settings.watchdogStateDisabled"),
-    ).toBeInTheDocument();
-    expect(screen.queryByText("settings.watchdogStateRunning")).toBeNull();
+    rerender(<WatchdogStatusPanel refreshVersion={3} />);
+    await screen.findByText("settings.watchdogStateRunning");
+    expect(watchdogApi.getStatus).toHaveBeenCalledTimes(3);
   });
 
   it("ignores reads invalidated by effect cleanup", async () => {
@@ -148,7 +165,7 @@ describe("WatchdogStatusPanel", () => {
       screen.getByRole("button", { name: "settings.watchdogRefresh" }),
     );
 
-    await screen.findByText("settings.watchdogLoadFailed");
+    await screen.findByText("cockpitDashboard.watchdogStale");
     expect(
       screen.getByText("settings.watchdogStateRunning"),
     ).toBeInTheDocument();
@@ -166,6 +183,47 @@ describe("WatchdogStatusPanel", () => {
     expect(screen.getByText("settings.watchdogPortReady")).toBeTruthy();
     expect(screen.getByText("127.0.0.1:15721")).toBeTruthy();
     expect(screen.getByText("supervisor-watching")).toBeTruthy();
+  });
+
+  it("exposes watchdog evidence and the settings link in a named cockpit section", async () => {
+    vi.mocked(watchdogApi.getStatus).mockResolvedValue(healthy);
+    const onOpenSettings = vi.fn();
+    render(<WatchdogStatusPanel onOpenSettings={onOpenSettings} />);
+
+    expect(
+      screen.getByRole("region", { name: "cockpitDashboard.watchdogTitle" }),
+    ).toBeInTheDocument();
+    await screen.findByText("cockpitDashboard.watchdogNativeOwner");
+    expect(
+      screen.getByText("settings.watchdogRestartsWindow"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("settings.watchdogPortReady")).toBeInTheDocument();
+    fireEvent.click(
+      screen.getByRole("button", { name: "cockpitDashboard.watchdogSettings" }),
+    );
+    expect(onOpenSettings).toHaveBeenCalledOnce();
+  });
+
+  it("distinguishes unavailable restart telemetry from zero attempts", async () => {
+    vi.mocked(watchdogApi.getStatus)
+      .mockResolvedValueOnce({ ...healthy, restartsInWindow: null })
+      .mockResolvedValueOnce({ ...healthy, restartsInWindow: 0 });
+    render(<WatchdogStatusPanel />);
+
+    expect(
+      await screen.findByText(
+        "cockpitDashboard.watchdogRestartCountUnavailable",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("0", { exact: true })).toBeNull();
+    fireEvent.click(
+      screen.getByRole("button", { name: "settings.watchdogRefresh" }),
+    );
+
+    expect(await screen.findByText("0", { exact: true })).toBeInTheDocument();
+    expect(
+      screen.queryByText("cockpitDashboard.watchdogRestartCountUnavailable"),
+    ).toBeNull();
   });
 
   it("surfaces the port diagnosis when the listener is not ours", async () => {
@@ -187,19 +245,24 @@ describe("WatchdogStatusPanel", () => {
     expect(screen.getByText(/LISTEN ipv4/)).toBeTruthy();
   });
 
-  it("labels development recovery as owned by pnpm dev", async () => {
+  it("shows development ownership even when the supervisor identity is unverified", async () => {
     vi.mocked(watchdogApi.getStatus).mockResolvedValue({
       ...healthy,
       supervisorMode: "pnpm-dev",
       supervisorAlive: false,
       supervisorPid: null,
+      recentEvents: [],
     });
     render(<WatchdogStatusPanel />);
 
-    await waitFor(() =>
-      expect(screen.getByText("settings.watchdogStateDevManaged")).toBeTruthy(),
-    );
+    expect(
+      await screen.findByText("cockpitDashboard.watchdogUnverified"),
+    ).toBeInTheDocument();
     expect(screen.getByText("settings.watchdogDevSupervisor")).toBeTruthy();
+    expect(
+      screen.getByText("cockpitDashboard.watchdogDevEvents"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("settings.watchdogNoEvents")).toBeNull();
   });
 
   it.each([true, false])(

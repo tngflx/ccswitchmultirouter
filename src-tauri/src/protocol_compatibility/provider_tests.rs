@@ -3,6 +3,7 @@ use std::collections::HashMap;
 
 use crate::{
     codex_multirouter::compiler::router_compilation_count,
+    codex_multirouter::provider_set::{plan_codex_provider_set, CodexProviderSetPersistence},
     provider::{LocalProxyRequestOverrides, Provider, ProviderMeta},
     proxy::providers::codex_request::{
         CodexRequestOptions, CodexRequestTransport, CodexThirdPartyRequestPolicy,
@@ -10,8 +11,10 @@ use crate::{
 };
 
 use super::{
-    compile_codex_router_probe_candidates, compile_provider_probe_candidate,
-    compile_provider_probe_candidates, TransportKind,
+    build_logical_probe_request, compile_codex_router_probe_candidates,
+    compile_provider_probe_candidate, compile_provider_probe_candidate_for_model,
+    compile_provider_probe_candidates, ProbeCase, ProbeReadiness, ProtocolCompatibilityProbeResult,
+    ProtocolCompatibilityRecord, TransportKind,
 };
 
 fn codex_provider(config: &str, api_format: &str) -> Provider {
@@ -356,4 +359,184 @@ wire_api = "chat"
             && candidate.upstream_model == "Qwen/Model-125"
             && candidate.route_id.as_deref() == Some("qwen-route")
     }));
+}
+
+#[test]
+fn router_probe_keeps_grouped_aliases_for_the_same_upstream_model() {
+    let mut target = codex_provider(
+        "model = \"shared-wire\"\nbase_url = \"https://relay.example/v1\"",
+        "openai_responses",
+    );
+    target.settings_config["codexApiKeyGroupMode"] = json!("isolated");
+    target.settings_config["codexApiKeyGroups"] = json!([
+        {"id": "work", "apiKeys": ["fixture-a"]},
+        {"id": "personal", "apiKeys": ["fixture-b"]}
+    ]);
+    target.settings_config["modelCatalog"] = json!({"models": [
+        {"model": "shared-wire", "enabled": false},
+        {
+            "model": "shared-wire--codex-key-qwen-work",
+            "upstreamModel": "shared-wire",
+            "apiKeyGroupId": "work"
+        },
+        {
+            "model": "shared-wire--ccg-personal",
+            "upstreamModel": "shared-wire",
+            "apiKeyGroupId": "personal"
+        }
+    ]});
+    let router = Provider::with_id(
+        "router".to_string(),
+        "Router".to_string(),
+        json!({"codexRouting": {
+            "schemaVersion": 2,
+            "enabled": true,
+            "defaultRouteId": "grouped-route",
+            "routes": [{
+                "id": "grouped-route",
+                "targetProviderId": target.id,
+                "modelSelection": {"mode": "all"},
+                "authPolicy": {"source": "provider_config"},
+                "aliases": {
+                    "picker-work": "shared-wire--codex-key-qwen-work",
+                    "picker-personal": "shared-wire--ccg-personal"
+                }
+            }]
+        }}),
+        None,
+    );
+    let providers = HashMap::from([(target.id.clone(), target.clone())]);
+
+    let candidates = compile_codex_router_probe_candidates(&router, &providers)
+        .expect("compile candidates for both grouped models");
+    assert_eq!(candidates.len(), 2);
+    assert_ne!(
+        candidates[0].credential_fingerprint(),
+        candidates[1].credential_fingerprint()
+    );
+
+    for (visible, canonical) in [
+        ("picker-work", "shared-wire--codex-key-qwen-work"),
+        ("picker-personal", "shared-wire--ccg-personal"),
+    ] {
+        let candidate = candidates
+            .iter()
+            .find(|candidate| candidate.public_model == visible)
+            .expect("find route-visible model");
+        let direct = CodexThirdPartyRequestPolicy::compile_for_model(
+            &target,
+            Some(canonical),
+            Some("shared-wire"),
+        )
+        .expect("compile the canonical source model policy");
+        assert_eq!(
+            candidate.credential_fingerprint(),
+            direct.credential_fingerprint()
+        );
+        assert!(!candidate.request_policy_fingerprint().is_empty());
+        assert_eq!(candidate.logical_request_model(), visible);
+        let request = candidate
+            .prepare_request(
+                TransportKind::OpenAiResponses,
+                build_logical_probe_request(
+                    ProbeCase::BaselineJson,
+                    candidate.logical_request_model(),
+                    "grouped-probe",
+                ),
+            )
+            .expect("prepare without selecting the disabled public row for the shared wire ID");
+        assert_eq!(request.body["model"], "shared-wire");
+    }
+}
+
+#[test]
+fn rotating_group_probe_targets_stay_stable_through_provider_set_rebind() {
+    let transport = TransportKind::OpenAiResponses;
+    let wire_model = "shared-wire";
+    for (mode, public_model) in [
+        ("isolated", "shared-wire--codex-key-relay-work"),
+        ("round_robin", "shared-wire"),
+    ] {
+        let mut provider = codex_provider(
+            &format!(
+                "model = \"{public_model}\"\nmodel_provider = \"relay\"\n\
+                 [model_providers.relay]\nbase_url = \"https://relay.example/v1\"\n\
+                 wire_api = \"responses\"\n"
+            ),
+            "openai_responses",
+        );
+        provider.id = format!("provider-set-rotation-{mode}");
+        provider.settings_config["auth"] = json!({});
+        provider.settings_config["codexApiKeyGroupMode"] = json!(mode);
+        provider.settings_config["codexApiKeyGroups"] = json!([{
+            "id": "work",
+            "strategy": "round_robin",
+            "apiKeys": ["fixture-a", "fixture-b"],
+            "models": [wire_model]
+        }]);
+        let mut row = json!({"model": public_model, "upstreamModel": wire_model});
+        if mode == "isolated" {
+            row["apiKeyGroupId"] = json!("work");
+        }
+        provider.settings_config["modelCatalog"] = json!({"models": [row]});
+        crate::codex_multirouter::catalog::normalize_settings(&mut provider.settings_config);
+
+        let probe_target = |provider: &Provider| {
+            compile_provider_probe_candidate_for_model(
+                provider,
+                public_model.to_string(),
+                wire_model.to_string(),
+            )
+            .expect("compile probe candidate")
+            .target_key(transport)
+            .expect("build probe target")
+        };
+        let live_credential = || {
+            CodexThirdPartyRequestPolicy::compile_for_model(
+                &provider,
+                Some(public_model),
+                Some(wire_model),
+            )
+            .expect("compile live request policy")
+            .credential_fingerprint()
+            .to_string()
+        };
+
+        let target = probe_target(&provider);
+        assert_eq!(probe_target(&provider), target, "{mode}");
+        let record = ProtocolCompatibilityRecord::new(
+            target.clone(),
+            ProtocolCompatibilityProbeResult {
+                selected_transport: Some(transport),
+                readiness: ProbeReadiness::Verified,
+                branches: Vec::new(),
+            },
+            100,
+            200,
+        );
+        let mutation = plan_codex_provider_set(&provider, &[record], &HashMap::new(), 150)
+            .expect("verify probe record and rebind its profile");
+        let CodexProviderSetPersistence::Single {
+            provider: rebound, ..
+        } = mutation.persistence
+        else {
+            panic!("{mode} probe should verify one transport");
+        };
+        assert_eq!(mutation.profiles.len(), 1, "{mode}");
+        assert_eq!(
+            mutation.profiles[0].target,
+            probe_target(&rebound),
+            "{mode}"
+        );
+        assert_eq!(
+            mutation.profiles[0].target.credential_fingerprint, target.credential_fingerprint,
+            "{mode} rebinding should keep the verified credential"
+        );
+
+        let first = live_credential();
+        assert_eq!(first, target.credential_fingerprint, "{mode}");
+        assert_eq!(probe_target(&provider), target, "{mode}");
+        assert_ne!(live_credential(), first, "{mode} second live credential");
+        assert_eq!(live_credential(), first, "{mode} live rotation wraps");
+    }
 }

@@ -100,7 +100,7 @@ const legacyReauthStatus: ManagedAuthStatus = {
 
 beforeEach(() => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
-  mocks.authGetStatus.mockClear();
+  vi.clearAllMocks();
   mocks.authGetStatus.mockResolvedValue(loggedOutStatus);
   mocks.authStartLogin.mockResolvedValue(deviceCode);
   mocks.authPollForAccount.mockResolvedValue(null);
@@ -186,6 +186,60 @@ describe("useManagedAuth device flow", () => {
     expect(result.current.error).toBeNull();
     expect(result.current.hasAnyAccount).toBe(true);
     expect(mocks.authGetStatus).toHaveBeenCalledTimes(2);
+  });
+
+  it("waits for a slow OAuth poll before scheduling another request", async () => {
+    let resolvePoll: (value: null) => void = () => {};
+    mocks.authStartLogin.mockResolvedValue({ ...deviceCode, expires_in: 60 });
+    mocks.authPollForAccount.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolvePoll = resolve;
+        }),
+    );
+    const { result } = renderManagedAuth();
+
+    act(() => result.current.startAuth());
+    await waitFor(() =>
+      expect(mocks.authPollForAccount).toHaveBeenCalledOnce(),
+    );
+
+    await act(async () => vi.advanceTimersByTimeAsync(16_000));
+    expect(mocks.authPollForAccount).toHaveBeenCalledOnce();
+
+    await act(async () => resolvePoll(null));
+    await act(async () => vi.advanceTimersByTimeAsync(8_000));
+    expect(mocks.authPollForAccount).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not reopen the browser after login is cancelled during clipboard IPC", async () => {
+    let resolveCopy: () => void = () => {};
+    mocks.copyText.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveCopy = resolve;
+        }),
+    );
+    const { result } = renderManagedAuth();
+
+    act(() => result.current.startAuth());
+    await waitFor(() => expect(mocks.copyText).toHaveBeenCalledOnce());
+
+    act(() => result.current.cancelAuth());
+    await act(async () => resolveCopy());
+    expect(mocks.openExternal).not.toHaveBeenCalled();
+    expect(mocks.authPollForAccount).not.toHaveBeenCalled();
+  });
+
+  it("releases the failed device flow so the Retry action starts a fresh one", async () => {
+    mocks.authPollForAccount.mockRejectedValueOnce(new Error("invalid device"));
+    const { result } = renderManagedAuth();
+
+    act(() => result.current.startAuth());
+    await waitFor(() => expect(result.current.pollingState).toBe("error"));
+    act(() => result.current.retryAuth());
+
+    await waitFor(() => expect(mocks.authStartLogin).toHaveBeenCalledTimes(2));
   });
 
   it("upstream_codex_login_cancel notifies the backend for an active Codex flow", async () => {

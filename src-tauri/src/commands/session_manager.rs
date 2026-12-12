@@ -58,6 +58,18 @@ pub async fn list_sessions() -> Result<Vec<session_manager::SessionMeta>, String
     Ok(sessions)
 }
 
+/// Create an explicit Codex handover session from the selected thread.
+///
+/// The desktop bridge owns summary generation and creation of the fresh
+/// thread. This command only forwards the selected thread id and returns the
+/// bridge result to the renderer.
+#[tauri::command]
+pub async fn create_codex_session_handover(
+    thread_id: String,
+) -> Result<crate::codex_desktop::CodexSummarizeRestartResult, String> {
+    crate::codex_desktop::summarize_and_restart_codex_session(&thread_id).await
+}
+
 #[tauri::command]
 pub async fn export_codex_session_backup(
     target_path: String,

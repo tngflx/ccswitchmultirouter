@@ -141,22 +141,15 @@ fn open_router_log_writer(path: &Path) -> Option<RouterLogWriter> {
 }
 
 fn rotate_router_log(path: &Path) {
-    for index in (1..=MAX_ROTATED_ROUTER_LOGS).rev() {
-        let destination = rotated_router_log_path(path, index);
-        if index == MAX_ROTATED_ROUTER_LOGS {
-            let _ = fs::remove_file(&destination);
-        } else {
-            let source = rotated_router_log_path(path, index);
-            let next_destination = rotated_router_log_path(path, index + 1);
-            let _ = fs::rename(source, next_destination);
-        }
-    }
-    let first_backup = rotated_router_log_path(path, 1);
-    let _ = fs::rename(path, first_backup);
+    let _ = crate::rotation::rotate_with_backups(
+        path,
+        MAX_ROTATED_ROUTER_LOGS,
+        rotated_router_log_path,
+    );
 }
 
 fn rotated_router_log_path(path: &Path, index: usize) -> PathBuf {
-    PathBuf::from(format!("{}.{}", path.display(), index))
+    crate::rotation::suffixed_backup_path(path, index)
 }
 
 /// Credential markers that identify one whitespace-delimited log value as a

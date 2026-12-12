@@ -28,6 +28,18 @@ test("normal build, legacy cleanup, and release commands launch JavaScript direc
   }
 });
 
+test("the default development entrypoint does not schedule backend rebuilds", () => {
+  const { scripts } = JSON.parse(
+    readFileSync(path.join(repoRoot, "package.json"), "utf8"),
+  );
+  assert.equal(scripts.dev, "node scripts/dev-tauri-delayed.mjs --no-rebuild");
+  assert.equal(scripts["dev:delayed"], "node scripts/dev-tauri-delayed.mjs");
+  assert.equal(
+    scripts["dev:immediate"],
+    "node scripts/dev-tauri-delayed.mjs --delay 0",
+  );
+});
+
 for (const scriptName of [
   "local-build-pipeline.mjs",
   "watch-ccswitchmulti.mjs",

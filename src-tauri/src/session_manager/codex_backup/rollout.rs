@@ -161,6 +161,35 @@ pub(super) fn copy_rollout(
     }
 
     let mut reader = BufReader::with_capacity(READ_BUFFER_BYTES, input.take(limit));
+    let snapshot = copy_rollout_reader(&mut reader, output, session_id, allow_partial_tail)?;
+    if reader.get_ref().limit() != 0 {
+        return Err("The Codex rollout ended before the captured size.".into());
+    }
+    Ok(snapshot)
+}
+
+pub(super) fn copy_compressed_rollout(
+    input: impl Read,
+    output: &mut impl Write,
+    session_id: &str,
+    allow_partial_tail: bool,
+) -> Result<RolloutSnapshot, String> {
+    if !is_session_id(session_id) {
+        return Err("Invalid Codex chat ID.".into());
+    }
+
+    let decoder = zstd::stream::read::Decoder::new(input)
+        .map_err(|error| format!("Could not decompress the Codex rollout: {error}"))?;
+    let mut reader = BufReader::with_capacity(READ_BUFFER_BYTES, decoder);
+    copy_rollout_reader(&mut reader, output, session_id, allow_partial_tail)
+}
+
+fn copy_rollout_reader(
+    mut reader: &mut impl BufRead,
+    output: &mut impl Write,
+    session_id: &str,
+    allow_partial_tail: bool,
+) -> Result<RolloutSnapshot, String> {
     let mut record = Vec::new();
     read_record(&mut reader, &mut record)?;
     if !record.ends_with(b"\n") {
@@ -195,9 +224,6 @@ pub(super) fn copy_rollout(
         }
     }
 
-    if reader.get_ref().limit() != 0 {
-        return Err("The Codex rollout ended before the captured size.".into());
-    }
     Ok(RolloutSnapshot {
         header,
         size,

@@ -374,12 +374,6 @@ trait CodexRuntimeRefreshOperations {
     ) -> Result<paginated_history::PaginatedHistoryRepairOutcome, String>;
     async fn apply_ccsm_config(&mut self) -> Result<i64, String>;
     async fn launch_codex(&mut self) -> Result<(), String>;
-    /// 安装/探测 Codex renderer 兼容层。默认走真实 CDP 注入；测试可注入收敛序列。
-    async fn unlock_renderer_compatibility(
-        &mut self,
-    ) -> Result<crate::codex_desktop::CodexModelPickerUnlockResult, String> {
-        crate::codex_desktop::unlock_codex_model_picker().await
-    }
     async fn verify_fresh_runtime(
         &mut self,
         config_written_at_ms: i64,
@@ -1210,7 +1204,10 @@ impl CodexRuntimeRefreshOperations for SystemCodexRuntimeRefreshOperations<'_> {
     }
 
     async fn launch_codex(&mut self) -> Result<(), String> {
-        launch_codex_target(&self.launch_target)
+        let launch_target = self.launch_target.clone();
+        tokio::task::spawn_blocking(move || launch_codex_target(&launch_target))
+            .await
+            .map_err(|_| "codex_desktop_launch_task_failed".to_string())?
     }
 
     async fn verify_fresh_runtime(
@@ -1284,7 +1281,7 @@ impl CodexRuntimeRefreshOperations for SystemCodexRuntimeRefreshOperations<'_> {
                     } else {
                         return poll_renderer_compatibility(
                             CODEX_RENDERER_PATCH_READY_TIMEOUT,
-                            CodexRendererProbe { operations: self },
+                            CodexRendererProbe,
                         )
                         .await;
                     }
@@ -1300,32 +1297,27 @@ impl CodexRuntimeRefreshOperations for SystemCodexRuntimeRefreshOperations<'_> {
     }
 }
 
-/// 可注入的 renderer 兼容层探测接口，供 `poll_renderer_compatibility` 使用；
-/// 生产实现包装 `SystemCodexRuntimeRefreshOperations`，测试用 mock 提供收敛序列。
+/// Probe renderer compatibility while waiting for the patch to settle.
 trait RendererCompatibilityProbe {
     async fn probe(&mut self)
         -> Result<crate::codex_desktop::CodexModelPickerUnlockResult, String>;
 }
 
-/// 生产探测包装：把真实 CCSM 操作借用给轮询器，避免闭包捕获 `&mut self`
-/// 返回值借用外部状态的限制。
-struct CodexRendererProbe<'a, 'b> {
-    operations: &'a mut SystemCodexRuntimeRefreshOperations<'b>,
-}
+struct CodexRendererProbe;
 
-impl RendererCompatibilityProbe for CodexRendererProbe<'_, '_> {
+impl RendererCompatibilityProbe for CodexRendererProbe {
     async fn probe(
         &mut self,
     ) -> Result<crate::codex_desktop::CodexModelPickerUnlockResult, String> {
-        self.operations.unlock_renderer_compatibility().await
+        let discovery = crate::codex_desktop::discover_codex_page_targets().await;
+        crate::codex_desktop::repair_running_codex_model_picker(&discovery).await
     }
 }
 
 /// 轮询 renderer 兼容层，直到全 Provider 历史查询补丁真正收敛或超时。
 ///
-/// `unlock_codex_model_picker` 每次只读一份补丁快照；补丁通过 1.5s 定时注入逐步收敛，
-/// 单纯读取一次会在补丁尚未挂载时报 `codex_history_compatibility_not_ready`。这里在
-/// 收敛窗口内重复探测，收敛即判定 Ready，超时才降级为 CompletedWithWarnings。
+/// The compatibility patch can settle after the initial probe. Restrict the
+/// poll to discovered renderers because the refresh already attempted launch.
 async fn poll_renderer_compatibility<P>(
     timeout: Duration,
     mut probe: P,
