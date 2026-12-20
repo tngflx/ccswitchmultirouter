@@ -211,12 +211,16 @@ export interface RequestHealthCohorts {
 
 export interface RequestRuntimeCohort {
   requests: number | null;
+  attemptedRequests?: number | null;
+  upstreamAttempts?: number | null;
+  replayBytes?: number | null;
   upstreamSuccesses: number | null;
   upstream429s: number | null;
   upstreamResponses?: number | null;
   capacityEvents: number | null;
   admissionObservedRequests: number | null;
   queueWaitP95Ms: number | null;
+  admissionAcquisitions?: number | null;
   admissionReacquisitions: number | null;
 }
 

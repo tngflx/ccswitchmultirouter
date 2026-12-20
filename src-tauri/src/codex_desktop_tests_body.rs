@@ -124,7 +124,7 @@ fn codex_shutdown_requires_consistent_latest_heads_across_renderers() {
 }
 
 #[test]
-fn codex_shutdown_idle_evidence_rejects_unknown_or_empty_terminal_proof() {
+fn codex_shutdown_idle_evidence_accepts_a_verified_empty_inventory() {
     let targets = [("renderer", "socket")];
     let owners = vec![ProcessIdentity {
         pid: 42,
@@ -148,11 +148,11 @@ fn codex_shutdown_idle_evidence_rejects_unknown_or_empty_terminal_proof() {
         &[],
     )
     .expect("empty inventories remain complete");
-    assert!(!result.all_threads_terminal);
+    assert!(result.all_threads_terminal);
     assert_eq!(result.observed_threads, 0);
 
     let unknown = CodexShutdownRendererActivity {
-        complete: true,
+        complete: false,
         active: false,
         all_threads_terminal: true,
         pending_work: false,

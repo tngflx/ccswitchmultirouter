@@ -5525,6 +5525,46 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn reconnect_records_dns_once_and_ignores_ambiguous_delivery() {
+        let provider = crate::provider::Provider::with_id(
+            "stream-dns".into(),
+            "Stream fixture".into(),
+            json!({"base_url":"https://example.test"}),
+            None,
+        );
+        let router = Arc::new(crate::proxy::provider_router::ProviderRouter::new(
+            Arc::new(crate::database::Database::memory().unwrap()),
+        ));
+        let admission = CodexAdmissionRetryHandle::new_for_stream_test(
+            router.clone(),
+            &provider,
+            "codex",
+            "stream-session",
+            None,
+        );
+        let cooldown = router.codex_provider_cooldown(&provider).unwrap();
+        let (reconnector, calls) = scripted_reconnector(vec![
+            Err(ProxyError::ResponsePending("dns error".into())),
+            Err(ProxyError::ForwardFailed("dns error".into())),
+            Err(ProxyError::ForwardFailed("dns error".into())),
+        ]);
+        let reconnector = reconnector.with_codex_admission(Some(admission.clone()));
+        for (index, seconds) in [2, 4, 0].into_iter().enumerate() {
+            admission.reacquire_before_send().await.unwrap();
+            let attempt = StreamRetryAttempt {
+                trace_and_provider: None,
+                stage: "fixture",
+                attempt: index as u32 + 1,
+                dispatch_deadline: None,
+            };
+            assert!(reconnector.connect(attempt).await.is_err());
+            assert_eq!(cooldown.remaining(), Duration::from_secs(seconds));
+            tokio::time::advance(Duration::from_secs(seconds)).await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn transport_drop_before_content_retries_transparently() {
         let retry_body = [created(), text_delta("hello"), completed()].concat();
         let (reconnector, calls) =

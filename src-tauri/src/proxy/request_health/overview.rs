@@ -111,6 +111,7 @@ struct RuntimeCohort {
     capacity_events: Option<u64>,
     admission_observed_requests: Option<u64>,
     queue_wait_p95_ms: Option<u64>,
+    admission_acquisitions: Option<u64>,
     admission_reacquisitions: Option<u64>,
 }
 
@@ -174,6 +175,10 @@ fn project_runtime(source: runtime::RequestRuntimeSnapshot) -> (RuntimeSnapshot,
             add_observed(&mut cohort.admission_observed_requests, Some(1));
             waits[index].push(wait);
         }
+        add_observed(
+            &mut cohort.admission_acquisitions,
+            record.admission_acquisitions,
+        );
         if record.is_subagent == Some(true) {
             observe_runtime_context(&mut context, record);
         }
@@ -799,6 +804,7 @@ mod tests {
         assert_eq!(cohort.capacity_events, None);
         assert_eq!(cohort.admission_observed_requests, Some(1));
         assert_eq!(cohort.queue_wait_p95_ms, Some(0));
+        assert_eq!(cohort.admission_acquisitions, Some(1));
         assert_eq!(cohort.admission_reacquisitions, Some(0));
         assert_eq!(context.marked_children, 2);
         assert_eq!(context.scope_observed_requests, Some(1));

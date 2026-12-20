@@ -5477,8 +5477,7 @@
       "noExhaustedRecovery": "自動復旧の試行回数を使い切った記録がありません。",
       "shutdownInProgress": "Windows はすでにシャットダウン処理中です。",
       "shutdownAbandoned": "Windows はシャットダウン要求を受け付けましたが、シャットダウンは進行しませんでした。再度有効にできます。",
-      "windowsSessionUnknown": "Windows のセッションを確認できませんでした。",
-      "noObservedSessions": "アイドルシャットダウンの対象となる Codex スレッドを確認できません。"
+      "windowsSessionUnknown": "Windows のセッションを確認できませんでした。"
     }
   },
   "cockpitDashboard": {
@@ -5533,6 +5532,7 @@
       "upstreamSuccesses": "HTTP 2xx レスポンス",
       "replayBytes": "再送バイト数",
       "queueWaitP95": "キュー待機 p95",
+      "admissionAcquisitions": "受付枠の取得回数",
       "admissionReacquisitions": "受付枠の再取得回数",
       "markedChildren": "子エージェント識別済みリクエスト",
       "scopeObservedRequests": "スコープ確認済みリクエスト",

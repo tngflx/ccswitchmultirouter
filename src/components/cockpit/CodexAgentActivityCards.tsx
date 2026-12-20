@@ -231,6 +231,10 @@ export function CodexSubAgentActivityCard({
                       }),
                 ],
                 [
+                  t("cockpitDashboard.agentActivity.admissionAcquisitions"),
+                  metric(subAgentCohort.admissionAcquisitions),
+                ],
+                [
                   t("cockpitDashboard.agentActivity.admissionReacquisitions"),
                   metric(subAgentCohort.admissionReacquisitions),
                 ],

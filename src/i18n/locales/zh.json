@@ -5477,8 +5477,7 @@
       "noExhaustedRecovery": "尚未记录自动恢复机会用尽的情况。",
       "shutdownInProgress": "Windows 正在关机。",
       "shutdownAbandoned": "Windows 已接受关机请求，但关机未继续。可以重新启用自动关机。",
-      "windowsSessionUnknown": "无法确认 Windows 会话。",
-      "noObservedSessions": "没有可用于空闲关机的已观察 Codex 会话。"
+      "windowsSessionUnknown": "无法确认 Windows 会话。"
     }
   },
   "cockpitDashboard": {
@@ -5533,6 +5532,7 @@
       "upstreamSuccesses": "HTTP 2xx 响应",
       "replayBytes": "重放字节数",
       "queueWaitP95": "排队等待 p95",
+      "admissionAcquisitions": "准入获取次数",
       "admissionReacquisitions": "重新获取准入次数",
       "markedChildren": "已标记子代理请求",
       "scopeObservedRequests": "已检查作用域的请求",

@@ -59,7 +59,6 @@ enum Blocker {
     ShutdownAbandoned,
     WindowsSessionUnknown,
     ActivityChanged,
-    NoObservedSessions,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -576,9 +575,6 @@ async fn sample_evidence_with_handoff(
         )
         .map_err(|blocker| vec![blocker])?;
     } else {
-        if desktop.observed_threads == 0 {
-            return Err(vec![Blocker::NoObservedSessions]);
-        }
         if desktop.active || desktop.pending_work {
             return Err(vec![Blocker::RunningSessions]);
         }

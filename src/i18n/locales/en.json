@@ -5477,8 +5477,7 @@
       "noExhaustedRecovery": "No exhausted automatic recovery attempt has been recorded.",
       "shutdownInProgress": "Windows shutdown is already in progress.",
       "shutdownAbandoned": "Windows accepted the shutdown request, but shutdown did not proceed. You can arm shutdown again.",
-      "windowsSessionUnknown": "The Windows session could not be verified.",
-      "noObservedSessions": "No observed Codex session is available for idle shutdown."
+      "windowsSessionUnknown": "The Windows session could not be verified."
     }
   },
   "cockpitDashboard": {
@@ -5533,6 +5532,7 @@
       "upstreamSuccesses": "HTTP 2xx responses",
       "replayBytes": "Replay bytes",
       "queueWaitP95": "Queue wait p95",
+      "admissionAcquisitions": "Admission acquisitions",
       "admissionReacquisitions": "Admission reacquisitions",
       "markedChildren": "Marked child requests",
       "scopeObservedRequests": "Requests with scope checks",

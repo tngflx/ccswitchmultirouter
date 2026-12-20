@@ -129,7 +129,10 @@ fn subagent_history_rehydration_is_disabled_at_the_forwarding_boundary() {
     assert!(!should_restore_codex_chat_history(&headers, &child));
     let mut identified_child = child.clone();
     identified_child["client_metadata"]["thread_id"] = json!("child-thread");
-    assert!(should_restore_codex_chat_history(&headers, &identified_child));
+    assert!(should_restore_codex_chat_history(
+        &headers,
+        &identified_child
+    ));
     assert!(should_restore_codex_chat_history(
         &HeaderMap::new(),
         &json!({"previous_response_id": "parent-response", "input": []})
@@ -4938,7 +4941,7 @@ async fn managed_replay_auth_off_during_refresh_prevents_dispatch() {
         }
     });
     assert!(matches!(
-        prepare_stream_replay_headers(HeaderMap::new(), Some(&auth), || 0).await,
+        prepare_stream_replay_headers(HeaderMap::new(), Some(&auth), None, || 0).await,
         Err(ProxyError::InvalidRequest(_))
     ));
     assert_eq!(refreshes.load(Ordering::SeqCst), 0);
@@ -4946,10 +4949,11 @@ async fn managed_replay_auth_off_during_refresh_prevents_dispatch() {
         let budget = Arc::clone(&budget);
         let dispatches = Arc::clone(&dispatches);
         async move {
-            let _headers = prepare_stream_replay_headers(HeaderMap::new(), Some(&auth), || {
-                budget.load(Ordering::SeqCst)
-            })
-            .await?;
+            let _headers =
+                prepare_stream_replay_headers(HeaderMap::new(), Some(&auth), None, || {
+                    budget.load(Ordering::SeqCst)
+                })
+                .await?;
             dispatches.fetch_add(1, Ordering::SeqCst);
             Ok::<_, ProxyError>(())
         }
@@ -4963,6 +4967,36 @@ async fn managed_replay_auth_off_during_refresh_prevents_dispatch() {
     ));
     assert_eq!(refreshes.load(Ordering::SeqCst), 1);
     assert_eq!(dispatches.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn managed_replay_auth_rechecks_dns_cooldown_and_retry_switch_after_refresh() {
+    let provider = admission_test_provider();
+    let router = Arc::new(ProviderRouter::new(Arc::new(Database::memory().unwrap())));
+    let admission = CodexAdmissionRetryHandle::new(router.clone(), &provider, "codex", None);
+    admission.reacquire_before_send().await.unwrap();
+    let cooldown = router.codex_provider_cooldown(&provider).unwrap();
+    let auth = managed_replay_auth_for_account("fixture".to_string(), move |_| {
+        let cooldown = cooldown.clone();
+        async move {
+            cooldown.extend_dns_failure();
+            Ok(ManagedReplayCredentials {
+                access_token: "<redacted>".to_string(),
+                workspace_id: None,
+            })
+        }
+    });
+    let budget = std::cell::Cell::new(1);
+    let replay =
+        prepare_stream_replay_headers(HeaderMap::new(), Some(&auth), Some(&admission), || {
+            budget.get()
+        });
+    tokio::pin!(replay);
+    assert!(futures::poll!(replay.as_mut()).is_pending());
+    assert_eq!(router.codex_admission_snapshot().await.active, 0);
+    budget.set(0);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(matches!(replay.await, Err(ProxyError::InvalidRequest(_))));
 }
 
 #[test]
@@ -9588,6 +9622,58 @@ async fn http_gateway_concurrency_limit_does_not_replay_and_extends_cooldown() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn hosted_tool_dns_failure_delays_dispatch_and_prevents_turn_replay() {
+    use crate::proxy::providers::hosted_tools::web_search::HostedWebSearchConfig;
+
+    let provider = admission_test_provider();
+    let router = Arc::new(ProviderRouter::new(Arc::new(Database::memory().unwrap())));
+    let admission = CodexAdmissionRetryHandle::new(router.clone(), &provider, "codex", None);
+    admission.reacquire_before_send().await.unwrap();
+    let cooldown = router.codex_provider_cooldown(&provider).unwrap();
+    cooldown.extend(Duration::from_secs(3));
+    let sends = std::cell::Cell::new(0);
+    let initial = retry_policy_fixture_response(
+        StatusCode::OK,
+        None,
+        br#"{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"call_test","type":"function","function":{"name":"web_search","arguments":"{}"}}]}}]}"#,
+    );
+    let mut request = json!({"messages":[]});
+    let config = HostedToolLoopConfig {
+        web_search: Some(HostedWebSearchConfig::default()),
+        image_generation: None,
+    };
+    let client = Err("offline fixture".to_string());
+    let turn = run_hosted_tool_chat_loop(
+        initial,
+        &mut request,
+        &config,
+        &client,
+        |_| {
+            send_with_codex_provider_cooldown(Some(&cooldown), Some(&admission), || {
+                sends.set(sends.get() + 1);
+                std::future::ready(Err(ProxyError::ForwardFailed("dns error".into())))
+            })
+        },
+        None,
+        false,
+        None,
+        "fixture",
+        "model",
+        "provider",
+        false,
+    );
+    tokio::pin!(turn);
+    assert!(futures::poll!(turn.as_mut()).is_pending());
+    assert_eq!(sends.get(), 0);
+    assert_eq!(router.codex_admission_snapshot().await.active, 0);
+    tokio::time::advance(Duration::from_secs(3)).await;
+    let error = turn.await.err().expect("continuation failed");
+    assert!(is_terminal_outcome_forward_error(&error));
+    assert_eq!(sends.get(), 1);
+    assert_eq!(cooldown.remaining(), Duration::from_secs(2));
+}
+
+#[tokio::test(start_paused = true)]
 async fn codex_late_send_cooldown_observes_429_with_retained_admission() {
     let provider = admission_test_provider();
     let router = Arc::new(ProviderRouter::new(Arc::new(Database::memory().unwrap())));
@@ -9809,6 +9895,73 @@ async fn codex_capacity_retry_reacquires_admission_before_resending() {
     assert_eq!(sends, 1, "retry must reacquire before another send");
     let _ = release_tx.send(());
     competitor.await.expect("competitor released permit");
+}
+
+#[tokio::test(start_paused = true)]
+async fn upstream_transport_retry_records_dns_on_disabled_and_exhausted_sends() {
+    for retry_enabled in [false, true] {
+        let provider = admission_test_provider();
+        let router = Arc::new(ProviderRouter::new(Arc::new(Database::memory().unwrap())));
+        let admission = CodexAdmissionRetryHandle::new(router.clone(), &provider, "codex", None);
+        let mut sends = 0;
+        let attempts = if retry_enabled {
+            UPSTREAM_TRANSPORT_RETRY_LIMIT + 1
+        } else {
+            1
+        };
+        let result = send_upstream_request_with_transport_retry_admission(
+            "test",
+            retry_enabled,
+            Some(admission),
+            || {
+                sends += 1;
+                let detail = if sends == attempts {
+                    "DNS error (os error 11001)"
+                } else {
+                    "connection refused"
+                };
+                std::future::ready(Err(ProxyError::ForwardFailed(detail.into())))
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(ProxyError::ForwardFailed(_))));
+        assert_eq!(sends, attempts);
+        let cooldown = router.codex_provider_cooldown(&provider).unwrap();
+        assert_eq!(cooldown.remaining(), Duration::from_secs(2));
+        let sibling_sends = std::cell::Cell::new(0);
+        let sibling = cooldown_fixture_send(
+            CodexAdmissionRetryHandle::new(router.clone(), &provider, "codex", None),
+            StatusCode::OK,
+            None,
+            &sibling_sends,
+        );
+        tokio::pin!(sibling);
+        assert!(futures::poll!(sibling.as_mut()).is_pending());
+        assert_eq!(router.codex_admission_snapshot().await.active, 0);
+        tokio::time::advance(Duration::from_millis(1999)).await;
+        assert!(futures::poll!(sibling.as_mut()).is_pending());
+        assert_eq!(sibling_sends.get(), 0);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(sibling.await.unwrap().status(), StatusCode::OK);
+        assert_eq!(sibling_sends.get(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn upstream_transport_retry_pending_dns_text_never_cools_or_replays() {
+    let provider = admission_test_provider();
+    let router = Arc::new(ProviderRouter::new(Arc::new(Database::memory().unwrap())));
+    let admission = CodexAdmissionRetryHandle::new(router.clone(), &provider, "codex", None);
+    let mut sends = 0;
+    let result =
+        send_upstream_request_with_transport_retry_admission("test", true, Some(admission), || {
+            sends += 1;
+            std::future::ready(Err(ProxyError::ResponsePending("dns error".into())))
+        })
+        .await;
+    assert!(matches!(result, Err(ProxyError::ResponsePending(_))));
+    assert_eq!(sends, 1);
+    assert_eq!(router.codex_admission_snapshot().await.cooling_routes, 0);
 }
 
 #[tokio::test(start_paused = true)]

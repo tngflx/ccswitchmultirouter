@@ -54,6 +54,7 @@ const overview = {
         capacityEvents: 0,
         admissionObservedRequests: 4,
         queueWaitP95Ms: 0,
+        admissionAcquisitions: 4,
         admissionReacquisitions: 2,
       },
     },
@@ -99,8 +100,11 @@ describe("CodexSubAgentActivityCard", () => {
       screen.getByText("cockpitDashboard.agentActivity.disabled"),
     ).toBeVisible();
     expect(metricValue("requests")).toHaveTextContent("4");
-    expect(metricValue("attemptsPerRequest")).toHaveTextContent("1.50");
-    expect(metricValue("rateLimitedCapacity")).toHaveTextContent("0 / 0");
+    expect(metricValue("upstreamSuccesses")).toHaveTextContent("4");
+    expect(metricValue("observedRateLimited")).toHaveTextContent("0 / 4");
+    expect(metricValue("capacityEvents")).toHaveTextContent("0");
+    expect(metricValue("admissionAcquisitions")).toHaveTextContent("4");
+    expect(metricValue("admissionReacquisitions")).toHaveTextContent("2");
     expect(metricValue("restoredItems")).toHaveTextContent("0");
     expect(metricValue("tasksForwarded")).toHaveTextContent(
       "cockpitDashboard.metricUnavailable",
@@ -112,6 +116,57 @@ describe("CodexSubAgentActivityCard", () => {
       screen.queryByText("cockpitDashboard.agentActivity.started"),
     ).toBeNull();
   });
+
+  it("shows observed response counts and independent transport counters", () => {
+    mount(activity, {
+      ...overview,
+      runtime: {
+        ...overview.runtime!,
+        cohorts: {
+          ...overview.runtime!.cohorts,
+          subAgent: {
+            ...overview.runtime!.cohorts.subAgent,
+            upstreamSuccesses: 5,
+            upstream429s: 2,
+            upstreamResponses: 7,
+            capacityEvents: 3,
+            admissionAcquisitions: 8,
+            admissionReacquisitions: 6,
+          },
+        },
+      },
+    });
+
+    expect(metricValue("requests")).toHaveTextContent(/^4$/);
+    expect(metricValue("upstreamSuccesses")).toHaveTextContent(/^5$/);
+    expect(metricValue("observedRateLimited")).toHaveTextContent(/^2 \/ 7$/);
+    expect(metricValue("capacityEvents")).toHaveTextContent(/^3$/);
+    expect(metricValue("admissionAcquisitions")).toHaveTextContent(/^8$/);
+    expect(metricValue("admissionReacquisitions")).toHaveTextContent(/^6$/);
+  });
+
+  it.each([undefined, null, 0])(
+    "keeps the observed rate-limit ratio unavailable with %s responses",
+    (upstreamResponses) => {
+      mount(activity, {
+        ...overview,
+        runtime: {
+          ...overview.runtime!,
+          cohorts: {
+            ...overview.runtime!.cohorts,
+            subAgent: {
+              ...overview.runtime!.cohorts.subAgent,
+              upstreamResponses,
+            },
+          },
+        },
+      });
+
+      expect(metricValue("observedRateLimited")).toHaveTextContent(
+        "cockpitDashboard.metricUnavailable",
+      );
+    },
+  );
 
   it("keeps absent and empty telemetry unavailable", () => {
     const view = mount(activity);

@@ -5478,8 +5478,7 @@
       "noExhaustedRecovery": "尚未記錄自動復原機會用盡的情況。",
       "shutdownInProgress": "Windows 正在關機。",
       "shutdownAbandoned": "Windows 已接受關機要求，但關機未繼續。可以重新啟用自動關機。",
-      "windowsSessionUnknown": "無法確認 Windows 工作階段。",
-      "noObservedSessions": "找不到可供閒置關機使用的 Codex 執行緒。"
+      "windowsSessionUnknown": "無法確認 Windows 工作階段。"
     }
   },
   "cockpitDashboard": {
@@ -5534,6 +5533,7 @@
       "upstreamSuccesses": "HTTP 2xx 回應",
       "replayBytes": "重播位元組數",
       "queueWaitP95": "佇列等待 p95",
+      "admissionAcquisitions": "准入取得次數",
       "admissionReacquisitions": "重新取得准入次數",
       "markedChildren": "已標記子代理請求",
       "scopeObservedRequests": "已檢查範圍的請求",

@@ -135,6 +135,13 @@ impl CodexProviderCooldown {
             .unwrap_or(Duration::MAX)
     }
 
+    fn has_recent_dns_failure(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.last_dns_at.is_some_and(|last| {
+            self.epoch.elapsed().saturating_sub(last) <= CODEX_PROVIDER_DNS_ESCALATION_WINDOW
+        })
+    }
+
     pub(super) async fn wait(&self) {
         loop {
             let remaining = self.remaining();
@@ -396,9 +403,15 @@ impl ProviderRouter {
         // Keep active request identities even before a 429, so every dispatched
         // request has a reserved slot for recording its response. Never evict an
         // active deadline or fall back to blocking unrelated providers.
-        cooldowns.retain(|_, cooldown| {
+        let active = |cooldown: &Arc<CodexProviderCooldown>| {
             Arc::strong_count(cooldown) > 1 || !cooldown.remaining().is_zero()
-        });
+        };
+        // Switching targets between retries must not reset a DNS streak.
+        cooldowns.retain(|_, cooldown| active(cooldown) || cooldown.has_recent_dns_failure());
+        if cooldowns.len() >= MAX_CODEX_PROVIDER_COOLDOWNS {
+            // Idle streaks cannot prevent a new provider from acquiring a slot.
+            cooldowns.retain(|_, cooldown| active(cooldown));
+        }
         if cooldowns.len() >= MAX_CODEX_PROVIDER_COOLDOWNS {
             return Err(ProxyError::RequestHealthBlocked(
                 "Codex provider cooldown capacity reached; retry after active requests or cooldowns finish"
@@ -1014,6 +1027,32 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn dns_streak_survives_target_switch_until_the_window_expires() {
+        let router = ProviderRouter::new(Arc::new(Database::memory().unwrap()));
+        let provider = codex_target("dns-revisit", 1);
+        let unrelated = codex_target("dns-other", 1);
+        for seconds in [2, 4, 8, 16, 30, 30] {
+            let delay = router.note_codex_provider_dns_failure(&provider).unwrap();
+            assert_eq!(delay, Duration::from_secs(seconds));
+            tokio::time::advance(delay).await;
+            assert!(router
+                .codex_provider_cooldown(&unrelated)
+                .unwrap()
+                .remaining()
+                .is_zero());
+        }
+        tokio::time::advance(Duration::from_secs(31)).await;
+        let _fresh = router
+            .codex_provider_cooldown(&codex_target("dns-fresh", 1))
+            .unwrap();
+        assert_eq!(router.codex_provider_cooldowns.lock().unwrap().len(), 1);
+        assert_eq!(
+            router.note_codex_provider_dns_failure(&provider).unwrap(),
+            Duration::from_secs(2)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn dns_cooldown_isolated_and_does_not_downgrade_capacity() {
         use crate::provider::{CodexTrafficPolicy, ProviderMeta};
 
@@ -1118,9 +1157,26 @@ mod tests {
             router.codex_provider_cooldown(&extra),
             Err(ProxyError::RequestHealthBlocked(_))
         ));
+        // A full registry can reclaim expired DNS history but never a live slot.
+        let idle = active.pop().unwrap();
+        let delay = idle.extend_dns_failure();
+        drop(idle);
+        assert!(matches!(
+            router.codex_provider_cooldown(&extra),
+            Err(ProxyError::RequestHealthBlocked(_))
+        ));
+        tokio::time::advance(delay).await;
+        let replacement = router.codex_provider_cooldown(&extra).unwrap();
+        assert_eq!(
+            router.codex_provider_cooldowns.lock().unwrap().len(),
+            MAX_CODEX_PROVIDER_COOLDOWNS
+        );
+        drop(replacement);
         active[0].extend(Duration::from_secs(10));
         drop(active);
-        let extra_cooldown = router.codex_provider_cooldown(&extra).unwrap();
+        let extra_cooldown = router
+            .codex_provider_cooldown(&codex_target("another", 0))
+            .unwrap();
         assert_eq!(router.codex_provider_cooldowns.lock().unwrap().len(), 2);
         let original = router
             .codex_provider_cooldown(&codex_target("target-0", 0))

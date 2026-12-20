@@ -206,12 +206,16 @@ fn ensure_stream_replay_enabled(retry_budget: u32) -> Result<(), ProxyError> {
 async fn prepare_stream_replay_headers(
     headers: http::HeaderMap,
     auth: Option<&ManagedReplayAuth>,
+    admission: Option<&CodexAdmissionRetryHandle>,
     current_retry_budget: impl Fn() -> u32,
 ) -> Result<http::HeaderMap, ProxyError> {
     ensure_stream_replay_enabled(current_retry_budget())?;
     let headers = refresh_managed_replay_headers(headers, auth).await?;
-    // Token refresh can await network I/O. Recheck the user's current policy
-    // after that wait, immediately before the reconnect dispatch.
+    // A sibling can start a cooldown while credentials are refreshing.
+    if let (Some(_), Some(admission)) = (auth, admission) {
+        ensure_stream_replay_enabled(current_retry_budget())?;
+        admission.reacquire_before_send().await?;
+    }
     ensure_stream_replay_enabled(current_retry_budget())?;
     Ok(headers)
 }
@@ -5239,6 +5243,7 @@ impl RequestForwarder {
                         let url = url.clone();
                         let method = method.clone();
                         let replay_auth = managed_replay_auth.clone();
+                        let replay_admission = admission_retry.clone();
                         let replay_trace = codex_trace_id.clone();
                         Box::new(move |retry_attempt| {
                             let url = url.clone();
@@ -5246,11 +5251,13 @@ impl RequestForwarder {
                             let headers = replay_headers.clone();
                             let body = replay_payload.replay_body();
                             let replay_auth = replay_auth.clone();
+                            let replay_admission = replay_admission.clone();
                             let replay_trace = replay_trace.clone();
                             Box::pin(async move {
                                 let headers = prepare_stream_replay_headers(
                                     headers,
                                     replay_auth.as_ref(),
+                                    replay_admission.as_deref(),
                                     || {
                                         crate::settings::get_settings().stream_retry_budget(
                                             super::providers::streaming_retry::STREAM_MAX_RETRIES,
@@ -5271,6 +5278,10 @@ impl RequestForwarder {
                                     ),
                                 )?;
                                 retry_attempt.begin_dispatch("reqwest")?;
+                                let body_len = body.len();
+                                if let Some(trace) = replay_trace.as_deref() {
+                                    super::request_health::runtime::dispatched(trace, body_len);
+                                }
                                 let response = request
                                     .body(body)
                                     .send()
@@ -5292,6 +5303,7 @@ impl RequestForwarder {
                         let extensions = extensions.clone();
                         let upstream_proxy_url = upstream_proxy_url.clone();
                         let replay_auth = managed_replay_auth.clone();
+                        let replay_admission = admission_retry.clone();
                         let replay_trace = codex_trace_id.clone();
                         Box::new(move |retry_attempt| {
                             let url = url.clone();
@@ -5302,6 +5314,7 @@ impl RequestForwarder {
                             let body = replay_payload.replay_body();
                             let upstream_proxy_url = upstream_proxy_url.clone();
                             let replay_auth = replay_auth.clone();
+                            let replay_admission = replay_admission.clone();
                             let replay_trace = replay_trace.clone();
                             Box::pin(async move {
                                 let uri: http::Uri = url.parse().map_err(|e| {
@@ -5312,6 +5325,7 @@ impl RequestForwarder {
                                 let headers = prepare_stream_replay_headers(
                                     headers,
                                     replay_auth.as_ref(),
+                                    replay_admission.as_deref(),
                                     || {
                                         crate::settings::get_settings().stream_retry_budget(
                                             super::providers::streaming_retry::STREAM_MAX_RETRIES,
@@ -5852,7 +5866,7 @@ impl RequestForwarder {
                             }
                             let response = send_with_codex_provider_cooldown(
                                 cooldown.as_deref(),
-                                admission.as_ref(),
+                                admission.as_deref(),
                                 || {
                                     send_forwarder_upstream_request(
                                         method,
@@ -5958,6 +5972,8 @@ impl RequestForwarder {
                             let trace_id = codex_trace_id.clone();
                             let session_id = self.session_id.clone();
                             let provider_id = provider.id.clone();
+                            let cooldown = reconnect_cooldown.as_deref();
+                            let admission = admission_retry.as_deref();
                             async move {
                                 let body_bytes = body_bytes?;
                                 let body_len = body_bytes.len();
@@ -5972,8 +5988,10 @@ impl RequestForwarder {
                                         ],
                                     );
                                 }
-                                let send = send_upstream_request(headers, body_bytes.into());
-                                send.await
+                                send_with_codex_provider_cooldown(cooldown, admission, || {
+                                    send_upstream_request(headers, body_bytes.into())
+                                })
+                                .await
                             }
                         },
                         codex_trace_id.as_deref(),
@@ -9108,7 +9126,15 @@ where
         }
 
         loop_executed = true;
-        response = send_chat_request(chat_request).await?;
+        // Failover would restart the original turn after tools have already run.
+        response = send_chat_request(chat_request)
+            .await
+            .map_err(|error| match error {
+                ProxyError::ForwardFailed(detail) => ProxyError::ResponsePending(format!(
+                    "Hosted tool ran but its continuation could not connect: {detail}"
+                )),
+                other => other,
+            })?;
     }
 
     unreachable!("hosted tool loop always returns inside bounded iteration")
@@ -9409,32 +9435,32 @@ fn observe_codex_provider_cooldown(
     }
 }
 
-// Honor and observe the same deadline for late sends, including reconnects.
+// Hosted continuations send once, without replaying completed tool calls.
 async fn send_with_codex_provider_cooldown<F, Fut>(
     cooldown: Option<&CodexProviderCooldown>,
-    admission: Option<&Arc<CodexAdmissionRetryHandle>>,
+    admission: Option<&CodexAdmissionRetryHandle>,
     send: F,
 ) -> Result<ProxyResponse, ProxyError>
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<ProxyResponse, ProxyError>>,
 {
-    if let Some(cooldown) = cooldown {
+    if let Some(admission) = admission {
+        admission.reacquire_before_send().await?;
+    } else if let Some(cooldown) = cooldown {
         cooldown.wait().await;
     }
-    let response = match send().await {
-        Ok(response) => response,
-        Err(error) => {
-            if is_dns_resolution_failure(&error) {
-                if let Some(admission) = admission {
-                    admission.note_dns_resolution_failure();
-                }
+    let result = send().await;
+    if let Some(cooldown) = cooldown {
+        match &result {
+            Ok(response) => observe_codex_provider_cooldown(Some(cooldown), response),
+            Err(error) if is_dns_resolution_failure(error) => {
+                cooldown.extend_dns_failure();
             }
-            return Err(error);
+            Err(_) => {}
         }
-    };
-    observe_codex_provider_cooldown(cooldown, &response);
-    Ok(response)
+    }
+    result
 }
 
 async fn send_upstream_request_with_transport_retry_admission<F, Fut>(

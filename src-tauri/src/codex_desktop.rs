@@ -3126,10 +3126,10 @@ fn merge_codex_shutdown_renderer_activity(
     }
     result.observed_threads = thread_heads.len();
     let reported_observed_threads = observed_threads.unwrap_or(0);
-    let reported_all_threads_terminal = all_threads_terminal.unwrap_or(0) != 0;
+    let reported_all_threads_terminal =
+        reported_observed_threads == 0 || all_threads_terminal.unwrap_or(0) != 0;
     let reported_terminal_failures = terminal_failures.unwrap_or(0);
     if reported_observed_threads != result.observed_threads
-        || (reported_all_threads_terminal && reported_observed_threads == 0)
         || reported_terminal_failures > reported_observed_threads
     {
         result.complete = false;
