@@ -1,118 +1,111 @@
 name: CI
 
 on:
-  pull_request:
-    branches: [main]
-  push:
-    branches: [main]
-  # Dispatch on main for full validation after a docs-only or canceled run.
   workflow_dispatch:
+    inputs:
+      commit:
+        description: Full SHA of the locally tested main commit
+        required: true
+        type: string
+
+permissions:
+  contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.ref }}-${{ github.sha }}-${{ inputs.commit == github.sha }}
+  cancel-in-progress: false
 
 jobs:
   scope:
     name: Change Scope
     runs-on: ubuntu-latest
-    outputs:
-      scope: ${{ steps.changes.outputs.scope }}
     steps:
-      - name: Checkout complete history
+      - name: Verify the requested default main commit
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          EVENT_REF: ${{ github.ref }}
+          EVENT_SHA: ${{ github.sha }}
+          REQUESTED_SHA: ${{ inputs.commit }}
+        run: |
+          if [[ "$EVENT_NAME" != workflow_dispatch || "$DEFAULT_BRANCH" != main || "$EVENT_REF" != refs/heads/main ]]; then
+            echo "::error::Dispatch CI on the repository's default main branch."
+            exit 1
+          fi
+          if [[ ! "$REQUESTED_SHA" =~ ^[0-9a-f]{40}$ || "$REQUESTED_SHA" != "$EVENT_SHA" ]]; then
+            echo "::error::Use the full locally tested SHA of the selected main commit."
+            exit 1
+          fi
+
+      - name: Checkout
         uses: actions/checkout@v6
         with:
-          fetch-depth: 0
+          ref: ${{ github.sha }}
 
       - name: Test change classification and CI gates
         run: python3 -B -m unittest discover -s scripts/ci -p 'test_*.py'
 
-      - name: Classify changed files
-        id: changes
-        run: python3 -B scripts/ci/changed_files.py
-
   frontend:
     name: Frontend Checks
     needs: scope
-    # Keep the required check successful, with a lightweight gate for docs only.
-    if: ${{ always() }}
+    if: ${{ needs.scope.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
-      - name: Require successful change classification
-        env:
-          SCOPE_RESULT: ${{ needs.scope.result }}
-          CHANGE_SCOPE: ${{ needs.scope.outputs.scope }}
-        run: |
-          test "$SCOPE_RESULT" = success
-          if [ "$CHANGE_SCOPE" = docs ]; then
-            echo "Documentation-only change: frontend checks are satisfied without building."
-          fi
-
       - name: Checkout
-        if: needs.scope.outputs.scope != 'docs'
         uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
 
       - name: Setup Node.js
-        if: needs.scope.outputs.scope != 'docs'
         uses: actions/setup-node@v6
         with:
           node-version-file: .node-version
 
       - name: Setup repository pnpm
-        if: needs.scope.outputs.scope != 'docs'
         uses: pnpm/action-setup@v6
         with:
           cache: true
 
       - name: Install dependencies
-        if: needs.scope.outputs.scope != 'docs'
         run: pnpm install --frozen-lockfile
 
       - name: Verify vendored Tao dependency
-        if: needs.scope.outputs.scope != 'docs'
         run: node --test scripts/check-vendored-tao.node-test.mjs
 
       - name: Verify the release tooling
-        if: needs.scope.outputs.scope != 'docs'
         run: >-
           node --test scripts/ci/release-preflight.node-test.mjs
           scripts/ci/release-signing.node-test.mjs
           scripts/ci/release-updater-manifest.node-test.mjs
 
       - name: Verify owner remote assets
-        if: needs.scope.outputs.scope != 'docs'
         run: pnpm remote:assets:check
 
       - name: TypeScript type check
-        if: needs.scope.outputs.scope != 'docs'
         run: pnpm typecheck
 
       - name: Check formatting
-        if: needs.scope.outputs.scope != 'docs'
         run: pnpm format:check
 
       - name: Verified test runner regression checks
-        if: needs.scope.outputs.scope != 'docs'
         run: pnpm test:runner
 
       - name: Unit tests and catalog authority checks
-        if: needs.scope.outputs.scope != 'docs'
         run: pnpm catalog:verify --with-unit-suite
 
       - name: Offline Responses contract checks
-        if: needs.scope.outputs.scope != 'docs'
         run: |
           pnpm contract:check
           pnpm contract:test
 
       - name: Synthetic canary parser tests
-        if: needs.scope.outputs.scope != 'docs'
         run: python -m unittest discover -s scripts/tests -p test_hosted_web_search_canary.py
 
   git-remotes:
     name: Git Remote Safety (${{ matrix.os }})
     needs: scope
-    if: ${{ always() }}
+    if: ${{ needs.scope.result == 'success' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:
@@ -120,33 +113,20 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
-      - name: Require successful change classification
-        shell: bash
-        env:
-          SCOPE_RESULT: ${{ needs.scope.result }}
-          CHANGE_SCOPE: ${{ needs.scope.outputs.scope }}
-        run: |
-          test "$SCOPE_RESULT" = success
-          if [ "$CHANGE_SCOPE" = docs ]; then
-            echo "Documentation-only change: Git remote safety is satisfied without runtime setup."
-          fi
-
       - name: Checkout
-        if: needs.scope.outputs.scope != 'docs'
         uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
 
       - name: Setup Node.js
-        if: needs.scope.outputs.scope != 'docs'
         uses: actions/setup-node@v6
         with:
           node-version-file: .node-version
 
       - name: Verify repository script policy
-        if: needs.scope.outputs.scope != 'docs'
         run: node scripts/no-powershell-scripts.mjs
 
       - name: Require Node.js and Git
-        if: needs.scope.outputs.scope != 'docs'
         shell: bash
         run: |
           command -v node
@@ -155,102 +135,72 @@ jobs:
           git --version
 
       - name: Git remote safety regression checks
-        if: needs.scope.outputs.scope != 'docs'
         shell: bash
         run: node --test scripts/git-remote-safety.node-test.mjs scripts/check-upstream-updates.node-test.mjs
 
   rustfmt:
     name: Rust Formatting
     needs: scope
-    if: ${{ always() }}
+    if: ${{ needs.scope.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
-      - name: Require successful change classification
-        env:
-          SCOPE_RESULT: ${{ needs.scope.result }}
-          CHANGE_SCOPE: ${{ needs.scope.outputs.scope }}
-        run: |
-          test "$SCOPE_RESULT" = success
-          if [ "$CHANGE_SCOPE" = docs ]; then
-            echo "Documentation-only change: Rust formatting is satisfied without toolchain setup."
-          fi
-
       - name: Checkout
-        if: needs.scope.outputs.scope != 'docs'
         uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
 
       - name: Setup Rust
-        if: needs.scope.outputs.scope != 'docs'
         run: rustup toolchain install --no-self-update
 
       - name: Check Rust formatting
-        if: needs.scope.outputs.scope != 'docs'
         run: cargo fmt --check --manifest-path src-tauri/Cargo.toml
 
   backend:
     name: Backend Checks (${{ matrix.os }})
     needs: [scope, frontend, rustfmt]
-    # Expand all existing matrix check names even for docs or failed prerequisites.
-    if: ${{ always() }}
-    # Use the native runner only once every prerequisite has passed for full CI.
-    runs-on: >-
-      ${{ needs.scope.result == 'success' && needs.scope.outputs.scope != 'docs' &&
-          needs.frontend.result == 'success' && needs.rustfmt.result == 'success' &&
-          matrix.os || 'ubuntu-latest' }}
+    if: >-
+      ${{ needs.scope.result == 'success' && needs.frontend.result == 'success' &&
+          needs.rustfmt.result == 'success' }}
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-22.04, windows-latest, macos-latest]
     steps:
-      - name: Require successful frontend and formatting checks
-        shell: bash
-        env:
-          SCOPE_RESULT: ${{ needs.scope.result }}
-          CHANGE_SCOPE: ${{ needs.scope.outputs.scope }}
-          FRONTEND_RESULT: ${{ needs.frontend.result }}
-          RUSTFMT_RESULT: ${{ needs.rustfmt.result }}
-        run: |
-          test "$SCOPE_RESULT" = success
-          test "$FRONTEND_RESULT" = success
-          test "$RUSTFMT_RESULT" = success
-          if [ "$CHANGE_SCOPE" = docs ]; then
-            echo "Documentation-only change: backend checks are satisfied without building."
-          fi
-
       - name: Checkout
-        if: needs.scope.outputs.scope != 'docs'
         uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
 
       - name: Setup Rust
-        if: needs.scope.outputs.scope != 'docs'
         run: rustup toolchain install --no-self-update
 
       - name: Setup Node.js for Windows development recovery tests
-        if: needs.scope.outputs.scope != 'docs' && runner.os == 'Windows'
+        if: runner.os == 'Windows'
         uses: actions/setup-node@v6
         with:
           node-version-file: .node-version
 
       - name: Windows development recovery regression tests
-        if: needs.scope.outputs.scope != 'docs' && runner.os == 'Windows'
+        if: runner.os == 'Windows'
         run: npm run test:dev-recovery
 
       - name: Setup repository pnpm for Windows lifecycle tests
-        if: needs.scope.outputs.scope != 'docs' && runner.os == 'Windows'
+        if: runner.os == 'Windows'
         uses: pnpm/action-setup@v6
         with:
           cache: true
 
       - name: Install Windows lifecycle test dependencies
-        if: needs.scope.outputs.scope != 'docs' && runner.os == 'Windows'
+        if: runner.os == 'Windows'
         run: pnpm install --frozen-lockfile
 
       - name: Windows JavaScript lifecycle regression tests
-        if: needs.scope.outputs.scope != 'docs' && runner.os == 'Windows'
+        if: runner.os == 'Windows'
         run: npm run test:lifecycle
 
       - name: Install Linux system deps
-        if: needs.scope.outputs.scope != 'docs' && runner.os == 'Linux'
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -262,7 +212,6 @@ jobs:
             || sudo apt-get install -y --no-install-recommends libsoup2.4-dev
 
       - name: Cache Cargo registry and build
-        if: needs.scope.outputs.scope != 'docs'
         uses: actions/cache@v6
         with:
           path: |
@@ -273,16 +222,13 @@ jobs:
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('rust-toolchain.toml') }}-
 
       - name: Create frontend dist placeholder
-        if: needs.scope.outputs.scope != 'docs'
         shell: bash
         run: mkdir -p dist
 
       - name: Clippy
-        if: needs.scope.outputs.scope != 'docs'
         run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml -- -D warnings
 
       - name: Run tests
-        if: needs.scope.outputs.scope != 'docs'
         shell: bash
         run: |
           runner_temp="$RUNNER_TEMP"

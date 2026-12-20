@@ -43,9 +43,11 @@ pnpm install
 pnpm dev
 ```
 
-`pnpm dev` starts Vite with immediate frontend HMR and builds the Tauri backend
-on startup. Backend edits rebuild after a four-hour quiet period; use
-`pnpm dev:immediate` for immediate backend rebuilds.
+`pnpm dev` starts Vite with immediate frontend HMR and always runs the Tauri
+backend build on startup. Backend edits rebuild after a four-hour quiet period;
+use `pnpm dev:immediate` for immediate backend rebuilds. `--no-rebuild` is an
+explicit opt-in for sessions that intentionally suppress rebuilds after edits;
+it is not used by the default entrypoint.
 
 On Windows, running `pnpm dev` again replaces the previous development session
 for this repository/configuration. It stops the verified old watcher and
@@ -59,7 +61,8 @@ exit restarts the full dev session and runs Cargo/Tauri again. Recovery cleans
 the previous session's processes and listeners first, preserves dev arguments
 and supported environment overrides, and is limited to five restarts per
 30 minutes. A normal app quit or Ctrl+C stops recovery. `--no-rebuild` suppresses
-rebuilds from edits; crash recovery remains enabled. Launcher recovery events
+rebuilds from later edits only; startup still runs the backend build. Crash
+recovery remains enabled. Launcher recovery events
 are recorded in `<config-dir>/logs/dev-watchdog.jsonl`.
 
 Find the existing watchdog switch in **Settings → Connections & recovery →
@@ -188,15 +191,52 @@ Windows helpers were retired, not replaced by an incomplete executable adapter.
 Ordinary development, packaging, and NSIS installation do not call them.
 See `docs/audits/2026-11-17-no-powershell-script-migration.md` for exact boundaries.
 
+### Local preflight and manual GitHub CI
+
+Run the affected checks locally for ordinary commits and pull requests. GitHub
+CI runs only when the repository owner dispatches it. Review the batch at about
+ten commits since the last full CI pass. The owner can dispatch sooner for a
+release candidate or a change that needs cross-platform validation.
+
+Commit the candidate and confirm `git status --short` is empty so the local
+checks cover the committed files. Run the preflight from the repository root
+using the installed development dependencies. Replace `BASE_SHA` with the
+commit immediately before this batch.
+
+```sh
+git diff --check BASE_SHA HEAD
+pnpm scripts:check
+python -B -m unittest discover -s scripts/ci -p 'test_*.py'
+pnpm typecheck
+pnpm format:check
+pnpm catalog:verify --with-unit-suite
+pnpm contract:check
+pnpm contract:test
+cargo fmt --check --manifest-path src-tauri/Cargo.toml
+cargo clippy --locked --manifest-path src-tauri/Cargo.toml -- -D warnings
+cargo test --locked --manifest-path src-tauri/Cargo.toml
+```
+
+Include focused regressions for the parts of the batch that changed. After the
+checks pass, record the full SHA from `git rev-parse HEAD`. Once remote `main`
+points to that SHA, the owner can select `main` in the Actions `CI` workflow and
+enter the tested SHA, or run this command with `FULL_SHA` replaced by that value.
+
+```sh
+gh workflow run ci.yml --repo tngflx/ccswitchmultirouter --ref main -f commit=FULL_SHA
+```
+
+If `main` advances before dispatch, test the new candidate locally before
+starting another full CI run.
+
 ### Batch GitHub Releases
 
 1. Group several commits into a release batch. Set one unused version in
    `package.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, and the
-   `cc-switch` package entry in `src-tauri/Cargo.lock`, then push the batch to
-   `main`.
-2. Wait for full CI to pass on that commit. If the push ran only the docs checks
-   or CI was canceled, start a full run with
-   `gh workflow run ci.yml --repo tngflx/ccswitchmultirouter --ref main`.
+   `cc-switch` package entry in `src-tauri/Cargo.lock`. Run the local preflight,
+   then push the tested batch to `main`.
+2. Dispatch CI with the tested SHA and wait for the full run to pass for that
+   commit.
 3. While `main` still points to the passing commit, dispatch the release with
    `gh workflow run release.yml --repo tngflx/ccswitchmultirouter --ref main`.
    You can keep committing locally while it runs. Keeping remote `main` on the
@@ -356,7 +396,7 @@ pnpm dev
 启用看门狗时，应用、开发工作进程或启动器异常退出都会重新启动完整开发会话，
 再次运行 Cargo/Tauri。恢复前会清理上一会话的进程和监听端口，并保留开发参数与
 支持的环境变量覆盖；每 30 分钟最多重启五次。正常退出应用或按 Ctrl+C 会停止恢复。
-`--no-rebuild` 只抑制文件编辑触发的构建，崩溃恢复仍然有效。
+`--no-rebuild` 只抑制启动后的文件编辑触发的构建；启动时仍会构建后端，崩溃恢复仍然有效。
 启动器恢复事件保存在 `<配置目录>/logs/dev-watchdog.jsonl`。
 
 现有看门狗开关位于 **设置 → 连接与恢复 → 崩溃恢复**，也可从“常规”顶部的快捷入口进入。
@@ -458,13 +498,46 @@ pnpm build
 执行适配器冒充替代实现；日常开发、打包及 NSIS 安装并不调用这些旧工具。
 详情见 `docs/audits/2026-11-17-no-powershell-script-migration.md`。
 
+### 本地预检和手动触发 GitHub CI
+
+普通提交和 Pull Request 在本地运行受影响的检查。GitHub CI 由仓库所有者手动启动。
+距离上次完整 CI 通过约十个提交时，审查当前批次。对于候选发布版本或需要跨平台验证的
+变更，所有者可以提前运行 CI。
+
+先提交候选变更，确认 `git status --short` 输出为空，确保本地检查覆盖的是已提交的文件。
+使用已安装的开发依赖，在仓库根目录运行以下预检。将 `BASE_SHA` 替换为这一批
+变更之前的提交。
+
+```sh
+git diff --check BASE_SHA HEAD
+pnpm scripts:check
+python -B -m unittest discover -s scripts/ci -p 'test_*.py'
+pnpm typecheck
+pnpm format:check
+pnpm catalog:verify --with-unit-suite
+pnpm contract:check
+pnpm contract:test
+cargo fmt --check --manifest-path src-tauri/Cargo.toml
+cargo clippy --locked --manifest-path src-tauri/Cargo.toml -- -D warnings
+cargo test --locked --manifest-path src-tauri/Cargo.toml
+```
+
+另外运行受影响功能的定向回归测试。检查通过后，用 `git rev-parse HEAD` 记录完整 SHA。
+远程 `main` 指向该提交后，仓库所有者可在 Actions 的 `CI` 工作流中选择 `main` 并输入
+已验证的完整 SHA，也可将下面命令中的 `FULL_SHA` 替换为该值后运行。
+
+```sh
+gh workflow run ci.yml --repo tngflx/ccswitchmultirouter --ref main -f commit=FULL_SHA
+```
+
+如果启动前 `main` 已更新，先在本地验证新的候选提交，再启动完整 CI。
+
 ### 批量发布 GitHub 版本
 
 1. 将多个提交作为一批发布。将 `package.json`、`src-tauri/tauri.conf.json`、
    `src-tauri/Cargo.toml` 以及 `src-tauri/Cargo.lock` 中 `cc-switch` 包条目的版本
-   更新为同一个未使用的版本号，然后将这批提交推送到 `main`。
-2. 等待该提交通过完整 CI。如果推送只运行了文档检查，或 CI 已取消，请运行
-   `gh workflow run ci.yml --repo tngflx/ccswitchmultirouter --ref main` 启动完整 CI。
+   更新为同一个未使用的版本号。运行本地预检，再将已验证的批次推送到 `main`。
+2. 输入已验证的完整 SHA 手动启动 CI，等待该提交通过完整检查。
 3. 确认 `main` 仍指向已通过检查的提交，然后运行
    `gh workflow run release.yml --repo tngflx/ccswitchmultirouter --ref main` 手动启动发布。
    发布期间可以继续在本地提交。让远程 `main` 保持在所选提交直到发布完成，可避免
