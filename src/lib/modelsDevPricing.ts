@@ -1,5 +1,19 @@
 import type { ModelPricing, ModelsDevSyncConfig } from "@/types/usage";
 
+export interface AutomaticModelPricing extends Omit<
+  ModelPricing,
+  "cacheReadCostPerMillion" | "cacheCreationCostPerMillion"
+> {
+  cacheReadCostPerMillion?: string;
+  cacheCreationCostPerMillion?: string;
+  provenance: {
+    source: "models_dev";
+    sourceModelKey: string;
+    fetchedAt: number;
+    confidence: "reference";
+  };
+}
+
 export const MODELS_DEV_API_URL = "https://models.dev/api.json";
 const MODELS_DEV_FETCH_TIMEOUT_MS = 15_000;
 
@@ -42,8 +56,8 @@ export interface ModelsDevEntry {
   releaseDate: string;
   input: number;
   output: number;
-  cacheRead: number;
-  cacheWrite: number;
+  cacheRead?: number;
+  cacheWrite?: number;
 }
 
 const NON_TEXT_MODEL_MARKERS = [
@@ -59,10 +73,24 @@ const NON_TEXT_MODEL_MARKERS = [
 ];
 const NON_TEXT_OUTPUT_MODALITIES = new Set(["audio", "image", "video"]);
 
-const isTextPricingModel = (modelId: string, model?: ModelsDevModel) => {
-  if (model?.status?.toLowerCase() === "deprecated") return false;
+const isValidPrice = (value: unknown): value is number =>
+  typeof value === "number" &&
+  Number.isFinite(value) &&
+  value >= 0 &&
+  value < 1e12;
 
-  const outputModalities = model?.modalities?.output
+const isTextPricingModel = (modelId: string, model?: ModelsDevModel) => {
+  if (
+    typeof model?.status === "string" &&
+    model.status.toLowerCase() === "deprecated"
+  )
+    return false;
+
+  const outputModalities = (
+    Array.isArray(model?.modalities?.output)
+      ? model.modalities.output
+      : undefined
+  )
     ?.filter((modality): modality is string => typeof modality === "string")
     .map((modality) => modality.toLowerCase());
   if (
@@ -91,8 +119,9 @@ export function normalizeModelIdForPricing(modelId: string): string {
   return normalized;
 }
 
-export function formatPrice(value: number): string {
-  if (!Number.isFinite(value) || value <= 0) return "0";
+export function formatPrice(value: number | undefined): string {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0)
+    return "0";
   if (value >= 1e12) return "0";
   const trimmed = value.toFixed(6).replace(/0+$/, "").replace(/\.$/, "");
   return trimmed || "0";
@@ -100,15 +129,39 @@ export function formatPrice(value: number): string {
 
 export function flattenModels(data: ModelsDevResponse): ModelsDevEntry[] {
   const entries: ModelsDevEntry[] = [];
+  if (!data || typeof data !== "object" || Array.isArray(data)) return entries;
   for (const [providerId, provider] of Object.entries(data)) {
-    if (!provider || typeof provider !== "object") continue;
-    const providerName = provider.name || providerId;
+    if (
+      !provider ||
+      typeof provider !== "object" ||
+      Array.isArray(provider) ||
+      !provider.models ||
+      typeof provider.models !== "object" ||
+      Array.isArray(provider.models)
+    )
+      continue;
+    const providerName =
+      typeof provider.name === "string" ? provider.name : providerId;
     for (const [modelId, model] of Object.entries(provider.models ?? {})) {
+      if (!model || typeof model !== "object" || Array.isArray(model)) continue;
       if (!isTextPricingModel(modelId, model)) continue;
       const cost = model?.cost;
       const input = typeof cost?.input === "number" ? cost.input : null;
       const output = typeof cost?.output === "number" ? cost.output : null;
-      if (input === null && output === null) continue;
+      if (
+        input === null ||
+        output === null ||
+        !Number.isFinite(input) ||
+        !Number.isFinite(output) ||
+        input < 0 ||
+        output < 0 ||
+        input >= 1e12 ||
+        output >= 1e12 ||
+        (cost?.cache_read !== undefined && !isValidPrice(cost.cache_read)) ||
+        (cost?.cache_write !== undefined && !isValidPrice(cost.cache_write))
+      ) {
+        continue;
+      }
       const normalizedId = normalizeModelIdForPricing(modelId);
       if (!normalizedId) continue;
       entries.push({
@@ -117,14 +170,23 @@ export function flattenModels(data: ModelsDevResponse): ModelsDevEntry[] {
         providerName,
         modelId,
         normalizedId,
-        modelName: model?.name || modelId,
+        modelName: typeof model.name === "string" ? model.name : modelId,
         releaseDate:
           typeof model?.release_date === "string" ? model.release_date : "",
-        input: input ?? 0,
-        output: output ?? 0,
-        cacheRead: typeof cost?.cache_read === "number" ? cost.cache_read : 0,
+        input,
+        output,
+        cacheRead:
+          typeof cost?.cache_read === "number" &&
+          Number.isFinite(cost.cache_read) &&
+          cost.cache_read >= 0
+            ? cost.cache_read
+            : undefined,
         cacheWrite:
-          typeof cost?.cache_write === "number" ? cost.cache_write : 0,
+          typeof cost?.cache_write === "number" &&
+          Number.isFinite(cost.cache_write) &&
+          cost.cache_write >= 0
+            ? cost.cache_write
+            : undefined,
       });
     }
   }
@@ -151,7 +213,11 @@ async function performModelsDevPricingFetch(): Promise<ModelsDevResponse> {
     if (!response.ok) {
       throw new Error(`HTTP ${response.status}`);
     }
-    return (await response.json()) as ModelsDevResponse;
+    const payload: unknown = await response.json();
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      throw new Error("Invalid models.dev pricing response");
+    }
+    return payload as ModelsDevResponse;
   } finally {
     window.clearTimeout(timeout);
   }
@@ -264,24 +330,110 @@ export function getCommonModelKeys(entries: ModelsDevEntry[]): Set<string> {
   return keys;
 }
 
+function isManufacturerEntry(entry: ModelsDevEntry): boolean {
+  return COMMON_FAMILY_RULES.some(
+    (rule) =>
+      rule.providers.has(entry.providerId) &&
+      rule.matches(entry.modelId.toLowerCase()),
+  );
+}
+
+function selectCanonicalEntry(
+  entries: ModelsDevEntry[],
+  normalizedId: string,
+): ModelsDevEntry | undefined {
+  const candidates = entries.filter(
+    (entry) => entry.normalizedId === normalizedId,
+  );
+  return candidates.find(isManufacturerEntry) ?? candidates[0];
+}
+
+function activeModelMatches(
+  entry: ModelsDevEntry,
+  activeModelId: string,
+): boolean {
+  const active = normalizeModelIdForPricing(activeModelId);
+  if (!active || active === entry.normalizedId)
+    return active === entry.normalizedId;
+  // Only accept provider-established suffix forms. This covers dated and
+  // effort variants without guessing a model family from a shared prefix.
+  const suffixes = ["-thinking", "-reasoning", "-high", "-medium", "-low"];
+  const effortMatch = suffixes.some(
+    (suffix) =>
+      (active === `${entry.normalizedId}${suffix}` ||
+        entry.normalizedId === `${active}${suffix}`) &&
+      (entry.modelId.includes(suffix) || active.includes(suffix)),
+  );
+  const datedMatch =
+    (new RegExp(`^${escapeRegExp(entry.normalizedId)}-\\d{8}$`).test(active) ||
+      new RegExp(`^${escapeRegExp(active)}-\\d{8}$`).test(
+        entry.normalizedId,
+      )) &&
+    (entry.modelId.includes("@") || /-\d{8}$/.test(active));
+  return effortMatch || datedMatch;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 export function resolveModelsDevSelection(
   entries: ModelsDevEntry[],
   config: ModelsDevSyncConfig,
+  activeModelIds: string[] = [],
 ): ModelsDevEntry[] {
   const explicit = new Set(config.selectedModelKeys);
   const excluded = new Set(config.excludedCommonModelKeys);
   const common = config.includeCommonModels
     ? getCommonModelKeys(entries)
     : new Set<string>();
-  return entries.filter(
+  const preferredIds = new Set(
+    entries
+      .filter((entry) => common.has(entry.key) && !excluded.has(entry.key))
+      .map((entry) => entry.normalizedId),
+  );
+  const selected = entries.filter(
     (entry) =>
       explicit.has(entry.key) ||
       (common.has(entry.key) && !excluded.has(entry.key)),
   );
+  for (const activeModelId of activeModelIds) {
+    if (typeof activeModelId !== "string") continue;
+    const match = entries.find((entry) =>
+      activeModelMatches(entry, activeModelId),
+    );
+    if (match && !selected.some((entry) => entry.key === match.key)) {
+      selected.push(selectCanonicalEntry(entries, match.normalizedId) ?? match);
+    }
+    if (match) preferredIds.add(match.normalizedId);
+  }
+  // Keep one canonical manufacturer row per normalized id. Explicit rows are
+  // still retained when no manufacturer row exists for that id.
+  const byId = new Map<string, ModelsDevEntry>();
+  for (const entry of selected) {
+    if (preferredIds.has(entry.normalizedId)) {
+      const canonical = selectCanonicalEntry(entries, entry.normalizedId);
+      if (canonical) {
+        byId.set(entry.normalizedId, canonical);
+        continue;
+      }
+    }
+    const current = byId.get(entry.normalizedId);
+    if (
+      !current ||
+      (!isManufacturerEntry(current) && isManufacturerEntry(entry))
+    ) {
+      byId.set(entry.normalizedId, entry);
+    }
+  }
+  return Array.from(byId.values());
 }
 
-export function toModelPricing(entries: ModelsDevEntry[]): ModelPricing[] {
-  const byModelId = new Map<string, ModelPricing>();
+export function toModelPricing(
+  entries: ModelsDevEntry[],
+  fetchedAt = Date.now(),
+): AutomaticModelPricing[] {
+  const byModelId = new Map<string, AutomaticModelPricing>();
   for (const entry of entries) {
     if (byModelId.has(entry.normalizedId)) continue;
     byModelId.set(entry.normalizedId, {
@@ -289,8 +441,18 @@ export function toModelPricing(entries: ModelsDevEntry[]): ModelPricing[] {
       displayName: entry.modelName,
       inputCostPerMillion: formatPrice(entry.input),
       outputCostPerMillion: formatPrice(entry.output),
-      cacheReadCostPerMillion: formatPrice(entry.cacheRead),
-      cacheCreationCostPerMillion: formatPrice(entry.cacheWrite),
+      ...(entry.cacheRead === undefined
+        ? {}
+        : { cacheReadCostPerMillion: formatPrice(entry.cacheRead) }),
+      ...(entry.cacheWrite === undefined
+        ? {}
+        : { cacheCreationCostPerMillion: formatPrice(entry.cacheWrite) }),
+      provenance: {
+        source: "models_dev",
+        sourceModelKey: entry.key,
+        fetchedAt,
+        confidence: "reference",
+      },
     });
   }
   return Array.from(byModelId.values());

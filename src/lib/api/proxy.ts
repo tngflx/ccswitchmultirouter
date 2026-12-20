@@ -24,6 +24,7 @@ import type {
   RequestHealthOverview,
   RequestHealthSnapshot,
   OpenAIResponsesContractStatus,
+  RequestHealthAgentScope,
   ThroughputMinutes,
 } from "@/types/proxy";
 
@@ -56,8 +57,12 @@ export const proxyApi = {
 
   async getRequestHealthOverview(
     throughputMinutes?: ThroughputMinutes,
+    agentScope: RequestHealthAgentScope = "all",
   ): Promise<RequestHealthOverview> {
-    return invoke("get_request_health_overview", { throughputMinutes });
+    return invoke("get_request_health_overview", {
+      throughputMinutes,
+      agentScope,
+    });
   },
 
   async getRequestHealthOpenAIStatus(): Promise<RequestHealthOpenAIStatus> {

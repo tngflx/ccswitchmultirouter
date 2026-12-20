@@ -1,7 +1,7 @@
 use crate::config::{atomic_write, get_app_config_dir};
 use crate::database::{lock_conn, Database};
 use crate::error::AppError;
-use rusqlite::{params, Transaction};
+use rusqlite::{params, OptionalExtension, Transaction};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,6 +27,14 @@ fn default_file_version() -> u32 {
     MODEL_PRICING_FILE_VERSION
 }
 
+fn default_manual_source() -> String {
+    "manual".to_string()
+}
+
+fn default_reference_confidence() -> String {
+    "reference".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelPricingInfo {
@@ -36,12 +44,47 @@ pub struct ModelPricingInfo {
     pub output_cost_per_million: String,
     pub cache_read_cost_per_million: String,
     pub cache_creation_cost_per_million: String,
+    #[serde(default = "default_manual_source")]
+    pub source: String,
+    #[serde(default)]
+    pub source_model_key: Option<String>,
+    #[serde(default)]
+    pub fetched_at: Option<i64>,
+    #[serde(default = "default_reference_confidence")]
+    pub confidence: String,
+}
+
+/// Payload used by automatic catalog synchronization. Cache prices are
+/// optional because a catalog may publish input/output prices without cache
+/// pricing. The backend preserves a known cache rate in that case.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomaticModelPricingInfo {
+    pub model_id: String,
+    pub display_name: String,
+    pub input_cost_per_million: String,
+    pub output_cost_per_million: String,
+    #[serde(default)]
+    pub cache_read_cost_per_million: Option<String>,
+    #[serde(default)]
+    pub cache_creation_cost_per_million: Option<String>,
+    #[serde(default)]
+    pub provenance: Option<AutomaticPricingProvenance>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomaticPricingProvenance {
+    pub source: String,
+    pub source_model_key: String,
+    pub fetched_at: i64,
+    pub confidence: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelsDevSyncConfig {
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub auto_sync_enabled: bool,
     #[serde(default = "default_true")]
     pub include_common_models: bool,
@@ -58,7 +101,7 @@ pub struct ModelsDevSyncConfig {
 impl Default for ModelsDevSyncConfig {
     fn default() -> Self {
         Self {
-            auto_sync_enabled: false,
+            auto_sync_enabled: true,
             include_common_models: true,
             selected_model_keys: Vec::new(),
             excluded_common_model_keys: Vec::new(),
@@ -147,6 +190,9 @@ fn normalize_pricing(entry: ModelPricingInfo) -> Result<ModelPricingInfo, AppErr
         ));
     }
 
+    let source = normalize_source(&entry.source)?;
+    let confidence = normalize_confidence(&entry.confidence)?;
+
     Ok(ModelPricingInfo {
         model_id,
         display_name,
@@ -160,6 +206,103 @@ fn normalize_pricing(entry: ModelPricingInfo) -> Result<ModelPricingInfo, AppErr
             "cache_creation_cost",
             &entry.cache_creation_cost_per_million,
         )?,
+        source,
+        source_model_key: normalize_optional_text(entry.source_model_key),
+        fetched_at: entry.fetched_at,
+        confidence,
+    })
+}
+
+fn normalize_optional_text(value: Option<String>) -> Option<String> {
+    value.and_then(|value| {
+        let value = value.trim().to_string();
+        (!value.is_empty()).then_some(value)
+    })
+}
+
+fn normalize_source(value: &str) -> Result<String, AppError> {
+    let value = value.trim().to_ascii_lowercase();
+    if matches!(value.as_str(), "manual" | "models_dev" | "built_in") {
+        Ok(value)
+    } else {
+        Err(AppError::localized(
+            "usage.invalidPricingSource",
+            format!("模型定价来源无效: {value}"),
+            format!("Pricing source is invalid: {value}"),
+        ))
+    }
+}
+
+fn normalize_confidence(value: &str) -> Result<String, AppError> {
+    let value = value.trim().to_ascii_lowercase();
+    if matches!(value.as_str(), "reference" | "configured") {
+        Ok(value)
+    } else {
+        Err(AppError::localized(
+            "usage.invalidPricingConfidence",
+            format!("模型定价可信度无效: {value}"),
+            format!("Pricing confidence is invalid: {value}"),
+        ))
+    }
+}
+
+fn normalize_automatic_pricing(
+    entry: AutomaticModelPricingInfo,
+) -> Result<AutomaticModelPricingInfo, AppError> {
+    let model_id = entry.model_id.trim().to_string();
+    let display_name = entry.display_name.trim().to_string();
+    if model_id.is_empty() {
+        return Err(AppError::localized(
+            "usage.modelIdRequired",
+            "模型 ID 不能为空",
+            "Model ID is required",
+        ));
+    }
+    if display_name.is_empty() {
+        return Err(AppError::localized(
+            "usage.displayNameRequired",
+            "显示名称不能为空",
+            "Display name is required",
+        ));
+    }
+    let provenance = entry
+        .provenance
+        .clone()
+        .unwrap_or(AutomaticPricingProvenance {
+            source: "models_dev".to_string(),
+            source_model_key: model_id.clone(),
+            fetched_at: 0,
+            confidence: "reference".to_string(),
+        });
+    let source = provenance.source.trim().to_ascii_lowercase();
+    if source != "models_dev" {
+        return Err(AppError::localized(
+            "usage.invalidPricingSource",
+            format!("自动同步来源无效: {source}"),
+            format!("Automatic pricing source is invalid: {source}"),
+        ));
+    }
+    let confidence = provenance.confidence.trim().to_ascii_lowercase();
+    let confidence = normalize_confidence(&confidence)?;
+    Ok(AutomaticModelPricingInfo {
+        model_id,
+        display_name,
+        input_cost_per_million: normalize_decimal("input_cost", &entry.input_cost_per_million)?,
+        output_cost_per_million: normalize_decimal("output_cost", &entry.output_cost_per_million)?,
+        cache_read_cost_per_million: entry
+            .cache_read_cost_per_million
+            .map(|value| normalize_decimal("cache_read_cost", &value))
+            .transpose()?,
+        cache_creation_cost_per_million: entry
+            .cache_creation_cost_per_million
+            .map(|value| normalize_decimal("cache_creation_cost", &value))
+            .transpose()?,
+        provenance: Some(AutomaticPricingProvenance {
+            source,
+            source_model_key: provenance.source_model_key.trim().to_string(),
+            fetched_at: provenance.fetched_at,
+            confidence,
+        }),
     })
 }
 
@@ -252,26 +395,39 @@ fn upsert_pricing(
         .execute(
             "INSERT INTO model_pricing (
                 model_id, display_name, input_cost_per_million, output_cost_per_million,
-                cache_read_cost_per_million, cache_creation_cost_per_million
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                cache_read_cost_per_million, cache_creation_cost_per_million,
+                source, source_model_key, fetched_at, confidence
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
             ON CONFLICT(model_id) DO UPDATE SET
                 display_name = excluded.display_name,
                 input_cost_per_million = excluded.input_cost_per_million,
                 output_cost_per_million = excluded.output_cost_per_million,
                 cache_read_cost_per_million = excluded.cache_read_cost_per_million,
-                cache_creation_cost_per_million = excluded.cache_creation_cost_per_million
+                cache_creation_cost_per_million = excluded.cache_creation_cost_per_million,
+                source = excluded.source,
+                source_model_key = excluded.source_model_key,
+                fetched_at = excluded.fetched_at,
+                confidence = excluded.confidence
             WHERE display_name <> excluded.display_name
                OR input_cost_per_million <> excluded.input_cost_per_million
                OR output_cost_per_million <> excluded.output_cost_per_million
                OR cache_read_cost_per_million <> excluded.cache_read_cost_per_million
-               OR cache_creation_cost_per_million <> excluded.cache_creation_cost_per_million",
+               OR cache_creation_cost_per_million <> excluded.cache_creation_cost_per_million
+               OR source <> excluded.source
+               OR COALESCE(source_model_key, '') <> COALESCE(excluded.source_model_key, '')
+               OR COALESCE(fetched_at, 0) <> COALESCE(excluded.fetched_at, 0)
+               OR confidence <> excluded.confidence",
             params![
                 entry.model_id,
                 entry.display_name,
                 entry.input_cost_per_million,
                 entry.output_cost_per_million,
                 entry.cache_read_cost_per_million,
-                entry.cache_creation_cost_per_million
+                entry.cache_creation_cost_per_million,
+                entry.source,
+                entry.source_model_key,
+                entry.fetched_at,
+                entry.confidence
             ],
         )
         .map_err(|error| AppError::Database(format!("更新模型定价失败: {error}")))
@@ -379,7 +535,8 @@ fn read_model_pricing(db: &Database) -> Result<Vec<ModelPricingInfo>, AppError> 
 
     let mut stmt = conn.prepare(
         "SELECT model_id, display_name, input_cost_per_million, output_cost_per_million,
-                cache_read_cost_per_million, cache_creation_cost_per_million
+                cache_read_cost_per_million, cache_creation_cost_per_million,
+                source, source_model_key, fetched_at, confidence
          FROM model_pricing
          ORDER BY display_name",
     )?;
@@ -391,6 +548,10 @@ fn read_model_pricing(db: &Database) -> Result<Vec<ModelPricingInfo>, AppError> 
             output_cost_per_million: row.get(3)?,
             cache_read_cost_per_million: row.get(4)?,
             cache_creation_cost_per_million: row.get(5)?,
+            source: row.get(6)?,
+            source_model_key: row.get(7)?,
+            fetched_at: row.get(8)?,
+            confidence: row.get(9)?,
         })
     })?;
 
@@ -509,9 +670,104 @@ pub fn update_model_pricing(db: &Database, entry: ModelPricingInfo) -> Result<us
 
 pub fn update_model_pricing_batch(
     db: &Database,
-    entries: Vec<ModelPricingInfo>,
+    entries: Vec<AutomaticModelPricingInfo>,
 ) -> Result<usize, AppError> {
-    update_model_pricing_batch_inner(db, entries, true)
+    update_models_dev_pricing_batch_inner(db, entries)
+}
+
+fn update_models_dev_pricing_batch_inner(
+    db: &Database,
+    entries: Vec<AutomaticModelPricingInfo>,
+) -> Result<usize, AppError> {
+    if entries.is_empty() {
+        return Ok(0);
+    }
+
+    let mut normalized = BTreeMap::new();
+    for entry in entries {
+        let entry = normalize_automatic_pricing(entry)?;
+        normalized.insert(entry.model_id.clone(), entry);
+    }
+    let entries = normalized.into_values().collect::<Vec<_>>();
+
+    sync_local_model_pricing(db)?;
+    let changed = {
+        let _file_guard = file_lock()
+            .lock()
+            .map_err(|error| AppError::Config(format!("模型定价文件锁失败: {error}")))?;
+        let mut file = load_or_create_file_unlocked()?;
+        let mut file_models = file
+            .models
+            .into_iter()
+            .map(|entry| (entry.model_id.clone(), entry))
+            .collect::<BTreeMap<_, _>>();
+        let mut conn = lock_conn!(db.conn);
+        let transaction = conn.transaction()?;
+        let mut changed = 0;
+        let mut model_ids = Vec::new();
+
+        for automatic in entries {
+            if file_models
+                .get(&automatic.model_id)
+                .is_some_and(|entry| entry.source == "manual")
+            {
+                continue;
+            }
+
+            let existing = transaction
+                .query_row(
+                    "SELECT cache_read_cost_per_million, cache_creation_cost_per_million
+                     FROM model_pricing WHERE model_id = ?1",
+                    params![automatic.model_id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+                .optional()?;
+            let cache_read = automatic
+                .cache_read_cost_per_million
+                .clone()
+                .or_else(|| existing.as_ref().map(|row| row.0.clone()))
+                .unwrap_or_else(|| "0".to_string());
+            let cache_creation = automatic
+                .cache_creation_cost_per_million
+                .clone()
+                .or_else(|| existing.as_ref().map(|row| row.1.clone()))
+                .unwrap_or_else(|| "0".to_string());
+            let provenance = automatic
+                .provenance
+                .clone()
+                .expect("normalized automatic pricing provenance");
+            let entry = ModelPricingInfo {
+                model_id: automatic.model_id,
+                display_name: automatic.display_name,
+                input_cost_per_million: automatic.input_cost_per_million,
+                output_cost_per_million: automatic.output_cost_per_million,
+                cache_read_cost_per_million: cache_read,
+                cache_creation_cost_per_million: cache_creation,
+                source: provenance.source,
+                source_model_key: Some(provenance.source_model_key),
+                fetched_at: Some(provenance.fetched_at),
+                confidence: provenance.confidence,
+            };
+            changed += upsert_pricing(&transaction, &entry)?;
+            model_ids.push(entry.model_id.clone());
+            file_models.insert(entry.model_id.clone(), entry);
+        }
+
+        file.models = file_models.into_values().collect();
+        let updated_ids = model_ids.iter().cloned().collect::<BTreeSet<_>>();
+        file.deleted_model_ids
+            .retain(|model_id| !updated_ids.contains(model_id));
+        write_file_unlocked(&file)?;
+        transaction.commit()?;
+        changed
+    };
+
+    if changed > 0 {
+        if let Err(error) = db.backfill_missing_usage_costs() {
+            log::warn!("批量更新 models.dev 模型定价后回填历史用量成本失败: {error}");
+        }
+    }
+    Ok(changed)
 }
 
 pub fn delete_model_pricing(db: &Database, model_id: &str) -> Result<(), AppError> {
@@ -574,22 +830,44 @@ mod tests {
             output_cost_per_million: "5".to_string(),
             cache_read_cost_per_million: "0.1".to_string(),
             cache_creation_cost_per_million: "1.5".to_string(),
+            source: "manual".to_string(),
+            source_model_key: None,
+            fetched_at: None,
+            confidence: "configured".to_string(),
         }
     }
 
     #[test]
     #[serial]
-    fn creates_local_file_with_auto_sync_disabled_by_default() {
+    fn creates_local_file_with_auto_sync_enabled_by_default() {
         with_test_home(|db, path| {
             let state = get_models_dev_sync_state(db).expect("sync state");
             assert!(path.exists());
-            assert!(!state.config.auto_sync_enabled);
+            assert!(state.config.auto_sync_enabled);
             assert!(state.config.include_common_models);
             assert_eq!(state.config_path, path.display().to_string());
 
             let content = fs::read_to_string(path).expect("read pricing file");
             let file: ModelPricingFile = serde_json::from_str(&content).expect("parse file");
             assert!(file.models.is_empty());
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn existing_file_with_auto_sync_disabled_stays_disabled() {
+        with_test_home(|db, path| {
+            // Files written before the default flipped carry an explicit `false`.
+            fs::create_dir_all(path.parent().expect("pricing file parent"))
+                .expect("create config dir");
+            fs::write(
+                path,
+                r#"{"version":1,"modelsDevSync":{"autoSyncEnabled":false}}"#,
+            )
+            .expect("write pricing file");
+
+            let state = get_models_dev_sync_state(db).expect("read sync state");
+            assert!(!state.config.auto_sync_enabled);
         });
     }
 
@@ -634,15 +912,28 @@ mod tests {
 
     #[test]
     #[serial]
-    fn models_dev_batch_sync_overwrites_existing_manual_pricing() {
+    fn models_dev_batch_sync_preserves_existing_manual_pricing() {
         with_test_home(|db, path| {
             let mut manual = sample_pricing();
             manual.input_cost_per_million = "9".to_string();
             manual.output_cost_per_million = "18".to_string();
             update_model_pricing(db, manual).expect("save manual pricing");
 
-            let synced = sample_pricing();
-            update_model_pricing_batch(db, vec![synced.clone()]).expect("sync models.dev pricing");
+            let synced = AutomaticModelPricingInfo {
+                model_id: "custom-model".to_string(),
+                display_name: "Custom Model".to_string(),
+                input_cost_per_million: "1.25".to_string(),
+                output_cost_per_million: "5".to_string(),
+                cache_read_cost_per_million: Some("0.1".to_string()),
+                cache_creation_cost_per_million: Some("1.5".to_string()),
+                provenance: Some(AutomaticPricingProvenance {
+                    source: "models_dev".to_string(),
+                    source_model_key: "relay/custom-model".to_string(),
+                    fetched_at: 123,
+                    confidence: "reference".to_string(),
+                }),
+            };
+            update_model_pricing_batch(db, vec![synced]).expect("sync models.dev pricing");
 
             let conn = db.conn.lock().expect("lock test database");
             let input: String = conn
@@ -653,7 +944,7 @@ mod tests {
                 )
                 .expect("query synced pricing");
             drop(conn);
-            assert_eq!(input, synced.input_cost_per_million);
+            assert_eq!(input, "9");
 
             let content = fs::read_to_string(path).expect("read pricing file");
             let file: ModelPricingFile = serde_json::from_str(&content).expect("parse file");
@@ -661,8 +952,8 @@ mod tests {
                 .models
                 .iter()
                 .find(|entry| entry.model_id == "custom-model")
-                .expect("saved synced pricing");
-            assert_eq!(saved, &synced);
+                .expect("saved manual pricing");
+            assert_eq!(saved.source, "manual");
         });
     }
 
@@ -670,8 +961,22 @@ mod tests {
     #[serial]
     fn batch_update_and_delete_are_persisted_to_local_file() {
         with_test_home(|db, path| {
+            let automatic = AutomaticModelPricingInfo {
+                model_id: "custom-model".to_string(),
+                display_name: "Custom Model".to_string(),
+                input_cost_per_million: "1.25".to_string(),
+                output_cost_per_million: "5".to_string(),
+                cache_read_cost_per_million: Some("0.1".to_string()),
+                cache_creation_cost_per_million: Some("1.5".to_string()),
+                provenance: Some(AutomaticPricingProvenance {
+                    source: "models_dev".to_string(),
+                    source_model_key: "relay/custom-model".to_string(),
+                    fetched_at: 123,
+                    confidence: "reference".to_string(),
+                }),
+            };
             assert_eq!(
-                update_model_pricing_batch(db, vec![sample_pricing()]).expect("batch update"),
+                update_model_pricing_batch(db, vec![automatic]).expect("batch update"),
                 1
             );
             let content = fs::read_to_string(path).expect("read pricing file");
@@ -693,6 +998,56 @@ mod tests {
                 .deleted_model_ids
                 .iter()
                 .any(|entry| entry == "custom-model"));
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn models_dev_batch_preserves_known_cache_rates_when_catalog_omits_them() {
+        with_test_home(|db, _path| {
+            let first = AutomaticModelPricingInfo {
+                model_id: "cache-merge-model".to_string(),
+                display_name: "Cache Merge Model".to_string(),
+                input_cost_per_million: "1".to_string(),
+                output_cost_per_million: "2".to_string(),
+                cache_read_cost_per_million: Some("0.1".to_string()),
+                cache_creation_cost_per_million: Some("0.5".to_string()),
+                provenance: Some(AutomaticPricingProvenance {
+                    source: "models_dev".to_string(),
+                    source_model_key: "openai/cache-merge-model".to_string(),
+                    fetched_at: 100,
+                    confidence: "reference".to_string(),
+                }),
+            };
+            update_model_pricing_batch(db, vec![first]).expect("seed cache merge pricing");
+
+            let refreshed = AutomaticModelPricingInfo {
+                model_id: "cache-merge-model".to_string(),
+                display_name: "Cache Merge Model".to_string(),
+                input_cost_per_million: "1.5".to_string(),
+                output_cost_per_million: "3".to_string(),
+                cache_read_cost_per_million: None,
+                cache_creation_cost_per_million: None,
+                provenance: Some(AutomaticPricingProvenance {
+                    source: "models_dev".to_string(),
+                    source_model_key: "openai/cache-merge-model".to_string(),
+                    fetched_at: 200,
+                    confidence: "reference".to_string(),
+                }),
+            };
+            update_model_pricing_batch(db, vec![refreshed]).expect("refresh cache merge pricing");
+
+            let conn = db.conn.lock().expect("lock test database");
+            let row: (String, String, String, String) = conn
+                .query_row(
+                    "SELECT input_cost_per_million, output_cost_per_million,
+                            cache_read_cost_per_million, cache_creation_cost_per_million
+                     FROM model_pricing WHERE model_id = 'cache-merge-model'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .expect("query merged cache pricing");
+            assert_eq!(row, ("1.5".into(), "3".into(), "0.1".into(), "0.5".into()));
         });
     }
 

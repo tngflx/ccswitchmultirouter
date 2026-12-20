@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { CodexApiFormat } from "@/types";
 
 import {
   buildCodexProtocolMeta,
@@ -157,6 +158,44 @@ describe("Codex protocol settings", () => {
       },
     });
   });
+
+  it.each<{
+    baseUrl: string;
+    apiFormat: CodexApiFormat;
+    expected: string;
+  }>([
+    {
+      baseUrl: "https://api.deepseek.com/v1",
+      apiFormat: "openai_responses",
+      expected: "responses_reasoning_text_content",
+    },
+    {
+      baseUrl: "https://api.deepseek.com.relay.example/v1",
+      apiFormat: "openai_responses",
+      expected: "responses_reasoning_summary_only",
+    },
+    {
+      baseUrl: "https://api.deepseek.com/v1",
+      apiFormat: "openai_chat",
+      expected: "chat_reasoning_content",
+    },
+  ])(
+    "saves effective replay for $apiFormat at $baseUrl",
+    ({ baseUrl, apiFormat, expected }) => {
+      const meta = buildCodexProtocolMeta(
+        undefined,
+        {
+          protocolMode: "manual",
+          apiFormat,
+          reasoningProjection: "none",
+          toolSchemaDialect: "openai",
+          historyReplay: "responses_reasoning_summary_only",
+        },
+        baseUrl,
+      );
+      expect(meta.codexHistoryReplay).toBe(expected);
+    },
+  );
 
   it("loads manual settings conservatively and normalizes protocol-specific defaults", () => {
     expect(readCodexProtocolSettings(undefined, "openai_responses")).toEqual({

@@ -14,10 +14,12 @@ import type {
   CodexToolSchemaDialect,
 } from "@/types";
 import { useTranslation } from "react-i18next";
+import { isDeepSeekResponsesEndpoint } from "@/lib/codexProtocolSettings";
 
 interface CodexProtocolAdvancedSettingsProps {
   mode: CodexProtocolMode;
   apiFormat: CodexApiFormat;
+  baseUrl?: string;
   reasoningProjection: CodexReasoningProjection;
   toolSchemaDialect: CodexToolSchemaDialect;
   historyReplay: CodexHistoryReplay;
@@ -31,6 +33,7 @@ interface CodexProtocolAdvancedSettingsProps {
 export function CodexProtocolAdvancedSettings({
   mode,
   apiFormat,
+  baseUrl,
   reasoningProjection,
   toolSchemaDialect,
   historyReplay,
@@ -41,6 +44,7 @@ export function CodexProtocolAdvancedSettings({
   onHistoryReplayChange,
 }: CodexProtocolAdvancedSettingsProps) {
   const { t } = useTranslation();
+  const requiresReasoningText = isDeepSeekResponsesEndpoint(apiFormat, baseUrl);
 
   return (
     <div className="space-y-3 rounded-md border border-border-default p-3">
@@ -158,7 +162,12 @@ export function CodexProtocolAdvancedSettings({
             <div className="space-y-1.5">
               <Label>Responses history continuation</Label>
               <Select
-                value={historyReplay}
+                value={
+                  requiresReasoningText
+                    ? "responses_reasoning_text_content"
+                    : historyReplay
+                }
+                disabled={requiresReasoningText}
                 onValueChange={(value) => {
                   if (
                     value === "native_only" ||

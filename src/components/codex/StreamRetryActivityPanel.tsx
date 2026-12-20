@@ -12,6 +12,10 @@ import { Button } from "@/components/ui/button";
 import { RadioTower, RefreshCw } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useStreamRetryActivity } from "@/hooks/useStreamRetryActivity";
+import {
+  PaginationControls,
+  usePaginatedItems,
+} from "@/components/cockpit/Pagination";
 import type { StreamRetryActivity } from "@/types/proxy";
 import { cn } from "@/lib/utils";
 
@@ -57,6 +61,7 @@ const connectionHelpKeys = {
 export function StreamRetryActivityPanel() {
   const { t } = useTranslation();
   const activities = useStreamRetryActivity();
+  const retryPages = usePaginatedItems(activities, 8);
   const { data: settings } = useSettingsQuery();
   const queryClient = useQueryClient();
   const mode = resolveStreamRetryMode(
@@ -188,7 +193,7 @@ export function StreamRetryActivityPanel() {
             <span>{t("streamRetry.activity.attemptColumn", "Attempt")}</span>
           </div>
           <div className="divide-y divide-border dark:divide-slate-700">
-            {activities.map((activity, index) => {
+            {retryPages.pageItems.map((activity, index) => {
               const eventLabel = t(
                 `streamRetry.activity.events.${activity.event}`,
                 {
@@ -244,6 +249,14 @@ export function StreamRetryActivityPanel() {
               );
             })}
           </div>
+          <PaginationControls
+            page={retryPages.page}
+            pageCount={retryPages.pageCount}
+            range={retryPages.range}
+            onPrev={retryPages.prev}
+            onNext={retryPages.next}
+            compact
+          />
         </div>
       )}
     </section>

@@ -53,6 +53,7 @@ for (let index = 2; index < process.argv.length; index += 1) {
         "--scenario",
         "--sample-count",
         "--sample-interval-ms",
+        "--inspect-recovery",
         "--browser-runtime-root",
       ].includes(key),
       "Unknown verifier option",
@@ -63,7 +64,7 @@ for (let index = 2; index < process.argv.length; index += 1) {
 }
 if (options.has("--help")) {
   process.stdout.write(
-    "Configured Desktop continuation audit.\n--run-disposable-test --owner-remote-audit: isolated native HTTP audit.\n--run-disposable-test --owner-remote-browser-audit --browser-runtime-root <absolute bundled dependencies>: isolated actual-console HTTPS/headless Edge/virtual-passkey audit (one UI Continue, no duplicate POST).\nBoth owner modes require overload, exact runtime authority and no source injection/picker inspection. Browser audit blocks history enumeration and never uses your browser profile.\n",
+    "Configured Desktop continuation audit.\n--run-disposable-test --scenario explicit_interrupt: stop and recover one owned session using the installed renderer; does not invoke bulk Tauri dispatch.\n--run-disposable-test --owner-remote-audit: isolated native HTTP audit.\n--run-disposable-test --owner-remote-browser-audit --browser-runtime-root <absolute bundled dependencies>: isolated actual-console HTTPS/headless Edge/virtual-passkey audit (one UI Continue, no duplicate POST).\nBoth owner modes require overload, exact runtime authority and no source injection/picker inspection. Browser audit blocks history enumeration and never uses your browser profile.\n",
   );
   process.exit(0);
 }
@@ -106,10 +107,45 @@ for (const file of [logPath, binaryPath, options.get("--output")].filter(
 const runDisposableTest = options.get("--run-disposable-test") === true;
 const injectSourceRuntime = options.get("--inject-source-runtime") === true;
 const inspectPicker = options.get("--inspect-picker") === true;
+const recoveryInspectionPath = options.get("--inspect-recovery");
 assert.ok(
   !(inspectPicker && (runDisposableTest || injectSourceRuntime)),
   "Picker inspection cannot mutate Desktop",
 );
+assert.ok(
+  !recoveryInspectionPath ||
+    (!inspectPicker && !runDisposableTest && !injectSourceRuntime),
+  "Recovery inspection requires the read-only verifier mode",
+);
+let recoveryInspectionIds;
+const readRecoveryInspectionIds = async () => {
+  if (!recoveryInspectionPath) return;
+  assert.ok(
+    path.isAbsolute(recoveryInspectionPath),
+    "Recovery inspection input must be absolute",
+  );
+  const inputInfo = await stat(recoveryInspectionPath);
+  assert.ok(
+    inputInfo.isFile() && inputInfo.size <= 4096,
+    "Recovery inspection input exceeds its budget",
+  );
+  const values = JSON.parse(await readFile(recoveryInspectionPath, "utf8"));
+  assert.ok(
+    Array.isArray(values) &&
+      values.length > 0 &&
+      values.length <= 32 &&
+      values.every(
+        (value) =>
+          typeof value === "string" &&
+          /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(
+            value,
+          ),
+      ) &&
+      new Set(values).size === values.length,
+    "Recovery inspection needs 1 to 32 unique canonical chat IDs",
+  );
+  recoveryInspectionIds = values;
+};
 const pickerSampleCount = Number(options.get("--sample-count") ?? 1);
 const pickerSampleIntervalMs = Number(
   options.get("--sample-interval-ms") ?? 1000,
@@ -156,6 +192,10 @@ const fixtureScenarios = Object.freeze({
     message: "You've hit your usage limit. Please try again later.",
   }),
   connection_drop: null,
+  // Keep the upstream response open so the owned turn can be stopped through
+  // Codex Desktop's patched client. This exercises the explicit interruption
+  // evidence path rather than turning a provider failure into an interruption.
+  explicit_interrupt: null,
   explicit_no_retry: Object.freeze({
     code: "overloaded",
     type: "server_error",
@@ -179,6 +219,13 @@ const scenarioExpectsTerminalRefusal = [
   "explicit_no_retry",
   "hard_quota",
 ].includes(scenario);
+const scenarioIsExplicitInterrupt = scenario === "explicit_interrupt";
+assert.ok(
+  !scenarioIsExplicitInterrupt ||
+    (!options.has("--inject-source-runtime") &&
+      options.has("--run-disposable-test")),
+  "Explicit interruption requires an installed-runtime disposable test",
+);
 const ownerRemoteAudit =
   options.get("--owner-remote-audit") === true ||
   options.get("--owner-remote-browser-audit") === true;
@@ -224,7 +271,7 @@ const fixtureProviderDefinition = (baseUrl) => ({
   requires_openai_auth: false,
   request_max_retries: 0,
   stream_max_retries: 0,
-  stream_idle_timeout_ms: 5000,
+  stream_idle_timeout_ms: scenarioIsExplicitInterrupt ? 15_000 : 5000,
 });
 const temporaryPrefix = path.join(
   os.tmpdir(),
@@ -247,6 +294,7 @@ let continuationDiagnostics;
 let receivedLiteralContinue = false;
 let fixturePhase = "initial";
 let fixtureFailure = false;
+let heldInitialResponse;
 let binaryIdentity;
 let binarySha256;
 let nativeIdentity;
@@ -315,6 +363,8 @@ const classifyRendererException = (details) => {
     "lease_already_exists",
     "created_thread_missing",
     "wrong_test_thread",
+    "interrupt_action_unrecorded",
+    "interrupted_recovery_api_unavailable",
     "current_provider_unavailable",
     "current_provider_changed",
   ])
@@ -1599,10 +1649,28 @@ const connect = async (url, deadline = Infinity) => {
 };
 const readinessExpression = () => `(() => {
   const state = window[${JSON.stringify(patchKey)}];
-  const eligibleClients = Array.isArray(state?.appServerClients) && typeof state.isCodexContinuationRequestClient==='function' ? state.appServerClients.filter((item) => state.isCodexContinuationRequestClient(item)) : [];
-  const client = eligibleClients[0];
   const fingerprintMatches = state?.rendererRuntimeFingerprint===${JSON.stringify(expectedFingerprint)};
-  const readinessBlocker = !state ? 'renderer_runtime_not_installed' : !fingerprintMatches ? 'renderer_runtime_fingerprint_mismatch' : !['startCodexContinuation','readCodexContinuationJob','confirmCodexContinuation','commitCodexContinuation','isCodexContinuationRequestClient'].every(k=>typeof state[k]==='function') ? 'renderer_continuation_api_unavailable' : !client ? 'desktop_request_client_unavailable' : null;
+  const bridgeMethod = (key) => state ? Object.getOwnPropertyDescriptor(state, key)?.value : undefined;
+  const hasBridgeMethod = (key) => typeof bridgeMethod(key) === 'function';
+  const requiredMethods = [
+    'startCodexContinuation',
+    'readCodexContinuationJob',
+    'confirmCodexContinuation',
+    'commitCodexContinuation',
+    'collectCodexNativeUsageLimitCandidates',
+    'startCodexInterruptedContinuation',
+    'startCodexUsageLimitContinuation',
+  ];
+  const validateClient = bridgeMethod('isCodexContinuationRequestClient');
+  const bridgeReady = fingerprintMatches && typeof validateClient === 'function' && requiredMethods.every(hasBridgeMethod);
+  const eligibleClients = bridgeReady && Array.isArray(state.appServerClients)
+    ? state.appServerClients.filter((item) => validateClient.call(state, item))
+    : [];
+  const readinessBlocker = !state ? 'renderer_runtime_not_installed'
+    : !fingerprintMatches ? 'renderer_runtime_fingerprint_mismatch'
+    : !bridgeReady ? 'renderer_continuation_api_unavailable'
+    : !eligibleClients.length ? 'desktop_request_client_unavailable'
+    : null;
   const failures = Array.isArray(state?.failures) ? state.failures : [];
   const failureKinds = [...new Set(failures.map((value) => {
     const text = String(value || '').toLowerCase();
@@ -1619,6 +1687,9 @@ const readinessExpression = () => `(() => {
     appServerPatchInstalled: state.appServerPatchInstalled === true,
     appServerClientCount: Array.isArray(state.appServerClients) ? state.appServerClients.length : 0,
     eligibleGuardedRequestClientCount: eligibleClients.length,
+    recoveryObserverInstalled: hasBridgeMethod('collectCodexNativeUsageLimitCandidates'),
+    interruptedResumeInstalled: hasBridgeMethod('startCodexInterruptedContinuation'),
+    usageLimitResumeInstalled: hasBridgeMethod('startCodexUsageLimitContinuation'),
     scopedScopeCount: Number(state.scopedAppServerDiscovery?.scopeCount || state.scopedAppServerScopes?.size || 0),
     scopedRegistryCount: Number(state.scopedAppServerDiscovery?.registryCount || state.scopedAppServerRegistryClasses?.length || 0),
     scopedClientCount: Number(state.scopedAppServerDiscovery?.clientCount || 0),
@@ -1633,6 +1704,98 @@ const readinessExpression = () => `(() => {
     failureKinds,
   } : null;
   return {ready: readinessBlocker === null, fingerprintMatches, readinessBlocker, diagnostics};
+})()`;
+// Inspect only explicitly selected IDs. Return structural evidence and no
+// conversation content, identifiers, provider values or native error text.
+const recoveryInspectionExpression = () => `(async () => {
+  const state = window[${JSON.stringify(patchKey)}];
+  if (state?.rendererRuntimeFingerprint !== ${JSON.stringify(expectedFingerprint)})
+    throw new Error('recovery_inspection_runtime_changed');
+  const own = (value, key) => value && Object.getOwnPropertyDescriptor(value, key)?.value;
+  const normalizeThreadStatus = (value) => {
+    const raw = value && typeof value === 'object' ? value.type : value;
+    return raw === 'paused' ? 'idle' : raw;
+  };
+  const normalizeTurnStatus = (value) => value === 'paused' ? 'interrupted' : value;
+  const validate = own(state, 'isCodexContinuationRequestClient');
+  if (typeof validate !== 'function') throw new Error('recovery_inspection_client_unavailable');
+  const clients = (own(state, 'appServerClients') || []).filter(
+    client => validate.call(state, client)
+  );
+  if (!clients.length || clients.length > 8) throw new Error('recovery_inspection_client_budget');
+  const ids = ${JSON.stringify(recoveryInspectionIds)};
+  const rows = [];
+  const requestWithDeadline = async (request, method, params) => {
+    let timer;
+    try {
+      return await Promise.race([
+        request(method, params),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('inspection_timeout')), 4000);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const work = ids.flatMap((threadId, index) => clients.map((client, sourceIndex) => ({
+    threadId, sessionRef: index + 1, sourceRef: sourceIndex + 1, client
+  })));
+  let next = 0;
+  await Promise.all(Array.from({length: Math.min(4, work.length)}, async () => {
+    while (next < work.length) {
+      const {threadId, sessionRef, sourceRef, client} = work[next++];
+      const row = {sessionRef, sourceRef, metadataReadable: false, latestTurnReadable: false};
+      rows.push(row);
+      if (!validate.call(state, client)) { row.readFailure = 'client_replaced'; continue; }
+      const raw = own(client, '__ccSwitchOriginalSendRequest');
+      if (typeof raw !== 'function') { row.readFailure = 'client_unavailable'; continue; }
+      const request = raw.bind(client);
+      try {
+        const metadata = await requestWithDeadline(request, 'thread/read', {threadId, includeTurns: false});
+        const thread = own(metadata, 'thread');
+        row.metadataReadable = own(thread, 'id') === threadId;
+        if (!row.metadataReadable) { row.readFailure = 'binding_unavailable'; continue; }
+        const status = normalizeThreadStatus(own(thread, 'status'));
+        row.threadStatus = ['active','idle','notLoaded','systemError'].includes(status) ? status : 'unavailable';
+        row.modelPresent = typeof own(thread, 'model') === 'string';
+        row.providerPresent = typeof own(thread, 'modelProvider') === 'string';
+        row.archived = own(thread, 'archived') === true;
+        row.pendingApproval = own(thread, 'pendingApproval') === true;
+        row.worker = ['agentRole','agentNickname','parentThreadId','attachedToThreadId'].some(key => own(thread, key) != null);
+        const source = own(thread, 'source');
+        row.sourceKind = ['appServer','vscode','cli'].includes(source) ? source : source == null ? 'omitted' : 'other';
+        const latest = await requestWithDeadline(request, 'thread/turns/list', {
+          threadId, cursor: null, limit: 1, sortDirection: 'desc', itemsView: 'notLoaded'
+        });
+        const data = own(latest, 'data');
+        const turn = Array.isArray(data) && data.length === 1 ? own(data, '0') : null;
+        row.latestTurnReadable = typeof own(turn, 'id') === 'string';
+        const turnStatus = normalizeTurnStatus(own(turn, 'status'));
+        row.turnStatus = ['inProgress','completed','failed','interrupted'].includes(turnStatus) ? turnStatus : 'unavailable';
+        const error = own(turn, 'error');
+        row.errorPresent = error != null;
+        const errorFields = error && typeof error === 'object'
+          ? ['code', 'type', 'codexErrorInfo', 'message'].map(key => own(error, key))
+          : [];
+        const errorText = errorFields.filter(value => typeof value === 'string').join(' ').toLowerCase();
+        row.errorKind = error == null
+          ? 'none'
+          : errorText.includes('usage_limit') || errorText.includes('usage limit')
+            ? 'usage_limit'
+            : errorText.includes('overload') || errorText.includes('server_error')
+              ? 'retryable_server'
+              : 'other';
+        row.boundedTurn = own(turn, 'itemsView') === 'notLoaded' &&
+          Array.isArray(own(turn, 'items')) && own(turn, 'items').length === 0;
+      } catch (error) {
+        row.readFailure = error?.message === 'inspection_timeout' ? 'timeout' : 'native_read_failed';
+      }
+      if (!validate.call(state, client)) row.readFailure = 'client_replaced';
+    }
+  }));
+  rows.sort((left, right) => left.sessionRef - right.sessionRef || left.sourceRef - right.sourceRef);
+  return {sessionCount: ids.length, sourceCount: clients.length, rows};
 })()`;
 // Read only the installed runtime's existing diagnostics authority and bounded
 // native-label markers. No cache ownership discovery, UI interaction, source
@@ -2482,6 +2645,8 @@ const projectOwnedThreadReadFailure = (value) => {
 
 const threadProjection = () =>
   guarded(`
+  const normalizeThreadStatus=(value)=>{const raw=value&&typeof value==='object'?value.type:value;return raw==='paused'?'idle':raw;};
+  const normalizeTurnStatus=(value)=>value==='paused'?'interrupted':value;
   if(!lease?.threadId || lease.threadId!==${JSON.stringify(threadId)}) throw new Error('wrong_test_thread');
   let result;
   try {
@@ -2492,7 +2657,36 @@ const threadProjection = () =>
   const thread=result.thread||result;
   if(thread.id!==lease.threadId) throw new Error('wrong_test_thread');
   const turn=thread.turns?.at(-1);
-  return {threadMatches:true,turnCount:thread.turns?.length||0,turnId:turn?.id,status:turn?.status,threadStatus:thread.status?.type||thread.status};
+  return {threadMatches:true,turnCount:thread.turns?.length||0,turnId:turn?.id,status:normalizeTurnStatus(turn?.status),threadStatus:normalizeThreadStatus(thread.status)};
+`);
+const interruptOwnedTurnExpression = (turnId) =>
+  guarded(`
+  if(!lease?.providerMatches||lease.threadId!==${JSON.stringify(threadId)})throw new Error('wrong_test_thread');
+  if(!state.isCodexContinuationRequestClient(lease.client)||
+    Object.getOwnPropertyDescriptor(lease.client,'sendRequest')?.value!==lease.sendRequest)
+    throw new Error('client_missing');
+  const requestedAtMs=Date.now();
+  await lease.sendRequest.call(lease.client,'turn/interrupt',{threadId:lease.threadId,turnId:${JSON.stringify(turnId)}});
+  const actions=Object.getOwnPropertyDescriptor(state,'codexUserTurnActions')?.value;
+  const action=actions&&Object.getOwnPropertyDescriptor(actions,lease.threadId)?.value;
+  if(action?.method!=='turn/interrupt'||!Number.isSafeInteger(action.atMs)||action.atMs<requestedAtMs)
+    throw new Error('interrupt_action_unrecorded');
+  lease.observedAtMs=action.atMs;
+  return {acknowledged:true,actionAtMs:action.atMs};
+`);
+const interruptedReceiptProjection = (turnId) =>
+  guarded(`
+  if(!lease?.providerMatches||lease.threadId!==${JSON.stringify(threadId)})throw new Error('wrong_test_thread');
+  const turnId=${JSON.stringify(turnId)};
+  const read=state.getCodexNativeInterruptedTurnReceipt;
+  const receipt=typeof read==='function'
+    ? read(lease.threadId,turnId,lease.observedAtMs,lease.client)
+    : null;
+  if(receipt?.threadId!==lease.threadId||receipt.turnId!==turnId||
+    receipt.modelProvider!==${JSON.stringify(providerId)}||
+    (receipt.model!=null&&receipt.model!==${JSON.stringify(model)})||
+    !Number.isSafeInteger(receipt.readAtMs)||receipt.readAtMs<lease.observedAtMs)return null;
+  return {readAtMs:receipt.readAtMs};
 `);
 const projectCleanupResult = (value) => {
   try {
@@ -2544,6 +2738,8 @@ const classifyCleanupFailure = (error) => {
 };
 const cleanupExpression = () =>
   guarded(`
+  const normalizeThreadStatus=(value)=>{const raw=value&&typeof value==='object'?value.type:value;return raw==='paused'?'idle':raw;};
+  const normalizeTurnStatus=(value)=>value==='paused'?'interrupted':value;
   if(!lease?.threadId)return {archived:false,reason:'no_lease'};
   if(${JSON.stringify(threadId || "")}&&lease.threadId!==${JSON.stringify(threadId || "")})throw new Error('wrong_test_thread');
   if(typeof state.cancelCodexContinuation==='function')state.cancelCodexContinuation(${JSON.stringify(recoveryId)});
@@ -2552,8 +2748,8 @@ const cleanupExpression = () =>
   catch { return {archived:false,reason:'thread_read_rejected'}; }
   const thread=result.thread||result;
   if(thread.id!==lease.threadId)throw new Error('wrong_test_thread');
-  const status=thread.status?.type||thread.status;
-  const last=thread.turns?.at(-1)?.status;
+  const status=normalizeThreadStatus(thread.status);
+  const last=normalizeTurnStatus(thread.turns?.at(-1)?.status);
   const owned=${JSON.stringify(ownedTurnIds)};
   if(!Array.isArray(thread.turns)||thread.turns.some(turn=>!owned.includes(turn.id)))return {archived:false,reason:'unexpected_turn'};
   if(status==='active')return {archived:false,reason:'thread_active'};
@@ -3000,6 +3196,7 @@ const inspectPickerTargets = async (
   };
 };
 const run = async () => {
+  if (options.has("--inspect-recovery")) await readRecoveryInspectionIds();
   if (
     options.get("--output") &&
     (await stat(options.get("--output")).catch(() => null))
@@ -3167,11 +3364,26 @@ const run = async () => {
     return {
       verified: false,
       readinessVerified: true,
+      ribbonMethods: {
+        observer: readinessDiagnostics?.recoveryObserverInstalled === true,
+        interrupted: readinessDiagnostics?.interruptedResumeInstalled === true,
+        usageLimit: readinessDiagnostics?.usageLimitResumeInstalled === true,
+      },
       scenario,
       desktopCdpVerified: false,
       noTestThreadCreated: true,
       runtimeFingerprint: expectedFingerprint,
       nativeHost: nativeIdentity.host,
+      ...(options.has("--inspect-recovery")
+        ? {
+            recoveryInspectionPerformed: true,
+            recoveryInspection: await connection.evaluate(
+              recoveryInspectionExpression(),
+              90000,
+            ),
+            existingThreadsRead: true,
+          }
+        : {}),
       ...threadScopeEvidence(),
     };
   // Bounded commands and eight-second native probes can overrun this soft
@@ -3214,6 +3426,13 @@ const run = async () => {
       event({ type: "response.created", response: base });
       if (fixturePhase === "initial") {
         initialRequests += 1;
+        if (scenarioIsExplicitInterrupt && initialRequests === 1) {
+          heldInitialResponse = response;
+          response.once("close", () => {
+            heldInitialResponse = undefined;
+          });
+          return;
+        }
         const initialError = fixtureScenarios[scenario];
         if (initialError)
           event({
@@ -3293,7 +3512,8 @@ const run = async () => {
       response.end();
     } catch {
       fixtureFailure = true;
-      response.writeHead(500).end();
+      if (!response.headersSent) response.writeHead(500);
+      if (!response.writableEnded) response.end();
     }
   });
   await new Promise((resolve, reject) => {
@@ -3315,10 +3535,14 @@ const run = async () => {
     const client=state.appServerClients.find(item=>typeof state.isCodexContinuationRequestClient==='function'&&state.isCodexContinuationRequestClient(item));
     if(!client)throw new Error('client_missing');
     const request=declared(client,'__ccSwitchOriginalSendRequest').bind(client);
+    const sendRequest=declared(client,'sendRequest');
+    if(${scenarioIsExplicitInterrupt}&&(typeof sendRequest!=='function' ||
+      typeof state.getCodexNativeInterruptedTurnReceipt!=='function' ||
+      typeof state.startCodexLoadableContinuation!=='function'))throw new Error('interrupted_recovery_api_unavailable');
     const result=await request('thread/start',${JSON.stringify({ model, modelProvider: providerId, allowProviderModelFallback: false, cwd: temporary, approvalPolicy: "never", sandbox: "read-only", environments: [], dynamicTools: [], baseInstructions: "Reply only OK. Do not call tools.", developerInstructions: "This is a disposable local protocol test. Do not call tools.", config: { [`model_providers.${providerId}`]: fixtureProviderDefinition(localBase), model_reasoning_effort: "low" } })});
     const id=result?.thread?.id;
     if(!id)throw new Error('created_thread_missing');
-    window[${JSON.stringify(leaseKey)}]={threadId:id,request,observedAtMs:Date.now(),providerMatches:result.modelProvider===${JSON.stringify(providerId)}&&result.model===${JSON.stringify(model)}};
+    window[${JSON.stringify(leaseKey)}]={threadId:id,client,request,sendRequest,observedAtMs:Date.now(),providerMatches:result.modelProvider===${JSON.stringify(providerId)}&&result.model===${JSON.stringify(model)}};
     return {threadId:id,providerMatches:window[${JSON.stringify(leaseKey)}].providerMatches};
   `),
     20_000,
@@ -3346,7 +3570,51 @@ const run = async () => {
   ownedTurnIds.push(initialTurn.turnId);
   stage = "initial_fixture_request";
   await waitForInitialFixtureRequest();
-  stage = "initial_failed_turn";
+  if (scenarioIsExplicitInterrupt) {
+    stage = "initial_active_turn";
+    const active = await waitUntil(async () => {
+      const current = await connection.evaluate(threadProjection());
+      if (current?.readFailure) {
+        ownedThreadReadFailure = projectOwnedThreadReadFailure(
+          current.readFailure,
+        );
+        throw fail("owned_thread_read_rejected");
+      }
+      if (current.turnId && current.turnId !== initialTurn.turnId)
+        throw fail("unexpected_test_thread_turn");
+      return current.threadMatches === true &&
+        current.turnId === initialTurn.turnId &&
+        ["inProgress", "in_progress"].includes(current.status)
+        ? current
+        : null;
+    });
+    latestThreadDiagnostics = {
+      turnCount: active.turnCount,
+      status: active.status,
+      threadMatches: active.threadMatches === true,
+      turnIdPresent: Boolean(active.turnId),
+      initialTurnMatches: active.turnId === initialTurn.turnId,
+    };
+    stage = "interrupt_owned_turn";
+    checkNativeIdentity();
+    await checkBinary();
+    if (
+      !heldInitialResponse ||
+      !["inProgress", "in_progress"].includes(initialTurn.turnStatus)
+    )
+      throw fail("initial_fixture_not_active");
+    continuationDiagnostics = {
+      interruptAck: await connection.evaluate(
+        interruptOwnedTurnExpression(initialTurn.turnId),
+      ),
+    };
+  }
+  const expectedInitialTerminalStatus = scenarioIsExplicitInterrupt
+    ? "interrupted"
+    : "failed";
+  stage = scenarioIsExplicitInterrupt
+    ? "interrupted_turn"
+    : "initial_failed_turn";
   const failed = await waitUntil(async () => {
     const current = await connection.evaluate(threadProjection());
     if (current?.readFailure) {
@@ -3375,20 +3643,38 @@ const run = async () => {
     };
     if (current.turnId && current.turnId !== initialTurn.turnId)
       throw fail("unexpected_test_thread_turn");
-    return current.status === "failed" ? current : null;
+    return current.threadMatches === true &&
+      current.turnId === initialTurn.turnId &&
+      current.status === expectedInitialTerminalStatus &&
+      (!scenarioIsExplicitInterrupt ||
+        ["idle", "systemError"].includes(current.threadStatus))
+      ? current
+      : null;
   });
   stage = "initial_fixture_request_count";
   assert.equal(initialRequests, 1);
   stage = "initial_fixture_turn_count";
   assert.equal(failed.turnCount, 1);
   if (ownerRemoteAudit) return verifyOwnerRemoteFixture(failed, localBase);
+  if (scenarioIsExplicitInterrupt) {
+    stage = "native_interrupted_observation";
+    // Do not drive or reset the shared inventory. Read only the receipt the
+    // running observer produces for this exact stopped turn and client.
+    continuationDiagnostics.nativeInterruptedObservation = await waitUntil(() =>
+      connection.evaluate(interruptedReceiptProjection(initialTurn.turnId)),
+    );
+  }
   stage = "production_prepare";
   checkNativeIdentity();
   await checkBinary();
-  continuationDiagnostics = {};
+  continuationDiagnostics ||= {};
+  const continuationStartCall = () =>
+    scenarioIsExplicitInterrupt
+      ? `state.startCodexLoadableContinuation(lease.threadId,${JSON.stringify(recoveryId)},${JSON.stringify(continuationDiagnostics.nativeInterruptedObservation.readAtMs)},${JSON.stringify(initialTurn.turnId)},"interrupted",false,lease.observedAtMs)`
+      : `state.startCodexContinuation(lease.threadId,${JSON.stringify(recoveryId)},${JSON.stringify(model)},lease.observedAtMs)`;
   continuationDiagnostics.prepareAck = await connection.evaluate(
     continuationResultExpression(
-      `state.startCodexContinuation(lease.threadId,${JSON.stringify(recoveryId)},${JSON.stringify(model)},lease.observedAtMs)`,
+      continuationStartCall(),
       `if(lease.threadId!==${JSON.stringify(threadId)})throw new Error('wrong_test_thread');`,
     ),
   );
@@ -3417,7 +3703,7 @@ const run = async () => {
     const sameFailure = await connection.evaluate(threadProjection());
     if (
       sameFailure.turnId !== failed.turnId ||
-      sameFailure.status !== "failed" ||
+      sameFailure.status !== expectedInitialTerminalStatus ||
       sameFailure.turnCount !== 1
     )
       throw fail("unexpected_test_thread_turn");
@@ -3425,7 +3711,7 @@ const run = async () => {
     await checkBinary();
     continuationDiagnostics.reprepareAck = await connection.evaluate(
       continuationResultExpression(
-        `state.startCodexContinuation(lease.threadId,${JSON.stringify(recoveryId)},${JSON.stringify(model)},lease.observedAtMs)`,
+        continuationStartCall(),
         `if(lease.threadId!==${JSON.stringify(threadId)})throw new Error('wrong_test_thread');`,
       ),
     );
@@ -3511,7 +3797,13 @@ const run = async () => {
     nativeOwnerPids: nativeIdentity.owners.map((owner) => owner.pid),
     temporaryDurableTestThread: true,
     perThreadLocalFixtureProviderConfirmed: true,
-    initialFailedTurnObserved: true,
+    ...(scenarioIsExplicitInterrupt
+      ? {
+          initialInterruptedTurnObserved: true,
+          nativeInterruptedObservationVerified: true,
+          nativeRibbonDispatchVerified: false,
+        }
+      : { initialFailedTurnObserved: true }),
     ...(scenario === "overload" ? { sseOverloadFailedTurnObserved: true } : {}),
     productionGuardsPrepared: true,
     appServerAcceptedContinue: true,
@@ -3557,6 +3849,7 @@ try {
     "renderer_operation_rejected",
     "owned_thread_read_rejected",
     "initial_fixture_request_invalid",
+    "initial_fixture_not_active",
     "owner_audit_invalid_evidence",
     "owner_audit_invalid_handoff",
     "owner_audit_handoff_failed",
@@ -3705,6 +3998,7 @@ try {
   // or uncertain active turn is never interrupted or archived here.
   if (ownerChildSettled && connection && runDisposableTest) {
     try {
+      heldInitialResponse?.end();
       if (injectSourceRuntime && threadId) {
         checkNativeIdentity();
         await checkBinary();

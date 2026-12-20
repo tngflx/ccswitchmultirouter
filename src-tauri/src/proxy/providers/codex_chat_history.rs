@@ -1,5 +1,6 @@
 use super::codex_chat_common::{is_empty_value, response_item_call_id};
 use crate::proxy::sse::{strip_sse_field, TextSseFrames};
+use axum::http::HeaderMap;
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
 use serde_json::Value;
@@ -9,6 +10,22 @@ use tokio::sync::RwLock;
 
 const MAX_CACHED_RESPONSES: usize = 512;
 const MAX_CACHED_BYTES: usize = 16 * 1024 * 1024;
+const LEGACY_HISTORY_SCOPE: &str = "legacy";
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct HistoryKey {
+    scope: Arc<str>,
+    response_id: Arc<str>,
+}
+
+impl HistoryKey {
+    fn new(scope: &str, response_id: &str) -> Self {
+        Self {
+            scope: Arc::from(scope),
+            response_id: Arc::from(response_id),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 struct CachedResponse {
@@ -52,9 +69,9 @@ impl CachedCall {
 
 #[derive(Debug, Default)]
 struct CodexChatHistoryInner {
-    responses: HashMap<Arc<str>, Arc<CachedResponse>>,
-    response_order: VecDeque<Arc<str>>,
-    call_index: HashMap<String, HashSet<Arc<str>>>,
+    responses: HashMap<HistoryKey, Arc<CachedResponse>>,
+    response_order: VecDeque<HistoryKey>,
+    call_index: HashMap<String, HashSet<HistoryKey>>,
     next_sequence: u64,
     cached_bytes: usize,
 }
@@ -81,12 +98,60 @@ pub struct CodexChatHistoryStore {
     inner: RwLock<CodexChatHistoryInner>,
 }
 
-impl CodexChatHistoryStore {
-    pub async fn record_response(&self, response: &Value) -> usize {
-        self.record_exchange(&Value::Null, response).await
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EnrichmentStats {
+    pub restored: usize,
+    pub enriched: usize,
+}
+
+impl EnrichmentStats {
+    pub(crate) fn total(self) -> usize {
+        self.restored.saturating_add(self.enriched)
+    }
+}
+
+/// Returns the only history namespace that can be proved from an incoming
+/// request. A marked Sub-Agent must carry its own thread identity. The parent
+/// thread id is admission metadata and is deliberately excluded here.
+pub fn history_scope_for_request(
+    headers: &HeaderMap,
+    body: &Value,
+    _session_id: &str,
+) -> Option<String> {
+    let thread_id = super::super::codex_subagent_reasoning::validated_thread_id(headers, body);
+    if super::super::codex_subagent_reasoning::is_subagent_request(headers, body) {
+        return thread_id.map(|thread_id| format!("child:{thread_id}"));
     }
 
+    thread_id
+        .map(|thread_id| format!("thread:{thread_id}"))
+        .or(Some(LEGACY_HISTORY_SCOPE.to_string()))
+}
+
+impl CodexChatHistoryStore {
+    #[allow(dead_code)]
+    pub async fn record_response(&self, response: &Value) -> usize {
+        self.record_response_scoped(LEGACY_HISTORY_SCOPE, response)
+            .await
+    }
+
+    #[allow(dead_code)]
     pub async fn record_exchange(&self, request: &Value, response: &Value) -> usize {
+        self.record_exchange_scoped(LEGACY_HISTORY_SCOPE, request, response)
+            .await
+    }
+
+    pub async fn record_response_scoped(&self, scope: &str, response: &Value) -> usize {
+        self.record_exchange_scoped(scope, &Value::Null, response)
+            .await
+    }
+
+    pub async fn record_exchange_scoped(
+        &self,
+        scope: &str,
+        request: &Value,
+        response: &Value,
+    ) -> usize {
         let Some(response_id) = response
             .get("id")
             .and_then(|value| value.as_str())
@@ -114,10 +179,21 @@ impl CodexChatHistoryStore {
         let prefix = CachedItems::new(prefix_items);
         let exchange = CachedItems::new(exchange_items);
         let mut inner = self.inner.write().await;
-        inner.insert_exchange(response_id, prefix, exchange, calls)
+        inner.insert_exchange(scope, response_id, prefix, exchange, calls)
     }
 
+    #[allow(dead_code)]
     async fn record_call_item(&self, response_id: Option<&str>, item: &Value) -> bool {
+        self.record_call_item_scoped(LEGACY_HISTORY_SCOPE, response_id, item)
+            .await
+    }
+
+    async fn record_call_item_scoped(
+        &self,
+        scope: &str,
+        response_id: Option<&str>,
+        item: &Value,
+    ) -> bool {
         let Some(response_id) = response_id.filter(|value| !value.is_empty()) else {
             return false;
         };
@@ -125,17 +201,32 @@ impl CodexChatHistoryStore {
             return false;
         };
         let mut inner = self.inner.write().await;
-        inner.insert_calls(response_id, vec![call]) > 0
+        inner.insert_calls(scope, response_id, vec![call]) > 0
     }
 
+    #[allow(dead_code)]
     pub async fn enrich_request(&self, body: &mut Value) -> usize {
+        self.enrich_request_scoped(LEGACY_HISTORY_SCOPE, body).await
+    }
+
+    pub async fn enrich_request_scoped(&self, scope: &str, body: &mut Value) -> usize {
+        self.enrich_request_scoped_with_stats(scope, body)
+            .await
+            .total()
+    }
+
+    pub async fn enrich_request_scoped_with_stats(
+        &self,
+        scope: &str,
+        body: &mut Value,
+    ) -> EnrichmentStats {
         let previous_response_id = body
             .get("previous_response_id")
             .and_then(|value| value.as_str())
             .filter(|value| !value.is_empty())
             .map(ToString::to_string);
         let Some(input) = body.get_mut("input") else {
-            return 0;
+            return EnrichmentStats::default();
         };
 
         let original_input = std::mem::take(input);
@@ -145,7 +236,7 @@ impl CodexChatHistoryStore {
             Value::Object(object) => vec![Value::Object(object)],
             other => {
                 *input = other;
-                return 0;
+                return EnrichmentStats::default();
             }
         };
 
@@ -178,7 +269,7 @@ impl CodexChatHistoryStore {
         });
         let has_tool_output = !output_call_ids.is_empty();
         let lookup = self
-            .lookup(previous_response_id.as_deref(), &requested_call_ids)
+            .lookup(scope, previous_response_id.as_deref(), &requested_call_ids)
             .await;
 
         let restore_group = lookup.restore_group(&output_call_ids, &existing_call_ids);
@@ -189,7 +280,7 @@ impl CodexChatHistoryStore {
         let mut new_items = Vec::new();
 
         if !has_tool_output {
-            let exchange_items = lookup.restore_exchange();
+            let exchange_items = lookup.restore_exchange(&items);
             if !exchange_items.is_empty() {
                 restored += exchange_items.len();
                 new_items.extend(exchange_items);
@@ -212,7 +303,9 @@ impl CodexChatHistoryStore {
                 Some(item_type) if is_call_output_item_type(item_type) => {
                     if let Some(group) = restore_group.take().filter(|group| !group.is_empty()) {
                         if !has_context_items {
-                            new_items.extend(lookup.restore_prefix());
+                            let prefix = lookup.restore_prefix();
+                            restored += prefix.len();
+                            new_items.extend(prefix);
                         }
                         for (call_id, cached_item) in group {
                             seen_call_ids.insert(call_id);
@@ -236,30 +329,40 @@ impl CodexChatHistoryStore {
             }
         }
 
-        let changed = restored + enriched;
+        let stats = EnrichmentStats { restored, enriched };
+        let changed = stats.total();
         if changed == 0 && original_was_object && new_items.len() == 1 {
             *input = new_items.into_iter().next().unwrap_or(Value::Null);
         } else {
             *input = Value::Array(new_items);
         }
-        changed
+        stats
     }
 
     async fn lookup(
         &self,
+        scope: &str,
         previous_response_id: Option<&str>,
         requested_call_ids: &HashSet<String>,
     ) -> CachedLookup {
         let inner = self.inner.read().await;
-        let previous = previous_response_id.and_then(|id| inner.responses.get(id).cloned());
-        let fallback = inner.unique_fallback_calls(requested_call_ids, previous.as_deref());
+        let previous = previous_response_id
+            .map(|id| HistoryKey::new(scope, id))
+            .and_then(|key| inner.responses.get(&key).cloned());
+        let fallback = inner.unique_fallback_calls(scope, requested_call_ids, previous.as_deref());
         CachedLookup { previous, fallback }
     }
 }
 
 impl CodexChatHistoryInner {
-    fn insert_calls(&mut self, response_id: &str, calls: Vec<(String, CachedCall)>) -> usize {
+    fn insert_calls(
+        &mut self,
+        scope: &str,
+        response_id: &str,
+        calls: Vec<(String, CachedCall)>,
+    ) -> usize {
         self.insert_exchange(
+            scope,
             response_id,
             CachedItems::default(),
             CachedItems::default(),
@@ -269,32 +372,36 @@ impl CodexChatHistoryInner {
 
     fn insert_exchange(
         &mut self,
+        scope: &str,
         response_id: &str,
         prefix: CachedItems,
         exchange: CachedItems,
         calls: Vec<(String, CachedCall)>,
     ) -> usize {
-        let (response_id, previous_size) =
-            if let Some((id, response)) = self.responses.get_key_value(response_id) {
-                (Arc::clone(id), response.byte_size)
+        let key = HistoryKey::new(scope, response_id);
+        let (response_key, previous_size) =
+            if let Some((key, response)) = self.responses.get_key_value(&key) {
+                (key.clone(), response.byte_size)
             } else {
-                let id: Arc<str> = Arc::from(response_id);
-                self.response_order.push_back(Arc::clone(&id));
+                self.response_order.push_back(key.clone());
                 self.responses.insert(
-                    Arc::clone(&id),
+                    key.clone(),
                     Arc::new(CachedResponse {
                         sequence: self.next_sequence,
-                        byte_size: response_id.len() + std::mem::size_of::<CachedResponse>(),
+                        byte_size: scope.len()
+                            + response_id.len()
+                            + std::mem::size_of::<HistoryKey>()
+                            + std::mem::size_of::<CachedResponse>(),
                         ..CachedResponse::default()
                     }),
                 );
                 self.next_sequence += 1;
-                (id, 0)
+                (key, 0)
             };
 
         let cached_response = self
             .responses
-            .get_mut(&response_id)
+            .get_mut(&response_key)
             .expect("response was inserted");
         let cached_response = Arc::make_mut(cached_response);
         if !prefix.items.is_empty() {
@@ -326,7 +433,7 @@ impl CodexChatHistoryInner {
                     self.call_index
                         .entry(entry.key().clone())
                         .or_default()
-                        .insert(Arc::clone(&response_id));
+                        .insert(response_key.clone());
                     entry.insert(call);
                 }
             }
@@ -335,8 +442,8 @@ impl CodexChatHistoryInner {
         self.cached_bytes = self.cached_bytes - previous_size + cached_response.byte_size;
         if cached_response.byte_size > MAX_CACHED_BYTES {
             // Drop this entry directly so an oversized exchange cannot flush unrelated history.
-            self.response_order.retain(|id| id != &response_id);
-            self.remove_response(&response_id);
+            self.response_order.retain(|id| id != &response_key);
+            self.remove_response(&response_key);
             return 0;
         }
         self.prune();
@@ -347,15 +454,15 @@ impl CodexChatHistoryInner {
         while self.response_order.len() > MAX_CACHED_RESPONSES
             || self.cached_bytes > MAX_CACHED_BYTES
         {
-            let Some(response_id) = self.response_order.pop_front() else {
+            let Some(response_key) = self.response_order.pop_front() else {
                 break;
             };
-            self.remove_response(&response_id);
+            self.remove_response(&response_key);
         }
     }
 
-    fn remove_response(&mut self, response_id: &str) {
-        let Some(response) = self.responses.remove(response_id) else {
+    fn remove_response(&mut self, response_key: &HistoryKey) {
+        let Some(response) = self.responses.remove(response_key) else {
             return;
         };
         self.cached_bytes -= response.byte_size;
@@ -363,9 +470,9 @@ impl CodexChatHistoryInner {
             let should_remove = self
                 .call_index
                 .get_mut(call_id)
-                .map(|response_ids| {
-                    response_ids.remove(response_id);
-                    response_ids.is_empty()
+                .map(|response_keys| {
+                    response_keys.remove(response_key);
+                    response_keys.is_empty()
                 })
                 .unwrap_or(false);
             if should_remove {
@@ -376,6 +483,7 @@ impl CodexChatHistoryInner {
 
     fn unique_fallback_calls(
         &self,
+        scope: &str,
         requested_call_ids: &HashSet<String>,
         previous: Option<&CachedResponse>,
     ) -> HashMap<String, (u64, CachedCall)> {
@@ -385,18 +493,26 @@ impl CodexChatHistoryInner {
                 !previous.is_some_and(|response| response.calls_by_id.contains_key(*call_id))
             })
             .filter_map(|call_id| {
-                self.unique_call(call_id)
+                self.unique_call(scope, call_id)
                     .map(|(sequence, call)| (call_id.clone(), (sequence, call.clone())))
             })
             .collect()
     }
 
-    fn unique_call(&self, call_id: &str) -> Option<(u64, &CachedCall)> {
-        let response_ids = self.call_index.get(call_id)?;
-        if response_ids.len() != 1 {
+    fn unique_call(&self, scope: &str, call_id: &str) -> Option<(u64, &CachedCall)> {
+        let response_keys = self.call_index.get(call_id)?;
+        let response_key = response_keys
+            .iter()
+            .find(|key| key.scope.as_ref() == scope)?;
+        if response_keys
+            .iter()
+            .filter(|key| key.scope.as_ref() == scope)
+            .count()
+            != 1
+        {
             return None;
         }
-        let response = self.responses.get(response_ids.iter().next()?)?;
+        let response = self.responses.get(response_key)?;
         let call = response.calls_by_id.get(call_id)?;
         Some((response.sequence, call))
     }
@@ -428,10 +544,22 @@ thread_local! {
 }
 
 impl CachedLookup {
-    fn restore_exchange(&self) -> Vec<Value> {
+    fn restore_exchange(&self, existing: &[Value]) -> Vec<Value> {
+        let mut present = existing
+            .iter()
+            .map(history_item_key)
+            .collect::<HashSet<_>>();
         self.previous
             .as_ref()
-            .map(|previous| previous.exchange.items.clone())
+            .map(|previous| {
+                previous
+                    .exchange
+                    .items
+                    .iter()
+                    .filter(|item| present.insert(history_item_key(item)))
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -489,6 +617,13 @@ impl CachedLookup {
     }
 }
 
+fn history_item_key(item: &Value) -> String {
+    if let Some(call_id) = response_item_call_id(item) {
+        return format!("call:{call_id}");
+    }
+    serde_json::to_string(item).unwrap_or_else(|_| item.to_string())
+}
+
 fn cached_prefix_items(request: &Value) -> Vec<Value> {
     let Some(input) = request.get("input") else {
         return Vec::new();
@@ -517,16 +652,41 @@ fn cached_exchange_items(prefix_items: &[Value], response_output_items: &[Value]
     items
 }
 
+#[allow(dead_code)]
 pub fn record_responses_sse_stream(
     stream: impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
     history: Arc<CodexChatHistoryStore>,
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
-    record_responses_sse_stream_with_request(stream, history, Value::Null)
+    record_responses_sse_stream_scoped(stream, history, Some(LEGACY_HISTORY_SCOPE.to_string()))
 }
 
+#[allow(dead_code)]
 pub fn record_responses_sse_stream_with_request(
     stream: impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
     history: Arc<CodexChatHistoryStore>,
+    request: Value,
+) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
+    record_responses_sse_stream_scoped_with_request(
+        stream,
+        history,
+        Some(LEGACY_HISTORY_SCOPE.to_string()),
+        request,
+    )
+}
+
+#[allow(dead_code)]
+pub fn record_responses_sse_stream_scoped(
+    stream: impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
+    history: Arc<CodexChatHistoryStore>,
+    scope: Option<String>,
+) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
+    record_responses_sse_stream_scoped_with_request(stream, history, scope, Value::Null)
+}
+
+pub fn record_responses_sse_stream_scoped_with_request(
+    stream: impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
+    history: Arc<CodexChatHistoryStore>,
+    scope: Option<String>,
     request: Value,
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
     async_stream::stream! {
@@ -544,6 +704,7 @@ pub fn record_responses_sse_stream_with_request(
                             &block,
                             &mut current_response_id,
                             history.as_ref(),
+                            scope.as_deref(),
                             &request,
                         )
                         .await;
@@ -560,6 +721,7 @@ async fn inspect_sse_block(
     block: &str,
     current_response_id: &mut Option<String>,
     history: &CodexChatHistoryStore,
+    scope: Option<&str>,
     request: &Value,
 ) {
     if block.trim().is_empty() {
@@ -582,15 +744,36 @@ async fn inspect_sse_block(
         return;
     };
 
-    record_responses_sse_event(&value, current_response_id, history, request).await;
+    record_responses_sse_event_scoped(&value, current_response_id, history, scope, request).await;
 }
 
+#[allow(dead_code)]
 pub(crate) async fn record_responses_sse_event(
     value: &Value,
     current_response_id: &mut Option<String>,
     history: &CodexChatHistoryStore,
     request: &Value,
 ) {
+    record_responses_sse_event_scoped(
+        value,
+        current_response_id,
+        history,
+        Some(LEGACY_HISTORY_SCOPE),
+        request,
+    )
+    .await;
+}
+
+pub(crate) async fn record_responses_sse_event_scoped(
+    value: &Value,
+    current_response_id: &mut Option<String>,
+    history: &CodexChatHistoryStore,
+    scope: Option<&str>,
+    request: &Value,
+) {
+    let Some(scope) = scope else {
+        return;
+    };
     if let Some(response_id) = value
         .pointer("/response/id")
         .and_then(|value| value.as_str())
@@ -603,16 +786,18 @@ pub(crate) async fn record_responses_sse_event(
         Some("response.output_item.done") => {
             if let Some(item) = value.get("item") {
                 history
-                    .record_call_item(current_response_id.as_deref(), item)
+                    .record_call_item_scoped(scope, current_response_id.as_deref(), item)
                     .await;
             }
         }
         Some("response.completed") => {
             if let Some(response) = value.get("response") {
                 if request.is_null() {
-                    history.record_response(response).await;
+                    history.record_response_scoped(scope, response).await;
                 } else {
-                    history.record_exchange(request, response).await;
+                    history
+                        .record_exchange_scoped(scope, request, response)
+                        .await;
                 }
             }
         }
@@ -712,6 +897,221 @@ mod tests {
         assert_eq!(input[0]["type"], "function_call");
         assert_eq!(input[0]["reasoning_content"], "Need to inspect the file.");
         assert_eq!(input[1]["type"], "function_call_output");
+    }
+
+    #[tokio::test]
+    async fn scoped_history_keeps_parent_and_child_context_separate() {
+        let history = CodexChatHistoryStore::default();
+        history
+            .record_exchange_scoped(
+                "legacy",
+                &json!({
+                    "input": [{"type": "message", "role": "user", "content": "parent sentinel"}]
+                }),
+                &json!({
+                    "id": "same-response",
+                    "output": [{
+                        "type": "function_call",
+                        "call_id": "same-call",
+                        "name": "parent_tool",
+                        "arguments": "{}",
+                        "reasoning_content": "parent reasoning"
+                    }]
+                }),
+            )
+            .await;
+        history
+            .record_exchange_scoped(
+                "child:child-thread",
+                &json!({
+                    "input": [{"type": "message", "role": "user", "content": "child task nonce"}]
+                }),
+                &json!({
+                    "id": "same-response",
+                    "output": [{
+                        "type": "function_call",
+                        "call_id": "same-call",
+                        "name": "child_tool",
+                        "arguments": "{\"path\":\"package.json\"}",
+                        "reasoning_content": "child reasoning"
+                    }]
+                }),
+            )
+            .await;
+
+        for (scope, expected_reasoning, expected_task) in [
+            ("legacy", "parent reasoning", "parent sentinel"),
+            ("child:child-thread", "child reasoning", "child task nonce"),
+        ] {
+            let mut follow_up = json!({
+                "previous_response_id": "same-response",
+                "input": [{"type": "function_call_output", "call_id": "same-call", "output": "ok"}]
+            });
+            assert_eq!(
+                history.enrich_request_scoped(scope, &mut follow_up).await,
+                2
+            );
+            let input = follow_up["input"].as_array().unwrap();
+            assert_eq!(input[0]["content"], expected_task);
+            assert_eq!(input[1]["reasoning_content"], expected_reasoning);
+            assert_eq!(input[2]["call_id"], "same-call");
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_fallback_does_not_cross_child_namespaces() {
+        let history = CodexChatHistoryStore::default();
+        for (scope, reasoning) in [
+            ("legacy", "parent only"),
+            ("child:child-thread", "child only"),
+        ] {
+            history
+                .record_response_scoped(
+                    scope,
+                    &json!({
+                        "id": format!("response-{scope}"),
+                        "output": [{
+                            "type": "function_call",
+                            "call_id": "reused-call-id",
+                            "name": "read_file",
+                            "arguments": "{}",
+                            "reasoning_content": reasoning
+                        }]
+                    }),
+                )
+                .await;
+        }
+
+        for (scope, expected_reasoning) in [
+            ("legacy", "parent only"),
+            ("child:child-thread", "child only"),
+        ] {
+            let mut follow_up = json!({
+                "input": [{"type": "function_call_output", "call_id": "reused-call-id", "output": "ok"}]
+            });
+            assert_eq!(
+                history.enrich_request_scoped(scope, &mut follow_up).await,
+                1
+            );
+            assert_eq!(
+                follow_up["input"][0]["reasoning_content"],
+                expected_reasoning
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_sse_recording_stays_in_the_child_namespace() {
+        let history = CodexChatHistoryStore::default();
+        let mut current_response_id = None;
+        record_responses_sse_event_scoped(
+            &json!({
+                "type": "response.output_item.done",
+                "response": {"id": "sse-response"},
+                "item": {
+                    "type": "function_call",
+                    "call_id": "sse-call",
+                    "name": "child_tool",
+                    "arguments": "{}",
+                    "reasoning_content": "child SSE reasoning"
+                }
+            }),
+            &mut current_response_id,
+            &history,
+            Some("child:child-thread"),
+            &Value::Null,
+        )
+        .await;
+        record_responses_sse_event_scoped(
+            &json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "sse-response",
+                    "output": [{
+                        "type": "function_call",
+                        "call_id": "sse-call",
+                        "name": "child_tool",
+                        "arguments": "{}",
+                        "reasoning_content": "child SSE reasoning"
+                    }]
+                }
+            }),
+            &mut current_response_id,
+            &history,
+            Some("child:child-thread"),
+            &Value::Null,
+        )
+        .await;
+
+        let mut child = json!({
+            "previous_response_id": "sse-response",
+            "input": [{"type": "function_call_output", "call_id": "sse-call", "output": "ok"}]
+        });
+        assert_eq!(
+            history
+                .enrich_request_scoped("child:child-thread", &mut child)
+                .await,
+            1
+        );
+        assert_eq!(
+            child["input"][0]["reasoning_content"],
+            "child SSE reasoning"
+        );
+
+        let mut parent = json!({
+            "previous_response_id": "sse-response",
+            "input": [{"type": "function_call_output", "call_id": "sse-call", "output": "ok"}]
+        });
+        assert_eq!(
+            history.enrich_request_scoped("legacy", &mut parent).await,
+            0
+        );
+        assert_eq!(parent["input"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn child_history_scope_requires_a_consistent_own_thread_identity() {
+        let mut child_headers = HeaderMap::new();
+        child_headers.insert("x-openai-subagent", "worker".parse().unwrap());
+        let child = json!({
+            "client_metadata": {
+                "x-openai-subagent": "collab_spawn",
+                "thread_id": "child-thread"
+            }
+        });
+        assert_eq!(
+            history_scope_for_request(&child_headers, &child, "parent-session"),
+            Some("child:child-thread".to_string())
+        );
+
+        let parent_only = json!({
+            "client_metadata": {
+                "x-openai-subagent": "collab_spawn",
+                "x-codex-parent-thread-id": "parent-thread"
+            }
+        });
+        assert_eq!(
+            history_scope_for_request(&child_headers, &parent_only, "parent-session"),
+            None
+        );
+
+        child_headers.insert("thread-id", "parent-thread".parse().unwrap());
+        assert_eq!(
+            history_scope_for_request(&child_headers, &child, "parent-session"),
+            None
+        );
+
+        assert_eq!(
+            history_scope_for_request(&HeaderMap::new(), &json!({}), "session-1"),
+            Some("legacy".to_string())
+        );
+
+        let mut parent_headers = HeaderMap::new();
+        parent_headers.insert("thread-id", "parent-thread".parse().unwrap());
+        assert_eq!(
+            history_scope_for_request(&parent_headers, &json!({}), "session-1"),
+            Some("thread:parent-thread".to_string())
+        );
     }
 
     #[tokio::test]
@@ -966,22 +1366,36 @@ mod tests {
                 CachedCall::new(Value::String("x".repeat(bytes))),
             )
         };
-        inner.insert_calls("resp_1", vec![call("first", MAX_CACHED_BYTES / 2)]);
-        inner.insert_calls("resp_2", vec![call("second", MAX_CACHED_BYTES / 2)]);
+        inner.insert_calls(
+            LEGACY_HISTORY_SCOPE,
+            "resp_1",
+            vec![call("first", MAX_CACHED_BYTES / 2)],
+        );
+        inner.insert_calls(
+            LEGACY_HISTORY_SCOPE,
+            "resp_2",
+            vec![call("second", MAX_CACHED_BYTES / 2)],
+        );
         assert!(inner.cached_bytes <= MAX_CACHED_BYTES);
-        assert!(!inner.responses.contains_key("resp_1"));
+        assert!(!inner
+            .responses
+            .contains_key(&HistoryKey::new(LEGACY_HISTORY_SCOPE, "resp_1")));
         assert!(!inner.call_index.contains_key("first"));
         let retained_bytes = inner.cached_bytes;
 
-        inner.insert_calls("resp_3", vec![call("third", 0)]);
+        inner.insert_calls(LEGACY_HISTORY_SCOPE, "resp_3", vec![call("third", 0)]);
         assert_eq!(
-            inner.insert_calls("resp_3", vec![call("third", MAX_CACHED_BYTES)]),
+            inner.insert_calls(
+                LEGACY_HISTORY_SCOPE,
+                "resp_3",
+                vec![call("third", MAX_CACHED_BYTES)]
+            ),
             0
         );
         assert_eq!(inner.responses.len(), 1);
         assert_eq!(inner.response_order.len(), 1);
         assert!(!inner.call_index.contains_key("third"));
-        assert!(inner.unique_call("second").is_some());
+        assert!(inner.unique_call(LEGACY_HISTORY_SCOPE, "second").is_some());
         assert_eq!(inner.cached_bytes, retained_bytes);
     }
 
@@ -989,21 +1403,30 @@ mod tests {
     fn count_eviction_recovers_unique_calls_without_reordering_updates() {
         let mut inner = CodexChatHistoryInner::default();
         let call = |id: &str, text: &str| (id.to_string(), CachedCall::new(json!(text)));
-        inner.insert_calls("old", vec![call("shared", "old")]);
+        inner.insert_calls(LEGACY_HISTORY_SCOPE, "old", vec![call("shared", "old")]);
         inner.insert_calls(
+            LEGACY_HISTORY_SCOPE,
             "new",
             vec![
                 call("first-in-new", "initial"),
                 call("shared", "replacement"),
             ],
         );
-        inner.insert_calls("new", vec![call("first-in-new", "updated")]);
-        assert!(inner.unique_call("shared").is_none());
-        let new_response = inner.responses.get("new").unwrap();
+        inner.insert_calls(
+            LEGACY_HISTORY_SCOPE,
+            "new",
+            vec![call("first-in-new", "updated")],
+        );
+        assert!(inner.unique_call(LEGACY_HISTORY_SCOPE, "shared").is_none());
+        let new_response = inner
+            .responses
+            .get(&HistoryKey::new(LEGACY_HISTORY_SCOPE, "new"))
+            .unwrap();
         assert_eq!(new_response.calls_by_id["first-in-new"].position, 0);
         assert_eq!(new_response.calls_by_id["shared"].position, 1);
         for index in 0..MAX_CACHED_RESPONSES - 1 {
             inner.insert_calls(
+                LEGACY_HISTORY_SCOPE,
                 &format!("response-{index}"),
                 vec![call("unrelated", "value")],
             );
@@ -1011,7 +1434,12 @@ mod tests {
         assert_eq!(inner.responses.len(), MAX_CACHED_RESPONSES);
         assert_eq!(inner.call_index["shared"].len(), 1);
         assert_eq!(
-            inner.unique_call("shared").unwrap().1.item.as_ref(),
+            inner
+                .unique_call(LEGACY_HISTORY_SCOPE, "shared")
+                .unwrap()
+                .1
+                .item
+                .as_ref(),
             &json!("replacement")
         );
     }
@@ -1021,17 +1449,27 @@ mod tests {
         for history_size in [1, 1024] {
             let mut inner = CodexChatHistoryInner::default();
             let items = CachedItems::new(vec![json!({"text": "history"}); history_size]);
-            inner.insert_exchange("response", CachedItems::default(), items, Vec::new());
+            inner.insert_exchange(
+                LEGACY_HISTORY_SCOPE,
+                "response",
+                CachedItems::default(),
+                items,
+                Vec::new(),
+            );
             VALUE_SIZE_VISITS.with(|visits| visits.set(0));
             for index in 0..32 {
                 let call = CachedCall::new(json!({"nested": [index, "argument"]}));
-                inner.insert_calls("response", vec![("call".into(), call)]);
+                inner.insert_calls(
+                    LEGACY_HISTORY_SCOPE,
+                    "response",
+                    vec![("call".into(), call)],
+                );
             }
             assert_eq!(VALUE_SIZE_VISITS.with(std::cell::Cell::get), 32 * 4);
             assert_eq!(
                 inner
                     .responses
-                    .get("response")
+                    .get(&HistoryKey::new(LEGACY_HISTORY_SCOPE, "response"))
                     .unwrap()
                     .exchange
                     .items
@@ -1050,6 +1488,7 @@ mod tests {
             ("newest", vec!["f", "e"]),
         ] {
             inner.insert_calls(
+                LEGACY_HISTORY_SCOPE,
                 response_id,
                 calls
                     .into_iter()
@@ -1061,9 +1500,16 @@ mod tests {
             .map(String::from)
             .into_iter()
             .collect();
-        let previous = inner.responses.get("previous").cloned();
+        let previous = inner
+            .responses
+            .get(&HistoryKey::new(LEGACY_HISTORY_SCOPE, "previous"))
+            .cloned();
         let lookup = CachedLookup {
-            fallback: inner.unique_fallback_calls(&lookup_ids, previous.as_deref()),
+            fallback: inner.unique_fallback_calls(
+                LEGACY_HISTORY_SCOPE,
+                &lookup_ids,
+                previous.as_deref(),
+            ),
             previous,
         };
         let order = lookup
@@ -1226,7 +1672,7 @@ mod tests {
             ]
         });
 
-        assert_eq!(history.enrich_request(&mut follow_up).await, 1);
+        assert_eq!(history.enrich_request(&mut follow_up).await, 2);
         let input = follow_up["input"].as_array().unwrap();
         assert_eq!(input[0]["type"], "message");
         assert_eq!(input[1]["type"], "function_call");

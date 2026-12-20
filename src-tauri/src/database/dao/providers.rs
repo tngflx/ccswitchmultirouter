@@ -379,6 +379,18 @@ fn ensure_official_seed_in_transaction(
     Ok(())
 }
 
+/// Returns whether the deleted row belonged to the failover queue.
+fn delete_provider_row(tx: &Transaction<'_>, app_type: &str, id: &str) -> Result<bool, AppError> {
+    Ok(tx
+        .query_row(
+            "DELETE FROM providers WHERE id = ?1 AND app_type = ?2 RETURNING in_failover_queue",
+            params![id, app_type],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(false))
+}
+
 pub(super) fn save_provider_in_transaction(
     tx: &Transaction<'_>,
     app_type: &str,
@@ -876,6 +888,7 @@ impl Database {
             .map_err(|error| AppError::Database(error.to_string()))?;
         }
         let mut deleted_codex_provider_ids = HashSet::new();
+        let mut affected_queues = HashSet::new();
         let mut removed_codex_routes = HashMap::<String, HashSet<String>>::new();
         for item in &mutation.mutations {
             if let Some(provider) = item.provider.as_ref() {
@@ -888,15 +901,17 @@ impl Database {
                         .extend(removed_route_ids);
                 }
             } else {
-                tx.execute(
-                    "DELETE FROM providers WHERE id = ?1 AND app_type = ?2",
-                    params![item.provider_id, item.app_type],
-                )
-                .map_err(|error| AppError::Database(error.to_string()))?;
+                if delete_provider_row(&tx, &item.app_type, &item.provider_id)? {
+                    affected_queues.insert(item.app_type.as_str());
+                }
                 if item.app_type == "codex" {
                     deleted_codex_provider_ids.insert(item.provider_id.clone());
                 }
             }
+        }
+        // A later insert in the same batch can replace a deleted queue member.
+        for app_type in affected_queues {
+            super::failover::ensure_active_failover_has_provider(&tx, app_type)?;
         }
         for record in &mutation.records {
             super::protocol_compatibility::save_protocol_compatibility_result_in_transaction(
@@ -963,11 +978,9 @@ impl Database {
         let tx = conn
             .transaction()
             .map_err(|error| AppError::Database(error.to_string()))?;
-        tx.execute(
-            "DELETE FROM providers WHERE id = ?1 AND app_type = ?2",
-            params![id, app_type],
-        )
-        .map_err(|e| AppError::Database(e.to_string()))?;
+        if delete_provider_row(&tx, app_type, id)? {
+            super::failover::ensure_active_failover_has_provider(&tx, app_type)?;
+        }
         if app_type == "codex" {
             super::protocol_compatibility::delete_protocol_state_for_provider_in_transaction(
                 &tx, id,
@@ -1584,7 +1597,7 @@ mod tests {
         ProbeReadiness, ProbeTargetKey, ProtocolCompatibilityProbeResult,
         ProtocolCompatibilityRecord, TransportKind,
     };
-    use crate::provider::UniversalProvider;
+    use crate::provider::{CodexTrafficPolicy, UniversalProvider};
     use serde_json::json;
 
     #[test]
@@ -1614,6 +1627,49 @@ mod tests {
                 .as_deref(),
             Some("second")
         );
+    }
+
+    #[test]
+    fn provider_list_keeps_traffic_policy_and_sibling_meta_for_integral_float() {
+        let db = Database::memory().expect("create in-memory database");
+        let mut sublyx = provider("sublyx", "active");
+        sublyx.meta = Some(ProviderMeta {
+            pricing_model_source: Some("response".to_string()),
+            codex_traffic_policy: Some(CodexTrafficPolicy {
+                admission_enabled: Some(true),
+                max_in_flight: Some(2),
+                ..CodexTrafficPolicy::default()
+            }),
+            ..ProviderMeta::default()
+        });
+        db.save_provider("codex", &sublyx)
+            .expect("save Sublyx provider");
+
+        db.conn
+            .lock()
+            .expect("lock database")
+            .execute(
+                "UPDATE providers SET meta = ?1 WHERE id = ?2 AND app_type = ?3",
+                params![
+                    r#"{"pricingModelSource":"response","codexTrafficPolicy":{"admissionEnabled":true,"maxInFlight":2.0}}"#,
+                    "sublyx",
+                    "codex"
+                ],
+            )
+            .expect("store the previously failing JSON number form");
+
+        let mut providers = db.get_all_providers("codex").expect("list providers");
+        let loaded = providers.shift_remove("sublyx").expect("load Sublyx");
+        let resolved = crate::proxy::codex_traffic_policy::resolve_codex_traffic_policy(&loaded);
+        assert!(resolved.admission_enabled);
+        assert_eq!(resolved.max_in_flight, 2);
+        let meta = loaded.meta.expect("provider metadata must be preserved");
+        assert_eq!(meta.pricing_model_source.as_deref(), Some("response"));
+        let policy = meta
+            .codex_traffic_policy
+            .expect("Codex traffic policy must be preserved");
+        assert_eq!(policy.admission_enabled, Some(true));
+        assert_eq!(policy.max_in_flight, Some(2));
     }
 
     #[test]
@@ -1943,6 +1999,43 @@ mod tests {
             current_provider_after: None,
             official_seed_current_after: None,
         }
+    }
+
+    #[test]
+    fn failover_provider_deletion_checks_the_final_queue() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        db.save_provider("codex", &provider("a", "original"))?;
+        db.save_provider("codex", &provider("b", "original"))?;
+        db.add_to_failover_queue("codex", "a")?;
+        db.set_proxy_takeover_enabled("codex", true)?;
+        assert!(db.set_auto_failover_enabled("codex", true)?);
+
+        assert!(matches!(
+            db.delete_provider("codex", "a"),
+            Err(AppError::Localized {
+                key: "failover.last_provider",
+                ..
+            })
+        ));
+        assert!(db.is_in_failover_queue("codex", "a")?);
+        let batch = database_transaction(vec![delete("b"), delete("a")]);
+        assert!(matches!(
+            db.apply_provider_set_database_transaction(batch),
+            Err(AppError::Localized {
+                key: "failover.last_provider",
+                ..
+            })
+        ));
+        assert!(db.provider_exists("b", "codex")?);
+        assert!(db.is_in_failover_queue("codex", "a")?);
+
+        let mut replacement = provider("c", "new");
+        replacement.in_failover_queue = true;
+        let batch = database_transaction(vec![delete("a"), upsert(replacement)]);
+        db.apply_provider_set_database_transaction(batch)?;
+        assert!(!db.provider_exists("a", "codex")?);
+        assert!(db.is_in_failover_queue("codex", "c")?);
+        Ok(())
     }
 
     #[test]

@@ -1,9 +1,17 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { COCKPIT_CARD_ORDER_KEY } from "@/components/cockpit/CockpitCardLayout";
 import { RequestHealthPanel } from "@/components/settings/RequestHealthPanel";
 import { useRequestHealthOverview } from "@/hooks/useRequestHealthDiagnostics";
+import en from "@/i18n/locales/en.json";
 import { proxyApi } from "@/lib/api/proxy";
 import { settingsApi } from "@/lib/api/settings";
 import type {
@@ -16,7 +24,26 @@ import type {
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
     t: (key: string, values?: { code?: number; card?: string }) => {
-      if (key === "cockpitDashboard.statusCode") return `HTTP ${values?.code}`;
+      const [section, field, name] = key.split(".");
+      if (section === "cockpitDashboard") {
+        switch (field) {
+          case "statusCode":
+          case "recordedStatusCode":
+          case "upstreamStatusCode":
+            return en.cockpitDashboard[field].replace(
+              "{{code}}",
+              String(values?.code),
+            );
+          case "failureCategories":
+          case "failureSources": {
+            const labels: Record<string, string> = en.cockpitDashboard[field];
+            return labels[name] ?? key;
+          }
+          case "failureCode":
+          case "failureTraceId":
+            return en.cockpitDashboard[field];
+        }
+      }
       if (key === "cockpitDashboard.moveCard") return `${key} ${values?.card}`;
       return key;
     },
@@ -137,6 +164,18 @@ const overview = {
       recentFailures: [
         {
           requestId: "safe-test-request",
+          sessionId: "session-test-1234",
+          sessionTitle: "Router diagnosis session",
+          providerId: "route-router-test",
+          providerName: "Sublyx",
+          model: "gpt-6.3-astra",
+          requestModel: "gpt-6.3-astra",
+          category: "upstream",
+          firstTokenMs: 12000,
+          durationMs: 3000,
+          inputTokens: 4200,
+          outputTokens: 18,
+          error: "Upstream HTTP 502: bad gateway",
           appType: "codex",
           at: "2026-12-06T02:59:00Z",
           statusCode: 200,
@@ -193,52 +232,68 @@ describe("RequestHealthPanel", () => {
     toastMock.error.mockReset();
   });
 
+  function openDrilldown(title: string) {
+    fireEvent.click(screen.getByText(title, { selector: "summary" }));
+  }
+
   it.each([
     { layout: "the default order", savedOrder: null },
     { layout: "an existing order", savedOrder: ["timeline", "openai-status"] },
-  ])("places one contract card first in $layout", ({ savedOrder }) => {
-    if (savedOrder) {
-      window.localStorage.setItem(
-        COCKPIT_CARD_ORDER_KEY,
-        JSON.stringify(savedOrder),
+  ])(
+    "shows one request contract inside the compatibility card in $layout",
+    ({ savedOrder }) => {
+      if (savedOrder) {
+        window.localStorage.setItem(
+          COCKPIT_CARD_ORDER_KEY,
+          JSON.stringify(savedOrder),
+        );
+      }
+      render(
+        <RequestHealthPanel
+          mode="status"
+          snapshot={snapshot}
+          isRefreshing={false}
+          onRefresh={vi.fn()}
+        />,
       );
-    }
-    render(
-      <RequestHealthPanel
-        mode="status"
-        snapshot={snapshot}
-        isRefreshing={false}
-        onRefresh={vi.fn()}
-      />,
-    );
 
-    const title = "settings.requestHealth.contractTitle";
-    const cards = within(
-      screen.getByRole("region", { name: "cockpitDashboard.cards" }),
-    );
-    expect(cards.getByRole("region", { name: title })).toBeVisible();
-    expect(screen.getAllByRole("heading", { name: title })).toHaveLength(1);
-    const handles = cards.getAllByRole("button", {
-      name: /^cockpitDashboard\.moveCard /,
-    });
-    expect(handles[0]).toHaveAccessibleName(
-      `cockpitDashboard.moveCard ${title}`,
-    );
-    if (savedOrder) {
-      expect(handles[1]).toHaveAccessibleName(
-        "cockpitDashboard.moveCard settings.requestHealth.timeline",
+      const title = "settings.requestHealth.contractTitle";
+      openDrilldown(title);
+      const cards = within(
+        screen.getByRole("region", { name: "cockpitDashboard.cards" }),
       );
-      expect(handles[2]).toHaveAccessibleName(
-        "cockpitDashboard.moveCard requestHealthThroughput.publicTitle",
-      );
-    }
-  });
+      expect(cards.getByRole("region", { name: title })).toBeVisible();
+      expect(screen.getAllByRole("heading", { name: title })).toHaveLength(1);
+      const handles = cards.getAllByRole("button", {
+        name: /^cockpitDashboard\.moveCard /,
+      });
+      expect(
+        handles.some((handle) =>
+          handle
+            .getAttribute("aria-label")
+            ?.includes(
+              "cockpitDashboard.moveCard cockpitDashboard.sections.compatibility",
+            ),
+        ),
+      ).toBe(true);
+      expect(
+        handles.some((handle) =>
+          handle
+            .getAttribute("aria-label")
+            ?.includes(
+              "cockpitDashboard.moveCard settings.requestHealth.contractTitle",
+            ),
+        ),
+      ).toBe(false);
+    },
+  );
 
   it("distinguishes a loading report from an unavailable report", () => {
     const onRefresh = vi.fn();
     const { rerender } = render(
       <RequestHealthPanel mode="status" isRefreshing onRefresh={onRefresh} />,
     );
+    openDrilldown("settings.requestHealth.contractTitle");
     const card = within(
       screen.getByRole("region", {
         name: "settings.requestHealth.contractTitle",
@@ -288,6 +343,7 @@ describe("RequestHealthPanel", () => {
         onSaved={vi.fn()}
       />,
     );
+    openDrilldown("settings.requestHealth.timeline");
 
     expect(
       screen.getByText("Codex MultiRouter · gpt-5.6-sol"),
@@ -326,6 +382,7 @@ describe("RequestHealthPanel", () => {
         onSaved={vi.fn()}
       />,
     );
+    openDrilldown("settings.requestHealth.timeline");
     expect(screen.getByText("responses_field_type")).toBeInTheDocument();
     expect(screen.getByText(/wrong field type at model/)).toBeInTheDocument();
   });
@@ -362,6 +419,7 @@ describe("RequestHealthPanel", () => {
           onRefresh={vi.fn()}
         />,
       );
+      openDrilldown("settings.requestHealth.timeline");
 
       expect(
         screen.getByRole("img", {
@@ -407,6 +465,7 @@ describe("RequestHealthPanel", () => {
         onRefresh={vi.fn()}
       />,
     );
+    openDrilldown("settings.requestHealth.timeline");
 
     expect(
       screen.getByRole("img", {
@@ -446,6 +505,7 @@ describe("RequestHealthPanel", () => {
         onRefresh={vi.fn()}
       />,
     );
+    openDrilldown("settings.requestHealth.timeline");
 
     expect(
       screen.getByRole("img", {
@@ -509,9 +569,10 @@ describe("RequestHealthPanel", () => {
         onRefresh={vi.fn()}
       />,
     );
+    openDrilldown("settings.requestHealth.timeline");
 
     expect(
-      screen.getByText("settings.requestHealth.timeline"),
+      screen.getByRole("heading", { name: "settings.requestHealth.timeline" }),
     ).toBeInTheDocument();
     expect(
       screen.getByText("settings.requestHealth.historyWarning"),
@@ -579,10 +640,14 @@ describe("RequestHealthPanel", () => {
 
       await user.click(toggle);
       if (enabled) {
+        openDrilldown("settings.requestHealth.timeline");
         expect(
-          screen.getByText("settings.requestHealth.timeline"),
+          screen.getByRole("heading", {
+            name: "settings.requestHealth.timeline",
+          }),
         ).toBeInTheDocument();
       } else {
+        openDrilldown("settings.requestHealth.timeline");
         expect(
           screen.queryByText("Codex MultiRouter · gpt-5.6-sol"),
         ).not.toBeInTheDocument();
@@ -830,6 +895,8 @@ describe("RequestHealthPanel", () => {
         onRefresh={vi.fn()}
       />,
     );
+    openDrilldown("settings.requestHealth.timeline");
+    openDrilldown("settings.requestHealth.contractTitle");
 
     expect(
       screen.getByRole("button", { name: "settings.requestHealth.refresh" }),
@@ -843,10 +910,12 @@ describe("RequestHealthPanel", () => {
       }),
     ).not.toBeInTheDocument();
     expect(
-      screen.getByText("settings.requestHealth.contractTitle"),
+      screen.getByRole("heading", {
+        name: "settings.requestHealth.contractTitle",
+      }),
     ).toBeInTheDocument();
     expect(
-      screen.getByText("settings.requestHealth.timeline"),
+      screen.getByRole("heading", { name: "settings.requestHealth.timeline" }),
     ).toBeInTheDocument();
   });
 
@@ -867,6 +936,7 @@ describe("RequestHealthPanel", () => {
         onSaved={vi.fn()}
       />,
     );
+    openDrilldown("settings.requestHealth.timeline");
 
     expect(
       screen.queryByText("settings.requestHealth.historyWarning"),
@@ -931,23 +1001,34 @@ describe("RequestHealthPanel", () => {
     const cards = within(
       screen.getByRole("region", { name: "cockpitDashboard.cards" }),
     );
-    const [contractCard, publicStatusCard, timelineCard] =
-      cards.getAllByRole("listitem");
-    expect(
-      within(contractCard).getByRole("heading", {
+    const listitems = cards.getAllByRole("listitem");
+    const contractCard = listitems.find((item) =>
+      within(item).queryByRole("heading", {
         name: "settings.requestHealth.contractTitle",
       }),
-    ).toBeVisible();
-    expect(
-      within(publicStatusCard).getByRole("button", {
-        name: "cockpitDashboard.moveCard requestHealthThroughput.publicTitle",
+    );
+    expect(contractCard).toBeDefined();
+    openDrilldown("settings.requestHealth.timeline");
+    fireEvent.click(
+      screen.getByRole("button", { name: /cockpitDashboard.requestFindings/ }),
+    );
+    const requestsCard = listitems.find((item) =>
+      within(item).queryByRole("heading", {
+        name: "cockpitDashboard.sections.requests",
       }),
-    ).toBeVisible();
+    );
+    expect(requestsCard).toBeDefined();
     expect(
-      within(timelineCard).getByRole("heading", {
+      within(requestsCard!).getByRole("heading", {
         name: "settings.requestHealth.timeline",
       }),
     ).toBeVisible();
+    const publicStatusCard = listitems.find((item) =>
+      within(item).queryByRole("button", {
+        name: "cockpitDashboard.moveCard cockpitDashboard.sections.compatibility",
+      }),
+    );
+    expect(publicStatusCard).toBeDefined();
 
     const user = userEvent.setup();
     await user.click(
@@ -992,6 +1073,10 @@ describe("RequestHealthPanel", () => {
         onRefresh={refreshObservations}
       />,
     );
+    openDrilldown("cockpitDashboard.proxyTitle");
+    openDrilldown("cockpitDashboard.lifecycleTitle");
+    openDrilldown("cockpitDashboard.retryTitle");
+    openDrilldown("settings.requestHealth.timeline");
 
     expect(screen.getByRole("alert")).toHaveTextContent(
       "cockpitDashboard.stale",
@@ -1009,6 +1094,11 @@ describe("RequestHealthPanel", () => {
     expect(screen.getByText("HTTP 200")).toBeVisible();
     expect(screen.getByText("cockpitDashboard.recordedError")).toBeVisible();
     expect(screen.getByText("safe-test-request")).toBeVisible();
+    expect(screen.getByText("Router diagnosis session")).toBeVisible();
+    expect(screen.getByText("Upstream HTTP 502: bad gateway")).toBeVisible();
+    expect(screen.getByText("Upstream error")).toBeVisible();
+    expect(screen.getByText("Sublyx")).toBeVisible();
+    expect(screen.getByText("gpt-6.3-astra")).toBeVisible();
     expect(screen.queryByText("usage.unavailable")).toBeNull();
     expect(
       screen.getByText("cockpitDashboard.event.runtime_ready"),
@@ -1021,6 +1111,196 @@ describe("RequestHealthPanel", () => {
     );
     expect(refreshOverview).toHaveBeenCalledOnce();
     expect(refreshObservations).toHaveBeenCalledOnce();
+  });
+
+  it("shows capacity and transport failures with their actual sources and keeps legacy stream rows readable", () => {
+    const metrics = overview.requestLog.metrics;
+    const failure = metrics.recentFailures[0];
+    const traceId = "a5b3c20b-881b-4e16-a4ab-39e5cf48e26f";
+    vi.mocked(useRequestHealthOverview).mockReturnValue({
+      data: {
+        ...overview,
+        requestLog: {
+          ...overview.requestLog,
+          metrics: {
+            ...metrics,
+            recentFailures: [
+              {
+                ...failure,
+                requestId: "test-capacity",
+                category: "capacity",
+                statusCode: 502,
+                failureSource: "upstream_sse",
+                failureCode: "gateway_concurrency_limit",
+                upstreamStatus: 200,
+                traceId,
+                error: "The upstream model is overloaded",
+              },
+              {
+                ...failure,
+                requestId: "test-transport",
+                category: "transport",
+                statusCode: 502,
+                failureSource: "transport",
+                error: "The upstream connection closed",
+              },
+              {
+                ...failure,
+                requestId: "test-legacy-stream",
+                category: "stream",
+                statusCode: 502,
+                error: "Stream decode failed",
+              },
+            ],
+          },
+        },
+      },
+      isRefreshing: false,
+      failed: false,
+      refresh: vi.fn(),
+    });
+    render(
+      <RequestHealthPanel
+        mode="status"
+        snapshot={snapshot}
+        isRefreshing={false}
+        onRefresh={vi.fn()}
+      />,
+    );
+    openDrilldown("cockpitDashboard.proxyTitle");
+
+    const capacity = within(screen.getByText("test-capacity").closest("li")!);
+    expect(capacity.getByText("Upstream at capacity")).toBeVisible();
+    expect(capacity.getByText("Upstream SSE event")).toBeVisible();
+    expect(capacity.getByText("Recorded HTTP 502")).toBeVisible();
+    expect(capacity.getByText("Upstream HTTP 200")).toBeVisible();
+    expect(capacity.getByText("Error code")).toHaveTextContent(
+      "gateway_concurrency_limit",
+    );
+    expect(capacity.getByText("Router trace")).toHaveTextContent(traceId);
+
+    const transport = within(screen.getByText("test-transport").closest("li")!);
+    expect(transport.getByText("Transport failure")).toBeVisible();
+    expect(transport.getByText("Network transport")).toBeVisible();
+    expect(transport.getByText("Recorded HTTP 502")).toBeVisible();
+    expect(transport.queryByText(/Upstream HTTP/)).toBeNull();
+
+    const legacy = within(
+      screen.getByText("test-legacy-stream").closest("li")!,
+    );
+    expect(legacy.getByText("Stream / decode failure")).toBeVisible();
+    expect(legacy.getByText("Stream decode failed")).toBeVisible();
+    expect(legacy.getByText("HTTP 502")).toBeVisible();
+    expect(
+      legacy.queryByText(/Upstream HTTP|Router trace|Error code/),
+    ).toBeNull();
+  });
+
+  it("shows provider capacity errors and live admission pressure before local queue timeouts", () => {
+    vi.mocked(useRequestHealthOverview).mockReturnValue({
+      data: {
+        ...overview,
+        requestLog: {
+          ...overview.requestLog,
+          metrics: { ...overview.requestLog.metrics, capacityErrors: 3 },
+        },
+        admission: {
+          routes: 1,
+          active: 2,
+          effectiveLimit: 2,
+          ceiling: 4,
+          waiting: 5,
+          oldestWaitMs: 185_000,
+          waitBudgetMs: 240_000,
+          nearTimeout: true,
+          coolingRoutes: 1,
+          maxCooldownRemainingMs: 42_000,
+          probeUps: 2,
+          capacityDowngrades: 1,
+        },
+      },
+      isRefreshing: false,
+      failed: false,
+      refresh: vi.fn(),
+    });
+    render(
+      <RequestHealthPanel
+        mode="status"
+        snapshot={snapshot}
+        isRefreshing={false}
+        onRefresh={vi.fn()}
+      />,
+    );
+    openDrilldown("cockpitDashboard.proxyTitle");
+
+    const metricValue = (label: string) =>
+      screen.getByText(label, { selector: "dt" }).nextElementSibling;
+    expect(screen.getByText("cockpitDashboard.admissionTitle")).toBeVisible();
+    expect(metricValue("cockpitDashboard.capacityErrors")).toHaveTextContent(
+      /^3$/,
+    );
+    expect(metricValue("cockpitDashboard.admissionSlots")).toHaveTextContent(
+      "2 / 2",
+    );
+    expect(metricValue("cockpitDashboard.admissionWaiting")).toHaveTextContent(
+      /^5$/,
+    );
+    expect(
+      metricValue("cockpitDashboard.admissionOldestWait"),
+    ).toHaveTextContent("cockpitDashboard.milliseconds");
+    expect(
+      metricValue("cockpitDashboard.admissionWaitBudget"),
+    ).toHaveTextContent("cockpitDashboard.milliseconds");
+    expect(metricValue("cockpitDashboard.admissionCooldown")).toHaveTextContent(
+      "cockpitDashboard.milliseconds",
+    );
+    expect(metricValue("cockpitDashboard.admissionProbeUps")).toHaveTextContent(
+      /^2$/,
+    );
+    expect(
+      metricValue("cockpitDashboard.admissionDowngrades"),
+    ).toHaveTextContent(/^1$/);
+    expect(
+      screen.getByText("cockpitDashboard.admissionNearTimeout"),
+    ).toBeVisible();
+  });
+
+  it("shows an empty live admission state before any route gate exists", () => {
+    vi.mocked(useRequestHealthOverview).mockReturnValue({
+      data: {
+        ...overview,
+        admission: {
+          routes: 0,
+          active: 0,
+          effectiveLimit: 0,
+          ceiling: 0,
+          waiting: 0,
+          oldestWaitMs: null,
+          waitBudgetMs: 0,
+          nearTimeout: false,
+          coolingRoutes: 0,
+          maxCooldownRemainingMs: null,
+          probeUps: 0,
+          capacityDowngrades: 0,
+        },
+      },
+      isRefreshing: false,
+      failed: false,
+      refresh: vi.fn(),
+    });
+    render(
+      <RequestHealthPanel
+        mode="status"
+        snapshot={snapshot}
+        isRefreshing={false}
+        onRefresh={vi.fn()}
+      />,
+    );
+    openDrilldown("cockpitDashboard.proxyTitle");
+
+    expect(
+      screen.getByText("cockpitDashboard.admissionNoRoutes"),
+    ).toBeVisible();
   });
 
   it.each([0, 2])(
@@ -1046,6 +1326,7 @@ describe("RequestHealthPanel", () => {
           onRefresh={vi.fn()}
         />,
       );
+      openDrilldown("cockpitDashboard.proxyTitle");
 
       const usageLabel = screen.getByText("usage.unavailable", {
         selector: "dt",
@@ -1094,6 +1375,7 @@ describe("RequestHealthPanel", () => {
         onRefresh={vi.fn()}
       />,
     );
+    openDrilldown("settings.requestHealth.timeline");
     const user = userEvent.setup();
     expect(screen.queryByRole("button", { name: /Older provider/ })).toBeNull();
     await user.selectOptions(
@@ -1131,6 +1413,7 @@ describe("RequestHealthPanel", () => {
         onRefresh={vi.fn()}
       />,
     );
+    openDrilldown("settings.requestHealth.timeline");
     expect(
       screen.getByRole("heading", { name: "settings.requestHealth.timeline" }),
     ).toBeVisible();
@@ -1161,6 +1444,7 @@ describe("RequestHealthPanel", () => {
         onRefresh={vi.fn()}
       />,
     );
+    openDrilldown("settings.requestHealth.timeline");
     expect(screen.getByText("cockpitDashboard.unavailable")).toBeVisible();
     expect(
       screen.getByText("cockpitDashboard.advisoryUnavailable"),
@@ -1186,6 +1470,7 @@ describe("RequestHealthPanel", () => {
         onSaved={vi.fn()}
       />,
     );
+    openDrilldown("settings.requestHealth.timeline");
 
     expect(
       screen.getAllByText("Codex MultiRouter · gpt-5.6-sol").length,
@@ -1460,6 +1745,7 @@ describe("RequestHealthPanel", () => {
         onRefresh={vi.fn()}
       />,
     );
+    openDrilldown("settings.requestHealth.contractTitle");
     expect(
       screen.getByText("settings.requestHealth.contractDriftHelp"),
     ).toBeInTheDocument();
@@ -1503,6 +1789,7 @@ describe("RequestHealthPanel", () => {
         onRefresh={vi.fn()}
       />,
     );
+    openDrilldown("settings.requestHealth.timeline");
     expect(
       screen.getByText(`settings.requestHealth.findingHelp.${help}`),
     ).toBeInTheDocument();
@@ -1525,6 +1812,7 @@ describe("RequestHealthPanel", () => {
         onSaved={vi.fn()}
       />,
     );
+    openDrilldown("settings.requestHealth.contractTitle");
 
     await user.click(
       screen.getByRole("button", {
@@ -1559,6 +1847,7 @@ describe("RequestHealthPanel", () => {
         onRefresh={vi.fn()}
       />,
     );
+    openDrilldown("settings.requestHealth.contractTitle");
     await user.click(
       screen.getByRole("button", {
         name: "settings.requestHealth.contractCheck",
@@ -1616,6 +1905,7 @@ describe("RequestHealthPanel", () => {
           onRefresh={onRefresh}
         />,
       );
+      openDrilldown("settings.requestHealth.contractTitle");
       const card = within(
         screen.getByRole("region", {
           name: "settings.requestHealth.contractTitle",
@@ -1677,6 +1967,7 @@ describe("RequestHealthPanel", () => {
         onRefresh={vi.fn()}
       />,
     );
+    openDrilldown("settings.requestHealth.contractTitle");
     await user.click(
       screen.getByRole("button", {
         name: "settings.requestHealth.contractCheck",
@@ -1705,6 +1996,7 @@ describe("RequestHealthPanel", () => {
         onRefresh={vi.fn()}
       />,
     );
+    openDrilldown("settings.requestHealth.contractTitle");
     await user.click(
       screen.getByRole("button", {
         name: "settings.requestHealth.contractCheck",

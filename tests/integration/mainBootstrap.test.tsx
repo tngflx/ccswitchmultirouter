@@ -7,7 +7,7 @@ const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
   app: vi.fn(),
   initializeWindowActivity: vi.fn(),
-  syncModelsDevPricingOnStartup: vi.fn(),
+  startModelsDevPricingAutoSync: vi.fn(),
   reportFrontendError: vi.fn(),
   roots: [] as Root[],
 }));
@@ -81,7 +81,7 @@ vi.mock("@/lib/frontendLogger", () => ({
 
 vi.mock("@/lib/modelsDevAutoSync", () => ({
   MODELS_DEV_SYNC_CONFIG_QUERY_KEY: ["models-dev-sync"],
-  syncModelsDevPricingOnStartup: mocks.syncModelsDevPricingOnStartup,
+  startModelsDevPricingAutoSync: mocks.startModelsDevPricingAutoSync,
 }));
 
 vi.mock("@/lib/windowActivity", () => ({
@@ -100,9 +100,7 @@ describe("application initialization bootstrap", () => {
       resolveInitialization = resolve;
     });
     mocks.invoke.mockReset().mockReturnValue(initialization);
-    mocks.syncModelsDevPricingOnStartup
-      .mockReset()
-      .mockResolvedValue({ skipped: true });
+    mocks.startModelsDevPricingAutoSync.mockReset().mockReturnValue(vi.fn());
     container = document.createElement("div");
     container.id = "root";
     document.body.append(container);
@@ -155,7 +153,7 @@ describe("application initialization bootstrap", () => {
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
     expect(mocks.app).not.toHaveBeenCalled();
     expect(mocks.initializeWindowActivity).not.toHaveBeenCalled();
-    expect(mocks.syncModelsDevPricingOnStartup).not.toHaveBeenCalled();
+    expect(mocks.startModelsDevPricingAutoSync).not.toHaveBeenCalled();
 
     await act(async () => {
       resolveInitialization(null);
@@ -163,7 +161,7 @@ describe("application initialization bootstrap", () => {
 
     expect(screen.getByRole("alert")).toBeInTheDocument();
     expect(mocks.app).not.toHaveBeenCalled();
-    expect(mocks.syncModelsDevPricingOnStartup).not.toHaveBeenCalled();
+    expect(mocks.startModelsDevPricingAutoSync).not.toHaveBeenCalled();
   });
 
   it("mounts App after a clean initialization result", async () => {
@@ -175,7 +173,7 @@ describe("application initialization bootstrap", () => {
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(mocks.initializeWindowActivity).toHaveBeenCalledOnce();
-    expect(mocks.syncModelsDevPricingOnStartup).toHaveBeenCalledOnce();
+    expect(mocks.startModelsDevPricingAutoSync).toHaveBeenCalledOnce();
     expect(vi.getTimerCount()).toBe(0);
 
     await act(async () => {
@@ -196,6 +194,6 @@ describe("application initialization bootstrap", () => {
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
     expect(mocks.app).not.toHaveBeenCalled();
     expect(mocks.initializeWindowActivity).not.toHaveBeenCalled();
-    expect(mocks.syncModelsDevPricingOnStartup).not.toHaveBeenCalled();
+    expect(mocks.startModelsDevPricingAutoSync).not.toHaveBeenCalled();
   });
 });

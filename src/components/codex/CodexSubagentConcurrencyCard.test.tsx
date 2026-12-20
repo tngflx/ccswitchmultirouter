@@ -33,6 +33,22 @@ describe("CodexSubagentConcurrencyCard", () => {
     );
   });
 
+  it("shows the recommended value and defaults to two while loading", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce({
+      effective: 2,
+      configured: null,
+      defaulted: true,
+    });
+    render(<CodexSubagentConcurrencyCard />);
+    expect(
+      screen.getByText("codexSubagentConcurrency.recommended:2"),
+    ).toBeTruthy();
+    expect(await screen.findByDisplayValue("2")).toBeTruthy();
+    expect(
+      screen.getByText("codexSubagentConcurrency.effective:2"),
+    ).toBeTruthy();
+  });
+
   it("shows a validation error for values above the cap", async () => {
     vi.mocked(invoke).mockResolvedValueOnce({
       effective: 6,

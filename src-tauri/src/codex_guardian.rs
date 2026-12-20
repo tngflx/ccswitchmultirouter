@@ -12,14 +12,14 @@ use crate::codex_desktop::{
     deactivate_codex_model_picker, detect_running_codex_main_process_for_guardian,
     discover_codex_page_targets, inspect_codex_renderer_compatibility,
     launch_codex_with_debug_port, load_cc_switch_model_catalog_projection_outcome,
-    resolve_codex_executable, try_inject_on_guardian_targets, CdpTarget,
+    resolve_codex_executable, try_inject_on_guardian_targets, CdpTarget, CodexCdpDiscovery,
     CodexComposerEffortOptions, CodexModelCatalogLoadOutcome, CodexModelPickerDiagnosticsCounts,
-    CodexModelPickerReadiness, CodexRendererCompatibilityObservation, NativeUsageLimitSnapshot,
-    DEFAULT_CODEX_DEBUG_PORT,
+    CodexModelPickerReadiness, CodexRendererCompatibilityObservation, NativeUsageLimitPeerHead,
+    NativeUsageLimitSnapshot, DEFAULT_CODEX_DEBUG_PORT,
 };
 use crate::proxy::codex_turn_recovery::{
     clear_native_usage_limit_candidates, proxy_recovery_scan_turns,
-    replace_native_usage_limit_candidates, ProxyUsageLimitTurn,
+    record_native_usage_limit_scan_result, ProxyUsageLimitTurn, UnreadyUsageLimitTurn,
 };
 
 const GUARDIAN_CHECK_INTERVAL: Duration = Duration::from_secs(3);
@@ -143,6 +143,7 @@ struct GuardianInner {
 struct NativeUsageScanCadence {
     next_due_at: Option<Instant>,
     source_signature: Vec<String>,
+    source_enumeration_complete: bool,
     shared_scan_id: Option<Uuid>,
     expedited_incomplete: bool,
     source_set_shrank: bool,
@@ -166,8 +167,10 @@ impl NativeUsageScanCadence {
     ) -> NativeUsageScan {
         if sources.is_empty() {
             if !source_enumeration_complete {
-                // No known source could be verified this cycle. Withdraw coverage
-                // without resetting the last inventory or the scan cadence.
+                // No known source could be verified this cycle. Withdraw
+                // coverage without discarding the source identity or scan id,
+                // then re-arm discovery for a returning source.
+                self.rearm_after_transient_loss();
                 return if force || !self.source_signature.is_empty() {
                     NativeUsageScan::Incomplete
                 } else {
@@ -182,7 +185,11 @@ impl NativeUsageScanCadence {
             self.reset();
             return NativeUsageScan::Clear;
         }
-        if force {
+        if self.source_enumeration_complete != source_enumeration_complete {
+            // Listener coverage can change while the same renderer stays open.
+            self.source_enumeration_complete = source_enumeration_complete;
+            self.expedite();
+        } else if force {
             self.next_due_at = None;
         }
         if self.should_scan(sources, now) {
@@ -228,6 +235,12 @@ impl NativeUsageScanCadence {
     fn expedite(&mut self) {
         self.next_due_at = None;
         self.expedited_incomplete = false;
+    }
+
+    fn rearm_after_transient_loss(&mut self) {
+        if !self.source_signature.is_empty() {
+            self.expedite();
+        }
     }
 
     fn finish_scan(&mut self, complete: bool) {
@@ -573,33 +586,8 @@ fn publish_native_usage_limit_candidates(
     // observer cannot replace the cleared snapshot or acknowledge a refresh.
     let stopped = shutdown.borrow();
     if !*stopped {
-        let result = match scan {
-            Ok(snapshot) => {
-                replace_native_usage_limit_candidates(Some(snapshot));
-                Ok(())
-            }
-            Err(
-                error @ (NativeUsageRefreshError::DesktopNotRunning
-                | NativeUsageRefreshError::DesktopNotLinked),
-            ) => {
-                clear_native_usage_limit_candidates();
-                Err(error)
-            }
-            Err(
-                error @ (NativeUsageRefreshError::ObserverUnavailable
-                | NativeUsageRefreshError::DesktopConnecting),
-            ) => {
-                // No current coverage was verified. Keep independently confirmed
-                // turns only through their original expiration.
-                replace_native_usage_limit_candidates(None);
-                Err(error)
-            }
-            // A refresh waiter timing out or stopping is not a scan result.
-            Err(
-                error @ (NativeUsageRefreshError::ScanTimedOut
-                | NativeUsageRefreshError::ObserverStopped),
-            ) => Err(error),
-        };
+        let result = scan.as_ref().map(|_| ()).map_err(|error| *error);
+        record_native_usage_limit_scan_result(scan);
         if let Some(refresh) = refresh {
             refresh.send_replace(Some(result));
         }
@@ -626,21 +614,36 @@ async fn scan_native_usage_limit_sources(
         (scan, guard.native_usage_scan.shared_scan_id)
     };
     let result = match scan {
-        NativeUsageScan::Skip => return,
-        NativeUsageScan::Clear => Err(NativeUsageRefreshError::DesktopNotLinked),
-        NativeUsageScan::Incomplete => Err(match desktop_connection_state {
-            CodexDesktopConnectionState::Connecting => NativeUsageRefreshError::DesktopConnecting,
-            _ => NativeUsageRefreshError::ObserverUnavailable,
-        }),
+        NativeUsageScan::Skip if !sources.is_empty() => return,
+        NativeUsageScan::Skip | NativeUsageScan::Clear | NativeUsageScan::Incomplete => {
+            // An empty inventory can diagnose the connection without scanning
+            // renderer sessions. Use the same result for polling and refresh.
+            Err(match desktop_connection_state {
+                CodexDesktopConnectionState::Connecting => {
+                    NativeUsageRefreshError::DesktopConnecting
+                }
+                CodexDesktopConnectionState::NoListener => {
+                    NativeUsageRefreshError::DesktopNotLinked
+                }
+                _ => NativeUsageRefreshError::ObserverUnavailable,
+            })
+        }
         NativeUsageScan::Scan => {
             let proxy_turns_json = serde_json::to_string(&proxy_recovery_scan_turns())
                 .expect("serializing proxy recovery scan tickets cannot fail");
+            // Every renderer gets the same discovery hints. Only its own
+            // verified thread reads can produce recovery evidence.
+            let saved_probes_json =
+                serde_json::to_string(&crate::codex_state_db::saved_recovery_probes())
+                    .expect("serializing saved thread heads cannot fail");
             let authorize = |_| !*shutdown.borrow();
             let snapshots = join_all(sources.iter().copied().map(|source| {
                 collect_native_usage_limit_candidates(
                     source,
                     &proxy_turns_json,
                     shared_scan_id,
+                    sources.len() > 1,
+                    &saved_probes_json,
                     &authorize,
                 )
             }))
@@ -656,7 +659,7 @@ async fn scan_native_usage_limit_sources(
 }
 
 fn combine_native_usage_limit_snapshots(
-    snapshots: Vec<Option<NativeUsageLimitSnapshot>>,
+    mut snapshots: Vec<Option<NativeUsageLimitSnapshot>>,
     source_enumeration_complete: bool,
     source_set_complete: bool,
 ) -> Option<NativeUsageLimitSnapshot> {
@@ -675,6 +678,8 @@ fn combine_native_usage_limit_snapshots(
     } else {
         Vec::new()
     };
+    let (peer_vetoes, current_thread_heads) =
+        withhold_candidates_with_dissenting_heads(&mut snapshots);
     // A fresh completed head vetoes the exact ticket now, even if other
     // renderers still report a failure or could not complete their scans.
     // Only all-source agreement above can retire the ticket durably.
@@ -696,6 +701,10 @@ fn combine_native_usage_limit_snapshots(
     let mut snapshots = snapshots.into_iter().flatten();
     let mut combined = snapshots.next()?;
     combined.complete = complete;
+    // Keep verified peer heads in the projection. A partial scan can use a
+    // fresh head to fence a cached Rust receipt even when that thread emitted
+    // no candidate in this pass.
+    combined.current_thread_heads = current_thread_heads;
     combined.blocked_proxy_turns = blocked_proxy_turns;
     combined.completed_proxy_turns.clear();
     combined.unlisted_proxy_turns.clear();
@@ -712,19 +721,147 @@ fn combine_native_usage_limit_snapshots(
             .ready_interrupted_turns
             .extend(snapshot.ready_interrupted_turns);
         combined
+            .loadable_interrupted_turns
+            .extend(snapshot.loadable_interrupted_turns);
+        combined
+            .loadable_usage_limit_turns
+            .extend(snapshot.loadable_usage_limit_turns);
+        combined
             .unloaded_failure_turns
             .extend(snapshot.unloaded_failure_turns);
         combined
             .conflicting_thread_ids
             .extend(snapshot.conflicting_thread_ids);
         combined
+            .displaced_saved_interruptions
+            .extend(snapshot.displaced_saved_interruptions);
+        combined
             .stale_proxy_turns
             .extend(snapshot.stale_proxy_turns);
     }
     combined.stale_proxy_turns.extend(completed_proxy_turns);
+    combined.unready_turns.extend(peer_vetoes);
     combined.scan_in_progress =
         !combined.complete && source_enumeration_complete && all_sources_progressing;
     Some(combined)
+}
+
+impl NativeUsageLimitPeerHead {
+    pub(crate) fn contradicts(&self, turn_id: &str, observed_at_ms: i64) -> bool {
+        self.turn.read_at_ms >= observed_at_ms
+            && (self.turn.turn_id != turn_id || self.blocks_same_turn)
+    }
+}
+
+fn withhold_candidates_with_dissenting_heads(
+    snapshots: &mut [Option<NativeUsageLimitSnapshot>],
+) -> (Vec<UnreadyUsageLimitTurn>, Vec<NativeUsageLimitPeerHead>) {
+    let heads_by_source: Vec<_> = snapshots
+        .iter_mut()
+        .map(|snapshot| {
+            snapshot.as_mut().map_or_else(Vec::new, |snapshot| {
+                std::mem::take(&mut snapshot.current_thread_heads)
+            })
+        })
+        .collect();
+    let mut heads_by_thread = HashMap::<&str, Vec<_>>::new();
+    for (source, heads) in heads_by_source.iter().enumerate() {
+        for head in heads {
+            heads_by_thread
+                .entry(head.turn.thread_id.as_str())
+                .or_default()
+                .push((source, head));
+        }
+    }
+    if heads_by_thread.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut peer_vetoes = Vec::new();
+    for (source, snapshot) in snapshots.iter_mut().enumerate() {
+        let Some(snapshot) = snapshot else { continue };
+        let mut agrees = |thread_id: &str, turn_id: &str, observed_at_ms: i64| {
+            let latest_dissent = heads_by_thread.get(thread_id).and_then(|heads| {
+                heads
+                    .iter()
+                    .filter(|(peer, head)| {
+                        *peer != source && head.contradicts(turn_id, observed_at_ms)
+                    })
+                    .map(|(_, head)| head.turn.read_at_ms)
+                    .max()
+            });
+            let Some(read_at_ms) = latest_dissent else {
+                return true;
+            };
+            peer_vetoes.push(UnreadyUsageLimitTurn {
+                thread_id: thread_id.to_owned(),
+                turn_id: turn_id.to_owned(),
+                model: None,
+                read_at_ms,
+            });
+            false
+        };
+        for turns in [
+            &mut snapshot.candidates,
+            &mut snapshot.main_chat_proxy_turns,
+        ] {
+            turns.retain(|candidate| {
+                let (thread_id, turn_id, observed_at_ms) = candidate.binding();
+                agrees(thread_id, turn_id, observed_at_ms)
+            });
+        }
+        for turns in [
+            &mut snapshot.interrupted_turns,
+            &mut snapshot.ready_interrupted_turns,
+            &mut snapshot.unloaded_failure_turns,
+        ] {
+            turns.retain(|head| agrees(&head.thread_id, &head.turn_id, head.read_at_ms));
+        }
+        for turns in [
+            &mut snapshot.loadable_interrupted_turns,
+            &mut snapshot.loadable_usage_limit_turns,
+        ] {
+            turns.retain(|receipt| {
+                agrees(
+                    &receipt.turn.thread_id,
+                    &receipt.turn.turn_id,
+                    receipt.verified_at_ms,
+                )
+            });
+        }
+    }
+    // A contradicted report cannot hide a different, independently verified
+    // candidate. Preserve exact veto receipts when the thread has no survivor.
+    if !peer_vetoes.is_empty() {
+        let surviving_threads: HashSet<_> = snapshots
+            .iter()
+            .flatten()
+            .flat_map(|snapshot| {
+                snapshot
+                    .candidates
+                    .iter()
+                    .chain(&snapshot.main_chat_proxy_turns)
+                    .map(|candidate| candidate.thread_id())
+                    .chain(
+                        snapshot
+                            .interrupted_turns
+                            .iter()
+                            .chain(&snapshot.ready_interrupted_turns)
+                            .chain(&snapshot.unloaded_failure_turns)
+                            .chain(
+                                snapshot
+                                    .loadable_interrupted_turns
+                                    .iter()
+                                    .chain(&snapshot.loadable_usage_limit_turns)
+                                    .map(|receipt| &receipt.turn),
+                            )
+                            .map(|head| head.thread_id.as_str()),
+                    )
+            })
+            .collect();
+        peer_vetoes.retain(|turn| !surviving_threads.contains(turn.thread_id.as_str()));
+    }
+    (peer_vetoes, heads_by_source.into_iter().flatten().collect())
 }
 
 fn proxy_turn_key(turn: &ProxyUsageLimitTurn) -> (&str, &str, i64) {
@@ -762,6 +899,13 @@ fn agreed_completed_proxy_turns(
                 .chain(&snapshot.interrupted_turns)
                 .chain(&snapshot.ready_interrupted_turns)
                 .chain(&snapshot.unloaded_failure_turns)
+                .chain(
+                    snapshot
+                        .loadable_interrupted_turns
+                        .iter()
+                        .chain(&snapshot.loadable_usage_limit_turns)
+                        .map(|receipt| &receipt.turn),
+                )
                 .map(|turn| turn.thread_id.as_str()),
         );
         // Exact blockers cannot carry over to another turn or observation.
@@ -804,6 +948,36 @@ fn finish_restored_picker_release(picker_management: &watch::Sender<PickerManage
     });
 }
 
+async fn discover_guardian_desktop<D, P>(
+    cdp_first: bool,
+    discover_targets: impl FnOnce() -> D,
+    detect_process: impl Fn() -> P,
+) -> Result<(CodexDesktopConnectionState, CodexCdpDiscovery), ()>
+where
+    D: Future<Output = CodexCdpDiscovery>,
+    P: Future<Output = Result<Option<std::path::PathBuf>, ()>>,
+{
+    use CodexDesktopConnectionState::*;
+
+    // On Unix the process check avoids running separate listener probes on
+    // several ports when Desktop is closed.
+    if !cdp_first && detect_process().await?.is_none() {
+        return Ok((Closed, CodexCdpDiscovery::default()));
+    }
+    let discovery = discover_targets().await;
+    let state = CodexDesktopConnectionState::from_discovery(
+        !discovery.pages_by_port.is_empty(),
+        discovery.pending_port,
+        discovery.complete,
+    );
+    // Windows discovery already checks the listener's owning process. A
+    // verified renderer or pending listener can proceed without another probe.
+    if cdp_first && matches!(state, NoListener | Unconfirmed) && detect_process().await?.is_none() {
+        return Ok((Closed, discovery));
+    }
+    Ok((state, discovery))
+}
+
 async fn run_guardian_cycle(
     status: &Arc<Mutex<CodexGuardianStatus>>,
     inner: &Arc<Mutex<GuardianInner>>,
@@ -817,25 +991,35 @@ async fn run_guardian_cycle(
     let refresh = take_native_usage_refresh(native_usage_refresh);
     let refresh = refresh.as_ref();
 
-    // 1. 检查 Codex 主进程是否在运行。
-    let running = detect_running_codex_main_process_for_guardian().await;
+    let connection = discover_guardian_desktop(
+        cfg!(target_os = "windows"),
+        discover_codex_page_targets,
+        detect_running_codex_main_process_for_guardian,
+    )
+    .await;
+    let process_query_failed = connection.is_err();
+    let (desktop_connection_state, discovery) = connection.unwrap_or((
+        CodexDesktopConnectionState::Unconfirmed,
+        CodexCdpDiscovery::default(),
+    ));
     // This cycle already owns renderer discovery and repair. Any takeover
-    // requests queued before the process check finished share that work.
+    // requests queued before discovery finished share that work.
     let picker_repair_requested = take_picker_repair_request(picker_repair);
-    if !matches!(running, Ok(Some(_))) {
-        let confirmed_missing = matches!(running, Ok(None));
-        let (desktop_connection_state, refresh_error) = if confirmed_missing {
-            (
-                CodexDesktopConnectionState::Closed,
-                NativeUsageRefreshError::DesktopNotRunning,
-            )
+    let confirmed_missing = desktop_connection_state == CodexDesktopConnectionState::Closed;
+    if confirmed_missing || process_query_failed {
+        let refresh_error = if confirmed_missing {
+            NativeUsageRefreshError::DesktopNotRunning
         } else {
-            (
-                CodexDesktopConnectionState::Unconfirmed,
-                NativeUsageRefreshError::ObserverUnavailable,
-            )
+            NativeUsageRefreshError::ObserverUnavailable
         };
         publish_native_usage_limit_candidates(shutdown, Err(refresh_error), refresh);
+        if !confirmed_missing {
+            // Process discovery failed transiently. Keep the last source
+            // identity and shared scan generation, but rearm rediscovery for
+            // the next guardian cycle instead of waiting for the old cadence.
+            let mut guard = inner.lock().await;
+            guard.native_usage_scan.rearm_after_transient_loss();
+        }
         let mut s = status.lock().await;
         s.desktop_connection_state = desktop_connection_state;
         if confirmed_missing {
@@ -882,13 +1066,7 @@ async fn run_guardian_cycle(
         repair_codex_desktop_reasoning_efforts();
     }
 
-    // 2. 保留 websocket 地址，以便同一 target 重载后核验 renderer 状态。
-    let discovery = discover_codex_page_targets().await;
-    let desktop_connection_state = CodexDesktopConnectionState::from_discovery(
-        !discovery.pages_by_port.is_empty(),
-        discovery.pending_port,
-        discovery.complete,
-    );
+    // 保留 websocket 地址，以便同一 target 重载后核验 renderer 状态。
     let mut verified_pages = Vec::new();
     let mut target_ports = Vec::new();
     for (port, pages) in discovery.pages_by_port {
@@ -1404,13 +1582,22 @@ fn summarize_renderer_observations(
     let mut summary = RendererTargetsObservation::default();
     // The status presents one observation. Conflicting composer readings across
     // windows provide no basis for choosing which window the user is looking at.
-    let mut composer_options = observations
+    let current_target_count = observations
         .iter()
         .filter(|(_, observation)| observation.current)
-        .filter_map(|(_, observation)| observation.composer_effort_options.as_ref());
-    if let Some(first) = composer_options.next() {
-        if composer_options.all(|options| options == first) {
-            summary.composer_effort_options = Some(first.clone());
+        .count();
+    let composer_options: Vec<_> = observations
+        .iter()
+        .filter(|(_, observation)| observation.current)
+        .filter_map(|(_, observation)| observation.composer_effort_options.as_ref())
+        .collect();
+    // Composer evidence is renderer-local. Do not let one current renderer's
+    // reading mask another current renderer that could not produce evidence.
+    if composer_options.len() == current_target_count {
+        if let Some(first) = composer_options.first() {
+            if composer_options.iter().all(|options| *options == *first) {
+                summary.composer_effort_options = Some((*first).clone());
+            }
         }
     }
     let mut statuses = Vec::new();
@@ -1699,10 +1886,10 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio_tungstenite::{accept_async, tungstenite::Message};
 
-    use crate::codex_desktop::CodexModelCatalogProjection;
+    use crate::codex_desktop::{CodexModelCatalogProjection, NativeLoadableRecoveryTurn};
     use crate::proxy::codex_turn_recovery::{
         clear_native_usage_limit_candidates, codex_usage_limit_resume_count,
-        replace_native_usage_limit_candidates, ObservedUsageLimitTurn, UnreadyUsageLimitTurn,
+        replace_native_usage_limit_candidates, ObservedUsageLimitTurn,
     };
 
     #[test]
@@ -1749,7 +1936,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn transient_native_usage_refresh_failure_withdraws_the_complete_scan_receipt() {
+    fn native_usage_refresh_failure_reports_its_reason_until_the_next_verified_scan() {
         clear_native_usage_limit_candidates();
         let count = || {
             serde_json::to_value(codex_usage_limit_resume_count().expect("read recovery scan"))
@@ -1759,6 +1946,8 @@ mod tests {
         for error in [
             NativeUsageRefreshError::ObserverUnavailable,
             NativeUsageRefreshError::DesktopConnecting,
+            NativeUsageRefreshError::DesktopNotRunning,
+            NativeUsageRefreshError::DesktopNotLinked,
         ] {
             replace_native_usage_limit_candidates(Some(NativeUsageLimitSnapshot {
                 complete: true,
@@ -1767,6 +1956,7 @@ mod tests {
             let previous = count();
             assert_eq!(previous["scanState"], "complete");
             assert!(previous["scanVerifiedAtMs"].is_number());
+            assert!(previous.get("scanError").is_none());
 
             let (refresh, result) = watch::channel(None);
             publish_native_usage_limit_candidates(&shutdown, Err(error), Some(&refresh));
@@ -1775,8 +1965,40 @@ mod tests {
             let current = count();
             assert_eq!(current["scanState"], "unverified");
             assert_eq!(current["complete"], false);
+            assert_eq!(current["scanError"], serde_json::to_value(error).unwrap());
             assert!(current.get("scanVerifiedAtMs").is_none());
         }
+        clear_native_usage_limit_candidates();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn background_native_usage_poll_reports_a_verified_absent_listener_on_first_discovery() {
+        clear_native_usage_limit_candidates();
+        let (_stop, shutdown) = watch::channel(false);
+        let inner = Arc::new(Mutex::new(GuardianInner {
+            injected_target_urls: Vec::new(),
+            injected_catalog_fingerprint: None,
+            inject_generation: 0,
+            last_picker_readiness_signature: None,
+            native_usage_scan: NativeUsageScanCadence::default(),
+        }));
+
+        scan_native_usage_limit_sources(
+            &inner,
+            &shutdown,
+            &[],
+            true,
+            CodexDesktopConnectionState::NoListener,
+            false,
+            None,
+        )
+        .await;
+
+        let count = serde_json::to_value(codex_usage_limit_resume_count().unwrap()).unwrap();
+        assert_eq!(count["scanState"], "unverified");
+        assert_eq!(count["scanError"], "desktopNotLinked");
+        assert!(count.get("scanVerifiedAtMs").is_none());
         clear_native_usage_limit_candidates();
     }
 
@@ -1837,7 +2059,7 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_empty_native_inventory_marks_coverage_unverified_without_resetting_cadence() {
+    fn incomplete_empty_native_inventory_rearms_same_source_rediscovery() {
         let now = Instant::now();
         let sources = ["ws://127.0.0.1:9229/devtools/page/1"];
         let mut cadence = NativeUsageScanCadence::default();
@@ -1852,7 +2074,6 @@ mod tests {
             NativeUsageScan::Scan
         );
         cadence.finish_scan(true);
-        let due = cadence.next_due_at;
         let scan_id = cadence.shared_scan_id;
 
         let before_due = now + Duration::from_secs(1);
@@ -1861,18 +2082,51 @@ mod tests {
             NativeUsageScan::Incomplete
         );
         assert_eq!(cadence.source_signature, vec![sources[0].to_string()]);
-        assert_eq!(cadence.next_due_at, due);
+        assert_eq!(cadence.next_due_at, None);
         assert_eq!(cadence.shared_scan_id, scan_id);
         assert_eq!(
             cadence.next_scan(&sources, true, false, before_due),
-            NativeUsageScan::Skip
+            NativeUsageScan::Scan
         );
+        assert_eq!(cadence.shared_scan_id, scan_id);
 
         assert_eq!(
             cadence.next_scan(&[], true, false, now + Duration::from_secs(1)),
             NativeUsageScan::Clear
         );
         assert!(cadence.source_signature.is_empty());
+    }
+
+    #[test]
+    fn transient_process_query_failure_rearms_same_source_rediscovery() {
+        let now = Instant::now();
+        let sources = ["ws://127.0.0.1:9229/devtools/page/1"];
+        let mut cadence = NativeUsageScanCadence::default();
+
+        assert_eq!(
+            cadence.next_scan(&sources, true, false, now),
+            NativeUsageScan::Scan
+        );
+        cadence.finish_scan(true);
+        let scan_id = cadence.shared_scan_id;
+
+        // A process-query error withdraws the receipt before discovery runs.
+        cadence.rearm_after_transient_loss();
+        assert_eq!(cadence.shared_scan_id, scan_id);
+        assert_eq!(cadence.next_due_at, None);
+        assert_eq!(
+            cadence.next_scan(&sources, true, false, now + Duration::from_secs(1)),
+            NativeUsageScan::Scan
+        );
+        assert_eq!(cadence.shared_scan_id, scan_id);
+
+        // Persistent unconfirmed state with no prior source remains idle.
+        let mut empty = NativeUsageScanCadence::default();
+        empty.rearm_after_transient_loss();
+        assert_eq!(
+            empty.next_scan(&[], false, false, now),
+            NativeUsageScan::Skip
+        );
     }
 
     #[test]
@@ -1896,8 +2150,14 @@ mod tests {
             NativeUsageScan::Incomplete,
         );
         assert_eq!(cadence.source_signature, vec![sources[0].to_string()]);
+        let returned_at = now + Duration::from_secs(2);
         assert_eq!(
-            cadence.next_scan(&sources, true, false, now + Duration::from_secs(2)),
+            cadence.next_scan(&sources, true, false, returned_at),
+            NativeUsageScan::Scan,
+        );
+        cadence.finish_scan(true);
+        assert_eq!(
+            cadence.next_scan(&sources, true, false, returned_at + GUARDIAN_CHECK_INTERVAL),
             NativeUsageScan::Skip,
         );
     }
@@ -2139,11 +2399,12 @@ mod tests {
         let scan_id = cadence.shared_scan_id.expect("renderer gets a scan ID");
         let expedited_retry = start + GUARDIAN_CHECK_INTERVAL;
         let regular_retry = expedited_retry + NATIVE_USAGE_SCAN_INTERVAL;
+        let final_retry = regular_retry + NATIVE_USAGE_SCAN_INTERVAL;
         for (discovery_complete, force, retry_at) in [
             (false, false, expedited_retry),
             (false, true, expedited_retry),
             (false, false, regular_retry),
-            (true, false, regular_retry + NATIVE_USAGE_SCAN_INTERVAL),
+            (true, false, final_retry),
         ] {
             let progress = Some(NativeUsageLimitSnapshot {
                 scan_in_progress: true,
@@ -2166,6 +2427,23 @@ mod tests {
             assert_eq!(cadence.shared_scan_id, Some(scan_id));
         }
 
+        let temporarily_missing_at = final_retry + GUARDIAN_CHECK_INTERVAL;
+        assert_eq!(
+            cadence.next_scan(&[], false, false, temporarily_missing_at),
+            NativeUsageScan::Incomplete
+        );
+        assert_eq!(cadence.shared_scan_id, Some(scan_id));
+        assert_eq!(
+            cadence.next_scan(
+                &sources,
+                true,
+                false,
+                temporarily_missing_at + GUARDIAN_CHECK_INTERVAL
+            ),
+            NativeUsageScan::Scan
+        );
+        assert_eq!(cadence.shared_scan_id, Some(scan_id));
+
         let complete = Some(NativeUsageLimitSnapshot {
             complete: true,
             ..Default::default()
@@ -2173,6 +2451,81 @@ mod tests {
         let combined = cadence.finish_source_scan(vec![complete], true).unwrap();
         assert!(combined.complete);
         assert_eq!(cadence.shared_scan_id, None);
+    }
+
+    #[test]
+    fn native_usage_scan_resamples_when_same_target_loses_and_regains_coverage() {
+        let start = Instant::now();
+        let sources = ["ws://127.0.0.1:9229/devtools/page/1"];
+        let mut cadence = NativeUsageScanCadence::default();
+        let complete = || {
+            vec![Some(NativeUsageLimitSnapshot {
+                complete: true,
+                ..Default::default()
+            })]
+        };
+        let in_progress = || {
+            vec![Some(NativeUsageLimitSnapshot {
+                scan_in_progress: true,
+                ..Default::default()
+            })]
+        };
+
+        assert_eq!(
+            cadence.next_scan(&sources, true, false, start),
+            NativeUsageScan::Scan
+        );
+        assert!(
+            cadence
+                .finish_source_scan(complete(), true)
+                .unwrap()
+                .complete
+        );
+
+        let lost_at = start + GUARDIAN_CHECK_INTERVAL;
+        assert_eq!(
+            cadence.next_scan(&sources, false, false, lost_at),
+            NativeUsageScan::Scan
+        );
+        let scan_id = cadence.shared_scan_id.expect("renderer gets a scan ID");
+        assert!(
+            !cadence
+                .finish_source_scan(in_progress(), false)
+                .unwrap()
+                .complete
+        );
+
+        let retry_at = lost_at + GUARDIAN_CHECK_INTERVAL;
+        assert_eq!(
+            cadence.next_scan(&sources, false, false, retry_at),
+            NativeUsageScan::Scan
+        );
+        assert!(
+            !cadence
+                .finish_source_scan(in_progress(), false)
+                .unwrap()
+                .complete
+        );
+        let restored_at = retry_at + GUARDIAN_CHECK_INTERVAL;
+        assert_eq!(
+            cadence.next_scan(&sources, false, false, restored_at),
+            NativeUsageScan::Skip
+        );
+        assert_eq!(
+            cadence.next_scan(&sources, true, false, restored_at),
+            NativeUsageScan::Scan
+        );
+        assert_eq!(cadence.shared_scan_id, Some(scan_id));
+        assert!(
+            cadence
+                .finish_source_scan(complete(), true)
+                .unwrap()
+                .complete
+        );
+        assert_eq!(
+            cadence.next_scan(&sources, true, false, restored_at + GUARDIAN_CHECK_INTERVAL),
+            NativeUsageScan::Skip
+        );
     }
 
     #[test]
@@ -2237,8 +2590,6 @@ mod tests {
 
     #[test]
     fn native_usage_scan_keeps_main_chat_proxy_confirmations_and_peer_conflicts() {
-        use crate::proxy::codex_turn_recovery::UnreadyUsageLimitTurn;
-
         let confirmation = |thread_id: &str, turn_id: &str, observed_at_ms: i64| {
             serde_json::from_value::<ObservedUsageLimitTurn>(json!({
                 "threadId": thread_id,
@@ -2252,19 +2603,36 @@ mod tests {
         let unready = UnreadyUsageLimitTurn {
             thread_id: "thread-2".into(),
             turn_id: "turn-2".into(),
+            model: None,
             read_at_ms: 3,
         };
         let second = confirmation(&unready.thread_id, &unready.turn_id, 2);
         let interrupted = UnreadyUsageLimitTurn {
             thread_id: "interrupted-thread".into(),
             turn_id: "interrupted-turn".into(),
+            model: None,
             read_at_ms: 4,
         };
         let unloaded_failure = UnreadyUsageLimitTurn {
             thread_id: "unloaded-thread".into(),
             turn_id: "unloaded-turn".into(),
+            model: None,
             read_at_ms: 5,
         };
+        let loadable_interrupted =
+            NativeLoadableRecoveryTurn::from_turn_for_test(UnreadyUsageLimitTurn {
+                thread_id: "loadable-interrupted-thread".into(),
+                turn_id: "loadable-interrupted-turn".into(),
+                model: None,
+                read_at_ms: 6,
+            });
+        let loadable_usage_limit =
+            NativeLoadableRecoveryTurn::from_turn_for_test(UnreadyUsageLimitTurn {
+                thread_id: "loadable-usage-limit-thread".into(),
+                turn_id: "loadable-usage-limit-turn".into(),
+                model: None,
+                read_at_ms: 7,
+            });
         let combined = combine_native_usage_limit_snapshots(
             vec![
                 Some(NativeUsageLimitSnapshot {
@@ -2276,6 +2644,8 @@ mod tests {
                     main_chat_proxy_turns: vec![second.clone()],
                     unready_turns: vec![unready.clone()],
                     interrupted_turns: vec![interrupted.clone()],
+                    loadable_interrupted_turns: vec![loadable_interrupted.clone()],
+                    loadable_usage_limit_turns: vec![loadable_usage_limit.clone()],
                     unloaded_failure_turns: vec![unloaded_failure.clone()],
                     conflicting_thread_ids: vec!["thread-1".into()],
                     scan_in_progress: true,
@@ -2292,8 +2662,115 @@ mod tests {
         assert_eq!(combined.main_chat_proxy_turns, vec![first, second]);
         assert_eq!(combined.unready_turns, vec![unready]);
         assert_eq!(combined.interrupted_turns, vec![interrupted]);
+        assert_eq!(
+            combined.loadable_interrupted_turns,
+            vec![loadable_interrupted]
+        );
+        assert_eq!(
+            combined.loadable_usage_limit_turns,
+            vec![loadable_usage_limit]
+        );
         assert_eq!(combined.unloaded_failure_turns, vec![unloaded_failure]);
         assert_eq!(combined.conflicting_thread_ids, vec!["thread-1"]);
+    }
+
+    #[test]
+    fn native_usage_scan_withholds_candidates_only_for_fresh_dissenting_peer_heads() {
+        let candidate = |thread_id: &str, turn_id: &str, observed_at_ms: i64| {
+            serde_json::from_value::<ObservedUsageLimitTurn>(json!({
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "model": "gpt-test",
+                "observedAtMs": observed_at_ms,
+            }))
+            .unwrap()
+        };
+        let receipt = |thread_id: &str, turn_id: &str, read_at_ms| UnreadyUsageLimitTurn {
+            thread_id: thread_id.into(),
+            turn_id: turn_id.into(),
+            model: None,
+            read_at_ms,
+        };
+        let head = |thread, turn, at, blocks_same_turn| NativeUsageLimitPeerHead {
+            turn: receipt(thread, turn, at),
+            blocks_same_turn,
+        };
+        let newer = candidate("newer", "replacement", 13);
+        let older_peer = candidate("older-peer", "candidate", 10);
+        let matching = candidate("matching", "candidate", 10);
+        let unlisted = candidate("unlisted", "candidate", 10);
+        let interrupted = receipt("interrupted", "candidate", 10);
+        let loadable = NativeLoadableRecoveryTurn {
+            turn: receipt("loadable", "candidate", 10),
+            verified_at_ms: 11,
+        };
+        let reverified = NativeLoadableRecoveryTurn {
+            turn: receipt("reverified", "candidate", 10),
+            verified_at_ms: 12,
+        };
+        let still_interrupted = receipt("still-interrupted", "candidate", 10);
+        let combined = combine_native_usage_limit_snapshots(
+            vec![
+                Some(NativeUsageLimitSnapshot {
+                    candidates: vec![
+                        candidate("active", "candidate", 10),
+                        candidate("newer", "candidate", 10),
+                        older_peer.clone(),
+                        matching.clone(),
+                        unlisted.clone(),
+                    ],
+                    main_chat_proxy_turns: vec![candidate("proxy", "candidate", 10)],
+                    interrupted_turns: vec![interrupted.clone(), still_interrupted.clone()],
+                    ready_interrupted_turns: vec![interrupted],
+                    loadable_interrupted_turns: vec![reverified.clone()],
+                    loadable_usage_limit_turns: vec![loadable],
+                    current_thread_heads: vec![head("unlisted", "self-only", 11, true)],
+                    complete: true,
+                    ..Default::default()
+                }),
+                Some(NativeUsageLimitSnapshot {
+                    candidates: vec![newer.clone()],
+                    current_thread_heads: vec![
+                        head("active", "candidate", 11, true),
+                        head("newer", "replacement", 12, false),
+                        head("older-peer", "different", 9, true),
+                        head("matching", "candidate", 11, false),
+                        head("proxy", "replacement", 11, false),
+                        head("interrupted", "candidate", 11, true),
+                        head("loadable", "replacement", 11, false),
+                        head("reverified", "replacement", 11, false),
+                        head("still-interrupted", "candidate", 11, false),
+                        head("cached-only", "replacement", 11, false),
+                    ],
+                    scan_in_progress: true,
+                    ..Default::default()
+                }),
+            ],
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            combined.candidates,
+            vec![older_peer, matching, unlisted, newer]
+        );
+        assert!(combined.main_chat_proxy_turns.is_empty());
+        assert_eq!(combined.interrupted_turns, vec![still_interrupted]);
+        assert!(combined.ready_interrupted_turns.is_empty());
+        assert_eq!(combined.loadable_interrupted_turns, vec![reverified]);
+        assert!(combined.loadable_usage_limit_turns.is_empty());
+        for thread in ["active", "proxy", "interrupted", "loadable"] {
+            assert!(combined
+                .unready_turns
+                .contains(&receipt(thread, "candidate", 11)));
+        }
+        assert!(combined.current_thread_heads.contains(&head(
+            "cached-only",
+            "replacement",
+            11,
+            false
+        )));
+        assert!(combined.scan_in_progress);
     }
 
     fn proxy_completion_ticket() -> ProxyUsageLimitTurn {
@@ -2360,6 +2837,14 @@ mod tests {
             complete: true,
             ..Default::default()
         };
+        let loadable_head = || {
+            NativeLoadableRecoveryTurn::from_turn_for_test(UnreadyUsageLimitTurn {
+                thread_id: ticket.thread_id.clone(),
+                turn_id: ticket.turn_id.clone(),
+                model: None,
+                read_at_ms: ticket.observed_at_ms + 1,
+            })
+        };
         let peers = [
             (
                 "positive proxy confirmation",
@@ -2385,6 +2870,7 @@ mod tests {
                     unready_turns: vec![UnreadyUsageLimitTurn {
                         thread_id: ticket.thread_id.clone(),
                         turn_id: ticket.turn_id.clone(),
+                        model: None,
                         read_at_ms: ticket.observed_at_ms + 1,
                     }],
                     ..otherwise_absent()
@@ -2398,8 +2884,27 @@ mod tests {
                     interrupted_turns: vec![UnreadyUsageLimitTurn {
                         thread_id: ticket.thread_id.clone(),
                         turn_id: ticket.turn_id.clone(),
+                        model: None,
                         read_at_ms: ticket.observed_at_ms + 1,
                     }],
+                    ..otherwise_absent()
+                }),
+                true,
+                true,
+            ),
+            (
+                "loadable interrupted turn",
+                Some(NativeUsageLimitSnapshot {
+                    loadable_interrupted_turns: vec![loadable_head()],
+                    ..otherwise_absent()
+                }),
+                true,
+                true,
+            ),
+            (
+                "loadable usage-limit turn",
+                Some(NativeUsageLimitSnapshot {
+                    loadable_usage_limit_turns: vec![loadable_head()],
                     ..otherwise_absent()
                 }),
                 true,
@@ -2930,6 +3435,104 @@ mod tests {
         assert_eq!(serde_json::to_value(Closed).unwrap(), json!("closed"));
     }
 
+    #[tokio::test]
+    async fn guardian_reuses_verified_cdp_discovery_without_a_separate_process_query() {
+        use CodexDesktopConnectionState::*;
+
+        for (has_renderer, pending_port, expected) in [
+            (true, None, Connected),
+            (true, Some(9230), Connected),
+            (false, Some(9229), Connecting),
+        ] {
+            let mut discovery = CodexCdpDiscovery::default();
+            discovery.pending_port = pending_port;
+            if has_renderer {
+                discovery.pages_by_port.push((
+                    9229,
+                    vec![CdpTarget {
+                        id: "verified-page".into(),
+                        target_type: "page".into(),
+                        title: "Codex".into(),
+                        url: "app://-/index.html".into(),
+                        web_socket_debugger_url: Some(
+                            "ws://127.0.0.1:9229/devtools/page/verified-page".into(),
+                        ),
+                        source_endpoint: Some(std::net::Ipv4Addr::LOCALHOST.into()),
+                    }],
+                ));
+            }
+            let process_queries = std::cell::Cell::new(0);
+            let (connection, discovery) = discover_guardian_desktop(
+                true,
+                || std::future::ready(discovery),
+                || {
+                    process_queries.set(process_queries.get() + 1);
+                    std::future::ready(Err(()))
+                },
+            )
+            .await
+            .expect("verified listener ownership is enough");
+
+            assert_eq!(connection, expected);
+            assert_eq!(discovery.pages_by_port.len(), usize::from(has_renderer));
+            assert_eq!(discovery.pending_port, pending_port);
+            assert_eq!(process_queries.get(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn guardian_checks_process_state_when_no_cdp_listener_was_verified() {
+        use CodexDesktopConnectionState::*;
+
+        for (complete, discovered_state) in [(true, NoListener), (false, Unconfirmed)] {
+            for (process, expected) in [
+                (
+                    Ok(Some(std::path::PathBuf::from("Codex.exe"))),
+                    Ok(discovered_state),
+                ),
+                (Ok(None), Ok(Closed)),
+                (Err(()), Err(())),
+            ] {
+                let mut discovery = CodexCdpDiscovery::default();
+                discovery.complete = complete;
+                let process_queries = std::cell::Cell::new(0);
+                let connection = discover_guardian_desktop(
+                    true,
+                    || std::future::ready(discovery),
+                    || {
+                        process_queries.set(process_queries.get() + 1);
+                        std::future::ready(process.clone())
+                    },
+                )
+                .await
+                .map(|(state, _)| state);
+
+                assert_eq!(connection, expected);
+                assert_eq!(process_queries.get(), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn guardian_skips_unix_listener_probes_when_desktop_is_closed_or_unconfirmed() {
+        use CodexDesktopConnectionState::Closed;
+
+        for (process, expected) in [(Ok(None), Ok(Closed)), (Err(()), Err(()))] {
+            let listener_probes = std::cell::Cell::new(0);
+            let connection = discover_guardian_desktop(
+                false,
+                || {
+                    listener_probes.set(listener_probes.get() + 1);
+                    std::future::ready(CodexCdpDiscovery::default())
+                },
+                || std::future::ready(process.clone()),
+            )
+            .await;
+            assert_eq!(connection.map(|(state, _)| state), expected);
+            assert_eq!(listener_probes.get(), 0);
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn native_usage_refresh_reports_a_distinct_timeout() {
         let (handle, _shutdown) = GuardianHandle::new(false);
@@ -3057,6 +3660,18 @@ mod tests {
         let conflict = summarize_renderer_observations(vec![first, second]);
         assert_eq!(conflict.picker_status, CodexModelPickerReadiness::Ready);
         assert!(conflict.composer_effort_options.is_none());
+    }
+
+    #[test]
+    fn guardian_withholds_composer_options_when_a_current_target_is_unobserved() {
+        let mut observed =
+            observed_target("observed", true, CodexModelPickerReadiness::Ready, false);
+        let unobserved =
+            observed_target("unobserved", true, CodexModelPickerReadiness::Ready, false);
+        observed.1.composer_effort_options = Some(observed_composer_options(&["high", "max"]));
+
+        let summary = summarize_renderer_observations(vec![observed, unobserved]);
+        assert!(summary.composer_effort_options.is_none());
     }
 
     #[test]

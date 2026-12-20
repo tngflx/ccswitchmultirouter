@@ -1,4 +1,4 @@
-use crate::proxy::codex_turn_recovery::{self, InterruptedResumeHead, UsageLimitResumeCount};
+use crate::proxy::codex_turn_recovery::{self, UsageLimitResumeCount};
 use crate::services::recovery_outcome::{
     acknowledge_recovery_outcomes as acknowledge, get_pending_recovery_outcomes as get_pending,
     RecoveryOutcome,
@@ -19,28 +19,28 @@ pub fn acknowledge_recovery_outcomes(generation: u64, ids: Vec<String>) -> Resul
 pub async fn get_codex_usage_limit_resume_count(
     state: tauri::State<'_, crate::AppState>,
 ) -> Result<UsageLimitResumeCount, String> {
-    // The ribbon is also the observer's first consumer after a clean start.
-    // Retain the observer before reading its projection so a fresh runtime does
-    // not report an unverified zero until another lifecycle path happens to
-    // start the guardian.
+    // Initialize the saved-history inventory before starting the guardian.
+    // The first native scan consumes saved recovery probes synchronously. If
+    // the guardian starts first, that scan can publish a complete snapshot
+    // without the cold saved heads and leave the ribbon one poll behind.
+    let saved =
+        super::run_command_blocking(|| Ok(crate::codex_state_db::read_saved_interrupted_threads()))
+            .await?;
     state.proxy_service.retain_codex_recovery_observer().await;
-    let (count, saved) = super::run_command_blocking(|| {
+    let projection = super::run_command_blocking(|| {
         let count = codex_turn_recovery::codex_usage_limit_resume_count()?;
-        let saved = crate::codex_state_db::read_saved_interrupted_threads();
-        Ok((count, saved))
+        Ok(match saved {
+            Ok(saved) => count.with_saved_interrupted_heads(
+                saved.heads,
+                saved.in_progress,
+                saved.unconfirmed_heads,
+            ),
+            Err(_) => count.with_saved_interrupted_unavailable(),
+        })
     })
     .await?;
-    match saved {
-        Ok(saved) => Ok(count.with_saved_interrupted_heads(
-            saved
-                .into_iter()
-                .map(|head| (head.thread_id.to_string(), head.turn_id.to_string())),
-        )),
-        Err(error) => {
-            log::warn!("[Codex/Recovery] saved interrupted scan unavailable: {error}");
-            Ok(count.with_saved_interrupted_unavailable())
-        }
-    }
+    projection.log_inventory_changes();
+    Ok(projection)
 }
 
 #[tauri::command]
@@ -64,12 +64,8 @@ pub async fn open_codex_interrupted_chat(
     turn_id: String,
 ) -> Result<bool, String> {
     super::run_command_blocking(move || {
-        let thread = uuid::Uuid::parse_str(&thread_id)
-            .ok()
-            .filter(|id| id.hyphenated().to_string() == thread_id);
-        let turn = uuid::Uuid::parse_str(&turn_id)
-            .ok()
-            .filter(|id| id.hyphenated().to_string() == turn_id);
+        let thread = codex_turn_recovery::canonical_local_uuid(&thread_id);
+        let turn = codex_turn_recovery::canonical_local_uuid(&turn_id);
         let Some((thread, turn)) = thread.zip(turn) else {
             return Ok(false);
         };
@@ -77,7 +73,11 @@ pub async fn open_codex_interrupted_chat(
             .ok()
             .flatten()
             .is_some_and(|head| head.turn_id == turn);
-        if !saved && !codex_turn_recovery::interrupted_head_is_current(&thread_id, &turn_id) {
+        let head = crate::codex_state_db::SavedThreadHead {
+            thread_id: thread,
+            turn_id: turn,
+        };
+        if !codex_turn_recovery::interrupted_chat_can_open(head, saved) {
             return Ok(false);
         }
         app.opener()
@@ -89,16 +89,13 @@ pub async fn open_codex_interrupted_chat(
 }
 
 #[tauri::command]
-pub async fn resume_codex_usage_limited_turns(
+pub async fn resume_codex_recoverable_turns(
+    state: tauri::State<'_, crate::AppState>,
 ) -> Result<codex_turn_recovery::UsageLimitResumeReport, String> {
-    codex_turn_recovery::resume_usage_limited_turns().await
-}
-
-#[tauri::command]
-pub async fn resume_codex_interrupted_turns(
-    heads: Vec<InterruptedResumeHead>,
-) -> Result<codex_turn_recovery::UsageLimitResumeReport, String> {
-    codex_turn_recovery::resume_codex_interrupted_turns(heads).await
+    codex_turn_recovery::resume_codex_recoverable_turns(|| {
+        state.proxy_service.request_codex_usage_limit_refresh()
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -118,28 +115,32 @@ mod read_dispatch_tests {
     }
 
     #[test]
-    fn usage_limit_resume_count_command_retains_observer_before_projection_read() {
+    fn usage_limit_resume_count_command_initializes_saved_inventory_before_observer() {
         let source = include_str!("recovery.rs");
-        let retain = source
+        let command_start = source
+            .find("pub async fn get_codex_usage_limit_resume_count")
+            .expect("count command exists");
+        let command_end = source[command_start..]
+            .find("\n#[tauri::command]")
+            .map(|offset| command_start + offset)
+            .unwrap_or(source.len());
+        let command = &source[command_start..command_end];
+        let saved = command
+            .find("let saved =")
+            .expect("count command initializes saved interruptions");
+        let saved_call = command[saved..]
+            .find("super::run_command_blocking")
+            .map(|offset| saved + offset)
+            .expect("count command reads saved interruptions through blocking dispatch");
+        let retain = command
             .find("state.proxy_service.retain_codex_recovery_observer().await;")
             .expect("count command retains the observer");
-        let read = source
+        let read = command
             .find("let count = codex_turn_recovery::codex_usage_limit_resume_count()")
             .expect("count command reads the projection");
         assert!(
-            retain < read,
-            "the observer must be retained before the count projection is read"
-        );
-        let saved = source
-            .find("crate::codex_state_db::read_saved_interrupted_threads()")
-            .expect("count command reads saved interruptions");
-        assert!(
-            read < saved,
-            "saved interruption enumeration must share the blocking dispatch"
-        );
-        assert!(
-            source[retain..read].contains("run_command_blocking(||"),
-            "the count and saved interruption reads must run in one blocking closure"
+            saved < saved_call && saved_call < retain && retain < read,
+            "saved probes must be initialized before the observer and projection"
         );
         let _ = std::marker::PhantomData::<UsageLimitResumeCount>;
     }

@@ -2051,6 +2051,15 @@ pub(crate) fn resolve_codex_request_compatibility(
         }
     }
 
+    if transport == TransportKind::OpenAiResponses
+        && policy
+            .map(super::codex_request::CodexThirdPartyRequestPolicy::canonical_base_url)
+            .or(base_url.as_deref())
+            .is_some_and(super::codex_request::is_deepseek_api_url)
+    {
+        compatibility.history_replay = HistoryReplay::ResponsesReasoningTextContent;
+    }
+
     compatibility
 }
 
@@ -2121,10 +2130,6 @@ fn endpoint_request_compatibility(
     transport: TransportKind,
 ) -> CodexRequestCompatibility {
     let base_url = provider_codex_base_url(provider);
-    let host = base_url
-        .as_deref()
-        .and_then(|base_url| url::Url::parse(base_url).ok())
-        .and_then(|url| url.host_str().map(str::to_ascii_lowercase));
     let is_moonshot = base_url.as_deref().is_some_and(
         super::transform_codex_chat_moonshot_schema::upstream_requires_ref_sibling_all_of,
     );
@@ -2136,9 +2141,6 @@ fn endpoint_request_compatibility(
     let history_replay = match transport {
         TransportKind::OpenAiChat if is_moonshot => HistoryReplay::Omit,
         TransportKind::OpenAiChat => HistoryReplay::ChatReasoningContent,
-        TransportKind::OpenAiResponses if host.as_deref() == Some("api.deepseek.com") => {
-            HistoryReplay::ResponsesReasoningTextContent
-        }
         TransportKind::OpenAiResponses => HistoryReplay::NativeOnly,
     };
     CodexRequestCompatibility {
@@ -12498,6 +12500,39 @@ wire_api = "responses"
             relay.history_replay,
             crate::protocol_compatibility::HistoryReplay::NativeOnly
         );
+    }
+
+    #[test]
+    fn deepseek_responses_replay_overrides_manual_snapshot_for_the_exact_host() {
+        let db = Database::memory().expect("memory database");
+        for (base_url, transport, expected_history) in [
+            (
+                "https://api.deepseek.com/v1",
+                TransportKind::OpenAiResponses,
+                HistoryReplay::ResponsesReasoningTextContent,
+            ),
+            (
+                "https://api.deepseek.com.gateway.example/v1",
+                TransportKind::OpenAiResponses,
+                HistoryReplay::ResponsesReasoningSummaryOnly,
+            ),
+            (
+                "https://api.deepseek.com/v1",
+                TransportKind::OpenAiChat,
+                HistoryReplay::ResponsesReasoningSummaryOnly,
+            ),
+        ] {
+            let mut provider = create_provider(json!({"base_url": base_url}));
+            provider.meta = Some(ProviderMeta {
+                codex_protocol_mode: Some(crate::provider::CodexProtocolMode::Manual),
+                codex_history_replay: Some("responses_reasoning_summary_only".to_string()),
+                ..ProviderMeta::default()
+            });
+            let compatibility = resolve_codex_request_compatibility(
+                &provider, "model", "model", transport, &db, 100,
+            );
+            assert_eq!(compatibility.history_replay, expected_history);
+        }
     }
 
     #[test]

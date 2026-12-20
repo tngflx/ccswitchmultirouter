@@ -6,8 +6,9 @@
 //! when set, a second DB lives there. Both history migration and the session
 //! list's title lookup need the same resolution, so it lives here once.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use rusqlite::OptionalExtension;
@@ -27,14 +28,68 @@ const CODEX_SQLITE_HOME_ENV: &str = "CODEX_SQLITE_HOME";
 const SESSION_META_HEAD_BYTES: u64 = 1024 * 1024;
 const ROLLOUT_READ_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_TURN_CONTEXT_LINE_BYTES: usize = 1024 * 1024;
-const SAVED_INTERRUPTION_SCAN_LIMIT: i64 = 256;
+const SAVED_INTERRUPTION_SCAN_LIMIT: usize = 256;
 const SAVED_INTERRUPTION_RESULT_LIMIT: usize = 64;
+const SAVED_RECOVERY_PROBE_LIMIT: usize = 16;
+const SAVED_SWEEP_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(60);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SavedInterruptedThread {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SavedThreadHead {
     pub(crate) thread_id: uuid::Uuid,
     pub(crate) turn_id: uuid::Uuid,
 }
+
+pub(crate) struct SavedInterruptedScan {
+    pub(crate) heads: Vec<SavedThreadHead>,
+    pub(crate) unconfirmed_heads: Vec<SavedThreadHead>,
+    pub(crate) in_progress: bool,
+}
+
+#[derive(Debug)]
+enum SavedInterruptedPoint {
+    NoInterruption,
+    ErrorProbe(SavedThreadHead),
+    Unconfirmed(SavedThreadHead, UnconfirmedReason),
+    Confirmed(SavedThreadHead),
+}
+
+#[derive(Debug)]
+enum UnconfirmedReason {
+    MissingCursor,
+    LaggingCursor,
+    CursorPastEof,
+    CursorInsideRecord,
+    CursorReadFailed,
+}
+
+#[derive(Default, PartialEq, Eq)]
+struct UnconfirmedCounts {
+    missing_cursor: usize,
+    lagging_cursor: usize,
+    cursor_past_eof: usize,
+    cursor_inside_record: usize,
+    cursor_read_failed: usize,
+}
+
+// Only passive references survive between bounded pages. They cannot authorize
+// a send, and opening one always repeats the exact point lookup.
+#[derive(Default)]
+struct SavedInterruptedSweep {
+    before: Option<String>,
+    points: BTreeMap<uuid::Uuid, SavedInterruptedPoint>,
+    probe_before: uuid::Uuid,
+    unconfirmed: UnconfirmedCounts,
+}
+
+struct SavedInventory {
+    root: PathBuf,
+    state_path: PathBuf,
+    last_poll: std::time::Instant,
+    sweep: SavedInterruptedSweep,
+}
+
+static SAVED_INVENTORY: std::sync::Mutex<Option<SavedInventory>> = std::sync::Mutex::new(None);
 
 /// Resolve every candidate `state_5.sqlite` path: the config-dir DB plus, when
 /// Codex is configured to keep its SQLite state elsewhere, that DB too.
@@ -181,25 +236,66 @@ fn canonical_uuid(value: &str) -> Option<uuid::Uuid> {
 /// The state DB supplies the bounded set of visible, main-thread candidates.
 /// Each row is then checked by a point lookup in `thread_history_1.sqlite`.
 /// A turn is returned only when it is the latest projected turn, has explicit
-/// `interrupted` status, has a persisted rollout end, and the projection
-/// cursor has advanced past that end. EOF alone is deliberately insufficient.
-pub(crate) fn read_saved_interrupted_threads() -> Result<Vec<SavedInterruptedThread>, String> {
+/// `interrupted` status without an error, has a persisted rollout end, and the
+/// projection cursor has advanced past that end ordinal and reached at least
+/// its byte boundary. EOF alone is deliberately insufficient.
+pub(crate) fn read_saved_interrupted_threads() -> Result<SavedInterruptedScan, String> {
+    let mut slot = SAVED_INVENTORY
+        .lock()
+        .map_err(|_| "saved scan lock unavailable")?;
     let Some((config_dir, state_db_path)) = active_codex_state_db() else {
-        return Ok(Vec::new());
+        *slot = None;
+        return Err("Codex state database unavailable".into());
     };
-    let Some(state_db) = open_read_only(&state_db_path) else {
-        return Ok(Vec::new());
+    if slot.as_ref().is_some_and(|old| {
+        old.root != config_dir
+            || old.state_path != state_db_path
+            || old.last_poll.elapsed() > SAVED_SWEEP_MAX_AGE
+    }) {
+        *slot = None;
+    }
+    let inventory = slot.get_or_insert_with(|| SavedInventory {
+        root: config_dir,
+        state_path: state_db_path,
+        last_poll: std::time::Instant::now(),
+        sweep: SavedInterruptedSweep::default(),
+    });
+    let state_db =
+        open_read_only(&inventory.state_path).ok_or("Codex state database unavailable")?;
+    let history_db = open_saved_thread_history_db(&inventory.root, &inventory.state_path)
+        .ok_or("Codex history database unavailable")?;
+    let scan = inventory
+        .sweep
+        .read_page(&inventory.root, &state_db, &history_db)?;
+    inventory.last_poll = std::time::Instant::now();
+    Ok(scan)
+}
+
+/// Discovery only. A native scan must independently verify the current turn.
+/// Never wait on a saved sweep or open the config, databases or rollouts here.
+pub(crate) fn saved_recovery_probes() -> Vec<SavedThreadHead> {
+    let Ok(mut slot) = SAVED_INVENTORY.try_lock() else {
+        return Vec::new();
     };
-    let Some(history_db) = open_saved_thread_history_db(&config_dir, &state_db_path) else {
-        return Ok(Vec::new());
+    let Some(inventory) = slot.as_mut() else {
+        return Vec::new();
     };
-    read_saved_interrupted_from_dbs(&config_dir, &state_db, &history_db)
+    inventory.probes(&crate::codex_config::get_codex_config_dir())
+}
+
+impl SavedInventory {
+    fn probes(&mut self, root: &Path) -> Vec<SavedThreadHead> {
+        if self.root != root || self.last_poll.elapsed() > SAVED_SWEEP_MAX_AGE {
+            return Vec::new();
+        }
+        self.sweep.probes()
+    }
 }
 
 /// Recheck one exact saved interruption without enumerating the state DB.
 pub(crate) fn read_saved_interrupted_thread(
     thread_id: uuid::Uuid,
-) -> Result<Option<SavedInterruptedThread>, String> {
+) -> Result<Option<SavedThreadHead>, String> {
     let Some((config_dir, state_db_path)) = active_codex_state_db() else {
         return Ok(None);
     };
@@ -209,50 +305,141 @@ pub(crate) fn read_saved_interrupted_thread(
     let Some(history_db) = open_saved_thread_history_db(&config_dir, &state_db_path) else {
         return Ok(None);
     };
-    read_saved_interrupted_point(&config_dir, &state_db, &history_db, thread_id)
+    match read_saved_interrupted_point(&config_dir, &state_db, &history_db, thread_id)? {
+        SavedInterruptedPoint::Confirmed(head) => Ok(Some(head)),
+        _ => Ok(None),
+    }
 }
 
+#[cfg(test)]
 fn read_saved_interrupted_from_dbs(
     config_dir: &Path,
     state_db: &rusqlite::Connection,
     history_db: &rusqlite::Connection,
-) -> Result<Vec<SavedInterruptedThread>, String> {
-    let mut statement = state_db
-        .prepare(
-            "SELECT id FROM threads
-             WHERE archived = 0
-               AND attached_thread_parent_id IS NULL
-               AND (agent_role IS NULL OR agent_role = '')
-               AND (agent_nickname IS NULL OR agent_nickname = '')
-               AND (thread_source IS NULL OR thread_source = '' OR thread_source = 'user')
-               AND source IN ('cli', 'vscode', '{\"custom\":\"atlas\"}', '{\"custom\":\"chatgpt\"}')
-             ORDER BY COALESCE(recency_at_ms, updated_at_ms, created_at_ms, 0) DESC, id DESC
-             LIMIT ?1",
-        )
-        .map_err(|error| format!("Could not read Codex thread metadata: {error}"))?;
-    let ids: Vec<String> = statement
-        .query_map([SAVED_INTERRUPTION_SCAN_LIMIT], |row| {
-            row.get::<_, String>(0)
-        })
-        .map_err(|error| format!("Could not enumerate Codex thread metadata: {error}"))?
-        .collect::<Result<_, _>>()
-        .map_err(|error| format!("Could not read Codex thread metadata row: {error}"))?;
-    drop(statement);
-    let mut result = Vec::new();
-    for id in ids {
-        let Some(thread_id) = canonical_uuid(&id) else {
-            continue;
-        };
-        if let Some(turn) =
-            read_saved_interrupted_point(config_dir, state_db, history_db, thread_id)?
+) -> Result<Vec<SavedThreadHead>, String> {
+    Ok(SavedInterruptedSweep::default()
+        .read_page(config_dir, state_db, history_db)?
+        .heads)
+}
+
+impl SavedInterruptedSweep {
+    #[cfg(test)]
+    fn probe_ids(&mut self) -> Vec<String> {
+        self.probes()
+            .iter()
+            .map(|head| head.thread_id.to_string())
+            .collect()
+    }
+
+    fn probes(&mut self) -> Vec<SavedThreadHead> {
+        // Seek below the last ID, wrapping at most once even if it was retired.
+        let mut probes = Vec::new();
+        for (&id, point) in self
+            .points
+            .range(..self.probe_before)
+            .rev()
+            .chain(self.points.iter().rev())
+            .take(self.points.len().min(SAVED_RECOVERY_PROBE_LIMIT))
         {
-            result.push(turn);
-            if result.len() == SAVED_INTERRUPTION_RESULT_LIMIT {
+            let head = match point {
+                SavedInterruptedPoint::Confirmed(head)
+                | SavedInterruptedPoint::Unconfirmed(head, _)
+                | SavedInterruptedPoint::ErrorProbe(head) => head,
+                SavedInterruptedPoint::NoInterruption => continue,
+            };
+            probes.push(*head);
+            self.probe_before = id;
+        }
+        probes
+    }
+
+    fn read_page(
+        &mut self,
+        config_dir: &Path,
+        state_db: &rusqlite::Connection,
+        history_db: &rusqlite::Connection,
+    ) -> Result<SavedInterruptedScan, String> {
+        // Use the indexed immutable UUID, not recency (which changes during a
+        // sweep). Page past both work limits, including large completed prefixes.
+        let before = self.before.as_deref().unwrap_or("~");
+        let mut statement = state_db
+            .prepare("SELECT id FROM threads WHERE id < ?1 ORDER BY id DESC LIMIT ?2")
+            .map_err(|error| format!("Could not read Codex thread metadata: {error}"))?;
+        let ids: Vec<String> = statement
+            .query_map(
+                rusqlite::params![before, SAVED_INTERRUPTION_SCAN_LIMIT + 1],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(|error| format!("Could not enumerate Codex thread metadata: {error}"))?
+            .collect::<Result<_, _>>()
+            .map_err(|error| format!("Could not read Codex thread metadata row: {error}"))?;
+        drop(statement);
+        let mut result = Vec::new();
+        let mut confirmed = 0;
+        let mut checked = 0;
+        for id in ids.iter().take(SAVED_INTERRUPTION_SCAN_LIMIT) {
+            checked += 1;
+            let Some(thread_id) = canonical_uuid(id) else {
+                continue;
+            };
+            let point = read_saved_interrupted_point(config_dir, state_db, history_db, thread_id)?;
+            if matches!(point, SavedInterruptedPoint::NoInterruption) {
+                continue;
+            }
+            if matches!(point, SavedInterruptedPoint::Confirmed(_)) {
+                confirmed += 1;
+            }
+            result.push((thread_id, point));
+            if confirmed == SAVED_INTERRUPTION_RESULT_LIMIT {
                 break;
             }
         }
+        // Replace only the visited range [next, before). This preserves earlier
+        // pages and unvisited rows while retiring deleted or archived chats.
+        let next = (checked < ids.len()).then(|| ids[checked - 1].clone());
+        self.points.retain(|thread_id, _| {
+            let mut buffer = uuid::Uuid::encode_buffer();
+            let key: &str = thread_id.hyphenated().encode_lower(&mut buffer);
+            key >= before || next.as_deref().is_some_and(|lower| key < lower)
+        });
+        self.points.extend(result);
+        self.before = next;
+        let mut heads = Vec::new();
+        let mut unconfirmed_heads = Vec::new();
+        let mut counts = UnconfirmedCounts::default();
+        for point in self.points.values().rev() {
+            match point {
+                SavedInterruptedPoint::Confirmed(head) => heads.push(*head),
+                SavedInterruptedPoint::Unconfirmed(head, reason) => {
+                    unconfirmed_heads.push(*head);
+                    match reason {
+                        UnconfirmedReason::MissingCursor => counts.missing_cursor += 1,
+                        UnconfirmedReason::LaggingCursor => counts.lagging_cursor += 1,
+                        UnconfirmedReason::CursorPastEof => counts.cursor_past_eof += 1,
+                        UnconfirmedReason::CursorInsideRecord => counts.cursor_inside_record += 1,
+                        UnconfirmedReason::CursorReadFailed => counts.cursor_read_failed += 1,
+                    }
+                }
+                SavedInterruptedPoint::ErrorProbe(_) | SavedInterruptedPoint::NoInterruption => {}
+            }
+        }
+        if counts != self.unconfirmed {
+            log::info!(
+                "Codex saved interruptions missing_cursor={} lagging_cursor={} cursor_past_eof={} cursor_inside_record={} cursor_read_failed={}",
+                counts.missing_cursor,
+                counts.lagging_cursor,
+                counts.cursor_past_eof,
+                counts.cursor_inside_record,
+                counts.cursor_read_failed,
+            );
+            self.unconfirmed = counts;
+        }
+        Ok(SavedInterruptedScan {
+            heads,
+            unconfirmed_heads,
+            in_progress: self.before.is_some(),
+        })
     }
-    Ok(result)
 }
 
 fn read_saved_interrupted_point(
@@ -260,8 +447,10 @@ fn read_saved_interrupted_point(
     state_db: &rusqlite::Connection,
     history_db: &rusqlite::Connection,
     thread_id: uuid::Uuid,
-) -> Result<Option<SavedInterruptedThread>, String> {
-    let thread_id = thread_id.hyphenated().to_string();
+) -> Result<SavedInterruptedPoint, String> {
+    use SavedInterruptedPoint::{Confirmed, NoInterruption, Unconfirmed};
+
+    let thread_key = thread_id.hyphenated().to_string();
     let rollout_path = state_db
         .query_row(
             "SELECT rollout_path FROM threads
@@ -270,92 +459,118 @@ fn read_saved_interrupted_point(
                AND (agent_role IS NULL OR agent_role = '')
                AND (agent_nickname IS NULL OR agent_nickname = '')
                AND (thread_source IS NULL OR thread_source = '' OR thread_source = 'user')
-               AND source IN ('cli', 'vscode', '{\"custom\":\"atlas\"}', '{\"custom\":\"chatgpt\"}')",
-            [&thread_id],
+               AND source IN ('cli', 'vscode', 'appServer', '{\"custom\":\"atlas\"}', '{\"custom\":\"chatgpt\"}')",
+            [&thread_key],
             |row| row.get::<_, String>(0),
         )
         .optional()
         .map_err(|error| format!("Could not verify Codex thread ownership: {error}"))?;
     let Some(rollout_path) = rollout_path else {
-        return Ok(None);
-    };
-    let Some(rollout_path) = validated_saved_rollout_path(config_dir, &rollout_path, &thread_id)
-    else {
-        return Ok(None);
+        return Ok(NoInterruption);
     };
     let latest = history_db
         .query_row(
-            "SELECT turn_id, status, completed_at, rollout_end_ordinal, rollout_end_byte_offset
-             FROM thread_turns
-             WHERE thread_id = ?1
-             ORDER BY rollout_ordinal DESC, turn_id DESC
+            "SELECT t.turn_id, t.status,
+                    (t.error_json IS NULL OR trim(t.error_json, char(9, 10, 13, 32)) = 'null'),
+                    t.completed_at, t.rollout_end_ordinal, t.rollout_end_byte_offset,
+                    p.next_rollout_ordinal, p.next_rollout_byte_offset
+             FROM thread_turns t
+             LEFT JOIN thread_history_projection_state p ON p.thread_id = t.thread_id
+             WHERE t.thread_id = ?1
+             ORDER BY t.rollout_ordinal DESC, t.turn_id DESC
              LIMIT 1",
-            [&thread_id],
+            [&thread_key],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
-                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, bool>(2)?,
                     row.get::<_, Option<i64>>(3)?,
                     row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, Option<i64>>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
+                    row.get::<_, Option<i64>>(7)?,
                 ))
             },
         )
         .optional()
         .map_err(|error| format!("Could not read Codex saved turn metadata: {error}"))?;
-    let Some((turn_id, status, completed_at, end_ordinal, end_offset)) = latest else {
-        return Ok(None);
+    let Some((
+        turn_id,
+        status,
+        error_is_absent,
+        completed_at,
+        end_ordinal,
+        end_offset,
+        next_ordinal,
+        next_offset,
+    )) = latest
+    else {
+        return Ok(NoInterruption);
     };
-    if status != "interrupted"
-        || completed_at.is_none()
-        || end_ordinal.is_none()
-        || end_offset.is_none()
-    {
-        return Ok(None);
+    if status != "interrupted" && (status != "failed" || error_is_absent) {
+        return Ok(NoInterruption);
     }
     let Some(turn_id) = canonical_uuid(&turn_id) else {
-        return Ok(None);
+        return Ok(NoInterruption);
     };
-    let cursor = history_db
-        .query_row(
-            "SELECT next_rollout_ordinal, next_rollout_byte_offset
-             FROM thread_history_projection_state WHERE thread_id = ?1",
-            [&thread_id],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-        )
-        .optional()
-        .map_err(|error| format!("Could not read Codex projection cursor: {error}"))?;
-    let Some((next_ordinal, next_offset)) = cursor else {
-        return Ok(None);
+    let (Some(_), Some(end_ordinal), Some(end_offset)) = (completed_at, end_ordinal, end_offset)
+    else {
+        return Ok(NoInterruption);
     };
-    if next_ordinal <= end_ordinal.unwrap_or_default()
-        || next_offset <= end_offset.unwrap_or_default()
-    {
-        return Ok(None);
+    if end_ordinal < 0 || end_offset <= 0 {
+        return Ok(NoInterruption);
     }
-    let Ok(rollout_length) = fs::metadata(&rollout_path).map(|metadata| metadata.len()) else {
-        return Ok(None);
+    let Some(mut rollout) = open_saved_rollout(config_dir, &rollout_path, &thread_key) else {
+        return Ok(NoInterruption);
     };
-    if rollout_length != u64::try_from(next_offset).unwrap_or_default() {
-        return Ok(None);
+    let head = SavedThreadHead { thread_id, turn_id };
+    // Keep only the saved head binding for native discovery. No saved error
+    // payload is read into Rust or treated as evidence of a usage limit.
+    if !error_is_absent {
+        return Ok(SavedInterruptedPoint::ErrorProbe(head));
     }
-    Ok(Some(SavedInterruptedThread {
-        thread_id: uuid::Uuid::parse_str(&thread_id).unwrap(),
-        turn_id,
-    }))
+    // A valid interrupted row with no projection cursor, or a cursor that has
+    // not reached the turn's persisted end, remains visible as unconfirmed.
+    // Keep the path/session ownership check above before exposing that state.
+    let Some((next_ordinal, next_offset)) = next_ordinal.zip(next_offset) else {
+        return Ok(Unconfirmed(head, UnconfirmedReason::MissingCursor));
+    };
+    if next_ordinal <= end_ordinal || next_offset < end_offset {
+        return Ok(Unconfirmed(head, UnconfirmedReason::LaggingCursor));
+    }
+    if let Err(reason) = check_rollout_cursor_boundary(&mut rollout, (next_offset - 1) as u64) {
+        return Ok(Unconfirmed(head, reason));
+    }
+    Ok(Confirmed(head))
 }
 
-fn validated_saved_rollout_path(
-    config_dir: &Path,
-    raw_path: &str,
-    thread_id: &str,
-) -> Option<PathBuf> {
+// A lazy projection can end before EOF. Read only the last projected byte to
+// distinguish an interior offset or an unterminated record from a cursor past EOF.
+fn check_rollout_cursor_boundary(
+    file: &mut File,
+    last_projected_byte: u64,
+) -> Result<(), UnconfirmedReason> {
+    file.seek(SeekFrom::Start(last_projected_byte))
+        .map_err(|_| UnconfirmedReason::CursorReadFailed)?;
+    let mut byte = [0_u8; 1];
+    match file.read_exact(&mut byte) {
+        Ok(()) if byte[0] == b'\n' => Ok(()),
+        Ok(()) => Err(UnconfirmedReason::CursorInsideRecord),
+        Err(error) if error.kind() == ErrorKind::UnexpectedEof => {
+            Err(UnconfirmedReason::CursorPastEof)
+        }
+        Err(_) => Err(UnconfirmedReason::CursorReadFailed),
+    }
+}
+
+fn open_saved_rollout(config_dir: &Path, raw_path: &str, thread_id: &str) -> Option<File> {
     let config_root = config_dir.canonicalize().ok()?;
     let sessions = config_dir.join("sessions").canonicalize().ok()?;
     if !sessions.starts_with(&config_root) || sessions == config_root {
         return None;
     }
-    let raw_path = Path::new(raw_path);
+    let raw_path = Path::new(raw_path.trim_start_matches(r"\\?\"));
     if !raw_path.is_absolute() || !is_rollout_file_name(raw_path) {
         return None;
     }
@@ -364,7 +579,7 @@ fn validated_saved_rollout_path(
         return None;
     }
     let mut file = File::open(&rollout).ok()?;
-    (read_rollout_session_id(&mut file)?.as_str() == thread_id).then_some(rollout)
+    (read_rollout_session_id(&mut file)?.as_str() == thread_id).then_some(file)
 }
 
 /// Read the recorded logical effort for one exact turn from its active rollout.
@@ -1176,7 +1391,7 @@ mod tests {
             .execute_batch(
                 "CREATE TABLE thread_turns (
                     thread_id TEXT NOT NULL, turn_id TEXT NOT NULL,
-                    rollout_ordinal INTEGER NOT NULL, status TEXT NOT NULL,
+                    rollout_ordinal INTEGER NOT NULL, status TEXT NOT NULL, error_json TEXT,
                     completed_at INTEGER,
                     rollout_end_ordinal INTEGER, rollout_end_byte_offset INTEGER
                 );
@@ -1196,8 +1411,8 @@ mod tests {
             })
             .to_string()
                 + "\n";
-            let mut rollout = session_meta.into_bytes();
-            rollout.resize((*end_offset as usize) + 1, b'x');
+            let padding = (*end_offset as usize) - session_meta.len() - 2;
+            let rollout = format!("{session_meta}\"{}\"\n", "x".repeat(padding));
             fs::write(&rollout_path, rollout).unwrap();
             state
                 .execute(
@@ -1268,7 +1483,230 @@ mod tests {
             uuid::Uuid::parse_str(&rows[2].0).unwrap(),
         )
         .unwrap();
-        assert_eq!(exact.unwrap().turn_id.to_string(), rows[2].1);
+        let SavedInterruptedPoint::Confirmed(head) = exact else {
+            panic!("expected an exact confirmed interruption");
+        };
+        assert_eq!(head.turn_id.to_string(), rows[2].1);
+    }
+
+    #[test]
+    fn saved_interrupted_reader_accepts_a_lazy_materialization_boundary_before_eof() {
+        let temp = tempdir().unwrap();
+        let thread = "019c0000-0000-7000-8000-000000000021";
+        let turn = "019c0000-0001-7000-8000-000000000021";
+        let (state, history) = interrupted_projection_fixture(
+            temp.path(),
+            &[(thread, turn, "appServer", "user", 10, 100, 11)],
+        );
+        let rollout = temp
+            .path()
+            .join("sessions")
+            .join(format!("rollout-{thread}.jsonl"));
+        let mut contents = fs::read(&rollout).unwrap();
+        let mut sweep = SavedInterruptedSweep::default();
+        for tail_bytes in [32, 2 * 1024 * 1024] {
+            contents.extend_from_slice(format!("\"{}\"\n", "x".repeat(tail_bytes)).as_bytes());
+            fs::write(&rollout, &contents).unwrap();
+            let scan = sweep.read_page(temp.path(), &state, &history).unwrap();
+            assert!(scan.unconfirmed_heads.is_empty());
+            assert_eq!(scan.heads.len(), 1);
+            assert_eq!(scan.heads[0].thread_id.to_string(), thread);
+            assert_eq!(scan.heads[0].turn_id.to_string(), turn);
+        }
+    }
+
+    #[test]
+    fn damaged_saved_interruptions_are_counted_as_unconfirmed() {
+        let temp = tempdir().unwrap();
+        let thread = "019c0000-0000-7000-8000-000000000022";
+        let turn = "019c0000-0001-7000-8000-000000000022";
+        let (state, history) = interrupted_projection_fixture(
+            temp.path(),
+            &[(thread, turn, "vscode", "user", 4, 100, 5)],
+        );
+        let rollout = temp
+            .path()
+            .join("sessions")
+            .join(format!("rollout-{thread}.jsonl"));
+        let healthy = fs::read(&rollout).unwrap();
+        let mut damaged = healthy.clone();
+        *damaged.last_mut().unwrap() = b'x';
+        fs::write(&rollout, damaged).unwrap();
+        let mut sweep = SavedInterruptedSweep::default();
+        let scan = sweep.read_page(temp.path(), &state, &history).unwrap();
+        assert!(scan.heads.is_empty());
+        assert_eq!(scan.unconfirmed_heads.len(), 1);
+        assert_eq!(sweep.unconfirmed.cursor_inside_record, 1);
+        assert_eq!(sweep.unconfirmed.cursor_past_eof, 0);
+        assert_eq!(sweep.probe_ids(), [thread]);
+
+        fs::write(&rollout, healthy).unwrap();
+        history
+            .execute(
+                "UPDATE thread_history_projection_state
+                 SET next_rollout_byte_offset = 100 WHERE thread_id = ?1",
+                [thread],
+            )
+            .unwrap();
+        let scan = sweep.read_page(temp.path(), &state, &history).unwrap();
+        assert!(scan.heads.is_empty());
+        assert_eq!(scan.unconfirmed_heads.len(), 1);
+        assert_eq!(sweep.unconfirmed.cursor_inside_record, 1);
+        assert_eq!(sweep.unconfirmed.cursor_past_eof, 0);
+
+        history
+            .execute(
+                "UPDATE thread_history_projection_state
+                 SET next_rollout_byte_offset = 102 WHERE thread_id = ?1",
+                [thread],
+            )
+            .unwrap();
+        let scan = sweep.read_page(temp.path(), &state, &history).unwrap();
+        assert!(scan.heads.is_empty());
+        assert_eq!(scan.unconfirmed_heads.len(), 1);
+        assert_eq!(sweep.unconfirmed.cursor_inside_record, 0);
+        assert_eq!(sweep.unconfirmed.cursor_past_eof, 1);
+        assert_eq!(sweep.probe_ids(), [thread]);
+
+        history
+            .execute(
+                "INSERT INTO thread_turns (thread_id, turn_id, rollout_ordinal, status)
+             VALUES (?1, '019c0000-0001-7000-8000-000000000023', 5, 'inProgress')",
+                [thread],
+            )
+            .unwrap();
+        let scan = sweep.read_page(temp.path(), &state, &history).unwrap();
+        assert!(scan.heads.is_empty());
+        assert!(scan.unconfirmed_heads.is_empty());
+        assert_eq!(sweep.unconfirmed.cursor_past_eof, 0);
+        assert!(sweep.probe_ids().is_empty());
+    }
+
+    #[test]
+    fn saved_recovery_probes_are_bounded_rotating_and_scoped_to_a_fresh_sweep() {
+        let root = Path::new("fixture");
+        for size in [1, 16, 17, 4097] {
+            let mut inventory = SavedInventory {
+                root: root.to_owned(),
+                state_path: root.join(CODEX_STATE_DB_FILENAME),
+                last_poll: std::time::Instant::now(),
+                sweep: SavedInterruptedSweep::default(),
+            };
+            let ids: Vec<_> = (1..=size).rev().map(uuid::Uuid::from_u128).collect();
+            for &thread_id in &ids {
+                let head = SavedThreadHead {
+                    thread_id,
+                    turn_id: uuid::Uuid::from_u128(thread_id.as_u128() + size),
+                };
+                inventory
+                    .sweep
+                    .points
+                    .insert(thread_id, SavedInterruptedPoint::ErrorProbe(head));
+            }
+            assert!(inventory.probes(Path::new("other")).is_empty());
+            let mut expected = ids.iter().cycle();
+            for _ in 0..(ids.len() / 16 + 3) {
+                let probes = inventory.probes(root);
+                assert_eq!(probes.len(), ids.len().min(16));
+                for probe in probes {
+                    assert_eq!(probe.thread_id, *expected.next().unwrap());
+                    assert_eq!(probe.turn_id.as_u128(), probe.thread_id.as_u128() + size);
+                }
+            }
+            inventory.last_poll -= SAVED_SWEEP_MAX_AGE + std::time::Duration::from_secs(1);
+            assert!(inventory.probes(root).is_empty());
+        }
+    }
+
+    #[test]
+    fn saved_interrupted_sweep_advances_past_both_limits_and_retires_stale_heads() {
+        let temp = tempdir().unwrap();
+        let count = SAVED_INTERRUPTION_SCAN_LIMIT + SAVED_INTERRUPTION_RESULT_LIMIT + 1;
+        let ids: Vec<_> = (1..=count)
+            .map(|index| {
+                (
+                    format!("019c0000-0000-7000-8000-{index:012x}"),
+                    format!("019c0000-0001-7000-8000-{index:012x}"),
+                )
+            })
+            .collect();
+        let fixture: Vec<_> = ids
+            .iter()
+            .map(|(thread, turn)| {
+                (
+                    thread.as_str(),
+                    turn.as_str(),
+                    "appServer",
+                    "user",
+                    10,
+                    100,
+                    11,
+                )
+            })
+            .collect();
+        let (state, history) = interrupted_projection_fixture(temp.path(), &fixture);
+        history.execute(
+            "UPDATE thread_turns SET status='completed' WHERE thread_id >= ?1 AND thread_id < ?2",
+            [&ids[SAVED_INTERRUPTION_RESULT_LIMIT + 1].0, &ids[count - 2].0],
+        ).unwrap();
+        let mut sweep = SavedInterruptedSweep::default();
+        let poll = |sweep: &mut SavedInterruptedSweep| {
+            sweep.read_page(temp.path(), &state, &history).unwrap()
+        };
+        let first = poll(&mut sweep);
+        assert_eq!(first.heads.len(), 2);
+        assert_eq!(
+            sweep.probe_ids(),
+            [ids[count - 1].0.as_str(), ids[count - 2].0.as_str()]
+        );
+        assert!(first.in_progress);
+        assert_eq!(
+            sweep.before.as_deref(),
+            Some(ids[SAVED_INTERRUPTION_RESULT_LIMIT + 1].0.as_str())
+        );
+        let second = poll(&mut sweep);
+        assert_eq!(second.heads.len(), 2 + SAVED_INTERRUPTION_RESULT_LIMIT);
+        assert!(second.heads.starts_with(&first.heads));
+        assert!(second.in_progress);
+        let last = poll(&mut sweep);
+        assert!(!last.in_progress);
+        assert_eq!(last.heads.len(), 3 + SAVED_INTERRUPTION_RESULT_LIMIT);
+        assert!(last.heads.starts_with(&second.heads));
+        assert_eq!(last.heads.last().unwrap().thread_id.to_string(), ids[0].0);
+
+        // A repeat scan must not make previously verified chats blink out
+        // while the next pages are being checked.
+        for in_progress in [true, true, false] {
+            let repeated = poll(&mut sweep);
+            assert_eq!(repeated.in_progress, in_progress);
+            assert_eq!(repeated.heads, last.heads);
+        }
+
+        state
+            .execute("DELETE FROM threads WHERE id = ?1", [&ids[count - 1].0])
+            .unwrap();
+        state
+            .execute(
+                "UPDATE threads SET archived = 1 WHERE id = ?1",
+                [&ids[count - 2].0],
+            )
+            .unwrap();
+        history
+            .execute(
+                "UPDATE thread_turns SET status='completed' WHERE thread_id = ?1",
+                [&ids[0].0],
+            )
+            .unwrap();
+        let next = poll(&mut sweep);
+        assert!(next.in_progress);
+        assert_eq!(next.heads.len(), SAVED_INTERRUPTION_RESULT_LIMIT + 1);
+        assert_eq!(next.heads, last.heads[2..]);
+        assert_eq!(sweep.probe_ids()[0], ids[SAVED_INTERRUPTION_RESULT_LIMIT].0);
+        let done = poll(&mut sweep);
+        assert!(!done.in_progress);
+        assert_eq!(done.heads.len(), SAVED_INTERRUPTION_RESULT_LIMIT);
+        assert_eq!(done.heads, last.heads[2..last.heads.len() - 1]);
+        assert_eq!(done.heads.last().unwrap().thread_id.to_string(), ids[1].0);
     }
 
     #[test]
@@ -1302,13 +1740,128 @@ mod tests {
                 [active],
             )
             .unwrap();
-        let read = read_saved_interrupted_from_dbs(temp.path(), &state, &history).unwrap();
-        assert_eq!(read.len(), 1);
-        assert_eq!(read[0].thread_id.to_string(), main);
+        let mut sweep = SavedInterruptedSweep::default();
+        let scan = sweep.read_page(temp.path(), &state, &history).unwrap();
+        assert_eq!(scan.heads.len(), 1);
+        assert_eq!(scan.heads[0].thread_id.to_string(), main);
+        assert_eq!(sweep.probe_ids(), [main]);
+        history
+            .execute("UPDATE thread_turns SET error_json='{}'", [])
+            .unwrap();
+        let scan = sweep.read_page(temp.path(), &state, &history).unwrap();
+        assert!(scan.heads.is_empty());
+        assert_eq!(sweep.probe_ids(), [main]);
     }
 
     #[test]
-    fn saved_interrupted_reader_requires_projection_cursor_after_rollout_end() {
+    fn saved_interrupted_reader_requires_the_latest_turn_to_be_error_free() {
+        let temp = tempdir().unwrap();
+        let thread = "019c0000-0000-7000-8000-000000000031";
+        let first_turn = "019c0000-0001-7000-8000-000000000031";
+        let latest_turn = "019c0000-0001-7000-8000-000000000032";
+        let (state, history) = interrupted_projection_fixture(
+            temp.path(),
+            &[(thread, first_turn, "cli", "user", 4, 100, 5)],
+        );
+        let thread_id = uuid::Uuid::parse_str(thread).unwrap();
+        let read_point =
+            || read_saved_interrupted_point(temp.path(), &state, &history, thread_id).unwrap();
+        let mut sweep = SavedInterruptedSweep::default();
+        let scan = sweep.read_page(temp.path(), &state, &history).unwrap();
+        assert_eq!(scan.heads.len(), 1);
+        assert_eq!(scan.heads[0].turn_id.to_string(), first_turn);
+
+        history
+            .execute(
+                "INSERT INTO thread_turns
+                 (thread_id, turn_id, rollout_ordinal, status, error_json, completed_at,
+                  rollout_end_ordinal, rollout_end_byte_offset)
+                 VALUES (?1, ?2, 5, 'interrupted', ?3, 2, 5, 101)",
+                [thread, latest_turn, r#"{"message":"fixture error"}"#],
+            )
+            .unwrap();
+        history
+            .execute(
+                "UPDATE thread_history_projection_state SET next_rollout_ordinal = 6
+                 WHERE thread_id = ?1",
+                [thread],
+            )
+            .unwrap();
+        assert!(matches!(read_point(), SavedInterruptedPoint::ErrorProbe(_)));
+        let scan = sweep.read_page(temp.path(), &state, &history).unwrap();
+        assert!(scan.heads.is_empty());
+        assert!(scan.unconfirmed_heads.is_empty());
+        assert_eq!(
+            sweep.probes(),
+            [SavedThreadHead {
+                thread_id,
+                turn_id: uuid::Uuid::parse_str(latest_turn).unwrap(),
+            }]
+        );
+
+        history
+            .execute(
+                "UPDATE thread_turns SET error_json = ?1 WHERE turn_id = ?2",
+                [" \tnull\r\n", latest_turn],
+            )
+            .unwrap();
+        let SavedInterruptedPoint::Confirmed(head) = read_point() else {
+            panic!("expected a confirmed interruption for a JSON null error");
+        };
+        assert_eq!(head.turn_id.to_string(), latest_turn);
+        assert_eq!(
+            sweep
+                .read_page(temp.path(), &state, &history)
+                .unwrap()
+                .heads,
+            vec![head]
+        );
+    }
+
+    #[test]
+    fn saved_recovery_probes_require_the_latest_owned_failed_turn_with_an_error() {
+        let temp = tempdir().unwrap();
+        let thread = THREAD_ID;
+        let (state, history) = interrupted_projection_fixture(
+            temp.path(),
+            &[(thread, OTHER_THREAD_ID, "cli", "user", 4, 100, 5)],
+        );
+        let mut sweep = SavedInterruptedSweep::default();
+        let mut probes = || {
+            let scan = sweep.read_page(temp.path(), &state, &history).unwrap();
+            assert!(scan.heads.is_empty());
+            assert!(scan.unconfirmed_heads.is_empty());
+            sweep.probe_ids()
+        };
+        history
+            .execute("UPDATE thread_turns SET status='failed'", [])
+            .unwrap();
+        assert!(probes().is_empty());
+        history
+            .execute("UPDATE thread_turns SET error_json='{}'", [])
+            .unwrap();
+        assert_eq!(probes(), [thread]);
+        let path = temp
+            .path()
+            .join("sessions")
+            .join(format!("rollout-{thread}.jsonl"));
+        let healthy = fs::read(&path).unwrap();
+        fs::write(&path, session_meta(OTHER_THREAD_ID)).unwrap();
+        assert!(probes().is_empty());
+        fs::write(&path, healthy).unwrap();
+        assert_eq!(probes(), [thread]);
+        history
+            .execute(
+                "INSERT INTO thread_turns (thread_id, turn_id, rollout_ordinal, status)
+                 VALUES (?1, ?2, 5, 'completed')",
+                [thread, "019c0000-0001-7000-8000-000000000033"],
+            )
+            .unwrap();
+        assert!(probes().is_empty());
+    }
+
+    #[test]
+    fn saved_interrupted_reader_marks_lagging_or_missing_projection_as_unconfirmed() {
         let temp = tempdir().unwrap();
         let thread = "019c0000-0000-7000-8000-000000000021";
         let turn = "019c0000-0001-7000-8000-000000000021";
@@ -1319,16 +1872,53 @@ mod tests {
         history
             .execute(
                 "UPDATE thread_history_projection_state
-                 SET next_rollout_ordinal=5, next_rollout_byte_offset=100
+                 SET next_rollout_ordinal=5, next_rollout_byte_offset=99
                  WHERE thread_id=?1",
                 [thread],
             )
             .unwrap();
-        assert!(
-            read_saved_interrupted_from_dbs(temp.path(), &state, &history)
-                .unwrap()
-                .is_empty()
-        );
+        let mut sweep = SavedInterruptedSweep::default();
+        let scan = sweep.read_page(temp.path(), &state, &history).unwrap();
+        assert!(scan.heads.is_empty());
+        let thread_id = uuid::Uuid::parse_str(thread).unwrap();
+        let head = SavedThreadHead {
+            thread_id,
+            turn_id: uuid::Uuid::parse_str(turn).unwrap(),
+        };
+        assert_eq!(scan.unconfirmed_heads, [head]);
+        assert!(matches!(
+            read_saved_interrupted_point(temp.path(), &state, &history, thread_id,).unwrap(),
+            SavedInterruptedPoint::Unconfirmed(_, UnconfirmedReason::LaggingCursor)
+        ));
+        assert_eq!(sweep.unconfirmed.lagging_cursor, 1);
+        assert_eq!(sweep.probes(), [head]);
+
+        history
+            .execute(
+                "DELETE FROM thread_history_projection_state WHERE thread_id=?1",
+                [thread],
+            )
+            .unwrap();
+        let scan = sweep.read_page(temp.path(), &state, &history).unwrap();
+        assert!(scan.heads.is_empty());
+        assert_eq!(scan.unconfirmed_heads, [head]);
+        assert_eq!(sweep.unconfirmed.lagging_cursor, 0);
+        assert_eq!(sweep.unconfirmed.missing_cursor, 1);
+        assert_eq!(sweep.probe_ids(), [thread]);
+
+        history
+            .execute(
+                "INSERT INTO thread_history_projection_state
+                 (thread_id, next_rollout_ordinal, next_rollout_byte_offset)
+                 VALUES (?1, 5, 101)",
+                [thread],
+            )
+            .unwrap();
+        let scan = sweep.read_page(temp.path(), &state, &history).unwrap();
+        assert_eq!(scan.heads.len(), 1);
+        assert!(scan.unconfirmed_heads.is_empty());
+        assert_eq!(sweep.unconfirmed.missing_cursor, 0);
+        assert_eq!(sweep.probe_ids(), [thread]);
     }
 
     #[test]
@@ -1349,10 +1939,16 @@ mod tests {
             )
             .unwrap();
 
-        assert!(
-            read_saved_interrupted_from_dbs(temp.path(), &state, &history)
-                .unwrap()
-                .is_empty()
-        );
+        history
+            .execute(
+                "DELETE FROM thread_history_projection_state WHERE thread_id=?1",
+                [thread],
+            )
+            .unwrap();
+        let scan = SavedInterruptedSweep::default()
+            .read_page(temp.path(), &state, &history)
+            .unwrap();
+        assert!(scan.heads.is_empty());
+        assert!(scan.unconfirmed_heads.is_empty());
     }
 }

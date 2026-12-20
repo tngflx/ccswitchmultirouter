@@ -5,6 +5,7 @@
 //! Falls back to hyper-util Client (title-case headers) when raw write is not feasible.
 
 use super::{
+    error::is_dns_resolution_detail,
     sse::{SsePrefix, SsePrefixMatch},
     ProxyError,
 };
@@ -95,6 +96,8 @@ pub enum ProxyResponse {
         status: http::StatusCode,
         headers: http::HeaderMap,
         stream: std::pin::Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>,
+        /// Set by a local Responses SSE converter that emits whole frames.
+        framed_responses: bool,
     },
 }
 
@@ -218,6 +221,7 @@ impl ProxyResponse {
             status,
             headers,
             stream: Box::pin(stream),
+            framed_responses: false,
         }
     }
 
@@ -350,6 +354,7 @@ impl ProxyResponse {
 /// `log_display` is a caller-supplied, already-sanitized string used only for
 /// logging; this layer never derives a log value from the raw `uri`.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub async fn send_request(
     uri: http::Uri,
     log_display: &str,
@@ -359,6 +364,35 @@ pub async fn send_request(
     body: Bytes,
     timeout: std::time::Duration,
     proxy_url: Option<&str>,
+) -> Result<ProxyResponse, ProxyError> {
+    send_request_observed(
+        uri,
+        log_display,
+        method,
+        headers,
+        original_extensions,
+        body,
+        timeout,
+        proxy_url,
+        None,
+    )
+    .await
+}
+
+/// Send a request while invoking `on_dispatch` for each transport path that
+/// actually writes or hands the request to an HTTP client. The callback is
+/// intentionally transport-neutral and carries no payload data.
+#[allow(clippy::too_many_arguments)]
+pub async fn send_request_observed(
+    uri: http::Uri,
+    log_display: &str,
+    method: http::Method,
+    headers: http::HeaderMap,
+    original_extensions: http::Extensions,
+    body: Bytes,
+    timeout: std::time::Duration,
+    proxy_url: Option<&str>,
+    on_dispatch: Option<&(dyn Fn() + Send + Sync)>,
 ) -> Result<ProxyResponse, ProxyError> {
     // Extract our own OriginalHeaderCases if available
     let original_cases = original_extensions.get::<OriginalHeaderCases>().cloned();
@@ -381,7 +415,15 @@ pub async fn send_request(
     {
         // Primary path: use raw write + hyper handshake for exact header casing
         let result = super::response_grace::await_with_response_grace(
-            send_raw_request(&uri, &method, &headers, original_cases, &body, proxy_url),
+            send_raw_request(
+                &uri,
+                &method,
+                &headers,
+                original_cases,
+                &body,
+                proxy_url,
+                on_dispatch,
+            ),
             timeout,
             super::response_grace::RESPONSE_PENDING_GRACE,
             || {
@@ -403,6 +445,10 @@ pub async fn send_request(
                 if matches!(e, ProxyError::ResponsePending(_)) {
                     return Err(e);
                 }
+                if matches!(&e, ProxyError::ForwardFailed(detail) if is_dns_resolution_detail(detail))
+                {
+                    return Err(e);
+                }
                 log::warn!("[HyperClient] Raw write failed, falling back to hyper-util: {e}");
                 // Fall through to hyper-util Client
             }
@@ -420,13 +466,19 @@ pub async fn send_request(
     *req.extensions_mut() = original_extensions;
 
     let client = global_hyper_client();
+    if let Some(on_dispatch) = on_dispatch {
+        on_dispatch();
+    }
     let resp = super::response_grace::await_with_response_grace(
         async {
             client.request(req).await.map_err(|error| {
                 if error.is_connect() {
                     // Only a failed connection establishment proves that no
                     // request body was dispatched and is safe to replay.
-                    ProxyError::ForwardFailed(format!("上游连接失败: {error}"))
+                    ProxyError::ForwardFailed(format!(
+                        "上游连接失败: {}",
+                        super::error::error_chain_message(&error)
+                    ))
                 } else {
                     // Match the reqwest and raw-write paths: the upstream may
                     // already have consumed the POST before the response ends.
@@ -518,6 +570,7 @@ async fn send_raw_request(
     original_cases: &OriginalHeaderCases,
     body: &[u8],
     proxy_url: Option<&str>,
+    on_dispatch: Option<&(dyn Fn() + Send + Sync)>,
 ) -> Result<ProxyResponse, ProxyError> {
     let scheme = uri.scheme_str().unwrap_or("https");
     let host = uri
@@ -534,11 +587,12 @@ async fn send_raw_request(
     let stream = if let Some(proxy) = proxy_url {
         connect_via_proxy(proxy, host, port).await?
     } else {
-        ProxyStream::Tcp(
-            connect_raw_tcp(host, port)
-                .await
-                .map_err(|e| ProxyError::ForwardFailed(format!("TCP connect failed: {e}")))?,
-        )
+        ProxyStream::Tcp(connect_raw_tcp(host, port).await.map_err(|e| {
+            ProxyError::ForwardFailed(format!(
+                "TCP connect failed: {}",
+                super::error::error_chain_message(&e)
+            ))
+        })?)
     };
 
     if scheme == "https" {
@@ -550,12 +604,18 @@ async fn send_raw_request(
             .await
             .map_err(|e| ProxyError::ForwardFailed(format!("TLS handshake failed: {e}")))?;
 
+        if let Some(on_dispatch) = on_dispatch {
+            on_dispatch();
+        }
         write_raw_request(&mut tls_stream, &head, body).await?;
 
         let filtered = WriteFilter::new(tls_stream);
         do_hyper_response(filtered, method.clone()).await
     } else {
         let mut stream = stream;
+        if let Some(on_dispatch) = on_dispatch {
+            on_dispatch();
+        }
         write_raw_request(&mut stream, &head, body).await?;
 
         let filtered = WriteFilter::new(stream);

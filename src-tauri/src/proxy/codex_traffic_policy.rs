@@ -7,7 +7,7 @@ pub(crate) const MIN_MAX_IN_FLIGHT: usize = 1;
 pub(crate) const MAX_MAX_IN_FLIGHT: usize = 64;
 pub(crate) const MIN_QUEUE_WAIT_MS: u64 = 100;
 pub(crate) const MAX_QUEUE_WAIT_MS: u64 = 300_000;
-pub(crate) const DEFAULT_QUEUE_WAIT_MS: u64 = 30_000;
+pub(crate) const DEFAULT_QUEUE_WAIT_MS: u64 = 240_000;
 pub(crate) const MAX_RETRIES: usize = 5;
 pub(crate) const MIN_RETRY_DELAY_MS: u64 = 100;
 pub(crate) const MAX_RETRY_DELAY_MS: u64 = 60_000;
@@ -25,6 +25,7 @@ pub(crate) struct ResolvedCodexTrafficPolicy {
     pub admission_enabled: bool,
     pub max_in_flight: usize,
     pub max_queue_wait: Duration,
+    pub adaptive_queue_wait: bool,
     pub rate_limit_max_retries: usize,
     pub rejection_retry_mode: CodexRejectionRetryMode,
     pub rejection_max_retries: usize,
@@ -116,6 +117,9 @@ pub(crate) fn resolve_codex_traffic_policy(provider: &Provider) -> ResolvedCodex
             .map(usize::from)
             .unwrap_or(default_max_in_flight)
             .clamp(MIN_MAX_IN_FLIGHT, MAX_MAX_IN_FLIGHT),
+        adaptive_queue_wait: explicit
+            .and_then(|policy| policy.max_queue_wait_ms)
+            .is_none(),
         max_queue_wait: Duration::from_millis(
             explicit
                 .and_then(|policy| policy.max_queue_wait_ms)

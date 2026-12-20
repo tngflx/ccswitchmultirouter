@@ -70,8 +70,28 @@ type ContinuationState = {
     observedAt: number,
     turn: string,
   ) => unknown;
+  startCodexLoadableContinuation?: (
+    thread: string,
+    recovery: string,
+    observedAt: number,
+    turn: string,
+    kind: "interrupted" | "usageLimit",
+    loadRequired?: boolean,
+    actionCutoffMs?: number,
+  ) => { started: boolean; jobId: string };
+  loadCodexContinuation?: (recovery: string) => {
+    started: boolean;
+    jobId?: string;
+  };
   collectCodexNativeUsageLimitCandidates?: () => Promise<unknown>;
   getCodexNativeInterruptedTurnReceipt?: (...args: unknown[]) => unknown;
+  getCodexNativeLoadableRecoveryReceipt?: (
+    thread: string,
+    turn: string,
+    readAtMs: number,
+    kind: "interrupted" | "usageLimit",
+    client?: object,
+  ) => unknown;
   getCodexNativeUsageLimitCandidate?: (
     thread: string,
     turn: string,
@@ -84,9 +104,9 @@ type ContinuationState = {
     viewReference: string,
     operation: string,
   ) => unknown;
-  confirmCodexContinuation: (operation: string) => unknown;
+  confirmCodexContinuation: (operation: string) => { started: boolean };
   confirmCodexOwnerContinuation: (operation: string) => unknown;
-  commitCodexContinuation: (recovery: string) => unknown;
+  commitCodexContinuation: (recovery: string) => { started: boolean };
   cancelCodexContinuation: (recovery: string) => unknown;
   readCodexContinuationJob: (recovery: string) => Job;
 };
@@ -111,6 +131,8 @@ const createHarness = (
     boundedHistoryPage?: unknown;
     noCrypto?: boolean;
     captureNativeAcknowledgement?: () => (response: unknown) => void;
+    loadableRecovery?: "interrupted" | "usageLimit";
+    delayLoad?: boolean;
   } = {},
 ) => {
   const state = { runtimeGeneration: 1 } as ContinuationState;
@@ -169,6 +191,20 @@ const createHarness = (
       },
     ],
   };
+  if (discoveryOptions.loadableRecovery) {
+    failedThread.status = { type: "notLoaded" };
+    failedThread.modelProvider = "openai";
+    if (discoveryOptions.loadableRecovery === "interrupted") {
+      failedThread.turns[0].status = "interrupted";
+      failedThread.turns[0].error = null;
+    } else {
+      failedThread.turns[0].error = {
+        code: "usage_limit_reached",
+        type: "usage_limit_reached",
+        message: "Daily usage limit exceeded",
+      };
+    }
+  }
   const requestCalls: Array<[string, unknown]> = [];
   const client = {
     hostId: "local",
@@ -177,6 +213,10 @@ const createHarness = (
     async sendRequest(method: string, params: unknown) {
       requestCalls.push([method, params]);
       if (method === "turn/start") return startTurn(params);
+      if (method === "thread/resume") {
+        if (!discoveryOptions.delayLoad) failedThread.status = { type: "idle" };
+        return { thread: structuredClone({ ...failedThread, turns: [] }) };
+      }
       if (discoveryOptions.readError) throw discoveryOptions.readError;
       if (method === "thread/turns/list") {
         if (discoveryOptions.boundedHistoryUnavailable)
@@ -224,6 +264,7 @@ const createHarness = (
       return { thread: failedThread };
     },
   };
+  const loadableSource = { client };
   const original = client.sendRequest.bind(client);
   const api = new Function(
     "state",
@@ -235,7 +276,7 @@ const createHarness = (
     "codexOwnerRemoteViewReferenceIsCurrent",
     "crypto",
     "captureCodexNativeUsageLimitAcknowledgement",
-    `${discovery}\n${continuation}\nreturn { rememberCodexUserTurnAction, readCodexContinuationMarkers, codexContinuationTerminalErrorCode, classifyCodexBlockingTurn, classifyCodexContinuationThread, captureCodexOwnerUserActionEvidence, codexOwnerUserActionEvidenceIsCurrent };`,
+    `${discovery}\n${continuation}\nreturn { rememberCodexUserTurnAction, readCodexContinuationMarkers, codexContinuationTerminalErrorCode, classifyCodexBlockingTurn, classifyCodexContinuationThread, captureCodexOwnerUserActionEvidence, codexOwnerUserActionEvidenceIsCurrent, classifyCodexContinuationUsageLimitError };`,
   )(
     state,
     {
@@ -282,6 +323,10 @@ const createHarness = (
       evidence: object | null,
     ) => boolean;
     readCodexContinuationMarkers: () => object;
+    classifyCodexContinuationUsageLimitError: (
+      error: unknown,
+      options: { hasProxyObservation: boolean },
+    ) => { recoverable: boolean; quota: boolean; terminalCode: string | null };
     classifyCodexBlockingTurn: (turn: object) => string | null;
     classifyCodexContinuationThread: (
       thread: object,
@@ -319,6 +364,34 @@ const createHarness = (
     !discoveryOptions.retainClient
       ? []
       : [client];
+  if (discoveryOptions.loadableRecovery) {
+    state.getCodexNativeLoadableRecoveryReceipt = (
+      threadId: string,
+      turnId: string,
+      readAtMs: number,
+      kind: string,
+      owner?: object,
+    ) =>
+      threadId === failedThread.id &&
+      turnId === failedThread.turns[0].id &&
+      kind === discoveryOptions.loadableRecovery &&
+      (!owner || owner === client)
+        ? {
+            threadId,
+            turnId,
+            readAtMs,
+            source: loadableSource,
+            userAction: {
+              localAtMs: readAtMs - 1,
+              persistedAtMs: null,
+              localMethod: null,
+              persistedMethod: null,
+            },
+            model: failedThread.model,
+            modelProvider: failedThread.modelProvider,
+          }
+        : null;
+  }
   return {
     state,
     api,
@@ -472,6 +545,46 @@ describe("Codex Desktop continuation authorization", () => {
     expect(harness.startTurn).toHaveBeenCalledOnce();
   });
 
+  it.each([
+    [{ type: "active" }, "The interrupted Codex thread is still active"],
+    [{ type: "notLoaded" }, "The interrupted Codex thread is not loaded"],
+    [{ type: "unknown" }, "The interrupted Codex thread status is unavailable"],
+    [undefined, "The interrupted Codex thread status is unavailable"],
+  ] as const)(
+    "refuses an interrupted turn with thread status %j without guessing activity",
+    async (status, reason) => {
+      const harness = createHarness(false, null, "interrupted");
+      harness.failedThread.modelProvider = "owned-provider";
+      harness.failedThread.turns[0].error = null;
+      harness.failedThread.status = status;
+      const readAtMs = Date.now() - 500;
+      harness.state.getCodexNativeInterruptedTurnReceipt = () => ({
+        threadId: "exact-thread",
+        turnId: "failed-turn",
+        readAtMs,
+        verifiedAtMs: readAtMs,
+        model: "request-model",
+        modelProvider: "owned-provider",
+      });
+
+      harness.state.startCodexInterruptedContinuation!(
+        "exact-thread",
+        "recovery-id",
+        readAtMs,
+        "failed-turn",
+      );
+      await flushJobs();
+      expect(harness.job()).toMatchObject({
+        status: "completed",
+        submitted: false,
+        mutationAttempted: false,
+        reason,
+      });
+      expect(harness.startTurn).not.toHaveBeenCalled();
+      expect(harness.api.readCodexContinuationMarkers()).toEqual({});
+    },
+  );
+
   it("uses an already-current interrupted receipt without starting a second scan", async () => {
     const harness = createHarness(false, null, "interrupted");
     harness.failedThread.modelProvider = "owned-provider";
@@ -515,6 +628,44 @@ describe("Codex Desktop continuation authorization", () => {
     await flushJobs();
     expect(
       harness.state.commitCodexContinuation("current-interrupted"),
+    ).toMatchObject({ started: true });
+    await flushJobs();
+    expect(harness.startTurn).toHaveBeenCalledOnce();
+  });
+
+  it("treats a paused thread with an interrupted latest turn as quiescent", async () => {
+    const harness = createHarness(false, null, "interrupted");
+    harness.failedThread.modelProvider = "owned-provider";
+    harness.failedThread.status = { type: "paused" };
+    harness.failedThread.turns[0].error = null;
+    const readAtMs = Date.now() - 500;
+    harness.state.getCodexNativeInterruptedTurnReceipt = () => ({
+      threadId: "exact-thread",
+      turnId: "failed-turn",
+      readAtMs,
+      verifiedAtMs: readAtMs,
+      model: "request-model",
+      modelProvider: "owned-provider",
+    });
+
+    expect(
+      harness.state.startCodexInterruptedContinuation!(
+        "exact-thread",
+        "paused-interrupted",
+        readAtMs,
+        "failed-turn",
+      ),
+    ).toMatchObject({ started: true });
+    await flushJobs();
+    expect(
+      harness.state.readCodexContinuationJob("paused-interrupted"),
+    ).toMatchObject({ status: "prepared", baseTurnId: "failed-turn" });
+    expect(
+      harness.state.confirmCodexContinuation("paused-interrupted"),
+    ).toMatchObject({ started: true });
+    await flushJobs();
+    expect(
+      harness.state.commitCodexContinuation("paused-interrupted"),
     ).toMatchObject({ started: true });
     await flushJobs();
     expect(harness.startTurn).toHaveBeenCalledOnce();
@@ -2479,6 +2630,80 @@ describe("owner canonical user-action evidence", () => {
 });
 
 describe("automatic recovery bounded source contract", () => {
+  it.each(["inProgress", "completed"])(
+    "identifies a replaced automatic base turn while Desktop reports it %s",
+    async (status) => {
+      const harness = createHarness(false, undefined, status);
+      harness.failedThread.status = { type: "active" };
+      harness.state.startCodexContinuation(
+        "exact-thread",
+        "recovery-id",
+        "request-model",
+        Date.now() - 1000,
+        "replaced-turn",
+      );
+      await flushJobs();
+      expect(harness.job()).toMatchObject({
+        status: "completed",
+        submitted: false,
+        mutationAttempted: false,
+        reason: "The latest Codex turn does not match the recovery candidate",
+      });
+      expect(harness.readCount()).toBe(1);
+      expect(harness.startTurn).not.toHaveBeenCalled();
+    },
+  );
+
+  it("does not report exact recoverable activity while the bound turn has pending work", async () => {
+    const harness = createHarness(false, undefined, "inProgress");
+    harness.failedThread.status = { type: "active" };
+    harness.failedThread.pendingApproval = true;
+    harness.state.startCodexContinuation(
+      "exact-thread",
+      "recovery-id",
+      "request-model",
+      Date.now() - 1000,
+      "failed-turn",
+    );
+    await flushJobs();
+    expect(harness.job()).toMatchObject({
+      status: "completed",
+      mutationAttempted: false,
+      reason: "The interrupted Codex thread is still active",
+    });
+    expect(harness.startTurn).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    "The latest Codex turn does not match the recovery candidate",
+    "The exact interrupted Codex turn is still active",
+  ])("keeps a read failure from being reported as %s", async (message) => {
+    const harness = createHarness(false, undefined, "failed", {
+      boundedHistoryPage: new Proxy(
+        {},
+        {
+          getOwnPropertyDescriptor() {
+            throw new Error(message);
+          },
+        },
+      ),
+    });
+    harness.state.startCodexContinuation(
+      "exact-thread",
+      "recovery-id",
+      "request-model",
+      Date.now() - 1000,
+      "failed-turn",
+    );
+    await flushJobs();
+    expect(harness.job()).toMatchObject({
+      status: "completed",
+      mutationAttempted: false,
+      reason: "The Codex thread could not be confirmed",
+    });
+    expect(harness.startTurn).not.toHaveBeenCalled();
+  });
+
   it("uses only metadata and one unloaded latest turn through preparation and commit", async () => {
     const harness = createHarness();
     harness.start();
@@ -2533,46 +2758,52 @@ describe("automatic recovery bounded source contract", () => {
     ]);
   });
 
-  it("reprepares the same recovery id after active work reaches a recoverable terminal state", async () => {
-    const harness = createHarness(false, undefined, "inProgress");
-    const observedAt = Date.now() - 1000;
-    const start = () =>
-      harness.state.startCodexContinuation(
-        "exact-thread",
-        "recovery-id",
-        "request-model",
-        observedAt,
-      );
-    harness.failedThread.status = { type: "active" };
-    start();
-    await flushJobs();
-    expect(harness.job()).toMatchObject({
-      status: "completed",
-      submitted: false,
-      mutationAttempted: false,
-      reason: "The interrupted Codex thread is still active",
-    });
-    expect(harness.startTurn).not.toHaveBeenCalled();
-    harness.failedThread.status = { type: "idle" };
-    harness.failedThread.turns[0].status = "failed";
-    start();
-    await flushJobs();
-    expect(harness.job().status).toBe("prepared");
-    expect(harness.readCount()).toBe(3);
-    expect(harness.startTurn).not.toHaveBeenCalled();
-    harness.state.commitCodexContinuation("recovery-id");
-    await flushJobs();
-    expect(harness.startTurn).toHaveBeenCalledTimes(1);
-    expect(harness.job().submitted).toBe(true);
-    expect(
-      harness.requestCalls
-        .filter(([method]) => method === "thread/read")
-        .every(
-          ([, params]) =>
-            (params as { includeTurns: boolean }).includeTurns === false,
-        ),
-    ).toBe(true);
-  });
+  it.each([undefined, "failed-turn"])(
+    "reprepares the same recovery id after active work reaches a recoverable terminal state (base turn %s)",
+    async (baseTurn) => {
+      const harness = createHarness(false, undefined, "inProgress");
+      const observedAt = Date.now() - 1000;
+      const start = () =>
+        harness.state.startCodexContinuation(
+          "exact-thread",
+          "recovery-id",
+          "request-model",
+          observedAt,
+          baseTurn,
+        );
+      harness.failedThread.status = { type: "active" };
+      start();
+      await flushJobs();
+      expect(harness.job()).toMatchObject({
+        status: "completed",
+        submitted: false,
+        mutationAttempted: false,
+        reason: baseTurn
+          ? "The exact interrupted Codex turn is still active"
+          : "The interrupted Codex thread is still active",
+      });
+      expect(harness.startTurn).not.toHaveBeenCalled();
+      harness.failedThread.status = { type: "idle" };
+      harness.failedThread.turns[0].status = "failed";
+      start();
+      await flushJobs();
+      expect(harness.job().status).toBe("prepared");
+      expect(harness.readCount()).toBe(3);
+      expect(harness.startTurn).not.toHaveBeenCalled();
+      harness.state.commitCodexContinuation("recovery-id");
+      await flushJobs();
+      expect(harness.startTurn).toHaveBeenCalledTimes(1);
+      expect(harness.job().submitted).toBe(true);
+      expect(
+        harness.requestCalls
+          .filter(([method]) => method === "thread/read")
+          .every(
+            ([, params]) =>
+              (params as { includeTurns: boolean }).includeTurns === false,
+          ),
+      ).toBe(true);
+    },
+  );
 
   it.each([
     { status: "failed", error: { message: "The user cancelled the turn" } },
@@ -3001,6 +3232,62 @@ describe("Codex usage-limit continuation", () => {
     codexErrorInfo: "other",
     message: "exceeded retry limit, last status: 429 Too Many Requests",
   };
+  it.each([
+    "exceeded retry limit, last status: 429 Too Many Requests. Try again at 2026-12-17 13:52:42 UTC.",
+  ])(
+    "classifies the timestamped retry banner with exact proxy evidence: %s",
+    (message) => {
+      const { api } = createHarness();
+      expect(
+        api.classifyCodexContinuationUsageLimitError(
+          { codexErrorInfo: "other", message },
+          { hasProxyObservation: true },
+        ),
+      ).toMatchObject({ recoverable: true, quota: true });
+    },
+  );
+
+  it.each([
+    "exceeded retry limit, last status: 403 Forbidden. Try again at 2026-12-17 13:52:42 UTC.",
+    "exceeded retry limit, last status: 429 Too Many Requests. Try again at 2026-02-30 13:52:42 UTC.",
+    "exceeded retry limit, last status: 429 Too Many Requests. Try again at 2026-12-17 25:52:42 UTC.",
+    "exceeded retry limit, last status: 429 Too Many Requests. Try again at tomorrow UTC.",
+    "exceeded retry limit, last status: 429 Too Many Requests. Try again at 2026-12-17 13:52:42 UTC. Do not retry.",
+    "exceeded retry limit, last status: 400 Bad Request. Try again at 2026-12-17 13:52:42 UTC.",
+  ])(
+    "does not promote malformed or conflicting retry banners to recoverable quota: %s",
+    (message) => {
+      const { api } = createHarness();
+      expect(
+        api.classifyCodexContinuationUsageLimitError(
+          { codexErrorInfo: "other", message },
+          { hasProxyObservation: true },
+        ).recoverable,
+      ).toBe(false);
+    },
+  );
+
+  it.each([
+    { retryable: false },
+    { code: "permission_denied" },
+    { additionalDetails: "Do not retry." },
+  ])(
+    "keeps explicit exclusions on timestamped retry banners: %j",
+    (exclusion) => {
+      const { api } = createHarness();
+      expect(
+        api.classifyCodexContinuationUsageLimitError(
+          {
+            codexErrorInfo: "other",
+            message:
+              "exceeded retry limit, last status: 429 Too Many Requests. Try again at 2026-12-17 13:52:42 UTC.",
+            ...exclusion,
+          },
+          { hasProxyObservation: true },
+        ).recoverable,
+      ).toBe(false);
+    },
+  );
   const prepareUsageLimit = (
     harness: ReturnType<typeof createHarness>,
     requireNativeObservation = false,
@@ -3105,6 +3392,11 @@ describe("Codex usage-limit continuation", () => {
     dailyUsagePlainWrapper,
     retryLimitTransportError,
     {
+      ...retryLimitTransportError,
+      message:
+        "exceeded retry limit, last status: 429 Too Many Requests. Try again at 2026-12-17 13:52:42 UTC.",
+    },
+    {
       codexErrorInfo: "other",
       message: `unexpected status 429 Too Many Requests: ${JSON.stringify({
         response: { error: dailyUsageError },
@@ -3144,14 +3436,23 @@ describe("Codex usage-limit continuation", () => {
     },
   );
 
-  it("does not treat retry-limit transport text as native proof without exact proxy evidence", async () => {
-    const harness = createHarness(false, retryLimitTransportError);
-    harness.failedThread.status = { type: "systemError" };
-    prepareUsageLimit(harness, true);
-    await flushJobs();
-    expect(harness.job()).toBeNull();
-    expect(harness.startTurn).not.toHaveBeenCalled();
-  });
+  it.each([
+    retryLimitTransportError.message,
+    "exceeded retry limit, last status: 429 Too Many Requests. Try again at 2026-12-17 13:52:42 UTC.",
+  ])(
+    "does not treat retry-limit transport text as native proof without exact proxy evidence: %s",
+    async (message) => {
+      const harness = createHarness(false, {
+        ...retryLimitTransportError,
+        message,
+      });
+      harness.failedThread.status = { type: "systemError" };
+      prepareUsageLimit(harness, true);
+      await flushJobs();
+      expect(harness.job()).toBeNull();
+      expect(harness.startTurn).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([
     ["failed", { message: "Upstream returned a service unavailable error." }],
@@ -4233,5 +4534,242 @@ describe("explicit automatic Codex continuation confirmation", () => {
     });
     expect(harness.startTurn).not.toHaveBeenCalled();
     expect(harness.api.readCodexContinuationMarkers()).toEqual({});
+  });
+
+  it.each(["interrupted", "usageLimit"] as const)(
+    "loads a cold %s chat before sending one Continue",
+    async (kind) => {
+      const harness = createHarness(false, undefined, "failed", {
+        loadableRecovery: kind,
+      });
+      const started = harness.state.startCodexLoadableContinuation!(
+        "exact-thread",
+        "cold-interrupted",
+        Date.now() - 100,
+        "failed-turn",
+        kind,
+      );
+      expect(started.started).toBe(true);
+      await flushJobs();
+      expect(
+        harness.state.readCodexContinuationJob("cold-interrupted"),
+      ).toMatchObject({
+        status: "awaitingLoad",
+      });
+      expect(
+        harness.state.loadCodexContinuation!("cold-interrupted").started,
+      ).toBe(true);
+      await flushJobs();
+      expect(
+        harness.state.readCodexContinuationJob("cold-interrupted"),
+      ).toMatchObject({
+        status: "prepared",
+      });
+      harness.state.confirmCodexContinuation("cold-interrupted");
+      await flushJobs();
+      expect(
+        harness.state.commitCodexContinuation("cold-interrupted").started,
+      ).toBe(true);
+      await flushJobs();
+      expect(harness.startTurn).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(["loaded", "pending", "unloaded"] as const)(
+    "rechecks the exact cold usage-limit head after load acknowledgement (%s)",
+    async (outcome) => {
+      vi.useFakeTimers();
+      try {
+        const harness = createHarness(false, undefined, "failed", {
+          loadableRecovery: "usageLimit",
+          delayLoad: true,
+        });
+        const operation = "cold-usage-limit";
+        expect(
+          harness.state.startCodexLoadableContinuation!(
+            "exact-thread",
+            operation,
+            Date.now() - 100,
+            "failed-turn",
+            "usageLimit",
+          ).started,
+        ).toBe(true);
+        await flushJobs();
+        expect(harness.state.loadCodexContinuation!(operation).started).toBe(
+          true,
+        );
+        await flushJobs();
+        expect(harness.state.readCodexContinuationJob(operation).status).toBe(
+          "pending",
+        );
+        if (outcome === "loaded")
+          harness.failedThread.status = { type: "idle" };
+        if (outcome === "pending") harness.failedThread.pendingApproval = true;
+        await vi.advanceTimersByTimeAsync(400);
+
+        if (outcome === "loaded") {
+          expect(
+            harness.state.confirmCodexContinuation(operation).started,
+          ).toBe(true);
+          await flushJobs();
+          expect(harness.state.commitCodexContinuation(operation).started).toBe(
+            true,
+          );
+          await flushJobs();
+        }
+        expect(harness.state.readCodexContinuationJob(operation)).toMatchObject(
+          {
+            status: "completed",
+            submitted: outcome === "loaded",
+            mutationAttempted: outcome === "loaded",
+          },
+        );
+        expect(harness.startTurn).toHaveBeenCalledTimes(
+          outcome === "loaded" ? 1 : 0,
+        );
+        const methods = harness.requestCalls.map(([method]) => method);
+        expect(
+          methods.filter((method) => method === "thread/resume"),
+        ).toHaveLength(1);
+        expect(
+          methods.filter((method) => method === "thread/turns/list"),
+        ).toHaveLength(outcome === "pending" ? 4 : 5);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each([
+    ["revoked receipt", "Continuation authorization was revoked"],
+    ["changed turn", "The interrupted Codex turn changed"],
+    ["changed provider", "The interrupted Codex provider changed"],
+  ] as const)(
+    "reports %s during the post-load read of an interrupted chat",
+    async (outcome, reason) => {
+      const harness = createHarness(false, null, "interrupted", {
+        loadableRecovery: "interrupted",
+        pauseCommitRead: true,
+      });
+      const operation = "cold-interrupted";
+      expect(
+        harness.state.startCodexLoadableContinuation!(
+          "exact-thread",
+          operation,
+          Date.now() - 100,
+          "failed-turn",
+          "interrupted",
+        ).started,
+      ).toBe(true);
+      await flushJobs();
+      expect(harness.state.loadCodexContinuation!(operation).started).toBe(
+        true,
+      );
+      await flushJobs();
+      expect(harness.readCount()).toBe(3);
+      expect(harness.state.readCodexContinuationJob(operation).status).toBe(
+        "pending",
+      );
+
+      if (outcome === "revoked receipt")
+        harness.state.getCodexNativeLoadableRecoveryReceipt = () => null;
+      else if (outcome === "changed turn")
+        harness.failedThread.turns[0].id = "different-turn";
+      else harness.failedThread.modelProvider = "different-provider";
+      harness.releaseCommitRead();
+      await flushJobs();
+
+      expect(harness.state.readCodexContinuationJob(operation)).toMatchObject({
+        status: "completed",
+        submitted: false,
+        mutationAttempted: false,
+        usageLimitDeferred: true,
+        reason,
+      });
+      expect(harness.startTurn).not.toHaveBeenCalled();
+      expect(harness.api.readCodexContinuationMarkers()).toEqual({});
+    },
+  );
+
+  it("continues an interrupted chat that became loaded before submission", async () => {
+    const harness = createHarness(false, null, "interrupted");
+    harness.failedThread.modelProvider = "owned-provider";
+    harness.failedThread.turns[0].error = null;
+    const readAtMs = Date.now() - 500;
+    harness.state.getCodexNativeInterruptedTurnReceipt = (
+      threadId,
+      turnId,
+      observedAtMs,
+    ) => ({
+      threadId,
+      turnId,
+      readAtMs: Math.max(Number(observedAtMs), readAtMs),
+      verifiedAtMs: Date.now(),
+      model: "request-model",
+      modelProvider: "owned-provider",
+    });
+
+    expect(
+      harness.state.startCodexLoadableContinuation!(
+        "exact-thread",
+        "loaded-interrupted",
+        readAtMs,
+        "failed-turn",
+        "interrupted",
+        false,
+      ),
+    ).toMatchObject({ started: true });
+    await flushJobs();
+    expect(
+      harness.state.readCodexContinuationJob("loaded-interrupted"),
+    ).toMatchObject({ status: "prepared", baseTurnId: "failed-turn" });
+    expect(
+      harness.state.confirmCodexContinuation("loaded-interrupted"),
+    ).toMatchObject({ started: true });
+    await flushJobs();
+    expect(
+      harness.state.commitCodexContinuation("loaded-interrupted"),
+    ).toMatchObject({ started: true });
+    await flushJobs();
+    expect(harness.startTurn).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the original action cutoff when a passive interruption receives a load receipt", async () => {
+    vi.useFakeTimers();
+    try {
+      const harness = createHarness(false, null, "interrupted", {
+        loadableRecovery: "interrupted",
+      });
+      const actionCutoffMs = Date.now();
+      vi.setSystemTime(actionCutoffMs + 100);
+      harness.api.rememberCodexUserTurnAction("turn/interrupt", {
+        threadId: "exact-thread",
+      });
+      vi.setSystemTime(actionCutoffMs + 200);
+      const operation = "new-load-receipt";
+      expect(
+        harness.state.startCodexLoadableContinuation!(
+          "exact-thread",
+          operation,
+          Date.now(),
+          "failed-turn",
+          "interrupted",
+          true,
+          actionCutoffMs,
+        ).started,
+      ).toBe(true);
+      await flushJobs();
+
+      expect(harness.state.readCodexContinuationJob(operation)).toMatchObject({
+        status: "completed",
+        mutationAttempted: false,
+        submitted: false,
+        reason: expect.stringContaining("The user changed or stopped"),
+      });
+      expect(harness.requestCalls).toEqual([]);
+      expect(harness.startTurn).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

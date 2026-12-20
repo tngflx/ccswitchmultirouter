@@ -58,7 +58,7 @@ use std::sync::{Arc, Mutex};
 
 /// 当前 Schema 版本号
 /// 每次修改表结构时递增，并在 schema.rs 中添加相应的迁移逻辑
-pub(crate) const SCHEMA_VERSION: i32 = 29;
+pub(crate) const SCHEMA_VERSION: i32 = 31;
 
 /// 安全地序列化 JSON，避免 unwrap panic
 pub(crate) fn to_json_string<T: Serialize>(value: &T) -> Result<String, AppError> {
@@ -220,7 +220,6 @@ impl Database {
     /// 数据库文件位于 `~/.cc-switch/cc-switch.db`
     pub fn init() -> Result<Self, AppError> {
         let db_path = get_app_config_dir().join("cc-switch.db");
-        let db_exists = db_path.exists();
 
         // 确保父目录存在
         if let Some(parent) = db_path.parent() {
@@ -228,40 +227,41 @@ impl Database {
         }
 
         let conn = Connection::open(&db_path).map_err(|e| AppError::Database(e.to_string()))?;
+        let version = Self::get_user_version(&conn)?;
+        Self::ensure_supported_schema_version(version)?;
+        let is_empty = version == 0 && !Self::has_user_tables(&conn)?;
 
         // 启用外键约束
         conn.execute("PRAGMA foreign_keys = ON;", [])
             .map_err(|e| AppError::Database(e.to_string()))?;
-        if !db_exists {
-            // For a brand-new database, configure incremental auto-vacuum
-            // before creating any tables so no rebuild is needed later.
+        if is_empty {
+            // Configure incremental auto-vacuum before creating the first table.
             conn.execute("PRAGMA auto_vacuum = INCREMENTAL;", [])
                 .map_err(|e| AppError::Database(e.to_string()))?;
         }
         let db = Self::from_connection(conn);
-        db.create_tables()?;
 
-        // Pre-migration backup: only when upgrading from an existing database
-        {
-            let conn = lock_conn!(db.conn);
-            let version = Self::get_user_version(&conn)?;
-            drop(conn);
-            if version > 0 && version < SCHEMA_VERSION {
-                log::info!(
-                    "Creating pre-migration database backup (v{version} → v{SCHEMA_VERSION})"
-                );
-                if let Err(e) = db.backup_database_file() {
+        // Baseline creation also changes legacy data. Capture the original database first.
+        let pre_migration_backup_created = if !is_empty && version < SCHEMA_VERSION {
+            log::info!("Creating pre-migration database backup (v{version} → v{SCHEMA_VERSION})");
+            match db.backup_database_file() {
+                Ok(backup) => backup.is_some(),
+                Err(e) => {
                     log::warn!("Pre-migration backup failed, continuing migration: {e}");
+                    false
                 }
             }
-        }
+        } else {
+            false
+        };
 
+        db.create_tables()?;
         db.apply_schema_migrations()?;
         {
             let conn = lock_conn!(db.conn);
             Database::repair_deepseek_native_responses_on_conn(&conn)?;
         }
-        if let Err(e) = db.ensure_incremental_auto_vacuum() {
+        if let Err(e) = db.ensure_incremental_auto_vacuum(pre_migration_backup_created) {
             log::warn!("Failed to ensure incremental auto-vacuum: {e}");
         }
         db.ensure_model_pricing_seeded()?;
@@ -380,7 +380,10 @@ impl Database {
         Ok(true)
     }
 
-    pub(crate) fn ensure_incremental_auto_vacuum(&self) -> Result<bool, AppError> {
+    fn ensure_incremental_auto_vacuum(
+        &self,
+        startup_backup_created: bool,
+    ) -> Result<bool, AppError> {
         let mode = {
             let conn = lock_conn!(self.conn);
             Self::get_auto_vacuum_mode(&conn)?
@@ -397,7 +400,10 @@ impl Database {
             log::info!(
                 "Detected auto_vacuum={mode}, rebuilding database to enable incremental vacuum"
             );
-            self.backup_database_file()?;
+            // A second backup can evict the pre-migration backup at retention 1.
+            if !startup_backup_created {
+                self.backup_database_file()?;
+            }
         }
 
         let rebuilt = {

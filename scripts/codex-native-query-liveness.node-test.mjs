@@ -73,9 +73,8 @@ test("async guardian and picker discovery await off-worker native checks", () =>
   );
   assert.match(
     guardianCycle,
-    /detect_running_codex_main_process_for_guardian\(\)\.await/,
+    /discover_guardian_desktop\(\s*cfg!\(target_os = "windows"\),\s*discover_codex_page_targets,\s*detect_running_codex_main_process_for_guardian,\s*\)\s*\.await/,
   );
-  assert.match(guardianCycle, /discover_codex_page_targets\(\)\.await/);
   const unlock = section(
     desktop,
     "pub(crate) async fn unlock_codex_model_picker_with_launch_port(",
@@ -117,7 +116,7 @@ test("async guardian and picker discovery await off-worker native checks", () =>
   assert.match(discovery, /if !verify_listener\(endpoint\)\.await/);
   assert.match(
     discovery,
-    /after_http\.verified_owners\(\*port, endpoint\) == Some\(owners\)/,
+    /after_http\.verified_owners\(\*port, endpoint\)\.as_ref\(\) == Some\(&owners\)/,
   );
 });
 

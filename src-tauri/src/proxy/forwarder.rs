@@ -2,6 +2,7 @@
 //!
 //! 负责将请求转发到上游Provider，支持故障转移
 
+use super::codex_admission::AdmissionPermit;
 use super::hyper_client::{sniff_response_sse_prefix, ProxyResponse, MAX_RESPONSE_BODY_BYTES};
 use super::providers::{
     hosted_tools::bridge::{
@@ -25,9 +26,9 @@ use super::{
     handler_context::CodexEffortSlot,
     json_canonical::{canonicalize_value, short_value_hash},
     log_codes::fwd as log_fwd,
-    provider_router::ProviderRouter,
+    provider_router::{CodexProviderCooldown, ProviderRouter},
     providers::{
-        codex_chat_history::CodexChatHistoryStore,
+        codex_chat_history::{history_scope_for_request, CodexChatHistoryStore},
         codex_terminal::{
             explicit_retry_decision, terminal_continuation_exclusion, terminal_error_payload,
             TerminalContinuationExclusion,
@@ -69,7 +70,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::Manager;
-use tokio::sync::{OwnedSemaphorePermit, RwLock};
+use tokio::sync::RwLock;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 const PROXY_AUTH_PLACEHOLDER: &str = "PROXY_MANAGED";
@@ -433,16 +434,236 @@ pub struct ForwardResult {
     /// 活跃连接 RAII guard：随响应一起流转到 response_processor / handle_claude_transform，
     /// 最终被 move 进流式 body future（或非流式响应作用域），覆盖整个响应生命周期。
     pub(crate) connection_guard: Option<ActiveConnectionGuard>,
-    /// Codex admission permit retained until the response body is fully consumed.
-    pub(crate) admission_permit: Option<OwnedSemaphorePermit>,
+    // Share admission with the reconnector so an idle retry can give up its slot.
+    pub(crate) admission: Arc<CodexAdmissionRetryHandle>,
     /// 流式 Responses 请求的上游重连工厂：下游转换层在流中断且尚未向客户端
     /// 转发实质内容时用它做有界自动重连（见 providers::streaming_retry）。
     pub(crate) stream_reconnect: Option<StreamReconnector>,
 }
 
+/// Owns a route admission permit while the request is active. Retry sleeps
+/// release capacity, then reacquire it before dispatching another upstream send.
+pub(crate) struct CodexAdmissionRetryHandle {
+    router: Arc<ProviderRouter>,
+    provider: Provider,
+    app_type: String,
+    permit: tokio::sync::Mutex<Option<AdmissionPermit>>,
+    reacquire_lock: tokio::sync::Mutex<()>,
+    cooldown: OnceLock<Arc<CodexProviderCooldown>>,
+    session: String,
+    request_health_trace: OnceLock<String>,
+    admission_acquired: std::sync::atomic::AtomicBool,
+}
+
+impl CodexAdmissionRetryHandle {
+    #[cfg(test)]
+    fn new(
+        router: Arc<ProviderRouter>,
+        provider: &Provider,
+        app_type: &str,
+        permit: Option<AdmissionPermit>,
+    ) -> Arc<Self> {
+        Self::new_for_session(router, provider, app_type, "fixture", permit)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_stream_test(
+        router: Arc<ProviderRouter>,
+        provider: &Provider,
+        app_type: &str,
+        session: &str,
+        permit: Option<AdmissionPermit>,
+    ) -> Arc<Self> {
+        Self::new_for_session(router, provider, app_type, session, permit)
+    }
+
+    fn new_for_session(
+        router: Arc<ProviderRouter>,
+        provider: &Provider,
+        app_type: &str,
+        session: &str,
+        permit: Option<AdmissionPermit>,
+    ) -> Arc<Self> {
+        let admission_acquired = permit.is_some();
+        Arc::new(Self {
+            router,
+            provider: provider.clone(),
+            app_type: app_type.to_string(),
+            permit: tokio::sync::Mutex::new(permit),
+            reacquire_lock: tokio::sync::Mutex::new(()),
+            cooldown: OnceLock::new(),
+            session: session.to_string(),
+            request_health_trace: OnceLock::new(),
+            admission_acquired: std::sync::atomic::AtomicBool::new(admission_acquired),
+        })
+    }
+
+    fn bind_request_health_trace(&self, trace: &str) {
+        if self.app_type == "codex" {
+            let _ = self.request_health_trace.set(trace.to_owned());
+        }
+    }
+
+    pub(in crate::proxy) async fn release_for_retry(&self) {
+        self.permit.lock().await.take();
+    }
+
+    pub(in crate::proxy) async fn reacquire_before_send(&self) -> Result<(), ProxyError> {
+        let _reacquire_lock = self.reacquire_lock.lock().await;
+        let cooldown = self.cooldown()?;
+        loop {
+            if let Some(cooldown) = &cooldown {
+                if !cooldown.remaining().is_zero() {
+                    self.release_for_retry().await;
+                    cooldown.wait().await;
+                }
+            }
+            let needs_permit = self.permit.lock().await.is_none();
+            if needs_permit {
+                let queued_at = std::time::Instant::now();
+                let permit = self
+                    .router
+                    .acquire_codex_session_admission(&self.provider, &self.app_type, &self.session)
+                    .await
+                    .map_err(|timeout| {
+                        if let Some(trace) = self.request_health_trace.get() {
+                            super::request_health::runtime::admission(
+                                trace,
+                                timeout.waited_ms,
+                                false,
+                                false,
+                            );
+                        }
+                        ProxyError::AdmissionQueueTimeout {
+                            provider_id: timeout.provider_id,
+                            max_in_flight: timeout.max_in_flight,
+                            waited_ms: timeout.waited_ms,
+                        }
+                    })?;
+                if permit.is_some() {
+                    let reacquired = self
+                        .admission_acquired
+                        .swap(true, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(trace) = self.request_health_trace.get() {
+                        super::request_health::runtime::admission(
+                            trace,
+                            u64::try_from(queued_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+                            reacquired,
+                            true,
+                        );
+                    }
+                }
+                *self.permit.lock().await = permit;
+            }
+            // A sibling can record a 429 while this request queues for admission.
+            if cooldown
+                .as_ref()
+                .is_none_or(|value| value.remaining().is_zero())
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    fn cooldown(&self) -> Result<Option<Arc<CodexProviderCooldown>>, ProxyError> {
+        if self.app_type != "codex" {
+            return Ok(None);
+        }
+        if let Some(cooldown) = self.cooldown.get() {
+            return Ok(Some(cooldown.clone()));
+        }
+        let cooldown = self.router.codex_provider_cooldown(&self.provider)?;
+        Ok(Some(self.cooldown.get_or_init(|| cooldown).clone()))
+    }
+
+    pub(in crate::proxy) fn observe_response(&self, response: &ProxyResponse) {
+        observe_codex_provider_cooldown(self.cooldown.get().map(Arc::as_ref), response);
+    }
+
+    /// A Codex Responses stream reached its semantic terminal completion.
+    pub(in crate::proxy) async fn note_stream_completed(&self) {
+        if self.app_type == "codex" {
+            self.router.record_codex_route_success(&self.provider).await;
+        }
+    }
+
+    /// `gateway_concurrency_limit` / `gateway_queue_full` are shared account
+    /// capacity evidence, not request-local retry hints: release this slot,
+    /// reduce the route budget, and pause all queued sends to the same target.
+    pub(in crate::proxy) async fn note_provider_capacity_limit(&self) {
+        // Record the shared downgrade and cooldown before releasing the slot so
+        // a queued waiter cannot wake and pass its pre-acquire cooldown check.
+        if self.app_type == "codex" {
+            if let Some(trace) = self.request_health_trace.get() {
+                super::request_health::runtime::capacity(trace);
+            }
+            if let Err(error) = self
+                .router
+                .note_codex_provider_capacity_pressure(&self.provider)
+                .await
+            {
+                log::warn!("[Codex] failed to record provider capacity pressure: {error}");
+            }
+        }
+        self.release_for_retry().await;
+    }
+
+    pub(in crate::proxy) fn note_dns_resolution_failure(&self) {
+        if self.app_type != "codex" {
+            return;
+        }
+        match self.router.note_codex_provider_dns_failure(&self.provider) {
+            Ok(delay) => log::debug!(
+                "[Codex] shared DNS cooldown for provider {} extended to {}ms",
+                self.provider.id,
+                delay.as_millis()
+            ),
+            Err(error) => log::warn!("[Codex] failed to record provider DNS pressure: {error}"),
+        }
+    }
+}
+
+fn admission_session<'a>(
+    session: &'a str,
+    headers: &'a axum::http::HeaderMap,
+    body: &'a Value,
+) -> &'a str {
+    if !super::codex_subagent_reasoning::is_subagent_request(headers, body) {
+        return session;
+    }
+    headers
+        .get("x-codex-parent-thread-id")
+        .and_then(|value| value.to_str().ok())
+        .or_else(|| {
+            body.pointer("/client_metadata/x-codex-parent-thread-id")
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.len() <= 128)
+        .unwrap_or(session)
+}
+
+#[cfg(test)]
+fn should_restore_codex_chat_history(headers: &http::HeaderMap, body: &Value) -> bool {
+    if super::codex_subagent_reasoning::is_subagent_request(headers, body) {
+        history_scope_for_request(headers, body, "").is_some()
+    } else {
+        true
+    }
+}
+
 pub struct ForwardError {
     pub error: ProxyError,
     pub provider: Option<Provider>,
+}
+
+impl From<ProxyError> for ForwardError {
+    fn from(error: ProxyError) -> Self {
+        Self {
+            error,
+            provider: None,
+        }
+    }
 }
 
 /// 活跃连接 RAII guard
@@ -457,23 +678,22 @@ pub struct ForwardError {
 /// 不需要每条出口路径都手动调用。
 pub(crate) struct ActiveConnectionGuard {
     status: Arc<RwLock<ProxyStatus>>,
-    admission_permit: Option<OwnedSemaphorePermit>,
+    _admission: Option<Arc<CodexAdmissionRetryHandle>>,
+    _shutdown_work: Option<crate::codex_shutdown::ProxyWork>,
 }
 
 impl ActiveConnectionGuard {
-    pub(crate) async fn acquire(status: Arc<RwLock<ProxyStatus>>) -> Self {
+    pub(crate) async fn acquire(status: Arc<RwLock<ProxyStatus>>) -> Result<Self, ProxyError> {
+        let shutdown_work = crate::codex_shutdown::ProxyWork::begin()?;
         {
             let mut s = status.write().await;
             s.active_connections = s.active_connections.saturating_add(1);
         }
-        Self {
+        Ok(Self {
             status,
-            admission_permit: None,
-        }
-    }
-
-    pub(crate) fn attach_admission_permit(&mut self, permit: Option<OwnedSemaphorePermit>) {
-        self.admission_permit = permit;
+            _admission: None,
+            _shutdown_work: shutdown_work,
+        })
     }
 }
 
@@ -1488,6 +1708,7 @@ impl RequestForwarder {
             headers,
             extensions,
             providers,
+            None,
         )
         .await
     }
@@ -1502,8 +1723,18 @@ impl RequestForwarder {
         headers: axum::http::HeaderMap,
         extensions: Extensions,
         providers: Vec<Provider>,
+        guard: Option<ActiveConnectionGuard>,
     ) -> Result<ForwardResult, ForwardError> {
-        let guard = ActiveConnectionGuard::acquire(self.status.clone()).await;
+        if matches!(app_type, AppType::Codex) {
+            super::request_health::runtime::role(
+                &self.request_health_trace,
+                super::codex_subagent_reasoning::is_subagent_request(&headers, &body),
+            );
+        }
+        let guard = match guard {
+            Some(guard) => guard,
+            None => ActiveConnectionGuard::acquire(self.status.clone()).await?,
+        };
         {
             let mut s = self.status.write().await;
             s.total_requests = s.total_requests.saturating_add(1);
@@ -1519,7 +1750,7 @@ impl RequestForwarder {
         // Err 路径：guard 在函数 scope 内随返回值落地时自动 drop。
         result.map(|mut fr| {
             let mut guard = guard;
-            guard.attach_admission_permit(fr.admission_permit.take());
+            guard._admission = Some(fr.admission.clone());
             fr.connection_guard = Some(guard);
             fr
         })
@@ -1543,7 +1774,13 @@ impl RequestForwarder {
         extensions: Extensions,
         providers: Vec<Provider>,
     ) -> Result<ForwardResult, ForwardError> {
-        let guard = ActiveConnectionGuard::acquire(self.status.clone()).await;
+        if matches!(app_type, AppType::Codex) {
+            super::request_health::runtime::role(
+                &self.request_health_trace,
+                super::codex_subagent_reasoning::is_subagent_request(&headers, &route_body),
+            );
+        }
+        let guard = ActiveConnectionGuard::acquire(self.status.clone()).await?;
         {
             let mut s = self.status.write().await;
             s.total_requests = s.total_requests.saturating_add(1);
@@ -1556,7 +1793,7 @@ impl RequestForwarder {
             .await;
         result.map(|mut fr| {
             let mut guard = guard;
-            guard.attach_admission_permit(fr.admission_permit.take());
+            guard._admission = Some(fr.admission.clone());
             fr.connection_guard = Some(guard);
             fr
         })
@@ -1638,23 +1875,23 @@ impl RequestForwarder {
             if !allowed {
                 continue;
             }
-            let admission_permit = match self
-                .router
-                .acquire_codex_route_admission(provider, app_type_str)
-                .await
-            {
-                Ok(permit) => permit,
-                Err(timeout) => {
-                    return Err(ForwardError {
-                        error: ProxyError::AdmissionQueueTimeout {
-                            provider_id: timeout.provider_id,
-                            max_in_flight: timeout.max_in_flight,
-                            waited_ms: timeout.waited_ms,
-                        },
-                        provider: Some(provider.clone()),
-                    });
-                }
-            };
+            let admission_retry = CodexAdmissionRetryHandle::new_for_session(
+                self.router.clone(),
+                provider,
+                app_type_str,
+                admission_session(&self.session_id, &headers, &route_body),
+                None,
+            );
+            admission_retry.bind_request_health_trace(&self.request_health_trace);
+            if let Err(error) = admission_retry.reacquire_before_send().await {
+                self.router
+                    .release_permit_neutral(&provider.id, app_type_str, used_half_open_permit)
+                    .await;
+                return Err(ForwardError {
+                    error,
+                    provider: Some(provider.clone()),
+                });
+            }
             attempted_providers += 1;
 
             {
@@ -1674,6 +1911,7 @@ impl RequestForwarder {
                     &headers,
                     &extensions,
                     adapter.as_ref(),
+                    Some(admission_retry.clone()),
                 )
                 .await
             {
@@ -1727,7 +1965,7 @@ impl RequestForwarder {
                         claude_api_format: None,
                         outbound_model,
                         connection_guard: None,
-                        admission_permit,
+                        admission: admission_retry,
                         stream_reconnect: None,
                     });
                 }
@@ -1923,23 +2161,23 @@ impl RequestForwarder {
                 continue;
             }
 
-            let mut admission_permit = match self
-                .router
-                .acquire_codex_route_admission(provider, app_type_str)
-                .await
-            {
-                Ok(permit) => permit,
-                Err(timeout) => {
-                    return Err(ForwardError {
-                        error: ProxyError::AdmissionQueueTimeout {
-                            provider_id: timeout.provider_id,
-                            max_in_flight: timeout.max_in_flight,
-                            waited_ms: timeout.waited_ms,
-                        },
-                        provider: Some(provider.clone()),
-                    });
-                }
-            };
+            let admission_retry = CodexAdmissionRetryHandle::new_for_session(
+                self.router.clone(),
+                provider,
+                app_type_str,
+                admission_session(&self.session_id, &headers, body.as_ref()),
+                None,
+            );
+            admission_retry.bind_request_health_trace(&self.request_health_trace);
+            if let Err(error) = admission_retry.reacquire_before_send().await {
+                self.router
+                    .release_permit_neutral(&provider.id, app_type_str, used_half_open_permit)
+                    .await;
+                return Err(ForwardError {
+                    error,
+                    provider: Some(provider.clone()),
+                });
+            }
 
             let mut provider_body =
                 prepare_provider_attempt_body(&body, provider, &self.optimizer_config);
@@ -1968,6 +2206,7 @@ impl RequestForwarder {
                     &headers,
                     &extensions,
                     adapter.as_ref(),
+                    Some(admission_retry.clone()),
                 )
                 .await
             {
@@ -2037,7 +2276,7 @@ impl RequestForwarder {
                         claude_api_format,
                         outbound_model,
                         connection_guard: None,
-                        admission_permit: admission_permit.take(),
+                        admission: admission_retry,
                         stream_reconnect,
                     });
                 }
@@ -2093,6 +2332,7 @@ impl RequestForwarder {
                                     &headers,
                                     &extensions,
                                     adapter.as_ref(),
+                                    Some(admission_retry.clone()),
                                 )
                                 .await
                             {
@@ -2158,7 +2398,7 @@ impl RequestForwarder {
                                         claude_api_format,
                                         outbound_model,
                                         connection_guard: None,
-                                        admission_permit: admission_permit.take(),
+                                        admission: admission_retry,
                                         stream_reconnect,
                                     });
                                 }
@@ -2249,6 +2489,7 @@ impl RequestForwarder {
                                         &headers,
                                         &extensions,
                                         adapter.as_ref(),
+                                        Some(admission_retry.clone()),
                                     )
                                     .await
                                 {
@@ -2319,7 +2560,7 @@ impl RequestForwarder {
                                             claude_api_format,
                                             outbound_model,
                                             connection_guard: None,
-                                            admission_permit: admission_permit.take(),
+                                            admission: admission_retry,
                                             stream_reconnect,
                                         });
                                     }
@@ -2427,6 +2668,7 @@ impl RequestForwarder {
                                     &headers,
                                     &extensions,
                                     adapter.as_ref(),
+                                    Some(admission_retry.clone()),
                                 )
                                 .await
                             {
@@ -2491,7 +2733,7 @@ impl RequestForwarder {
                                         claude_api_format,
                                         outbound_model,
                                         connection_guard: None,
-                                        admission_permit: admission_permit.take(),
+                                        admission: admission_retry,
                                         stream_reconnect,
                                     });
                                 }
@@ -2678,6 +2920,7 @@ impl RequestForwarder {
         headers: &axum::http::HeaderMap,
         extensions: &Extensions,
         adapter: &dyn ProviderAdapter,
+        admission_retry: Option<Arc<CodexAdmissionRetryHandle>>,
     ) -> Result<ForwardedHttp, ProxyError> {
         let client_request_bytes = client_request_body_bytes(extensions, body);
         let mut attempts = CodexCredentialAttempts::default();
@@ -2701,6 +2944,7 @@ impl RequestForwarder {
                     &mut attempts,
                     auth,
                     client_request_bytes,
+                    admission_retry.clone(),
                 )
                 .await;
             retry = attempts.reprepare.take();
@@ -2724,7 +2968,17 @@ impl RequestForwarder {
         credential_attempts: &mut CodexCredentialAttempts,
         retry_auth: Option<AuthInfo>,
         client_request_bytes: usize,
+        admission_retry: Option<Arc<CodexAdmissionRetryHandle>>,
     ) -> Result<ForwardedHttp, ProxyError> {
+        let history_scope = matches!(app_type, AppType::Codex)
+            .then(|| history_scope_for_request(headers, body, &self.session_id))
+            .flatten();
+        if matches!(app_type, AppType::Codex) {
+            super::request_health::runtime::scope(
+                &self.request_health_trace,
+                history_scope.as_deref(),
+            );
+        }
         // enforce 只约束经过本机代理的 Codex 请求；未接入 CCSwitchMulti 的原生
         // 客户端无法被本地进程拦截，不能把该策略误描述为账号级强制控制。
         self.record_codex_effort(None);
@@ -2989,15 +3243,22 @@ impl RequestForwarder {
             super::providers::apply_codex_native_chat_reasoning(provider, &mut mapped_body)?;
         }
 
-        let projected = project_codex_agent_messages_for_effective_provider(
+        let projection = project_codex_agent_messages_with_stats_for_effective_provider(
             app_type,
             provider,
             endpoint,
             &mut mapped_body,
         )?;
-        if projected > 0 {
+        super::request_health::runtime::agent_projection(
+            &self.request_health_trace,
+            projection.duplicates_dropped,
+            projection.projected,
+        );
+        if projection.projected > 0 || projection.duplicates_dropped > 0 {
             log::debug!(
-                "[CodexRouter] Projected {projected} managed agent message(s) for third-party provider={} route",
+                "[CodexRouter] Projected {} managed agent message(s), dropped {} exact duplicate(s) for third-party provider={} route",
+                projection.projected,
+                projection.duplicates_dropped,
                 provider.id
             );
         }
@@ -3393,13 +3654,26 @@ impl RequestForwarder {
                 .get("prompt_cache_key")
                 .and_then(|value| value.as_str())
                 .map(ToString::to_string);
-            let restored = self
-                .codex_chat_history
-                .enrich_request(&mut mapped_body)
-                .await;
-            if restored > 0 {
+            // A marked child receives its bounded task packet from Codex. Never
+            // rehydrate the parent response cache into that request, because
+            // the cache is shared by the proxy and would resubmit parent context
+            // alongside the child packet.
+            let restored = if let Some(scope) = history_scope.as_deref() {
+                self.codex_chat_history
+                    .enrich_request_scoped_with_stats(scope, &mut mapped_body)
+                    .await
+            } else {
+                super::providers::codex_chat_history::EnrichmentStats::default()
+            };
+            super::request_health::runtime::history(
+                &self.request_health_trace,
+                restored.restored,
+                restored.enriched,
+            );
+            if restored.total() > 0 {
                 log::debug!(
-                    "[Codex] Restored or enriched {restored} cached function call item(s) for Chat upstream"
+                    "[Codex] Restored or enriched {} cached function call item(s) for Chat upstream",
+                    restored.total()
                 );
             }
             if codex_responses_to_chat {
@@ -4940,7 +5214,15 @@ impl RequestForwarder {
                         > 0,
                 unlimited: originally_opted_in
                     && settings.stream_retry_unlimited_reconnects_effective(),
+                max_wait: Duration::from_secs(
+                    settings.capacity_retry_max_wait_secs.unwrap_or_default(),
+                ),
             }
+        };
+        let reconnect_cooldown = if matches!(app_type, AppType::Codex) {
+            Some(self.router.codex_provider_cooldown(provider)?)
+        } else {
+            None
         };
         let build_stream_reconnect =
             |replay_headers: http::HeaderMap, replay_payload: FinalizedRequestPayload| {
@@ -4952,94 +5234,133 @@ impl RequestForwarder {
                 } else {
                     self.streaming_first_byte_timeout
                 };
-                let connect: super::providers::streaming_retry::ConnectFn = if is_socks_proxy
-                    || !preserve_exact_header_case
-                {
-                    let url = url.clone();
-                    let method = method.clone();
-                    let replay_auth = managed_replay_auth.clone();
-                    Box::new(move |retry_attempt| {
+                let connect: super::providers::streaming_retry::ConnectFn =
+                    if is_socks_proxy || !preserve_exact_header_case {
                         let url = url.clone();
                         let method = method.clone();
-                        let headers = replay_headers.clone();
-                        let body = replay_payload.replay_body();
-                        let replay_auth = replay_auth.clone();
-                        Box::pin(async move {
-                            let headers = prepare_stream_replay_headers(
-                                headers,
-                                replay_auth.as_ref(),
-                                || {
+                        let replay_auth = managed_replay_auth.clone();
+                        let replay_trace = codex_trace_id.clone();
+                        Box::new(move |retry_attempt| {
+                            let url = url.clone();
+                            let method = method.clone();
+                            let headers = replay_headers.clone();
+                            let body = replay_payload.replay_body();
+                            let replay_auth = replay_auth.clone();
+                            let replay_trace = replay_trace.clone();
+                            Box::pin(async move {
+                                let headers = prepare_stream_replay_headers(
+                                    headers,
+                                    replay_auth.as_ref(),
+                                    || {
+                                        crate::settings::get_settings().stream_retry_budget(
+                                            super::providers::streaming_retry::STREAM_MAX_RETRIES,
+                                        )
+                                    },
+                                )
+                                .await?;
+                                let client = super::http_client::get();
+                                let mut request = client
+                                    .request(method, &url)
+                                    .timeout(std::time::Duration::from_secs(24 * 60 * 60));
+                                for (key, value) in &headers {
+                                    request = request.header(key, value);
+                                }
+                                ensure_stream_replay_enabled(
                                     crate::settings::get_settings().stream_retry_budget(
                                         super::providers::streaming_retry::STREAM_MAX_RETRIES,
-                                    )
-                                },
-                            )
-                            .await?;
-                            let client = super::http_client::get();
-                            let mut request = client
-                                .request(method, &url)
-                                .timeout(std::time::Duration::from_secs(24 * 60 * 60));
-                            for (key, value) in &headers {
-                                request = request.header(key, value);
-                            }
-                            let request = request.body(body);
-                            retry_attempt.begin_dispatch("reqwest")?;
-                            let response = request.send().await.map_err(map_reqwest_send_error)?;
-                            Ok(ProxyResponse::Reqwest(response))
+                                    ),
+                                )?;
+                                retry_attempt.begin_dispatch("reqwest")?;
+                                let response = request
+                                    .body(body)
+                                    .send()
+                                    .await
+                                    .map_err(map_reqwest_send_error)?;
+                                if let Some(trace) = replay_trace.as_deref() {
+                                    super::request_health::runtime::upstream_status(
+                                        trace,
+                                        response.status().as_u16(),
+                                    );
+                                }
+                                Ok(ProxyResponse::Reqwest(response))
+                            })
                         })
-                    })
-                } else {
-                    let url = url.clone();
-                    let target_for_log = target_for_log.clone();
-                    let method = method.clone();
-                    let extensions = extensions.clone();
-                    let upstream_proxy_url = upstream_proxy_url.clone();
-                    let replay_auth = managed_replay_auth.clone();
-                    Box::new(move |retry_attempt| {
+                    } else {
                         let url = url.clone();
                         let target_for_log = target_for_log.clone();
                         let method = method.clone();
-                        let headers = replay_headers.clone();
                         let extensions = extensions.clone();
-                        let body = replay_payload.replay_body();
                         let upstream_proxy_url = upstream_proxy_url.clone();
-                        let replay_auth = replay_auth.clone();
-                        Box::pin(async move {
-                            let uri: http::Uri = url.parse().map_err(|e| {
-                                ProxyError::ForwardFailed(format!(
-                                    "Invalid upstream URL ({target_for_log}): {e}"
-                                ))
-                            })?;
-                            let headers = prepare_stream_replay_headers(
-                                headers,
-                                replay_auth.as_ref(),
-                                || {
+                        let replay_auth = managed_replay_auth.clone();
+                        let replay_trace = codex_trace_id.clone();
+                        Box::new(move |retry_attempt| {
+                            let url = url.clone();
+                            let target_for_log = target_for_log.clone();
+                            let method = method.clone();
+                            let headers = replay_headers.clone();
+                            let extensions = extensions.clone();
+                            let body = replay_payload.replay_body();
+                            let upstream_proxy_url = upstream_proxy_url.clone();
+                            let replay_auth = replay_auth.clone();
+                            let replay_trace = replay_trace.clone();
+                            Box::pin(async move {
+                                let uri: http::Uri = url.parse().map_err(|e| {
+                                    ProxyError::ForwardFailed(format!(
+                                        "Invalid upstream URL ({target_for_log}): {e}"
+                                    ))
+                                })?;
+                                let headers = prepare_stream_replay_headers(
+                                    headers,
+                                    replay_auth.as_ref(),
+                                    || {
+                                        crate::settings::get_settings().stream_retry_budget(
+                                            super::providers::streaming_retry::STREAM_MAX_RETRIES,
+                                        )
+                                    },
+                                )
+                                .await?;
+                                ensure_stream_replay_enabled(
                                     crate::settings::get_settings().stream_retry_budget(
                                         super::providers::streaming_retry::STREAM_MAX_RETRIES,
-                                    )
-                                },
-                            )
-                            .await?;
-                            retry_attempt.begin_dispatch("hyper")?;
-                            super::hyper_client::send_request(
-                                uri,
-                                &target_for_log,
-                                method,
-                                headers,
-                                extensions,
-                                body,
-                                timeout,
-                                upstream_proxy_url.as_deref(),
-                            )
-                            .await
-                            .map_err(Into::into)
+                                    ),
+                                )?;
+                                retry_attempt.begin_dispatch("hyper")?;
+                                let body_len = body.len();
+                                let on_dispatch = replay_trace.as_deref().map(|trace| {
+                                    || super::request_health::runtime::dispatched(trace, body_len)
+                                });
+                                super::hyper_client::send_request_observed(
+                                    uri,
+                                    &target_for_log,
+                                    method,
+                                    headers,
+                                    extensions,
+                                    body,
+                                    timeout,
+                                    upstream_proxy_url.as_deref(),
+                                    on_dispatch
+                                        .as_ref()
+                                        .map(|callback| callback as &(dyn Fn() + Send + Sync)),
+                                )
+                                .await
+                                .inspect(|response| {
+                                    if let Some(trace) = replay_trace.as_deref() {
+                                        super::request_health::runtime::upstream_status(
+                                            trace,
+                                            response.status().as_u16(),
+                                        );
+                                    }
+                                })
+                                .map_err(super::providers::streaming_retry::ConnectError::from)
+                            })
                         })
-                    })
-                };
+                    };
                 Some(
                     StreamReconnector::new_with_retry_attempt(connect, first_byte_timeout)
+                        .with_codex_admission(admission_retry.clone())
                         .with_max_retries(stream_retry_budget)
-                        .with_capacity_retry(self.capacity_retry_enabled)
+                        .with_upstream_idle_timeout(self.streaming_idle_timeout)
+                        .with_capacity_retry(capacity_retry_enabled)
                         .with_capacity_retry_max_wait(std::time::Duration::from_secs(
                             crate::settings::get_settings()
                                 .capacity_retry_max_wait_secs
@@ -5078,9 +5399,18 @@ impl RequestForwarder {
             let upstream_proxy_url = upstream_proxy_url.clone();
             let target_for_log = target_for_log.clone();
             let managed_replay_auth = managed_replay_auth.clone();
+            let admission_retry = admission_retry.clone();
+            let codex_trace_id = codex_trace_id.clone();
             async move {
                 let headers =
                     refresh_managed_replay_headers(headers, managed_replay_auth.as_ref()).await?;
+                // Managed credential refresh can suspend after the transport
+                // retry helper's admission check. Recheck before dispatch.
+                if managed_replay_auth.is_some() {
+                    if let Some(admission_retry) = admission_retry {
+                        admission_retry.reacquire_before_send().await?;
+                    }
+                }
                 send_forwarder_upstream_request(
                     method,
                     url,
@@ -5095,6 +5425,7 @@ impl RequestForwarder {
                     is_socks_proxy,
                     preserve_exact_header_case,
                     upstream_proxy_url.as_deref(),
+                    codex_trace_id.as_deref(),
                 )
                 .await
             }
@@ -5123,10 +5454,12 @@ impl RequestForwarder {
         let send_once = |headers: http::HeaderMap| {
             let replay_body = payload.replay_body();
             let send = &send_upstream_request;
+            let admission_retry = admission_retry.clone();
             async move {
-                send_upstream_request_with_transport_retry(
+                send_upstream_request_with_transport_retry_admission(
                     adapter.name(),
                     !matches!(app_type, AppType::Codex) || stream_retry_budget > 0,
+                    admission_retry.clone(),
                     || send(headers.clone(), replay_body.clone()),
                 )
                 .await
@@ -5143,12 +5476,13 @@ impl RequestForwarder {
                     restored_desktop_effort.map(|effort| effort.as_str()),
                 ));
             }
-            send_codex_request_with_credential_retry(
+            send_codex_request_with_credential_retry_admission(
                 adapter.name(),
                 super::codex_traffic_policy::resolve_codex_traffic_policy(provider),
                 capacity_retry_policy,
                 &mut ordered_headers,
                 Some(&mut credential_failover),
+                admission_retry.clone(),
                 send_once,
             )
             .await
@@ -5298,21 +5632,24 @@ impl RequestForwarder {
                 let retry_send_once = |headers: http::HeaderMap| {
                     let replay_body = retry_payload.replay_body();
                     let send = &send_upstream_request;
+                    let admission_retry = admission_retry.clone();
                     async move {
-                        send_upstream_request_with_transport_retry(
+                        send_upstream_request_with_transport_retry_admission(
                             adapter.name(),
                             stream_retry_budget > 0,
+                            admission_retry.clone(),
                             || send(headers.clone(), replay_body.clone()),
                         )
                         .await
                     }
                 };
-                response = send_codex_request_with_credential_retry(
+                response = send_codex_request_with_credential_retry_admission(
                     adapter.name(),
                     super::codex_traffic_policy::resolve_codex_traffic_policy(provider),
                     capacity_retry_policy,
                     &mut retry_headers,
                     Some(&mut credential_failover),
+                    admission_retry.clone(),
                     retry_send_once,
                 )
                 .await
@@ -5421,6 +5758,8 @@ impl RequestForwarder {
                     let callback_streaming_first_byte_timeout = self.streaming_first_byte_timeout;
                     let callback_session_id = self.session_id.clone();
                     let callback_provider_config = (*config).clone();
+                    let callback_cooldown = reconnect_cooldown.clone();
+                    let callback_admission = admission_retry.clone();
                     let mut hosted_rounds = 0usize;
                     let callback = move |calls: Vec<CompletedChatToolCall>, assistant| {
                         let request_state = request_state.clone();
@@ -5443,6 +5782,8 @@ impl RequestForwarder {
                         let model = callback_model.clone();
                         let outbound_model = callback_outbound_model.clone();
                         let provider_id = callback_provider_id.clone();
+                        let cooldown = callback_cooldown.clone();
+                        let admission = callback_admission.clone();
                         hosted_rounds += 1;
                         let round = hosted_rounds;
                         async move {
@@ -5509,20 +5850,27 @@ impl RequestForwarder {
                                     ],
                                 );
                             }
-                            let response = send_forwarder_upstream_request(
-                                method,
-                                url,
-                                target_for_log,
-                                headers,
-                                extensions,
-                                body_bytes.into(),
-                                timeout,
-                                true,
-                                non_streaming_timeout,
-                                streaming_first_byte_timeout,
-                                is_socks_proxy,
-                                preserve_exact_header_case,
-                                upstream_proxy_url.as_deref(),
+                            let response = send_with_codex_provider_cooldown(
+                                cooldown.as_deref(),
+                                admission.as_ref(),
+                                || {
+                                    send_forwarder_upstream_request(
+                                        method,
+                                        url,
+                                        target_for_log,
+                                        headers,
+                                        extensions,
+                                        body_bytes.into(),
+                                        timeout,
+                                        true,
+                                        non_streaming_timeout,
+                                        streaming_first_byte_timeout,
+                                        is_socks_proxy,
+                                        preserve_exact_header_case,
+                                        upstream_proxy_url.as_deref(),
+                                        trace_id.as_deref(),
+                                    )
+                                },
                             )
                             .await
                             .map_err(|error| error.to_string())?;
@@ -5555,6 +5903,7 @@ impl RequestForwarder {
                                 session_id: self.session_id.clone(),
                                 model: request_model_for_log.clone(),
                                 provider_id: provider.id.clone(),
+                                admission: admission_retry.clone(),
                             }),
                         ))
                     } else {
@@ -5586,7 +5935,12 @@ impl RequestForwarder {
                         callback,
                     );
                     let stream = observe_codex_responses_retry_events(stream, retry_window);
-                    ProxyResponse::streamed(StatusCode::OK, response_headers, stream)
+                    ProxyResponse::Streamed {
+                        status: StatusCode::OK,
+                        headers: response_headers,
+                        stream: Box::pin(stream),
+                        framed_responses: true,
+                    }
                 } else {
                     let hosted_tool_choice = hosted_tool_choice_name(&filtered_body);
                     run_hosted_tool_chat_loop(
@@ -5705,9 +6059,14 @@ impl RequestForwarder {
         headers: &axum::http::HeaderMap,
         extensions: &Extensions,
         adapter: &dyn ProviderAdapter,
+        admission_retry: Option<Arc<CodexAdmissionRetryHandle>>,
     ) -> Result<(ProxyResponse, Provider, Option<String>), ProxyError> {
         let codex_trace_id =
-            matches!(app_type, AppType::Codex).then(|| uuid::Uuid::new_v4().to_string());
+            matches!(app_type, AppType::Codex).then(|| self.request_health_trace.clone());
+        if let Some(trace) = codex_trace_id.as_deref() {
+            let scope = history_scope_for_request(headers, route_body, &self.session_id);
+            super::request_health::runtime::scope(trace, scope.as_deref());
+        }
         let route_started_at = std::time::Instant::now();
         let request_model_for_log = route_body
             .get("model")
@@ -6091,9 +6450,10 @@ impl RequestForwarder {
         );
         let stream_retry_budget = crate::settings::get_settings()
             .stream_retry_budget(super::providers::streaming_retry::STREAM_MAX_RETRIES);
-        let response = send_upstream_request_with_transport_retry(
+        let response = send_upstream_request_with_transport_retry_admission(
             adapter.name(),
             !matches!(app_type, AppType::Codex) || stream_retry_budget > 0,
+            admission_retry.clone(),
             || {
                 let method = method.clone();
                 let url = url.clone();
@@ -6103,6 +6463,8 @@ impl RequestForwarder {
                 let body_bytes = body_bytes.clone();
                 let upstream_proxy_url = upstream_proxy_url.clone();
                 let managed_replay_auth = managed_replay_auth.clone();
+                let admission_retry = admission_retry.clone();
+                let codex_trace_id = codex_trace_id.clone();
                 async move {
                     let ordered_headers = refresh_managed_replay_headers(
                         ordered_headers,
@@ -6110,6 +6472,11 @@ impl RequestForwarder {
                     )
                     .await
                     .map_err(|error| ProxyError::AuthError(error.to_string()))?;
+                    if managed_replay_auth.is_some() {
+                        if let Some(admission_retry) = admission_retry {
+                            admission_retry.reacquire_before_send().await?;
+                        }
+                    }
                     send_forwarder_upstream_request(
                         method,
                         url,
@@ -6124,6 +6491,7 @@ impl RequestForwarder {
                         is_socks_proxy,
                         preserve_exact_header_case,
                         upstream_proxy_url.as_deref(),
+                        codex_trace_id.as_deref(),
                     )
                     .await
                 }
@@ -6608,7 +6976,7 @@ impl RequestForwarder {
 
         if let Ok(value) = serde_json::from_slice::<Value>(&decoded) {
             if let Some(message) = codex_anthropic_error_envelope_value_message(&value) {
-                return Err(primed_json_outcome(&value).unwrap_or_else(|| {
+                return Err(codex_error_outcome(&value, None).unwrap_or_else(|| {
                     ProxyError::TransformError(format!(
                         "Anthropic upstream returned a 2xx error envelope: {message}"
                     ))
@@ -6639,7 +7007,7 @@ impl RequestForwarder {
 
         if let Ok(value) = serde_json::from_slice::<Value>(&decoded) {
             if let Some(message) = responses_error_envelope_value_message(&value) {
-                return Err(primed_json_outcome(&value).unwrap_or_else(|| {
+                return Err(codex_error_outcome(&value, None).unwrap_or_else(|| {
                     ProxyError::TransformError(format!(
                         "Responses upstream returned a 2xx failure: {message}"
                     ))
@@ -7426,11 +7794,15 @@ fn codex_http_terminal_outcome(
     if !matches!(app_type, AppType::Codex) {
         return None;
     }
-    terminal_outcome_forward_error_with_status(
-        "error",
-        &terminal_error_payload(body?),
-        Some(status),
-    )
+    let body = body?;
+    let payload = terminal_error_payload(body);
+    if super::providers::streaming_retry::is_gateway_capacity_pressure_payload(&payload) {
+        return Some(ProxyError::UpstreamError {
+            status: status.as_u16(),
+            body: Some(body.to_string()),
+        });
+    }
+    codex_error_outcome(&payload, Some(status))
 }
 
 fn is_terminal_outcome_forward_error(error: &ProxyError) -> bool {
@@ -7438,18 +7810,22 @@ fn is_terminal_outcome_forward_error(error: &ProxyError) -> bool {
         ProxyError::ResponsePending(_) => true,
         ProxyError::UpstreamError {
             body: Some(body), ..
-        } => matches!(
-            body.as_str(),
-            PENDING_UPSTREAM_ENVELOPE
-                | CANCELLED_UPSTREAM_ENVELOPE
-                | RETRY_DENIED_UPSTREAM_ENVELOPE
-        ),
+        } => {
+            matches!(
+                body.as_str(),
+                PENDING_UPSTREAM_ENVELOPE
+                    | CANCELLED_UPSTREAM_ENVELOPE
+                    | RETRY_DENIED_UPSTREAM_ENVELOPE
+            ) || super::providers::streaming_retry::has_gateway_capacity_code(
+                &terminal_error_payload(body),
+            )
+        }
         _ => false,
     }
 }
 
-fn primed_json_outcome(value: &Value) -> Option<ProxyError> {
-    terminal_outcome_forward_error("error", value).or_else(|| {
+fn codex_error_outcome(value: &Value, status: Option<StatusCode>) -> Option<ProxyError> {
+    terminal_outcome_forward_error_with_status("error", value, status).or_else(|| {
         super::providers::streaming_retry::error_conflicts_with_lifecycle(value).then(|| {
             ProxyError::ResponsePending(TerminalContinuationExclusion::Pending.message().to_owned())
         })
@@ -7750,7 +8126,7 @@ fn inspect_responses_json_document(buffer: &str) -> Option<Result<(), ProxyError
     });
     let value: Value = serde_json::from_str(trimmed).ok()?;
     if let Some(message) = responses_error_envelope_value_message(&value) {
-        if let Some(error) = primed_json_outcome(&value) {
+        if let Some(error) = codex_error_outcome(&value, None) {
             return Some(Err(error));
         }
         return Some(Err(ProxyError::TransformError(format!(
@@ -8896,6 +9272,7 @@ async fn send_forwarder_upstream_request(
     is_socks_proxy: bool,
     preserve_exact_header_case: bool,
     upstream_proxy_url: Option<&str>,
+    request_health_trace: Option<&str>,
 ) -> Result<ProxyResponse, ProxyError> {
     let diagnostic = super::error_journal::Context::new(&target_for_log, &headers);
     send_forwarder_upstream_request_inner(
@@ -8912,6 +9289,7 @@ async fn send_forwarder_upstream_request(
         is_socks_proxy,
         preserve_exact_header_case,
         upstream_proxy_url,
+        request_health_trace,
     )
     .await
     .inspect_err(|error| diagnostic.failed(error))
@@ -8933,6 +9311,7 @@ async fn send_forwarder_upstream_request_inner(
     is_socks_proxy: bool,
     preserve_exact_header_case: bool,
     upstream_proxy_url: Option<&str>,
+    request_health_trace: Option<&str>,
 ) -> Result<ProxyResponse, ProxyError> {
     if is_socks_proxy || !preserve_exact_header_case {
         log::debug!(
@@ -8949,11 +9328,12 @@ async fn send_forwarder_upstream_request_inner(
             request = request.header(key, value);
         }
         let send = async {
-            request
-                .body(body_bytes)
-                .send()
-                .await
-                .map_err(map_reqwest_send_error)
+            let body_len = body_bytes.len();
+            let request = request.body(body_bytes);
+            if let Some(trace) = request_health_trace {
+                super::request_health::runtime::dispatched(trace, body_len);
+            }
+            request.send().await.map_err(map_reqwest_send_error)
         };
         let send_result = if request_is_streaming {
             let header_timeout = if streaming_first_byte_timeout.is_zero() {
@@ -8980,13 +9360,20 @@ async fn send_forwarder_upstream_request_inner(
         } else {
             send.await
         };
-        return send_result.map(ProxyResponse::Reqwest);
+        return send_result.map(ProxyResponse::Reqwest).inspect(|response| {
+            if let Some(trace) = request_health_trace {
+                super::request_health::runtime::upstream_status(trace, response.status().as_u16());
+            }
+        });
     }
 
     let uri: http::Uri = url.parse().map_err(|e| {
         ProxyError::ForwardFailed(format!("Invalid upstream URL ({target_for_log}): {e}"))
     })?;
-    super::hyper_client::send_request(
+    let body_len = body_bytes.len();
+    let on_dispatch = request_health_trace
+        .map(|trace| || super::request_health::runtime::dispatched(trace, body_len));
+    super::hyper_client::send_request_observed(
         uri,
         &target_for_log,
         method,
@@ -8995,18 +9382,65 @@ async fn send_forwarder_upstream_request_inner(
         body_bytes,
         timeout,
         upstream_proxy_url,
+        on_dispatch
+            .as_ref()
+            .map(|callback| callback as &(dyn Fn() + Send + Sync)),
     )
     .await
+    .inspect(|response| {
+        if let Some(trace) = request_health_trace {
+            super::request_health::runtime::upstream_status(trace, response.status().as_u16());
+        }
+    })
 }
 
-/// 对“还没有收到上游 HTTP 状态”的传输失败做有界重试。
-///
-/// 默认只重试 `ForwardFailed`（连接失败、请求构造失败、hyper/reqwest 发送阶段失败）。
-/// `ResponsePending` 永远不重试：此处尚未取得上游响应头，但上游是否处理请求仍未确认。
-/// 每个 attempt 都重新执行传入的发送闭包，因此重试使用的是同一份已经转换好的 headers/body。
-async fn send_upstream_request_with_transport_retry<F, Fut>(
+fn observe_codex_provider_cooldown(
+    cooldown: Option<&CodexProviderCooldown>,
+    response: &ProxyResponse,
+) {
+    let Some(cooldown) = cooldown else {
+        return;
+    };
+    if response.status() != StatusCode::TOO_MANY_REQUESTS {
+        return;
+    }
+    if let Some(delay) = parse_retry_after_delay(response.headers()) {
+        cooldown.extend(delay);
+    }
+}
+
+// Honor and observe the same deadline for late sends, including reconnects.
+async fn send_with_codex_provider_cooldown<F, Fut>(
+    cooldown: Option<&CodexProviderCooldown>,
+    admission: Option<&Arc<CodexAdmissionRetryHandle>>,
+    send: F,
+) -> Result<ProxyResponse, ProxyError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<ProxyResponse, ProxyError>>,
+{
+    if let Some(cooldown) = cooldown {
+        cooldown.wait().await;
+    }
+    let response = match send().await {
+        Ok(response) => response,
+        Err(error) => {
+            if is_dns_resolution_failure(&error) {
+                if let Some(admission) = admission {
+                    admission.note_dns_resolution_failure();
+                }
+            }
+            return Err(error);
+        }
+    };
+    observe_codex_provider_cooldown(cooldown, &response);
+    Ok(response)
+}
+
+async fn send_upstream_request_with_transport_retry_admission<F, Fut>(
     app_tag: &str,
     transport_retry_enabled: bool,
+    admission_retry: Option<Arc<CodexAdmissionRetryHandle>>,
     mut send: F,
 ) -> Result<ProxyResponse, ProxyError>
 where
@@ -9015,8 +9449,27 @@ where
 {
     let mut attempt = 0usize;
     loop {
-        match send().await {
-            Ok(response) => return Ok(response),
+        if let Some(admission_retry) = &admission_retry {
+            admission_retry.reacquire_before_send().await?;
+        }
+        let send_result = send().await;
+        if let Err(error) = &send_result {
+            if is_dns_resolution_failure(error) {
+                if let Some(admission_retry) = &admission_retry {
+                    admission_retry.note_dns_resolution_failure();
+                }
+            }
+        }
+        match send_result {
+            Ok(response) => {
+                if let Some(admission_retry) = &admission_retry {
+                    observe_codex_provider_cooldown(
+                        admission_retry.cooldown.get().map(Arc::as_ref),
+                        &response,
+                    );
+                }
+                return Ok(response);
+            }
             Err(error) if transport_retry_enabled && attempt < UPSTREAM_TRANSPORT_RETRY_LIMIT => {
                 if !matches!(error, ProxyError::ForwardFailed(_)) {
                     return Err(error);
@@ -9028,6 +9481,9 @@ where
                     UPSTREAM_TRANSPORT_RETRY_LIMIT,
                     backoff.as_millis()
                 );
+                if let Some(admission_retry) = &admission_retry {
+                    admission_retry.release_for_retry().await;
+                }
                 tokio::time::sleep(backoff).await;
                 retries::record(RetryEvent::TransportRetry);
                 attempt += 1;
@@ -9035,6 +9491,32 @@ where
             Err(error) => return Err(error),
         }
     }
+}
+
+fn is_dns_resolution_failure(error: &ProxyError) -> bool {
+    let ProxyError::ForwardFailed(detail) = error else {
+        return false;
+    };
+    is_dns_resolution_detail(detail)
+}
+
+#[cfg(test)]
+async fn send_upstream_request_with_transport_retry<F, Fut>(
+    app_tag: &str,
+    transport_retry_enabled: bool,
+    send: F,
+) -> Result<ProxyResponse, ProxyError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<ProxyResponse, ProxyError>>,
+{
+    send_upstream_request_with_transport_retry_admission(
+        app_tag,
+        transport_retry_enabled,
+        None,
+        send,
+    )
+    .await
 }
 
 fn effective_codex_capacity_retry_enabled(configured: bool, stream_retry_budget: u32) -> bool {
@@ -9060,6 +9542,7 @@ where
         || CodexCapacityRetryPolicy {
             enabled: capacity_retry_enabled,
             unlimited: false,
+            max_wait: Duration::ZERO,
         },
         send,
     )
@@ -9069,6 +9552,32 @@ where
 struct CodexCapacityRetryPolicy {
     enabled: bool,
     unlimited: bool,
+    max_wait: Duration,
+}
+
+#[cfg(test)]
+async fn send_codex_request_with_credential_retry<F, Fut>(
+    app_tag: &str,
+    traffic_policy: super::codex_traffic_policy::ResolvedCodexTrafficPolicy,
+    capacity_retry_policy: impl Fn() -> CodexCapacityRetryPolicy,
+    request_headers: &mut http::HeaderMap,
+    credential_failover: Option<&mut CodexCredentialFailover<'_>>,
+    send: F,
+) -> Result<ProxyResponse, ProxyError>
+where
+    F: FnMut(http::HeaderMap) -> Fut,
+    Fut: std::future::Future<Output = Result<ProxyResponse, ProxyError>>,
+{
+    send_codex_request_with_credential_retry_admission(
+        app_tag,
+        traffic_policy,
+        capacity_retry_policy,
+        request_headers,
+        credential_failover,
+        None,
+        send,
+    )
+    .await
 }
 
 /// Retry explicit upstream rejections, never an ambiguous `ResponsePending`.
@@ -9084,44 +9593,48 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<ProxyResponse, ProxyError>>,
 {
-    send_codex_request_with_credential_retry(
+    send_codex_request_with_credential_retry_admission(
         app_tag,
         traffic_policy,
         capacity_retry_policy,
         &mut http::HeaderMap::new(),
+        None,
         None,
         |_| send(),
     )
     .await
 }
 
-async fn send_codex_request_with_credential_retry<F, Fut>(
+async fn send_codex_request_with_credential_retry_admission<F, Fut>(
     app_tag: &str,
     traffic_policy: super::codex_traffic_policy::ResolvedCodexTrafficPolicy,
     capacity_retry_policy: impl Fn() -> CodexCapacityRetryPolicy,
     request_headers: &mut http::HeaderMap,
     mut credential_failover: Option<&mut CodexCredentialFailover<'_>>,
+    admission_retry: Option<Arc<CodexAdmissionRetryHandle>>,
     mut send: F,
 ) -> Result<ProxyResponse, ProxyError>
 where
     F: FnMut(http::HeaderMap) -> Fut,
     Fut: std::future::Future<Output = Result<ProxyResponse, ProxyError>>,
 {
+    use super::providers::streaming_retry::{
+        capacity_error_requires_long_wait, is_capacity_error_payload,
+        is_gateway_capacity_pressure_payload, is_retryable_usage_limit_payload,
+    };
+
     let mut retry_count = 0usize;
     let mut total_delay = Duration::ZERO;
     let mut capacity_long_wait_mode = false;
     let mut admission_retry_count = 0usize;
 
     loop {
+        if let Some(admission_retry) = &admission_retry {
+            admission_retry.reacquire_before_send().await?;
+        }
         let response = send(request_headers.clone()).await?;
         let status = response.status();
-        let capacity_status = matches!(
-            status,
-            http::StatusCode::TOO_MANY_REQUESTS
-                | http::StatusCode::BAD_GATEWAY
-                | http::StatusCode::SERVICE_UNAVAILABLE
-                | http::StatusCode::GATEWAY_TIMEOUT
-        );
+        let capacity_status = status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
         let credential_status = matches!(
             status,
             StatusCode::UNAUTHORIZED
@@ -9140,20 +9653,35 @@ where
         let body = read_upstream_error_bytes(response).await?;
         let body_text = body.text();
         let terminal_payload = body_text.map(terminal_error_payload);
-        if let Some(error) = terminal_payload.as_ref().and_then(|payload| {
-            terminal_outcome_forward_error_with_status("error", payload, Some(status))
-        }) {
+        if let Some(error) = terminal_payload
+            .as_ref()
+            .and_then(|payload| codex_error_outcome(payload, Some(status)))
+        {
             return Err(error);
         }
         let retry_policy = capacity_retry_policy();
         let allows_temporary_usage_retry = (retry_policy.enabled
             || (credential_status && status == StatusCode::TOO_MANY_REQUESTS))
-            && body_text
-                .is_some_and(super::providers::streaming_retry::is_retryable_usage_limit_body);
+            && terminal_payload
+                .as_ref()
+                .is_some_and(is_retryable_usage_limit_payload);
         let temporary_usage_limit = retry_policy.enabled && allows_temporary_usage_retry;
         let terminal_code = terminal_payload.as_ref().and_then(|payload| {
             super::providers::codex_terminal::terminal_error_code("response.failed", payload)
         });
+        let gateway_capacity_pressure = terminal_payload
+            .as_ref()
+            .is_some_and(is_gateway_capacity_pressure_payload);
+        if gateway_capacity_pressure {
+            if let Some(admission_retry) = &admission_retry {
+                admission_retry.note_provider_capacity_limit().await;
+            }
+            return Ok(rebuild_consumed_error_response(
+                status,
+                &mut response_headers,
+                body,
+            ));
+        }
         // A transient 429 belongs to the existing backoff policy. Explicit
         // quota exhaustion is an admission failure for this credential.
         if let Some(failover) = credential_failover.as_mut().filter(|_| {
@@ -9189,21 +9717,29 @@ where
             ));
         }
 
+        let capacity_payload = terminal_payload
+            .as_ref()
+            .filter(|payload| is_capacity_error_payload(payload, Some(status)));
+
         if status == http::StatusCode::SERVICE_UNAVAILABLE
             && traffic_policy.rejection_retry_mode
                 == crate::provider::CodexRejectionRetryMode::OpencodeEndpointUnavailable
             && is_retryable_opencode_admission_503(body_text)
         {
-            if admission_retry_count < traffic_policy.rejection_max_retries {
+            if admission_retry_count < traffic_policy.rejection_max_retries
+                && retry_after.is_none_or(|delay| delay <= traffic_policy.rejection_max_delay)
+            {
                 let delay = retry_after
-                    .unwrap_or_else(|| traffic_policy.rejection_backoff(admission_retry_count))
-                    .min(traffic_policy.rejection_max_delay);
+                    .unwrap_or_else(|| traffic_policy.rejection_backoff(admission_retry_count));
                 log::warn!(
                     "[{app_tag}] recognized OpenCode endpoint-unavailable rejection; replaying Codex request {}/{} after {}ms",
                     admission_retry_count + 1,
                     traffic_policy.rejection_max_retries,
                     delay.as_millis()
                 );
+                if let Some(admission_retry) = &admission_retry {
+                    admission_retry.release_for_retry().await;
+                }
                 tokio::time::sleep(delay).await;
                 admission_retry_count += 1;
                 continue;
@@ -9214,14 +9750,8 @@ where
                 body,
             ));
         }
-        let capacity =
-            super::providers::streaming_retry::is_capacity_error_response(status, body_text);
-
-        if capacity {
-            capacity_long_wait_mode |=
-                super::providers::streaming_retry::capacity_error_body_requires_long_wait(
-                    body_text,
-                );
+        if let Some(payload) = capacity_payload {
+            capacity_long_wait_mode |= capacity_error_requires_long_wait(payload);
             let bounded_retry_limit =
                 super::providers::streaming_retry::STREAM_MAX_RETRIES as usize;
             if !retry_policy.enabled
@@ -9233,38 +9763,44 @@ where
                     body,
                 ));
             }
-            let capacity_delay = super::providers::streaming_retry::capacity_retry_delay(
-                (retry_count.min(bounded_retry_limit) + 1) as u32,
-            );
-            let requested_delay = retry_after.unwrap_or_else(|| {
-                if capacity_long_wait_mode {
-                    capacity_delay
-                } else {
-                    codex_rate_limit_backoff(retry_count)
-                }
-            });
-            let total_delay_budget = if capacity_long_wait_mode {
-                super::providers::streaming_retry::CAPACITY_RETRY_LONG_TOTAL_DELAY_BUDGET
+            let (backoff, mut single_wait_limit, total_delay_budget) = if capacity_long_wait_mode {
+                let backoff = super::providers::streaming_retry::capacity_retry_delay(
+                    (retry_count.min(bounded_retry_limit) + 1) as u32,
+                );
+                (
+                    backoff,
+                    backoff,
+                    super::providers::streaming_retry::CAPACITY_RETRY_LONG_TOTAL_DELAY_BUDGET,
+                )
             } else {
-                CODEX_RATE_LIMIT_TOTAL_DELAY_BUDGET
+                (
+                    codex_rate_limit_backoff(retry_count),
+                    CODEX_RATE_LIMIT_MAX_SINGLE_DELAY,
+                    CODEX_RATE_LIMIT_TOTAL_DELAY_BUDGET,
+                )
             };
+            if !retry_policy.max_wait.is_zero() {
+                single_wait_limit = single_wait_limit.min(retry_policy.max_wait);
+            }
             let remaining_budget = total_delay_budget.saturating_sub(total_delay);
-            if !retry_policy.unlimited && remaining_budget.is_zero() {
+            let wait_limit = if retry_policy.unlimited {
+                single_wait_limit
+            } else {
+                single_wait_limit.min(remaining_budget)
+            };
+            // An explicit Retry-After is the earliest time the provider permits a replay.
+            if wait_limit.is_zero() || retry_after.is_some_and(|delay| delay > wait_limit) {
                 return Ok(rebuild_consumed_error_response(
                     status,
                     &mut response_headers,
                     body,
                 ));
             }
-            let delay = requested_delay.min(if capacity_long_wait_mode {
-                capacity_delay
-            } else {
-                CODEX_RATE_LIMIT_MAX_SINGLE_DELAY
-            });
+            let delay = retry_after.unwrap_or(backoff).min(wait_limit);
             let delay = if retry_policy.unlimited {
                 delay.max(super::providers::streaming_retry::UNLIMITED_RETRY_MIN_DELAY)
             } else {
-                delay.min(remaining_budget)
+                delay
             };
             let next_retry_count = retry_count.saturating_add(1);
             log::warn!(
@@ -9275,6 +9811,9 @@ where
                 retry_policy.unlimited,
                 capacity_long_wait_mode,
             );
+            if let Some(admission_retry) = &admission_retry {
+                admission_retry.release_for_retry().await;
+            }
             tokio::time::sleep(delay).await;
             let next_total_delay = total_delay.saturating_add(delay);
             // Recheck the live mode during backoff before dispatching again.
@@ -9311,18 +9850,18 @@ where
             ));
         }
 
-        let requested_delay = retry_after.unwrap_or_else(|| codex_rate_limit_backoff(retry_count));
         let remaining_budget = CODEX_RATE_LIMIT_TOTAL_DELAY_BUDGET.saturating_sub(total_delay);
-        if remaining_budget.is_zero() {
+        let wait_limit = CODEX_RATE_LIMIT_MAX_SINGLE_DELAY.min(remaining_budget);
+        if wait_limit.is_zero() || retry_after.is_some_and(|delay| delay > wait_limit) {
             return Ok(rebuild_consumed_error_response(
                 http::StatusCode::TOO_MANY_REQUESTS,
                 &mut response_headers,
                 body,
             ));
         }
-        let delay = requested_delay
-            .min(CODEX_RATE_LIMIT_MAX_SINGLE_DELAY)
-            .min(remaining_budget);
+        let delay = retry_after
+            .unwrap_or_else(|| codex_rate_limit_backoff(retry_count))
+            .min(wait_limit);
         log::warn!(
             "[{app_tag}] 上游明确返回 HTTP 429，CCSM 将重发同一 Codex 请求 {}/{}（等待 {}ms，Retry-After={}）",
             retry_count + 1,
@@ -9332,6 +9871,9 @@ where
                 .map(|value| format!("{}ms", value.as_millis()))
                 .unwrap_or_else(|| "missing".to_string())
         );
+        if let Some(admission_retry) = &admission_retry {
+            admission_retry.release_for_retry().await;
+        }
         tokio::time::sleep(delay).await;
         total_delay += delay;
         retry_count += 1;
@@ -9354,6 +9896,11 @@ pub(crate) fn parse_retry_after_delay(headers: &http::HeaderMap) -> Option<Durat
         .trim();
     if let Ok(seconds) = value.parse::<u64>() {
         return Some(Duration::from_secs(seconds));
+    }
+    // An all-digit delta that overflows u64 is still a valid positive wait.
+    // Treat it as effectively infinite rather than dropping the replay floor.
+    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Some(Duration::MAX);
     }
 
     let retry_at = chrono::DateTime::parse_from_rfc2822(value)
@@ -10318,16 +10865,29 @@ fn should_project_codex_agent_messages_for_provider(
         && !super::providers::is_codex_official_provider(provider)
 }
 
+#[cfg(test)]
 fn project_codex_agent_messages_for_effective_provider(
     app_type: &AppType,
     provider: &Provider,
     endpoint: &str,
     body: &mut Value,
 ) -> Result<usize, ProxyError> {
+    project_codex_agent_messages_with_stats_for_effective_provider(
+        app_type, provider, endpoint, body,
+    )
+    .map(|stats| stats.projected)
+}
+
+fn project_codex_agent_messages_with_stats_for_effective_provider(
+    app_type: &AppType,
+    provider: &Provider,
+    endpoint: &str,
+    body: &mut Value,
+) -> Result<super::providers::codex_multi_agent::AgentProjectionStats, ProxyError> {
     if !should_project_codex_agent_messages_for_provider(app_type, provider, endpoint) {
-        return Ok(0);
+        return Ok(Default::default());
     }
-    super::providers::codex_multi_agent::project_codex_agent_messages_for_third_party(
+    super::providers::codex_multi_agent::project_codex_agent_messages_with_stats(
         body,
         super::providers::codex_multirouter_needs_plaintext_v2_collaboration(provider),
     )

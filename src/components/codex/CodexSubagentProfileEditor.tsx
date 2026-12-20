@@ -21,6 +21,8 @@ import { cn } from "@/lib/utils";
 import { readCodexCatalogSettings } from "@/lib/codexCatalogSchema";
 import { refreshCodexProviderWriteViews } from "@/lib/query/orchestration";
 import {
+  isExplicitSubagentReasoningEffort,
+  isSubagentReasoningPolicy,
   normalizeUnavailableFixedReasoningPolicies,
   SUBAGENT_FIXED_REASONING_EFFORTS,
 } from "@/lib/codexSubagentReasoningPolicy";
@@ -30,7 +32,7 @@ import {
   type CodexSubagentV2MutationProvider,
   type CodexSubagentV2ReconcileAction,
 } from "@/lib/api/codexSubagentV2";
-import type { Provider } from "@/types";
+import type { CodexSubagentReasoningEffort, Provider } from "@/types";
 import {
   createDefaultCodexSubagentV2Config,
   type CodexSubagentExplicitReasoningEffort,
@@ -71,15 +73,6 @@ const PROFILE_FILTERS: Array<{ value: ProfileFilter; label: string }> = [
   { value: "all", label: "All" },
 ];
 
-const EXPLICIT_REASONING_EFFORTS = new Set([
-  "minimal",
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "max",
-  "ultra",
-]);
 const TASK_STRENGTH_VALUES = new Set<string>(
   TASK_STRENGTHS.map(({ value }) => value),
 );
@@ -179,27 +172,7 @@ function isUsableProfile(value: unknown): value is CodexSubagentV2Profile {
   )) {
     return false;
   }
-  if (
-    !isRecord(value.reasoning) ||
-    typeof value.reasoning.policy !== "string"
-  ) {
-    return false;
-  }
-  const reasoning = value.reasoning;
-  const policy = reasoning.policy as string;
-  if (policy === "fixed") {
-    if (
-      typeof reasoning.effort !== "string" ||
-      !EXPLICIT_REASONING_EFFORTS.has(reasoning.effort)
-    ) {
-      return false;
-    }
-  } else if (
-    !["delegated", "model_default", "disabled"].includes(policy) ||
-    reasoning.effort !== undefined
-  ) {
-    return false;
-  }
+  if (!isSubagentReasoningPolicy(value.reasoning)) return false;
   if (value.overrides === undefined) return true;
   if (!isRecord(value.overrides)) return false;
   const overrides = value.overrides;
@@ -266,8 +239,7 @@ function readPersistedConfig(provider: Provider): CodexSubagentV2Config | null {
       typeof legacyEffort !== "string" ||
       !["auto", "low", "medium", "high", "xhigh"].includes(legacyEffort) ||
       (overrideEffort !== undefined &&
-        (typeof overrideEffort !== "string" ||
-          !EXPLICIT_REASONING_EFFORTS.has(overrideEffort)))
+        !isExplicitSubagentReasoningEffort(overrideEffort))
     ) {
       profiles[key] = rawProfile;
       continue;
@@ -464,8 +436,10 @@ export function CodexSubagentProfileEditor({
   onPersisted,
   mutationCoordinator,
   mutationDisabled = false,
+  planEffort,
 }: {
   provider: Provider;
+  planEffort?: CodexSubagentReasoningEffort | "invalid";
   modelCatalog?: unknown;
   onPersisted?: (provider: Provider) => void;
   mutationCoordinator?: SubagentMutationCoordinator;
@@ -1275,7 +1249,7 @@ export function CodexSubagentProfileEditor({
       t("codexSubagentReasoning.bulkMaxApplied", {
         count: supportedKeys.size,
         defaultValue:
-          "Selected max for supported profiles ({{count}}). Save to apply.",
+          "Selected Max for supported profiles ({{count}}). Save to keep these settings.",
       }),
     );
   }
@@ -1372,7 +1346,7 @@ export function CodexSubagentProfileEditor({
                 {reasoningCapabilitiesReady
                   ? t("codexSubagentReasoning.bulkMaxHint", {
                       defaultValue:
-                        "Only models that advertise max are changed. Other profiles stay unchanged. Save to apply.",
+                        "Only profiles that support Max change. The plan effort still takes priority where supported.",
                     })
                   : t("codexSubagentReasoning.bulkMaxChecking", {
                       defaultValue: "Checking current model capabilities…",
@@ -1549,6 +1523,17 @@ export function CodexSubagentProfileEditor({
                 const status = statusByProfileKey.get(profileKey);
                 const reasoningCapability =
                   reasoningCapabilityByProfileKey.get(profileKey);
+                const appliedPlanEffort =
+                  planEffort &&
+                  planEffort !== "invalid" &&
+                  planEffort !== "profile" &&
+                  planEffort !== "none" &&
+                  reasoningCapability?.supportKind === "effort_levels" &&
+                  reasoningCapability.codexSelectableEfforts.includes(
+                    planEffort,
+                  )
+                    ? planEffort
+                    : undefined;
                 const selectableFixedEfforts = (
                   reasoningCapability?.codexSelectableEfforts ?? []
                 ).filter(
@@ -1988,7 +1973,8 @@ export function CodexSubagentProfileEditor({
                             </select>
                           </div>
                         </div>
-                        {profile.reasoning.policy === "delegated" ? (
+                        {!appliedPlanEffort &&
+                        profile.reasoning.policy === "delegated" ? (
                           <p className="text-xs font-medium text-amber-900 dark:text-amber-100">
                             {t("codexSubagentReasoning.delegatedWarning", {
                               defaultValue:
@@ -1998,6 +1984,7 @@ export function CodexSubagentProfileEditor({
                         ) : null}
                         <ReasoningCapabilitySummary
                           capability={reasoningCapability}
+                          planEffort={appliedPlanEffort}
                           policy={profile.reasoning}
                         />
                       </section>
@@ -2290,9 +2277,11 @@ export function CodexSubagentProfileEditor({
 
 function ReasoningCapabilitySummary({
   capability,
+  planEffort,
   policy,
 }: {
   capability?: CodexSubagentReasoningCapability;
+  planEffort?: CodexSubagentExplicitReasoningEffort;
   policy: CodexSubagentV2Profile["reasoning"];
 }) {
   const { t } = useTranslation();
@@ -2315,7 +2304,10 @@ function ReasoningCapabilitySummary({
       : policy.policy === "model_default"
         ? `Fixed to the model’s current default ${capability.providerDefaultEffort ?? "Undeclared"}`
         : policy.policy === "fixed"
-          ? `Fixed at ${policy.effort}; the parent agent cannot override it`
+          ? t("codexSubagentReasoning.fixedProfile", {
+              effort: policy.effort,
+              defaultValue: "The profile requests {{effort}}.",
+            })
           : "Reasoning disabled; the upstream uses the provider’s confirmed disabled semantics";
   const ultraEnabled = capability.codexUltraOrchestrationEnabled;
   const ultraProviderEffort =
@@ -2352,6 +2344,22 @@ function ReasoningCapabilitySummary({
           Codex Ultra orchestration in the model’s reasoning capabilities.
         </p>
       )}
+      {planEffort ? (
+        <>
+          <p className="font-medium">
+            {t("codexSubagentReasoning.planOverride", {
+              effort: planEffort,
+              defaultValue:
+                "The plan applies {{effort}} to this model. The profile policy is preserved.",
+            })}
+          </p>
+          <p>
+            {t("codexSubagentReasoning.withoutOverride", {
+              defaultValue: "When the plan uses profile settings",
+            })}
+          </p>
+        </>
+      ) : null}
       <p className="font-medium">{behavior}</p>
       {capability.supportKind === "unknown" ? (
         <p className="font-medium text-rose-700 dark:text-rose-300">

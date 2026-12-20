@@ -10,6 +10,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
+use crate::codex_subagent_concurrency::{self, DEFAULT_MAX_CONCURRENT_THREADS};
 use crate::error::AppError;
 
 const HYGIENE_BEGIN: &str = "[CCSWITCHMULTI_STORAGE_HYGIENE_BEGIN]";
@@ -19,8 +20,6 @@ const HYGIENE_END: &str = "[CCSWITCHMULTI_STORAGE_HYGIENE_END]";
 // policy and remove it when the user turns the option off.
 const LEGACY_HYGIENE_BEGIN: &str = "[CLEANUP_AND_STORAGE_POLICY_BEGIN]";
 const LEGACY_HYGIENE_END: &str = "[CLEANUP_AND_STORAGE_POLICY_END]";
-const THREADS_WHEN_ON: i64 = 6;
-const THREADS_RESTORED: i64 = 6;
 
 // Attributed to the bounded cache cleanup performed before this option
 // existed. Seeding the baseline keeps that reclaimed space visible instead of
@@ -127,14 +126,29 @@ pub fn project_agents_md(existing: &str, enabled: bool) -> Option<String> {
     Some(projected)
 }
 
-fn apply_agents_file(codex_home: &Path, enabled: bool) -> Result<(), AppError> {
-    let path = codex_home.join("AGENTS.md");
-    let existing = fs::read_to_string(&path).unwrap_or_default();
-    match project_agents_md(&existing, enabled) {
-        Some(text) => fs::write(&path, text).map_err(|error| {
+fn read_optional_text(path: &Path) -> Result<Option<String>, AppError> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(AppError::io(path, error)),
+    }
+}
+
+fn apply_hygiene_files(enabled: bool) -> Result<(), AppError> {
+    let config_path = crate::codex_config::get_codex_config_path();
+    let agents_path = config_path.with_file_name("AGENTS.md");
+    // Finish both reads and projections before changing either user file.
+    let config = read_optional_text(&config_path)?.unwrap_or_default();
+    let existing = read_optional_text(&agents_path)?;
+    let projected = project_config_text(&config, enabled)?;
+    let agents = project_agents_md(existing.as_deref().unwrap_or_default(), enabled);
+
+    crate::codex_config::write_codex_live_config_atomic(Some(&projected))?;
+    match agents {
+        Some(text) => fs::write(&agents_path, text).map_err(|error| {
             AppError::Message(format!("Failed to write Codex AGENTS.md: {error}"))
         }),
-        None if path.exists() => fs::remove_file(&path).map_err(|error| {
+        None if existing.is_some() => fs::remove_file(&agents_path).map_err(|error| {
             AppError::Message(format!("Failed to remove Codex AGENTS.md: {error}"))
         }),
         None => Ok(()),
@@ -174,24 +188,8 @@ pub fn project_config_text(config_text: &str, enabled: bool) -> Result<String, A
         doc["agents"] = toml_edit::table();
     }
     if let Some(agents) = doc.get_mut("agents").and_then(|item| item.as_table_mut()) {
-        let current = agents
-            .get("max_concurrent_threads_per_session")
-            .and_then(|value| value.as_integer())
-            .or_else(|| {
-                agents
-                    .get("max_threads")
-                    .and_then(|value| value.as_integer())
-            })
-            .unwrap_or(THREADS_RESTORED);
-        agents.remove("max_threads");
-        let threads = if enabled {
-            THREADS_WHEN_ON.min(current)
-        } else if current <= THREADS_WHEN_ON {
-            THREADS_RESTORED
-        } else {
-            current
-        };
-        agents["max_concurrent_threads_per_session"] = toml_edit::value(threads);
+        let cap = enabled.then_some(DEFAULT_MAX_CONCURRENT_THREADS);
+        codex_subagent_concurrency::project_threads(agents, cap);
     }
 
     if projected.is_empty() {
@@ -238,11 +236,9 @@ fn collect_bytes(paths: &[&Path]) -> u64 {
 }
 
 fn config_thread_count(config_text: &str) -> Option<i64> {
-    let doc = config_text.parse::<toml_edit::DocumentMut>().ok()?;
-    doc.get("agents")
-        .and_then(|item| item.as_table())
-        .and_then(|agents| agents.get("max_concurrent_threads_per_session"))
-        .and_then(|value| value.as_integer())
+    codex_subagent_concurrency::read_config_text(config_text)
+        .ok()?
+        .configured
 }
 
 fn current_status() -> Result<StorageHygieneStatus, AppError> {
@@ -286,7 +282,8 @@ fn current_status() -> Result<StorageHygieneStatus, AppError> {
         .saturating_add(visualizations_bytes)
         .saturating_add(caches_bytes);
 
-    let config_text = crate::codex_config::read_codex_config_text().unwrap_or_default();
+    let config_text =
+        read_optional_text(&crate::codex_config::get_codex_config_path())?.unwrap_or_default();
     let agent_threads = config_thread_count(&config_text);
     let policy_applied = has_hygiene_policy(&config_text);
     let baseline_bytes = preference.baseline_bytes.or_else(|| {
@@ -335,21 +332,15 @@ pub async fn set_codex_storage_hygiene_enabled(
             .baseline_bytes;
         let baseline = if enabled {
             let current = current_status()
-                .map(|status| status.total_bytes)
-                .unwrap_or(0);
+                .map_err(|error| error.to_string())?
+                .total_bytes;
             Some(
                 previous_baseline.unwrap_or_else(|| current.saturating_add(LEGACY_RECLAIMED_BYTES)),
             )
         } else {
             previous_baseline
         };
-        let codex_home = crate::codex_config::get_codex_config_dir();
-        let config_text = crate::codex_config::read_codex_config_text().unwrap_or_default();
-        let projected =
-            project_config_text(&config_text, enabled).map_err(|error| error.to_string())?;
-        crate::codex_config::write_codex_live_config_atomic(Some(&projected))
-            .map_err(|error| error.to_string())?;
-        apply_agents_file(&codex_home, enabled).map_err(|error| error.to_string())?;
+        apply_hygiene_files(enabled).map_err(|error| error.to_string())?;
         let enabled_at = enabled.then(|| chrono::Utc::now().to_rfc3339());
         crate::settings::mutate_settings(|settings| {
             settings.codex_storage_hygiene.enabled = enabled;
@@ -370,23 +361,101 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::serial]
+    fn invalid_utf8_in_either_file_aborts_both_hygiene_writes() {
+        let home = crate::config::TestHomeGuard::new();
+        let codex = home.path().join(".codex");
+        fs::create_dir_all(&codex).unwrap();
+        let config = codex.join("config.toml");
+        let agents = codex.join("AGENTS.md");
+        assert_eq!(crate::codex_config::get_codex_config_path(), config);
+
+        for enabled in [true, false] {
+            for invalid in [&config, &agents] {
+                fs::write(&config, "model = \"test\"\n").unwrap();
+                fs::write(&agents, "# My rules\n").unwrap();
+                fs::write(invalid, b"user content\xff").unwrap();
+                let config_before = fs::read(&config).unwrap();
+                let agents_before = fs::read(&agents).unwrap();
+
+                let AppError::Io { path, source } = apply_hygiene_files(enabled).unwrap_err()
+                else {
+                    panic!("expected a file read error");
+                };
+                assert_eq!(Path::new(&path), invalid);
+                assert_eq!(source.kind(), std::io::ErrorKind::InvalidData);
+                assert_eq!(fs::read(&config).unwrap(), config_before);
+                assert_eq!(fs::read(&agents).unwrap(), agents_before);
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn enabling_hygiene_creates_missing_files() {
+        let home = crate::config::TestHomeGuard::new();
+        let codex = home.path().join(".codex");
+        let config = codex.join("config.toml");
+        let agents = codex.join("AGENTS.md");
+        assert_eq!(crate::codex_config::get_codex_config_path(), config);
+        assert!(!config.exists() && !agents.exists());
+
+        apply_hygiene_files(true).unwrap();
+        assert!(has_hygiene_policy(&fs::read_to_string(config).unwrap()));
+        assert!(fs::read_to_string(agents).unwrap().contains(AGENTS_BEGIN));
+    }
+
+    #[test]
     fn enabling_writes_bounded_policy_and_thread_cap() {
         let input = "model = \"test\"\n\n[agents]\nmax_concurrent_threads_per_session = 10\n";
         let output = project_config_text(input, true).expect("projection succeeds");
         assert!(output.contains(HYGIENE_BEGIN));
         assert!(output.contains("fork_turns=none"));
-        assert!(output.contains("max_concurrent_threads_per_session = 6"));
+        assert!(output.contains("max_concurrent_threads_per_session = 2"));
         assert!(output.parse::<toml_edit::DocumentMut>().is_ok());
     }
 
     #[test]
     fn disabling_removes_only_the_managed_block() {
-        let input = "developer_instructions = \"user rules\"\n[agents]\nmax_concurrent_threads_per_session = 6\n";
+        let input = "developer_instructions = \"user rules\"\n[agents]\nmax_concurrent_threads_per_session = 2\n";
         let enabled = project_config_text(input, true).expect("enable succeeds");
         let disabled = project_config_text(&enabled, false).expect("disable succeeds");
         assert!(!disabled.contains(HYGIENE_BEGIN));
         assert!(disabled.contains("user rules"));
-        assert!(config_thread_count(&disabled).is_some_and(|threads| threads == 6));
+        assert!(config_thread_count(&disabled).is_some_and(|threads| threads == 2));
+    }
+
+    #[test]
+    fn toggling_hygiene_preserves_a_stricter_thread_limit() {
+        for key in ["max_concurrent_threads_per_session", "max_threads"] {
+            let input = format!("[agents]\n{key} = 1\n");
+            assert_eq!(config_thread_count(&input), Some(1));
+            let enabled = project_config_text(&input, true).unwrap();
+            assert_eq!(config_thread_count(&enabled), Some(1));
+            let disabled = project_config_text(&enabled, false).unwrap();
+            assert_eq!(config_thread_count(&disabled), Some(1));
+            assert!(!disabled.contains("max_threads"));
+        }
+    }
+
+    #[test]
+    fn hygiene_and_switch_repair_preserve_supported_limits_and_depth() {
+        for key in ["max_concurrent_threads_per_session", "max_threads"] {
+            for threads in 1..=codex_subagent_concurrency::MAX_CONCURRENT_THREADS {
+                let input = format!("[agents]\n{key} = {threads}\nmax_depth = 1\n");
+                let enabled = project_config_text(&input, true).unwrap();
+                let repaired =
+                    crate::codex_config::repair_codex_live_config_text_for_force_switch(&enabled)
+                        .unwrap();
+                let disabled = project_config_text(&repaired.config_text, false).unwrap();
+                for text in [&enabled, &repaired.config_text, &disabled] {
+                    assert_eq!(config_thread_count(text), Some(threads));
+                    assert!(!text.contains("max_threads"));
+                    let config = text.parse::<toml_edit::DocumentMut>().unwrap();
+                    assert_eq!(config["agents"]["max_depth"].as_integer(), Some(1));
+                }
+            }
+        }
     }
 
     #[test]

@@ -19,6 +19,7 @@ export const MODELS_DEV_SYNC_CONFIG_QUERY_KEY = [
   "models-dev-sync-config",
 ] as const;
 export const MODELS_DEV_STARTUP_SYNC_INTERVAL_MS = 6 * 60 * 60 * 1000;
+export const MODELS_DEV_SYNC_RETRY_INTERVAL_MS = 15 * 60 * 1000;
 
 const errorMessage = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
@@ -54,11 +55,17 @@ async function performModelsDevPricingSync(
         syncedAt: latestState.config.lastSyncAt,
       };
     }
+    const entries = flattenModels(data);
+    const activeModelIds =
+      typeof usageApi.getActivePricingModelIds === "function"
+        ? await usageApi.getActivePricingModelIds().catch(() => [])
+        : [];
     const selectedEntries = resolveModelsDevSelection(
-      flattenModels(data),
+      entries,
       latestState.config,
+      Array.isArray(activeModelIds) ? activeModelIds : [],
     );
-    const pricing = toModelPricing(selectedEntries);
+    const pricing = toModelPricing(selectedEntries, Date.now());
     const changed = pricing.length
       ? await usageApi.updateModelPricingBatch(pricing)
       : 0;
@@ -149,4 +156,69 @@ let startupSync: Promise<ModelsDevSyncResult> | null = null;
 export function syncModelsDevPricingOnStartup(): Promise<ModelsDevSyncResult> {
   startupSync ??= syncModelsDevPricing();
   return startupSync;
+}
+
+/**
+ * Keep automatic pricing current while the renderer remains open. Focus and
+ * online events share the same TTL check, so repeated events do not download
+ * the catalog. A failed attempt gets one bounded retry window and still uses
+ * the normal in-flight coalescing.
+ */
+export function startModelsDevPricingAutoSync(
+  onSuccess?: (result: ModelsDevSyncResult) => void | Promise<void>,
+  onError?: (error: unknown) => void | Promise<void>,
+): () => void {
+  let stopped = false;
+  let timer: number | null = null;
+  let observedSync: Promise<ModelsDevSyncResult> | null = null;
+
+  const run = () => {
+    if (stopped) return;
+    const activeSync = syncModelsDevPricing();
+    if (activeSync === observedSync) return;
+    observedSync = activeSync;
+    void activeSync
+      .then((result) => {
+        if (observedSync === activeSync) observedSync = null;
+        if (stopped) return;
+        if (!result.skipped) {
+          void Promise.resolve(onSuccess?.(result)).catch((error) =>
+            console.warn("[models.dev] Refresh callback failed", error),
+          );
+        }
+        schedule(MODELS_DEV_STARTUP_SYNC_INTERVAL_MS);
+      })
+      .catch((error) => {
+        if (observedSync === activeSync) observedSync = null;
+        void Promise.resolve(onError?.(error)).catch((callbackError) =>
+          console.warn("[models.dev] Error callback failed", callbackError),
+        );
+        if (!stopped) schedule(MODELS_DEV_SYNC_RETRY_INTERVAL_MS);
+      });
+  };
+
+  const schedule = (delay: number) => {
+    if (stopped) return;
+    if (timer !== null) window.clearTimeout(timer);
+    timer = window.setTimeout(() => {
+      timer = null;
+      run();
+    }, delay);
+  };
+
+  const catchup = () => {
+    if (stopped) return;
+    run();
+  };
+
+  window.addEventListener("online", catchup);
+  window.addEventListener("focus", catchup);
+  run();
+
+  return () => {
+    stopped = true;
+    if (timer !== null) window.clearTimeout(timer);
+    window.removeEventListener("online", catchup);
+    window.removeEventListener("focus", catchup);
+  };
 }

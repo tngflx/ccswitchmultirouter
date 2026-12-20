@@ -1,9 +1,9 @@
 {
   "version": 1,
   "source": "https://developers.openai.com/api/reference/resources/responses/methods/create.md",
-  "verified_at": "2026-12-12",
+  "verified_at": "2026-12-15",
   "coverage": "Conservative Responses create field types and selected replay invariants; not a complete API or model capability schema.",
-  "declarations_sha256": "76174c784eecdfd60e682ec32b15d246f47c24bde7dd6d39355db29c89ebb4cb",
+  "declarations_sha256": "b0478a99346a51bc1a8ab9e4a94cfcf7cec13eff923348de6e00ae2f70924b54",
   "top_level_signatures": {
     "access_programs": "optional object { cyber }",
     "background": "optional boolean or null (default: false)",
@@ -2768,7 +2768,7 @@
     "4:\"gpt-3.5-turbo-1106\"",
     "4:\"gpt-3.5-turbo-0125\"",
     "4:\"gpt-3.5-turbo-16k-0613\"",
-    "2:ResponsesOnlyModel = \"o1-pro\" or \"o1-pro-2025-03-19\" or \"o3-pro\" or 27 more",
+    "2:ResponsesOnlyModel = \"o1-pro\" or \"o1-pro-2025-03-19\" or \"o3-pro\" or 28 more",
     "4:\"o1-pro\"",
     "4:\"o1-pro-2025-03-19\"",
     "4:\"o3-pro\"",
@@ -2792,6 +2792,7 @@
     "4:\"gpt-rosalind-research\"",
     "4:\"gpt-6-rosalind\"",
     "4:\"gpt-6.2-astra-law\"",
+    "4:\"gpt-6.3-astra-law\"",
     "4:\"gpt-6-astra-healthcare\"",
     "4:\"gpt-6.1-sol-healthcare\"",
     "4:\"gpt-6.2-astra-healthcare\"",

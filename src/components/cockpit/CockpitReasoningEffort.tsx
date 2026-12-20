@@ -24,6 +24,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { usageApi } from "@/lib/api/usage";
 import type { CockpitEffortCohort, CockpitEffortWindow } from "@/types/proxy";
 import { CockpitBenchmark } from "./CockpitBenchmark";
+import { PaginationControls, usePaginatedItems } from "./Pagination";
 
 const EFFORT_REFRESH_INTERVAL = 60_000;
 const WINDOW_HOURS = [24, 168] as const;
@@ -86,6 +87,7 @@ function EffortTable({ cohort }: { cohort: CockpitEffortCohort }) {
     currency: "USD",
     maximumFractionDigits: 8,
   });
+  const effortPages = usePaginatedItems(cohort.rows, 8);
   const unavailable = (
     <span aria-label={t("cockpitDashboard.metricUnavailable")}>—</span>
   );
@@ -123,7 +125,7 @@ function EffortTable({ cohort }: { cohort: CockpitEffortCohort }) {
           </TableRow>
         </TableHeader>
         <TableBody>
-          {cohort.rows.map((row) => (
+          {effortPages.pageItems.map((row) => (
             <TableRow
               key={JSON.stringify([
                 row.requestedEffort,
@@ -218,6 +220,14 @@ function EffortTable({ cohort }: { cohort: CockpitEffortCohort }) {
           ))}
         </TableBody>
       </Table>
+      <PaginationControls
+        page={effortPages.page}
+        pageCount={effortPages.pageCount}
+        range={effortPages.range}
+        onPrev={effortPages.prev}
+        onNext={effortPages.next}
+        compact
+      />
     </div>
   );
 }
@@ -344,7 +354,9 @@ function LiveEffort({ enabled }: { enabled: boolean }) {
   );
 }
 
-export function CockpitReasoningEffort() {
+export function CockpitReasoningEffort({
+  embedded = false,
+}: { embedded?: boolean } = {}) {
   const { t } = useTranslation();
   const titleId = useId();
   const [tab, setTab] = useState("live");
@@ -353,7 +365,11 @@ export function CockpitReasoningEffort() {
     <Card
       role="region"
       aria-labelledby={titleId}
-      className="h-full min-w-0 border-border shadow-none"
+      className={
+        embedded
+          ? "min-w-0 border-0 shadow-none"
+          : "h-full min-w-0 border-border shadow-none"
+      }
     >
       <CardHeader className="p-4 pr-10">
         <CardTitle

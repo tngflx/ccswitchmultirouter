@@ -240,18 +240,27 @@ test("fixture scenarios are finite and preserve the explicit failure signals", a
     "concurrent_limit",
     "temporary_usage",
     "connection_drop",
+    "explicit_interrupt",
   ]) {
     const context = vm.createContext({
       assert,
-      options: new Map(selected ? [["--scenario", selected]] : []),
+      options: new Map([
+        ...(selected ? [["--scenario", selected]] : []),
+        ...(selected === "explicit_interrupt"
+          ? [["--run-disposable-test", true]]
+          : []),
+      ]),
     });
     const projection = vm.runInContext(
-      `${source.slice(begin, end)}; ({ scenario, error: fixtureScenarios[scenario] })`,
+      `${source.slice(begin, end)}; ({ scenario, error: fixtureScenarios[scenario], scenarioIsExplicitInterrupt })`,
       context,
     );
     assert.equal(projection.scenario, selected || "overload");
-    if (selected === "connection_drop") assert.equal(projection.error, null);
-    else {
+    if (selected === "connection_drop" || selected === "explicit_interrupt") {
+      assert.equal(projection.error, null);
+      if (selected === "explicit_interrupt")
+        assert.equal(projection.scenarioIsExplicitInterrupt, true);
+    } else {
       assert.equal(projection.error.type, "server_error");
       assert.match(projection.error.message, /try again later/);
       if (selected === "concurrent_limit")
@@ -273,6 +282,18 @@ test("fixture scenarios are finite and preserve the explicit failure signals", a
   assert.throws(
     () => vm.runInContext(source.slice(begin, end), invalidContext),
     /Unknown verifier scenario/,
+  );
+  assert.throws(
+    () =>
+      vm.runInNewContext(source.slice(begin, end), {
+        assert,
+        options: new Map([
+          ["--scenario", "explicit_interrupt"],
+          ["--run-disposable-test", true],
+          ["--inject-source-runtime", true],
+        ]),
+      }),
+    /installed-runtime disposable test/,
   );
   assert.ok(source.includes("stream_max_retries: 0"));
 });
@@ -1994,13 +2015,28 @@ test("the actual readiness probe reports the blocked prerequisite without callin
     readCodexContinuationJob: noCall,
     confirmCodexContinuation: noCall,
     commitCodexContinuation: noCall,
+    collectCodexNativeUsageLimitCandidates: noCall,
+    startCodexInterruptedContinuation: noCall,
+    startCodexUsageLimitContinuation: noCall,
   });
+  const stale = {
+    ...healthy(),
+    rendererRuntimeFingerprint: "other-runtime",
+    isCodexContinuationRequestClient: noCall,
+  };
+  const inherited = healthy();
+  delete inherited.isCodexContinuationRequestClient;
+  Object.setPrototypeOf(inherited, {
+    isCodexContinuationRequestClient: noCall,
+  });
+  const accessor = Object.defineProperty(
+    healthy(),
+    "isCodexContinuationRequestClient",
+    { get: noCall },
+  );
   for (const [state, blocker] of [
     [undefined, "renderer_runtime_not_installed"],
-    [
-      { ...healthy(), rendererRuntimeFingerprint: "other-runtime" },
-      "renderer_runtime_fingerprint_mismatch",
-    ],
+    [stale, "renderer_runtime_fingerprint_mismatch"],
     [
       { ...healthy(), confirmCodexContinuation: undefined },
       "renderer_continuation_api_unavailable",
@@ -2011,6 +2047,16 @@ test("the actual readiness probe reports the blocked prerequisite without callin
     ],
     [
       { ...healthy(), isCodexContinuationRequestClient: undefined },
+      "renderer_continuation_api_unavailable",
+    ],
+    [inherited, "renderer_continuation_api_unavailable"],
+    [accessor, "renderer_continuation_api_unavailable"],
+    [
+      {
+        ...healthy(),
+        isCodexContinuationRequestClient: noCall,
+        startCodexInterruptedContinuation: undefined,
+      },
       "renderer_continuation_api_unavailable",
     ],
     [
@@ -2033,6 +2079,113 @@ test("the actual readiness probe reports the blocked prerequisite without callin
     assert.equal(result.ready, blocker === null);
     assert.equal(result.readinessBlocker, blocker);
   }
+
+  const methods = [
+    ["collectCodexNativeUsageLimitCandidates", "recoveryObserverInstalled"],
+    ["startCodexInterruptedContinuation", "interruptedResumeInstalled"],
+    ["startCodexUsageLimitContinuation", "usageLimitResumeInstalled"],
+  ];
+  const context = vm.createContext({
+    patchKey: "fixture",
+    expectedFingerprint: fingerprint,
+    window: {},
+  });
+  const expression = vm.runInContext(
+    `${source.slice(begin, end)}; readinessExpression()`,
+    context,
+  );
+  for (const [method, field] of methods) {
+    const state = healthy();
+    delete state[method];
+    context.window.fixture = state;
+    const probe = () => vm.runInContext(expression, context).diagnostics[field];
+    assert.equal(probe(), false);
+    Object.setPrototypeOf(state, { [method]: noCall });
+    assert.equal(probe(), false);
+    Object.defineProperty(state, method, { get: noCall, configurable: true });
+    assert.equal(probe(), false);
+    Object.defineProperty(state, method, { value: noCall });
+    assert.equal(probe(), true);
+  }
+});
+
+test("recovery inspection reads only selected latest heads and redacts native failures", async () => {
+  const source = await readMonitorSource();
+  const begin = source.indexOf("const recoveryInspectionExpression = () =>");
+  const end = source.indexOf("// Read only the installed runtime", begin);
+  assert.ok(begin >= 0 && end > begin);
+  const ids = [
+    "00000000-0000-4000-8000-000000000001",
+    "00000000-0000-4000-8000-000000000002",
+  ];
+  const expression = vm.runInNewContext(
+    source.slice(begin, end) + "; recoveryInspectionExpression()",
+    {
+      patchKey: "testRecovery",
+      expectedFingerprint: fingerprint,
+      recoveryInspectionIds: ids,
+    },
+  );
+  const calls = [];
+  const client = {
+    async __ccSwitchOriginalSendRequest(method, params) {
+      calls.push({ method, params });
+      assert.ok(["thread/read", "thread/turns/list"].includes(method));
+      if (params.threadId === ids[1]) throw new Error("private native error");
+      if (method === "thread/read") {
+        assert.equal(params.includeTurns, false);
+        return {
+          thread: {
+            id: params.threadId,
+            model: "private-model",
+            modelProvider: "private-provider",
+            source: "vscode",
+            status: { type: "notLoaded" },
+          },
+        };
+      }
+      assert.equal(params.limit, 1);
+      assert.equal(params.cursor, null);
+      assert.equal(params.itemsView, "notLoaded");
+      return {
+        data: [
+          {
+            id: "private-turn",
+            status: "interrupted",
+            error: null,
+            items: [],
+            itemsView: "notLoaded",
+          },
+        ],
+      };
+    },
+  };
+  const result = await vm.runInNewContext(expression, {
+    window: {
+      testRecovery: {
+        rendererRuntimeFingerprint: fingerprint,
+        appServerClients: [client],
+        isCodexContinuationRequestClient: (value) => value === client,
+      },
+    },
+    setTimeout,
+    clearTimeout,
+  });
+  assert.equal(result.sessionCount, 2);
+  assert.equal(result.sourceCount, 1);
+  assert.equal(result.rows[0].metadataReadable, true);
+  assert.equal(result.rows[0].turnStatus, "interrupted");
+  assert.equal(result.rows[1].readFailure, "native_read_failed");
+  assert.equal(calls.length, 3);
+  const encoded = JSON.stringify(result);
+  for (const value of [
+    ...ids,
+    "private-model",
+    "private-provider",
+    "private-turn",
+    "private native error",
+  ])
+    assert.equal(encoded.includes(value), false);
 });
 
 test("readiness rejects an unverified retained client even when an original-request marker exists", async () => {
@@ -2060,6 +2213,7 @@ test("readiness rejects an unverified retained client even when an original-requ
         appServerClients: [client],
         isCodexContinuationRequestClient(candidate) {
           assert.equal(candidate, client);
+          assert.equal(this.appServerClients[0], candidate);
           ownershipChecks += 1;
           return false;
         },
@@ -2067,6 +2221,9 @@ test("readiness rejects an unverified retained client even when an original-requ
         readCodexContinuationJob: noCall,
         confirmCodexContinuation: noCall,
         commitCodexContinuation: noCall,
+        collectCodexNativeUsageLimitCandidates: noCall,
+        startCodexInterruptedContinuation: noCall,
+        startCodexUsageLimitContinuation: noCall,
       },
     },
   });
@@ -4798,7 +4955,14 @@ test("picker inspection preserves the default bridge-only readiness mode", async
       evaluate: async (expression) => {
         evaluations += 1;
         assert.equal(expression, "original-readiness");
-        return { ready: true };
+        return {
+          ready: true,
+          diagnostics: {
+            recoveryObserverInstalled: true,
+            interruptedResumeInstalled: false,
+            usageLimitResumeInstalled: true,
+          },
+        };
       },
     }),
     pickerInspectionExpression: forbidden,
@@ -4821,6 +4985,14 @@ test("picker inspection preserves the default bridge-only readiness mode", async
   );
   assert.equal(evaluations, 1);
   assert.equal(result.readinessVerified, true);
+  assert.deepEqual(
+    { ...result.ribbonMethods },
+    {
+      observer: true,
+      interrupted: false,
+      usageLimit: true,
+    },
+  );
   assert.equal(result.verified, false);
   assert.equal(result.noTestThreadCreated, true);
   assert.equal(result.existingThreadsTouched, false);
@@ -5341,6 +5513,70 @@ test("owned thread read RPC failures are projected inside the actual guarded ren
   assert.equal(JSON.stringify(observed).includes("redacted-private"), false);
 });
 
+test("owned thread projection normalizes paused thread and turn statuses", async () => {
+  const source = await readMonitorSource();
+  const projectionBegin = source.indexOf("const threadProjection =");
+  const projectionEnd = source.indexOf(
+    "const projectCleanupResult =",
+    projectionBegin,
+  );
+  const guardBegin = source.indexOf("const guarded =");
+  const guardEnd = source.indexOf(
+    "// This projection runs INSIDE the renderer",
+    guardBegin,
+  );
+  assert.ok(
+    projectionBegin >= 0 &&
+      projectionEnd > projectionBegin &&
+      guardBegin >= 0 &&
+      guardEnd > guardBegin,
+  );
+  const threadId = "paused-fixture-thread";
+  const leaseKey = "paused-fixture-lease";
+  const window = {
+    __ccSwitchCodexAppCompatibilityV9: {
+      rendererRuntimeFingerprint: fingerprint,
+    },
+  };
+  window[leaseKey] = {
+    threadId,
+    request: async () => ({
+      thread: {
+        id: threadId,
+        status: { type: "paused" },
+        turns: [{ id: "paused-turn", status: "paused" }],
+      },
+    }),
+  };
+  const context = vm.createContext({
+    window,
+    threadId,
+    leaseKey,
+    patchKey: "__ccSwitchCodexAppCompatibilityV9",
+    expectedFingerprint: fingerprint,
+    classifyOwnedThreadReadFailure: () => ({
+      reason: "unclassified",
+      protocolCode: "unknown",
+    }),
+  });
+  vm.runInContext(
+    source.slice(guardBegin, guardEnd) +
+      source.slice(projectionBegin, projectionEnd) +
+      "; globalThis.expression = threadProjection();",
+    context,
+  );
+  const observed = JSON.parse(
+    JSON.stringify(await vm.runInContext(context.expression, context)),
+  );
+  assert.deepEqual(observed, {
+    threadMatches: true,
+    turnCount: 1,
+    turnId: "paused-turn",
+    status: "interrupted",
+    threadStatus: "idle",
+  });
+});
+
 test("owned thread initial read rejection remains terminal without retry or mutation replay", async () => {
   const source = await readMonitorSource();
   const classifyBegin = source.indexOf(
@@ -5517,6 +5753,7 @@ test("owner remote audit CLI requires an explicit isolated disposable overload w
     "connection_drop",
     "explicit_no_retry",
     "hard_quota",
+    "explicit_interrupt",
   ])
     assert.throws(
       () =>
@@ -5859,6 +6096,7 @@ test("disposable provider is a random dedicated credential-free definition indep
   const definition = vm.runInNewContext(
     source.slice(begin, end) +
       "; fixtureProviderDefinition('http://127.0.0.1:12345/v1')",
+    { scenarioIsExplicitInterrupt: false },
   );
   assert.deepEqual(JSON.parse(JSON.stringify(definition)), {
     name: "Isolated local protocol fixture",
@@ -6409,12 +6647,111 @@ test("initial fixture request is observed locally before the first thread read w
   const run = source.slice(source.indexOf("const run = async () =>"));
   assert.ok(
     run.indexOf("await waitForInitialFixtureRequest()") <
-      run.indexOf('stage = "initial_failed_turn"'),
+      run.indexOf("const failed = await waitUntil("),
   );
   assert.ok(
     run.indexOf("await waitForInitialFixtureRequest()") >
       run.indexOf("ownedTurnIds.push(initialTurn.turnId)"),
   );
+});
+
+test("the live fixture waits for its observer receipt before using the ribbon's interrupted renderer entry point", async () => {
+  const source = await readMonitorSource();
+  const run = source.slice(source.indexOf("const run = async () =>"));
+  const held = run.indexOf("heldInitialResponse = response");
+  const interrupt = run.indexOf(
+    "interruptOwnedTurnExpression(initialTurn.turnId)",
+  );
+  const interrupted = run.indexOf("const failed = await waitUntil(");
+  const native = run.indexOf('stage = "native_interrupted_observation"');
+  const continuation = run.indexOf(
+    "state.startCodexLoadableContinuation(lease.threadId",
+  );
+  const completed = run.indexOf("assert.equal(receivedLiteralContinue, true)");
+  assert.ok(held >= 0 && interrupt > held);
+  assert.ok(interrupted > interrupt && native > interrupted);
+  assert.ok(continuation > native && completed > continuation);
+  assert.match(run, /nativeRibbonDispatchVerified: false/);
+  assert.doesNotMatch(run, /resume_codex_recoverable_turns/);
+});
+
+test("explicit Stop is scoped to the lease, current patched client and exact turn; receipt must bind its fixture provider", async () => {
+  const source = await readMonitorSource();
+  const guard = source.slice(
+    source.indexOf("const guarded ="),
+    source.indexOf("// This projection runs INSIDE"),
+  );
+  const programs = source.slice(
+    source.indexOf("const interruptOwnedTurnExpression ="),
+    source.indexOf("const projectCleanupResult ="),
+  );
+  const threadId = "owned-fixture-thread";
+  const turnId = "owned-fixture-turn";
+  const calls = [];
+  const client = {
+    async sendRequest(method, params) {
+      assert.equal(this, client);
+      calls.push([method, JSON.parse(JSON.stringify(params))]);
+      state.codexUserTurnActions[threadId] = { method, atMs: Date.now() };
+    },
+  };
+  const lease = {
+    threadId,
+    client,
+    sendRequest: client.sendRequest,
+    providerMatches: true,
+  };
+  const receipt = {
+    threadId,
+    turnId,
+    modelProvider: "fixture-provider",
+    model: "fixture-model",
+  };
+  const state = {
+    rendererRuntimeFingerprint: "pinned-runtime",
+    codexUserTurnActions: {},
+    isCodexContinuationRequestClient: (candidate) => candidate === client,
+    getCodexNativeInterruptedTurnReceipt(thread, turn, cutoff, candidate) {
+      assert.equal(thread, threadId);
+      assert.equal(turn, turnId);
+      assert.equal(cutoff, lease.observedAtMs);
+      assert.equal(candidate, client);
+      return { readAtMs: cutoff + 1, ...receipt };
+    },
+  };
+  const context = vm.createContext({
+    window: { runtime: state, lease },
+    patchKey: "runtime",
+    leaseKey: "lease",
+    expectedFingerprint: "pinned-runtime",
+    threadId,
+    turnId,
+    providerId: "fixture-provider",
+    model: "fixture-model",
+  });
+  const expressions = vm.runInContext(
+    guard +
+      programs +
+      "\n;({stop:interruptOwnedTurnExpression(turnId),read:interruptedReceiptProjection(turnId)})",
+    context,
+  );
+  const run = (expression) => vm.runInContext(expression, context);
+  lease.threadId = "unrelated-thread";
+  await assert.rejects(run(expressions.stop), /wrong_test_thread/);
+  lease.threadId = threadId;
+  const sender = client.sendRequest;
+  client.sendRequest = () => assert.fail("replaced sender must not run");
+  await assert.rejects(run(expressions.stop), /client_missing/);
+  assert.deepEqual(calls, []);
+  client.sendRequest = sender;
+  assert.equal((await run(expressions.stop)).acknowledged, true);
+  assert.deepEqual(calls, [["turn/interrupt", { threadId, turnId }]]);
+  assert.equal((await run(expressions.read)).readAtMs, lease.observedAtMs + 1);
+  receipt.modelProvider = "rebound-provider";
+  assert.equal(await run(expressions.read), null);
+  receipt.modelProvider = "fixture-provider";
+  receipt.turnId = "newer-turn";
+  assert.equal(await run(expressions.read), null);
 });
 
 const ownerAuditCanonicalRefusal = () => ({

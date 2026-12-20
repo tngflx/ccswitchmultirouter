@@ -17,7 +17,7 @@ export const CODEX_TRAFFIC_POLICY_LIMITS = {
 const SAFE_DEFAULT: Omit<ResolvedCodexTrafficPolicy, "source"> = {
   admissionEnabled: false,
   maxInFlight: 8,
-  maxQueueWaitMs: 30_000,
+  maxQueueWaitMs: 240_000,
   rateLimitMaxRetries: 5,
   rejectionRetryMode: "disabled",
   rejectionMaxRetries: 0,

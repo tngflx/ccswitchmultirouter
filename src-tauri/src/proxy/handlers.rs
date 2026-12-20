@@ -45,7 +45,9 @@ use super::{
     orchestration_runtime,
     providers::{
         codex_chat_common::extract_reasoning_field_text,
-        codex_chat_history::{record_responses_sse_event, record_responses_sse_stream},
+        codex_chat_history::{
+            record_responses_sse_event_scoped, record_responses_sse_stream_scoped_with_request,
+        },
         codex_reasoning_mapping::{
             create_desktop_reasoning_mapping_stream, map_completed_response_for_desktop,
         },
@@ -71,7 +73,8 @@ use super::{
             create_resilient_chat_sse_stream_with_context, create_resilient_responses_sse_frames,
             create_resilient_responses_sse_stream_with_context,
             observe_codex_responses_retry_events, ByteStream, NativeResponsesFrame,
-            StreamLogContext, StreamReconnector,
+            StreamLogContext, StreamReconnector, STREAM_KEEPALIVE_COMMENT,
+            UPSTREAM_SILENCE_KEEPALIVE_LIMIT,
         },
         transform, transform_codex_anthropic, transform_codex_chat,
         transform_codex_responses_namespace, transform_codex_responses_xai_sanitize,
@@ -347,6 +350,10 @@ pub async fn handle_codex_realtime_websocket(
     uri: Uri,
     ws: WebSocketUpgrade,
 ) -> axum::response::Response {
+    let shutdown_work = match crate::codex_shutdown::ProxyWork::begin() {
+        Ok(work) => work,
+        Err(error) => return error.into_response(),
+    };
     let route_body = json!({});
     let endpoint = raw_openai_passthrough_endpoint_with_query(&uri);
     let ctx = match RequestContext::new(
@@ -376,6 +383,7 @@ pub async fn handle_codex_realtime_websocket(
     };
     let session_id = ctx.session_id.clone();
     ws.on_upgrade(move |socket| async move {
+        let _shutdown_work = shutdown_work;
         relay_codex_realtime_websocket(socket, upstream, session_id).await
     })
 }
@@ -881,16 +889,54 @@ fn observe_captured_recovery_body(
     }
 }
 
-/// In-process proof that the native Responses retry wrapper rebuilt this body
-/// as SSE, even if its upstream media type was absent or mislabeled.
+/// In-process proof that the proxy emitted the Responses body as SSE frames.
+/// Raw upstream body chunks can split an event and cannot be rewritten here.
 #[derive(Clone, Copy)]
-struct RebuiltNativeCodexResponsesSse;
+struct FramedCodexResponsesSse;
 
-impl RebuiltNativeCodexResponsesSse {
+impl FramedCodexResponsesSse {
     fn mark(mut response: axum::response::Response) -> axum::response::Response {
         response.extensions_mut().insert(Self);
         response
     }
+}
+
+fn with_codex_responses_keepalives(response: axum::response::Response) -> axum::response::Response {
+    if response
+        .extensions()
+        .get::<FramedCodexResponsesSse>()
+        .is_none()
+    {
+        return response;
+    }
+
+    // Codex waits for a parsed SSE event. A comment keeps the connection alive
+    // but cannot reset that timer. Convert the heartbeat after observing the
+    // real response events so it cannot extend the capacity replay window.
+    let (parts, body) = response.into_parts();
+    let mut keepalive_deadline = None;
+    let body = body.map_frame(move |frame| {
+        frame.map_data(|bytes| {
+            if bytes.as_ref() == STREAM_KEEPALIVE_COMMENT {
+                let now = tokio::time::Instant::now();
+                let deadline =
+                    keepalive_deadline.get_or_insert(now + UPSTREAM_SILENCE_KEEPALIVE_LIMIT);
+                if now < *deadline {
+                    return Bytes::from_static(b"event: ping\ndata: {\"type\":\"ping\"}\n\n");
+                }
+            } else if keepalive_deadline.is_some()
+                && bytes
+                    .split(|byte| matches!(byte, b'\n' | b'\r'))
+                    .any(|line| line.starts_with(b"data:"))
+            {
+                // Upstream comments can contain the same ping. Rearm the
+                // promotion window when the response resumes sending SSE data.
+                keepalive_deadline = None;
+            }
+            bytes
+        })
+    });
+    axum::response::Response::from_parts(parts, axum::body::Body::new(body))
 }
 
 /// An exact body size may come from a buffer, but it cannot override a
@@ -944,7 +990,7 @@ fn finalize_aggressive_recovery(
             if response.status().is_success()
                 && (response
                     .extensions()
-                    .get::<RebuiltNativeCodexResponsesSse>()
+                    .get::<FramedCodexResponsesSse>()
                     .is_some()
                     || response_declares_event_stream(response.headers())) =>
         {
@@ -1231,6 +1277,7 @@ async fn handle_messages_for_app(
     )? {
         match route {
             Route::Profile(profile) => {
+                let _shutdown_work = crate::codex_shutdown::ProxyWork::begin()?;
                 return orchestration_runtime::run_profile(
                     &state,
                     profile,
@@ -1302,6 +1349,7 @@ async fn handle_messages_for_app(
 
     let connection_guard = result.connection_guard.take();
     let stream_reconnect = result.stream_reconnect.take();
+    ctx.codex_admission = Some(result.admission.clone());
     ctx.outbound_model = result.outbound_model.take();
     ctx.provider = result.provider;
     let api_format = result
@@ -1521,6 +1569,7 @@ async fn handle_claude_transform(
                                 .clone()
                                 .unwrap_or_else(|| ctx.request_model.clone()),
                             provider_id: ctx.provider.id.clone(),
+                            admission: ctx.codex_admission.clone(),
                         }),
                     ),
                 ))
@@ -1539,6 +1588,7 @@ async fn handle_claude_transform(
                                 .clone()
                                 .unwrap_or_else(|| ctx.request_model.clone()),
                             provider_id: ctx.provider.id.clone(),
+                            admission: ctx.codex_admission.clone(),
                         }),
                     ),
                 ))
@@ -1881,6 +1931,7 @@ pub async fn handle_chat_completions(
         )? {
             match route {
                 Route::Profile(profile) => {
+                    let _shutdown_work = crate::codex_shutdown::ProxyWork::begin()?;
                     let endpoint = endpoint_with_query(&uri, "/chat/completions");
                     return orchestration_runtime::run_profile(
                         &state,
@@ -2009,6 +2060,7 @@ pub async fn handle_chat_completions(
 
     let connection_guard = result.connection_guard.take();
     let stream_reconnect = result.stream_reconnect.take();
+    ctx.codex_admission = Some(result.admission.clone());
     ctx.outbound_model = result.outbound_model.take();
     ctx.provider = result.provider;
     let response = result.response;
@@ -2045,6 +2097,7 @@ pub async fn handle_chat_completions(
                     .clone()
                     .unwrap_or_else(|| ctx.request_model.clone()),
                 provider_id: ctx.provider.id.clone(),
+                admission: ctx.codex_admission.clone(),
             }),
         );
         super::hyper_client::ProxyResponse::streamed(status, response_headers, stream)
@@ -2141,30 +2194,28 @@ pub async fn handle_image_generations(
     let forwarder = ctx.create_forwarder(&state);
     // Official Images requests must not inherit the text route's model rewriting.
     let result = if use_raw_images {
-        forwarder
-            .forward_raw_with_retry(
-                &AppType::Codex,
-                method,
-                &endpoint,
-                body,
-                body_bytes,
-                headers,
-                extensions,
-                providers,
-            )
-            .await
+        Box::pin(forwarder.forward_raw_with_retry(
+            &AppType::Codex,
+            method,
+            &endpoint,
+            body,
+            body_bytes,
+            headers,
+            extensions,
+            providers,
+        ))
+        .await
     } else {
-        forwarder
-            .forward_with_retry(
-                &AppType::Codex,
-                method,
-                &endpoint,
-                body,
-                headers,
-                extensions,
-                providers,
-            )
-            .await
+        Box::pin(forwarder.forward_with_retry(
+            &AppType::Codex,
+            method,
+            &endpoint,
+            body,
+            headers,
+            extensions,
+            providers,
+        ))
+        .await
     };
     let mut result = match result {
         Ok(result) => result,
@@ -2174,7 +2225,6 @@ pub async fn handle_image_generations(
             return build_codex_proxy_error_response(&ctx, &endpoint, &err.error);
         }
     };
-
     let connection_guard = result.connection_guard.take();
     ctx.outbound_model = result.outbound_model.take();
     ctx.provider = result.provider;
@@ -3571,6 +3621,7 @@ async fn handle_codex_responses_to_chat_transform(
                     .clone()
                     .unwrap_or_else(|| ctx.request_model.clone()),
                 provider_id: ctx.provider.id.clone(),
+                admission: ctx.codex_admission.clone(),
             }),
             ctx.app_config.capacity_retry_enabled,
         );
@@ -3738,7 +3789,7 @@ fn build_chat_proxy_error_response(
         }
     });
     if let Some(error_object) = body.get_mut("error").and_then(Value::as_object_mut) {
-        error.apply_local_transport_error_metadata(error_object);
+        error.apply_local_error_metadata(error_object);
     }
     let body = serde_json::to_vec(&body)
         .map_err(|e| ProxyError::Internal(format!("Failed to serialize proxy error: {e}")))?;
@@ -3847,24 +3898,58 @@ fn rebuilt_codex_responses_stream(
     super::hyper_client::ProxyResponse::streamed(status, headers, stream)
 }
 
-async fn process_rebuilt_native_codex_responses_stream(
+fn process_rebuilt_native_codex_responses_stream(
     status: StatusCode,
     headers: HeaderMap,
     stream: impl futures::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
     ctx: &RequestContext,
-    state: &ProxyState,
+    usage: Option<SseUsageCollector>,
     connection_guard: Option<ActiveConnectionGuard>,
-) -> Result<axum::response::Response, ProxyError> {
-    let response = process_response_with_stream_hint(
-        rebuilt_codex_responses_stream(status, headers, stream),
-        ctx,
-        state,
-        &CODEX_PARSER_CONFIG,
+) -> axum::response::Response {
+    let response = rebuilt_codex_responses_stream(status, headers, stream);
+    let headers = response.headers().clone();
+    let stream = create_logged_passthrough_stream(
+        response.bytes_stream(),
+        ctx.tag,
+        usage,
+        ctx.streaming_timeout_config(),
         connection_guard,
-        true,
+    );
+    FramedCodexResponsesSse::mark(build_streaming_response(status, headers, ctx.tag, stream))
+}
+
+fn native_codex_responses_bytes_with_failure_observer(
+    response: super::hyper_client::ProxyResponse,
+    stream_reconnect: Option<StreamReconnector>,
+    ctx: &RequestContext,
+    usage: Option<SseUsageCollector>,
+) -> impl futures::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
+    let upstream_status = response.status().as_u16();
+    create_resilient_responses_sse_frames(
+        Box::pin(response.bytes_stream()),
+        Some(upstream_status),
+        stream_reconnect,
+        Some(StreamLogContext {
+            request_trace: ctx.request_health_trace.clone(),
+            session_id: ctx.session_id.clone(),
+            model: ctx
+                .outbound_model
+                .clone()
+                .unwrap_or_else(|| ctx.request_model.clone()),
+            provider_id: ctx.provider.id.clone(),
+            admission: ctx.codex_admission.clone(),
+        }),
+        ctx.app_config.capacity_retry_enabled,
+        usage.is_some(),
     )
-    .await?;
-    Ok(RebuiltNativeCodexResponsesSse::mark(response))
+    .map(move |result| {
+        result.map(|frame| {
+            if let (Some(collector), Some(cause)) = (usage.as_ref(), frame.failure) {
+                collector.observe_native_failure(cause, frame.failure_upstream_status);
+            }
+            frame.bytes
+        })
+    })
 }
 
 async fn handle_native_codex_responses(
@@ -3888,34 +3973,26 @@ async fn handle_native_codex_responses(
     if is_sse && (request_is_streaming || desktop_reasoning_mapping) {
         let status = response.status();
         let response_headers = response.headers().clone();
-        let stream = create_resilient_responses_sse_stream_with_context(
-            Box::pin(response.bytes_stream()),
+        let usage = create_usage_collector(ctx, state, status.as_u16(), &CODEX_PARSER_CONFIG);
+        let stream = native_codex_responses_bytes_with_failure_observer(
+            response,
             stream_reconnect,
-            Some(StreamLogContext {
-                request_trace: ctx.request_health_trace.clone(),
-                session_id: ctx.session_id.clone(),
-                model: ctx
-                    .outbound_model
-                    .clone()
-                    .unwrap_or_else(|| ctx.request_model.clone()),
-                provider_id: ctx.provider.id.clone(),
-            }),
-            ctx.app_config.capacity_retry_enabled,
+            ctx,
+            usage.clone(),
         );
         let stream: ByteStream = if desktop_reasoning_mapping {
             Box::pin(create_desktop_reasoning_mapping_stream(stream))
         } else {
             Box::pin(stream)
         };
-        return process_rebuilt_native_codex_responses_stream(
+        return Ok(process_rebuilt_native_codex_responses_stream(
             status,
             response_headers,
             stream,
             ctx,
-            state,
+            usage,
             connection_guard,
-        )
-        .await;
+        ));
     }
 
     let response =
@@ -3986,13 +4063,17 @@ async fn handle_codex_messages_responses(
     )
     .await;
     if !is_sse {
+        let history = ctx
+            .codex_history_scope
+            .as_deref()
+            .map(|scope| (state.codex_chat_history.as_ref(), &request, Some(scope)));
         return handle_non_streaming_with_history(
             response,
             ctx,
             state,
             &CODEX_PARSER_CONFIG,
             connection_guard,
-            Some((state.codex_chat_history.as_ref(), &request)),
+            history,
         )
         .await;
     }
@@ -4002,6 +4083,7 @@ async fn handle_codex_messages_responses(
     let usage = create_usage_collector(ctx, state, status.as_u16(), &CODEX_PARSER_CONFIG);
     let frames = create_resilient_responses_sse_frames(
         Box::pin(response.bytes_stream()),
+        Some(status.as_u16()),
         stream_reconnect,
         Some(StreamLogContext {
             request_trace: ctx.request_health_trace.clone(),
@@ -4011,12 +4093,19 @@ async fn handle_codex_messages_responses(
                 .clone()
                 .unwrap_or_else(|| ctx.request_model.clone()),
             provider_id: ctx.provider.id.clone(),
+            admission: ctx.codex_admission.clone(),
         }),
         ctx.app_config.capacity_retry_enabled,
         usage.is_some(),
     );
     let history = state.codex_chat_history.clone();
-    let stream = observe_codex_messages_responses(frames, history, request, usage.clone());
+    let stream = observe_codex_messages_responses(
+        frames,
+        history,
+        request,
+        ctx.codex_history_scope.clone(),
+        usage.clone(),
+    );
     let stream = create_logged_preparsed_sse_stream(
         stream,
         ctx.tag,
@@ -4026,15 +4115,16 @@ async fn handle_codex_messages_responses(
     );
     // Keep the rebuilt stream out of the generic body buffer and hand its
     // framing proof to the final recovery observer.
-    Ok(RebuiltNativeCodexResponsesSse::mark(
-        build_streaming_response(status, headers, ctx.tag, stream),
-    ))
+    Ok(FramedCodexResponsesSse::mark(build_streaming_response(
+        status, headers, ctx.tag, stream,
+    )))
 }
 
 fn observe_codex_messages_responses(
     frames: impl futures::Stream<Item = Result<NativeResponsesFrame, std::io::Error>> + Send + 'static,
     history: std::sync::Arc<super::providers::codex_chat_history::CodexChatHistoryStore>,
     request: Value,
+    scope: Option<String>,
     usage: Option<SseUsageCollector>,
 ) -> impl futures::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
     async_stream::stream! {
@@ -4042,11 +4132,19 @@ fn observe_codex_messages_responses(
         futures::pin_mut!(frames);
         while let Some(result) = frames.next().await {
             match result {
-                Ok(NativeResponsesFrame { bytes, payload, collect_usage, completed }) => {
+                Ok(NativeResponsesFrame { bytes, payload, collect_usage, completed, failure, failure_upstream_status }) => {
+                    if let (Some(collector), Some(cause)) = (usage.as_ref(), failure) {
+                        collector.observe_native_failure(cause, failure_upstream_status);
+                    }
                     if let Some(mut payload) = payload {
-                        record_responses_sse_event(
-                            &payload, &mut current_response_id, history.as_ref(), &request,
-                        ).await;
+                        record_responses_sse_event_scoped(
+                            &payload,
+                            &mut current_response_id,
+                            history.as_ref(),
+                            scope.as_deref(),
+                            &request,
+                        )
+                        .await;
                         if let Some(collector) = usage.as_ref() {
                             collector.observe_visible_text(&payload);
                             if completed {
@@ -4112,6 +4210,7 @@ async fn handle_responses_for_app(
             // Collection only emits InvalidRequest for the deterministic size
             // limit. A body read error may be a client disconnect, not a stop.
             if matches!(error, ProxyError::InvalidRequest(_)) {
+                let _shutdown_work = crate::codex_shutdown::ProxyWork::begin()?;
                 observe_desktop_admission_failure(
                     &app_type,
                     &method,
@@ -4123,6 +4222,8 @@ async fn handle_responses_for_app(
             return Err(error);
         }
     };
+    // Admit the request before it can claim a Desktop recovery turn.
+    let guard = ActiveConnectionGuard::acquire(state.status.clone()).await?;
     let body_bytes = match decode_and_record_codex_inbound_encoding(
         &app_type,
         &mut headers,
@@ -4374,6 +4475,7 @@ async fn handle_responses_for_app(
         headers,
         extensions,
         ctx.get_providers(),
+        Some(guard),
     ))
     .await
     {
@@ -4391,6 +4493,7 @@ async fn handle_responses_for_app(
 
     let connection_guard = result.connection_guard.take();
     let stream_reconnect = result.stream_reconnect.take();
+    ctx.codex_admission = Some(result.admission.clone());
     ctx.outbound_model = result.outbound_model.take();
     ctx.provider = result.provider;
     let response = result.response;
@@ -4432,7 +4535,7 @@ async fn handle_responses_for_app(
         }
 
         if let Some(request_body_for_history) =
-            codex_messages_history_request(&ctx.provider, &endpoint, body)
+            codex_messages_history_request(&ctx.provider, &endpoint, body.clone())
         {
             return handle_codex_messages_responses(
                 CodexTransformUpstream {
@@ -4457,6 +4560,7 @@ async fn handle_responses_for_app(
                 CodexChatToResponsesTransformContext {
                     ctx: &ctx,
                     state: &state,
+                    history_request: body.clone(),
                     is_stream,
                     is_compaction: is_codex_v2_compaction,
                     connection_guard,
@@ -4523,7 +4627,11 @@ async fn handle_responses_for_app(
     if let Some(tracking) = recovery_tracking {
         tracking.hand_off_to_stream();
     }
-    final_result
+    if app_type == AppType::Codex && !is_external_openai_client {
+        final_result.map(with_codex_responses_keepalives)
+    } else {
+        final_result
+    }
 }
 
 /// 处理 /v1/responses/compact 请求（OpenAI Responses Compact API - Codex CLI 透传）
@@ -4663,6 +4771,7 @@ async fn handle_responses_compact_for_app(
         headers,
         extensions,
         ctx.get_providers(),
+        None,
     ))
     .await
     {
@@ -4676,6 +4785,7 @@ async fn handle_responses_compact_for_app(
 
     let connection_guard = result.connection_guard.take();
     let stream_reconnect = result.stream_reconnect.take();
+    ctx.codex_admission = Some(result.admission.clone());
     ctx.outbound_model = result.outbound_model.take();
     ctx.provider = result.provider;
     let response = result.response;
@@ -4697,7 +4807,7 @@ async fn handle_responses_compact_for_app(
     }
 
     if let Some(request_body_for_history) =
-        codex_messages_history_request(&ctx.provider, &endpoint, body)
+        codex_messages_history_request(&ctx.provider, &endpoint, body.clone())
     {
         return handle_codex_messages_responses(
             CodexTransformUpstream {
@@ -4722,6 +4832,7 @@ async fn handle_responses_compact_for_app(
             CodexChatToResponsesTransformContext {
                 ctx: &ctx,
                 state: &state,
+                history_request: body.clone(),
                 is_stream,
                 is_compaction: is_codex_v2_compaction,
                 connection_guard,
@@ -4811,19 +4922,12 @@ async fn handle_codex_xai_native_responses_rewrite(
     .await;
     if is_sse {
         let response_headers = response.headers().clone();
-        let resilient_stream = create_resilient_responses_sse_stream_with_context(
-            Box::pin(response.bytes_stream()),
+        let usage = create_usage_collector(ctx, state, status.as_u16(), &CODEX_PARSER_CONFIG);
+        let resilient_stream = native_codex_responses_bytes_with_failure_observer(
+            response,
             stream_reconnect,
-            Some(StreamLogContext {
-                request_trace: ctx.request_health_trace.clone(),
-                session_id: ctx.session_id.clone(),
-                model: ctx
-                    .outbound_model
-                    .clone()
-                    .unwrap_or_else(|| ctx.request_model.clone()),
-                provider_id: ctx.provider.id.clone(),
-            }),
-            ctx.app_config.capacity_retry_enabled,
+            ctx,
+            usage.clone(),
         );
         let restore_stream =
             transform_codex_responses_xai_sanitize::create_xai_native_responses_sse_stream(
@@ -4831,15 +4935,14 @@ async fn handle_codex_xai_native_responses_rewrite(
                 tool_context,
                 namespace_map,
             );
-        return process_rebuilt_native_codex_responses_stream(
+        return Ok(process_rebuilt_native_codex_responses_stream(
             status,
             response_headers,
             restore_stream,
             ctx,
-            state,
+            usage,
             connection_guard,
-        )
-        .await;
+        ));
     }
 
     // Non-streaming: restore the flattened function-call names in the full body,
@@ -5139,6 +5242,7 @@ struct CodexTransformUpstream {
 struct CodexChatToResponsesTransformContext<'a> {
     ctx: &'a RequestContext,
     state: &'a ProxyState,
+    history_request: Value,
     is_stream: bool,
     is_compaction: bool,
     connection_guard: Option<ActiveConnectionGuard>,
@@ -5157,6 +5261,7 @@ async fn handle_codex_chat_to_responses_transform(
     let CodexChatToResponsesTransformContext {
         ctx,
         state,
+        history_request,
         is_stream,
         is_compaction,
         connection_guard,
@@ -5177,6 +5282,13 @@ async fn handle_codex_chat_to_responses_transform(
     }
 
     if is_stream && hosted_tool_stream_response {
+        let framed_responses = matches!(
+            &response,
+            ProxyResponse::Streamed {
+                framed_responses: true,
+                ..
+            }
+        );
         let mut headers = response.headers().clone();
         headers.remove(HOSTED_TOOL_STREAM_RESPONSE_HEADER);
         headers.remove(HOSTED_TOOL_LOOP_HEADER);
@@ -5191,8 +5303,12 @@ async fn handle_codex_chat_to_responses_transform(
             axum::http::header::CACHE_CONTROL,
             axum::http::HeaderValue::from_static("no-cache"),
         );
-        let stream =
-            record_responses_sse_stream(response.bytes_stream(), state.codex_chat_history.clone());
+        let stream = record_responses_sse_stream_scoped_with_request(
+            response.bytes_stream(),
+            state.codex_chat_history.clone(),
+            ctx.codex_history_scope.clone(),
+            history_request.clone(),
+        );
         let usage_collector =
             create_transformed_usage_collector(ctx, state, status.as_u16(), &CODEX_PARSER_CONFIG);
         let logged_stream = create_logged_passthrough_stream(
@@ -5203,7 +5319,12 @@ async fn handle_codex_chat_to_responses_transform(
             connection_guard,
         );
         let body = axum::body::Body::from_stream(logged_stream);
-        return Ok((headers, body).into_response());
+        let response = (headers, body).into_response();
+        return Ok(if framed_responses {
+            FramedCodexResponsesSse::mark(response)
+        } else {
+            response
+        });
     }
 
     if is_compaction {
@@ -5243,10 +5364,12 @@ async fn handle_codex_chat_to_responses_transform(
             })?;
         let compaction_response =
             transform_codex_chat::responses_to_compaction_response(responses_response)?;
-        state
-            .codex_chat_history
-            .record_response(&compaction_response)
-            .await;
+        if let Some(scope) = ctx.codex_history_scope.as_deref() {
+            state
+                .codex_chat_history
+                .record_exchange_scoped(scope, &history_request, &compaction_response)
+                .await;
+        }
 
         if let Some(usage) = TokenUsage::from_codex_response_auto(&compaction_response)
             .filter(TokenUsage::has_billable_tokens)
@@ -5312,6 +5435,7 @@ async fn handle_codex_chat_to_responses_transform(
             session_id: ctx.session_id.clone(),
             model: upstream_model.to_string(),
             provider_id: ctx.provider.id.clone(),
+            admission: ctx.codex_admission.clone(),
         };
         let (stream_reconnect, retry_window) =
             StreamReconnector::for_codex_chat_responses(stream_reconnect);
@@ -5333,7 +5457,12 @@ async fn handle_codex_chat_to_responses_transform(
             ctx.codex_desktop_reasoning,
         );
         let sse_stream = observe_codex_responses_retry_events(sse_stream, retry_window);
-        let sse_stream = record_responses_sse_stream(sse_stream, state.codex_chat_history.clone());
+        let sse_stream = record_responses_sse_stream_scoped_with_request(
+            sse_stream,
+            state.codex_chat_history.clone(),
+            ctx.codex_history_scope.clone(),
+            history_request.clone(),
+        );
 
         let usage_collector =
             create_transformed_usage_collector(ctx, state, status.as_u16(), &CODEX_PARSER_CONFIG);
@@ -5357,7 +5486,9 @@ async fn handle_codex_chat_to_responses_transform(
         );
 
         let body = axum::body::Body::from_stream(logged_stream);
-        return Ok((headers, body).into_response());
+        return Ok(FramedCodexResponsesSse::mark(
+            (headers, body).into_response(),
+        ));
     }
 
     let _connection_guard = connection_guard;
@@ -5418,10 +5549,12 @@ async fn handle_codex_chat_to_responses_transform(
         log::error!("[Codex] Chat → Responses 响应转换失败: {e}");
         e
     })?;
-    state
-        .codex_chat_history
-        .record_response(&responses_response)
-        .await;
+    if let Some(scope) = ctx.codex_history_scope.as_deref() {
+        state
+            .codex_chat_history
+            .record_exchange_scoped(scope, &history_request, &responses_response)
+            .await;
+    }
 
     // 上游非流式 Chat 省略 usage 时，chat_usage_to_responses_usage 会合成全 0 usage
     // (transform_codex_chat.rs:1581)，from_codex_response 对 input/output 字段存在(哪怕=0)
@@ -5553,6 +5686,7 @@ async fn handle_codex_anthropic_to_responses_transform(
                 .clone()
                 .unwrap_or_else(|| ctx.request_model.clone()),
             provider_id: ctx.provider.id.clone(),
+            admission: ctx.codex_admission.clone(),
         };
         let (stream_reconnect, retry_window) =
             StreamReconnector::for_codex_responses(stream_reconnect);
@@ -5740,7 +5874,9 @@ fn build_codex_anthropic_sse_response(
     );
 
     let body = axum::body::Body::from_stream(logged_stream);
-    Ok((headers, body).into_response())
+    Ok(FramedCodexResponsesSse::mark(
+        (headers, body).into_response(),
+    ))
 }
 
 /// 把非流式 Responses JSON 包装成最小 Responses SSE 完成事件。
@@ -6017,10 +6153,12 @@ async fn handle_codex_native_compaction_fallback(
     } else {
         transform_codex_chat::responses_to_compaction_response(upstream_response)?
     };
-    state
-        .codex_chat_history
-        .record_response(&compaction_response)
-        .await;
+    if let Some(scope) = ctx.codex_history_scope.as_deref() {
+        state
+            .codex_chat_history
+            .record_response_scoped(scope, &compaction_response)
+            .await;
+    }
 
     if let Some(usage) = TokenUsage::from_codex_response_auto(&compaction_response)
         .filter(TokenUsage::has_billable_tokens)
@@ -6426,7 +6564,7 @@ fn codex_proxy_error_json(
         );
     }
 
-    error.apply_local_transport_error_metadata(error_obj);
+    error.apply_local_error_metadata(error_obj);
 
     if !error_obj.contains_key("param") {
         error_obj.insert("param".to_string(), Value::Null);
@@ -6466,6 +6604,7 @@ fn codex_proxy_error_code(error: &ProxyError) -> &'static str {
         ProxyError::Timeout(_) | ProxyError::StreamIdleTimeout(_) => "cc_switch_timeout",
         ProxyError::ResponsePending(_) => "cc_switch_response_pending",
         ProxyError::RequestHealthBlocked(_) => "cc_switch_request_health_blocked",
+        ProxyError::ShutdownInProgress => super::error::SHUTDOWN_IN_PROGRESS_ERROR_CODE,
         ProxyError::NoAvailableProvider => "cc_switch_no_available_provider",
         ProxyError::AllProvidersCircuitOpen => "cc_switch_all_providers_circuit_open",
         ProxyError::AdmissionQueueTimeout { .. } => "cc_switch_admission_queue_timeout",
@@ -7327,12 +7466,42 @@ fn log_forward_error(
     is_streaming: bool,
     error: &ProxyError,
 ) {
+    use super::request_health::failure::{FailureCause, FailureDiagnostic, FailureSource};
     use super::usage::logger::UsageLogger;
 
+    if matches!(error, ProxyError::ShutdownInProgress) {
+        return;
+    }
     let logger = UsageLogger::new(&state.db);
     let status_code = map_proxy_error_to_status(error);
     let error_message = get_error_message(error);
     let request_id = uuid::Uuid::new_v4().to_string();
+    let (cause, upstream_status) = match error {
+        ProxyError::UpstreamError { status, body } => {
+            let cause = body
+                .as_deref()
+                .filter(|body| body.len() <= 16 * 1024)
+                .map_or(
+                    FailureCause {
+                        source: FailureSource::UpstreamHttp,
+                        code: None,
+                    },
+                    |body| {
+                        FailureCause::upstream_response(
+                            FailureSource::UpstreamHttp,
+                            "response.failed",
+                            &super::providers::codex_terminal::terminal_error_payload(body),
+                        )
+                    },
+                );
+            (cause, Some(*status))
+        }
+        ProxyError::ForwardFailed(reason) => (FailureCause::transport_chain(reason), None),
+        _ => (
+            FailureCause::new(FailureSource::Proxy, codex_proxy_error_code(error)),
+            None,
+        ),
+    };
 
     if let Err(e) = logger.log_error_with_context_and_effort(
         request_id,
@@ -7346,6 +7515,7 @@ fn log_forward_error(
         Some(ctx.session_id.clone()),
         None,
         ctx.codex_effort().filter(|_| usage_logging_enabled(state)),
+        FailureDiagnostic::new(cause, upstream_status, &ctx.request_health_trace),
     ) {
         log::warn!("记录失败请求日志失败: {e}");
     }
@@ -7409,6 +7579,7 @@ async fn log_usage(
         None,
         codex_effort,
         false,
+        None,
     ) {
         log::warn!("[USG-001] 记录使用量失败: {e}");
     }

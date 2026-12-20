@@ -66,6 +66,10 @@ export interface ModelPricing {
   outputCostPerMillion: string;
   cacheReadCostPerMillion: string;
   cacheCreationCostPerMillion: string;
+  source?: "built_in" | "manual" | "models_dev";
+  sourceModelKey?: string;
+  fetchedAt?: number | null;
+  confidence?: "reference" | "configured";
 }
 
 export interface ModelsDevSyncConfig {

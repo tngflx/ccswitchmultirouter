@@ -106,6 +106,14 @@ function renderCodexHeader(
   return client;
 }
 
+function eligibleRecovery(
+  readyCount: number,
+  loadableCount = 0,
+  detectedCount = readyCount + loadableCount,
+) {
+  return { detectedCount, loadableCount, readyCount };
+}
+
 describe("StreamRetryHeaderToggle", () => {
   it("shows the main-page switch as Off for a disabled legacy setting", () => {
     render(<StreamRetryHeaderToggle />);
@@ -289,7 +297,11 @@ describe("StreamRetryHeaderToggle", () => {
       },
     );
     invoke
-      .mockResolvedValueOnce({ count: 2, complete: true })
+      .mockResolvedValueOnce({
+        count: 2,
+        complete: true,
+        bulkRecovery: eligibleRecovery(2),
+      })
       .mockReturnValueOnce(refresh);
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false } },
@@ -333,11 +345,9 @@ describe("StreamRetryHeaderToggle", () => {
       ).toHaveTextContent(/^2$/);
       expect(
         screen.getByTestId("codex-usage-limit-resume-status-text"),
-      ).toHaveTextContent("streamRetry.usageLimitResume.readyStatus");
+      ).toHaveTextContent("streamRetry.usageLimitResume.scanComplete");
       fireEvent.click(refreshedButton);
-      expect(invoke).not.toHaveBeenCalledWith(
-        "resume_codex_usage_limited_turns",
-      );
+      expect(invoke).not.toHaveBeenCalledWith("resume_codex_recoverable_turns");
 
       resolveRefresh({ count: 0, complete: true });
       await waitFor(() =>
@@ -360,14 +370,21 @@ describe("StreamRetryHeaderToggle", () => {
     const scan = new Promise<void>((resolve) => {
       finishScan = resolve;
     });
-    let finishRead!: (value: { count: number; complete: boolean }) => void;
-    const read = new Promise<{ count: number; complete: boolean }>(
-      (resolve) => {
-        finishRead = resolve;
-      },
-    );
+    const refreshedCount = {
+      count: 3,
+      complete: true,
+      bulkRecovery: eligibleRecovery(3),
+    };
+    let finishRead!: (value: typeof refreshedCount) => void;
+    const read = new Promise<typeof refreshedCount>((resolve) => {
+      finishRead = resolve;
+    });
     invoke
-      .mockResolvedValueOnce({ count: 1, complete: true })
+      .mockResolvedValueOnce({
+        count: 1,
+        complete: true,
+        bulkRecovery: eligibleRecovery(1),
+      })
       .mockReturnValueOnce(scan)
       .mockReturnValueOnce(read);
     renderCodexHeader();
@@ -403,7 +420,7 @@ describe("StreamRetryHeaderToggle", () => {
     expect(resume).toBeDisabled();
     expect(count).toHaveTextContent("…");
 
-    await act(async () => finishRead({ count: 3, complete: true }));
+    await act(async () => finishRead(refreshedCount));
     await waitFor(() => expect(count).toHaveTextContent("3"));
     expect(refresh).toBeEnabled();
     expect(resume).toBeEnabled();
@@ -422,7 +439,11 @@ describe("StreamRetryHeaderToggle", () => {
     invoke
       .mockReturnValueOnce(initialRead)
       .mockResolvedValueOnce(undefined)
-      .mockResolvedValueOnce({ count: 2, complete: true });
+      .mockResolvedValueOnce({
+        count: 2,
+        complete: true,
+        bulkRecovery: eligibleRecovery(2),
+      });
     renderCodexHeader();
 
     const refresh = screen.getByTestId("codex-usage-limit-refresh-button");
@@ -441,10 +462,18 @@ describe("StreamRetryHeaderToggle", () => {
 
   it("retries a failed manual scan through the primary Check again button", async () => {
     invoke
-      .mockResolvedValueOnce({ count: 2, complete: true })
+      .mockResolvedValueOnce({
+        count: 2,
+        complete: true,
+        bulkRecovery: eligibleRecovery(2),
+      })
       .mockRejectedValueOnce(new Error("internal native scan error"))
       .mockResolvedValueOnce(undefined)
-      .mockResolvedValueOnce({ count: 1, complete: true });
+      .mockResolvedValueOnce({
+        count: 1,
+        complete: true,
+        bulkRecovery: eligibleRecovery(1),
+      });
     const user = userEvent.setup();
     renderCodexHeader();
 
@@ -498,7 +527,11 @@ describe("StreamRetryHeaderToggle", () => {
     "explains a Refresh error (%s) without exposing the old count",
     async (error, reason) => {
       invoke
-        .mockResolvedValueOnce({ count: 2, complete: true })
+        .mockResolvedValueOnce({
+          count: 2,
+          complete: true,
+          bulkRecovery: eligibleRecovery(2),
+        })
         .mockRejectedValueOnce(error);
       const user = userEvent.setup();
       renderCodexHeader();
@@ -546,13 +579,160 @@ describe("StreamRetryHeaderToggle", () => {
     },
   );
 
+  it.each([
+    "desktopNotRunning",
+    "desktopNotLinked",
+    "desktopConnecting",
+    "observerUnavailable",
+  ])("shows the polled %s reason and recheck guidance", async (reason) => {
+    invoke.mockResolvedValueOnce({
+      count: 0,
+      complete: false,
+      scanState: "unverified",
+      scanError: reason,
+    });
+    const user = userEvent.setup();
+    renderCodexHeader();
+
+    const status = `streamRetry.usageLimitResume.errors.${reason}.status`;
+    const description = `streamRetry.usageLimitResume.errors.${reason}.description`;
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("codex-usage-limit-resume-status-text"),
+      ).toHaveTextContent(status),
+    );
+    expect(
+      screen.getByTestId("codex-usage-limit-resume-status"),
+    ).toHaveAttribute("title", description);
+    expect(screen.getByTestId("codex-usage-limit-resume-button")).toBeEnabled();
+    await user.click(screen.getByTestId("codex-usage-limit-details-button"));
+    expect(screen.getByText(description)).toBeVisible();
+    expect(invoke.mock.calls).toEqual([["get_codex_usage_limit_resume_count"]]);
+  });
+
+  it("keeps recovery and open actions available alongside a polled scan error", async () => {
+    invoke.mockResolvedValueOnce({
+      count: 1,
+      bulkRecovery: eligibleRecovery(1),
+      interruptedCount: 1,
+      savedInterruptedHeads: [
+        {
+          threadId: "00000000-0000-4000-8000-000000000001",
+          turnId: "10000000-0000-4000-8000-000000000001",
+        },
+      ],
+      proxyFailureCount: 1,
+      complete: false,
+      scanState: "unverified",
+      scanError: "observerUnavailable",
+    });
+    const user = userEvent.setup();
+    renderCodexHeader();
+
+    expect(
+      await screen.findByRole("button", {
+        name: "streamRetry.usageLimitResume.action",
+      }),
+    ).toBeEnabled();
+    expect(
+      screen.queryByRole("button", {
+        name: "streamRetry.usageLimitResume.proxyFailureOpenAction",
+      }),
+    ).not.toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", {
+        name: "streamRetry.usageLimitResume.details",
+      }),
+    );
+    const details = within(screen.getByRole("dialog"));
+    expect(
+      details.getByRole("button", {
+        name: "streamRetry.usageLimitResume.proxyFailureOpenAction",
+      }),
+    ).toBeEnabled();
+    expect(
+      details.getByRole("button", {
+        name: "streamRetry.usageLimitResume.interruptedOpenAction",
+      }),
+    ).toBeEnabled();
+    expect(
+      details.getByText(
+        "streamRetry.usageLimitResume.errors.observerUnavailable.description",
+      ),
+    ).toBeVisible();
+  });
+
+  it("keeps a newer manual error until polling returns a current reason", async () => {
+    vi.useFakeTimers();
+    const unverified = { count: 0, complete: false, scanState: "unverified" };
+    const staleCount = { ...unverified, scanError: "desktopNotLinked" };
+    let finishEarlierRead!: (value: typeof staleCount) => void;
+    const earlierRead = new Promise<typeof staleCount>((resolve) => {
+      finishEarlierRead = resolve;
+    });
+    invoke
+      .mockResolvedValueOnce(staleCount)
+      .mockReturnValueOnce(earlierRead)
+      .mockRejectedValueOnce("desktopNotRunning");
+    const client = renderCodexHeader();
+    const advance = (milliseconds: number) =>
+      act(async () => {
+        await vi.advanceTimersByTimeAsync(milliseconds);
+      });
+    const status = screen.getByTestId("codex-usage-limit-resume-status-text");
+    const expectReason = (reason: string) =>
+      expect(status).toHaveTextContent(
+        `streamRetry.usageLimitResume.errors.${reason}.status`,
+      );
+
+    try {
+      await advance(20);
+      expectReason("desktopNotLinked");
+      await advance(5_000);
+      expect(invoke).toHaveBeenCalledTimes(2);
+
+      await act(async () =>
+        fireEvent.click(screen.getByTestId("codex-usage-limit-refresh-button")),
+      );
+      expectReason("desktopNotRunning");
+      await act(async () => finishEarlierRead(staleCount));
+      await advance(20);
+      expectReason("desktopNotRunning");
+
+      invoke.mockResolvedValueOnce({
+        ...unverified,
+        scanError: "desktopConnecting",
+      });
+      await advance(5_000);
+      expectReason("desktopConnecting");
+
+      invoke.mockResolvedValueOnce(unverified);
+      await advance(5_000);
+      expect(status).toHaveTextContent(
+        "streamRetry.usageLimitResume.observerWaitingStatus",
+      );
+    } finally {
+      cleanup();
+      client.clear();
+      vi.useRealTimers();
+    }
+  });
+
   it("rechecks verified counts when the backend has no manual scan command", async () => {
     invoke
-      .mockResolvedValueOnce({ count: 2, complete: true })
+      .mockResolvedValueOnce({
+        count: 2,
+        complete: true,
+        bulkRecovery: eligibleRecovery(2),
+      })
       .mockRejectedValueOnce(
         "Command refresh_codex_usage_limit_resume_count not found",
       )
-      .mockResolvedValueOnce({ count: 1, complete: true })
+      .mockResolvedValueOnce({
+        count: 1,
+        complete: true,
+        bulkRecovery: eligibleRecovery(1),
+      })
       .mockResolvedValueOnce({ count: 0, complete: true });
     const user = userEvent.setup();
     renderCodexHeader();
@@ -600,6 +780,7 @@ describe("StreamRetryHeaderToggle", () => {
       vi.useFakeTimers();
       const cachedCount = {
         count: 2,
+        bulkRecovery: eligibleRecovery(2),
         complete: true,
         scanVerifiedAtMs: Date.now(),
       };
@@ -642,7 +823,7 @@ describe("StreamRetryHeaderToggle", () => {
         expect(invoke).toHaveBeenCalledTimes(2);
         expect(count).toHaveTextContent(/^2$/);
         expect(status).toHaveTextContent(
-          "streamRetry.usageLimitResume.readyStatus",
+          "streamRetry.usageLimitResume.scanComplete",
         );
         expect(resume).toBeDisabled();
 
@@ -654,6 +835,7 @@ describe("StreamRetryHeaderToggle", () => {
         await act(async () =>
           finishEarlierRead({
             count: 9,
+            bulkRecovery: eligibleRecovery(9),
             complete: true,
             scanVerifiedAtMs: Date.now(),
           }),
@@ -670,17 +852,23 @@ describe("StreamRetryHeaderToggle", () => {
         invoke.mockResolvedValueOnce({
           ...cachedCount,
           count: 1,
+          bulkRecovery: eligibleRecovery(1),
           complete: false,
         });
         await advance(5_000);
         expectFailure(1);
 
-        invoke.mockResolvedValueOnce({ count: 1, complete: false });
+        invoke.mockResolvedValueOnce({
+          count: 1,
+          complete: false,
+          bulkRecovery: eligibleRecovery(1),
+        });
         await advance(5_000);
         expectFailure(1);
 
         invoke.mockResolvedValueOnce({
           count: readyCount,
+          bulkRecovery: eligibleRecovery(readyCount),
           complete,
           scanVerifiedAtMs: Date.now(),
         });
@@ -690,8 +878,8 @@ describe("StreamRetryHeaderToggle", () => {
           expect(resume).toBeEnabled();
           expect(status).toHaveTextContent(
             complete
-              ? "streamRetry.usageLimitResume.readyStatus"
-              : "streamRetry.usageLimitResume.partialStatus",
+              ? "streamRetry.usageLimitResume.scanComplete"
+              : "streamRetry.usageLimitResume.scanPartial",
           );
         } else {
           expect(count).toHaveTextContent(/^…$/);
@@ -701,7 +889,11 @@ describe("StreamRetryHeaderToggle", () => {
           );
         }
 
-        invoke.mockResolvedValueOnce({ count: 1, complete: false });
+        invoke.mockResolvedValueOnce({
+          count: 1,
+          complete: false,
+          bulkRecovery: eligibleRecovery(1),
+        });
         await advance(5_000);
         expect(count).toHaveTextContent("1");
         expect(resume).toBeEnabled();
@@ -723,12 +915,14 @@ describe("StreamRetryHeaderToggle", () => {
     invoke
       .mockResolvedValueOnce({
         count: 2,
+        bulkRecovery: eligibleRecovery(2),
         complete: true,
         scanVerifiedAtMs: Date.now(),
       })
       .mockRejectedValueOnce("scanTimedOut")
       .mockResolvedValueOnce({
         count: 1,
+        bulkRecovery: eligibleRecovery(1),
         complete: false,
         scanState: "unverified",
       })
@@ -787,7 +981,7 @@ describe("StreamRetryHeaderToggle", () => {
         ["get_codex_usage_limit_resume_count"],
         ["refresh_codex_usage_limit_resume_count"],
         ["get_codex_usage_limit_resume_count"],
-        ["resume_codex_usage_limited_turns"],
+        ["resume_codex_recoverable_turns"],
         ["get_codex_usage_limit_resume_count"],
       ]);
       expect(count).toHaveTextContent(/^…$/);
@@ -804,7 +998,11 @@ describe("StreamRetryHeaderToggle", () => {
   it("reports unavailable recovery storage if the count read fails after a scan", async () => {
     const storageError = "Codex continuation evidence storage is unavailable";
     invoke
-      .mockResolvedValueOnce({ count: 2, complete: true })
+      .mockResolvedValueOnce({
+        count: 2,
+        complete: true,
+        bulkRecovery: eligibleRecovery(2),
+      })
       .mockResolvedValueOnce(undefined)
       .mockRejectedValueOnce(storageError);
     const user = userEvent.setup();
@@ -855,8 +1053,8 @@ describe("StreamRetryHeaderToggle", () => {
       ).toHaveTextContent("0"),
     );
     expect(screen.getByTestId("codex-usage-limit-resume-control")).toHaveClass(
-      "min-h-16",
-      "py-4",
+      "h-full",
+      "py-2",
     );
     expect(
       screen.getByTestId("codex-usage-limit-resume-count"),
@@ -933,29 +1131,28 @@ describe("StreamRetryHeaderToggle", () => {
           "streamRetry.usageLimitResume.nativePlayHelp",
         ),
       ).toBeVisible();
-      expect(invoke).not.toHaveBeenCalledWith(
-        "resume_codex_usage_limited_turns",
-      );
+      expect(invoke).not.toHaveBeenCalledWith("resume_codex_recoverable_turns");
     },
   );
 
-  it("sends Continue to every displayed live interrupted head", async () => {
+  it("retries all eligible saved, interrupted and usage-limited chats in one command", async () => {
     const interruptedHeads = Array.from({ length: 6 }, (_, index) => ({
       threadId: `00000000-0000-4000-8000-00000000000${index + 1}`,
       turnId: `10000000-0000-4000-8000-00000000000${index + 1}`,
       readAtMs: 10_000 + index,
     }));
     const eligibility = {
-      count: 0,
-      interruptedCount: 6,
+      count: 2,
+      bulkRecovery: eligibleRecovery(8, 3, 12),
+      interruptedCount: 9,
       interruptedHeads,
       complete: true,
     };
     const result = {
-      candidateCount: 6,
-      submitted: 6,
+      candidateCount: 11,
+      submitted: 10,
       deferred: 0,
-      skipped: 0,
+      skipped: 1,
       uncertain: 0,
     };
     invoke
@@ -966,22 +1163,154 @@ describe("StreamRetryHeaderToggle", () => {
     renderCodexHeader();
 
     const action = await screen.findByRole("button", {
-      name: "streamRetry.usageLimitResume.interruptedAction",
+      name: "streamRetry.usageLimitResume.action",
     });
+    expect(
+      screen.getByTestId("codex-usage-limit-resume-count"),
+    ).toHaveTextContent(/^12$/);
+    expect(
+      screen.getByText("streamRetry.usageLimitResume.bulkCounts.detected"),
+    ).toBeVisible();
+    const counts = within(screen.getByTestId("codex-bulk-recovery-counts"));
+    expect(
+      counts.getByText("streamRetry.usageLimitResume.bulkCounts.eligible"),
+    ).toBeVisible();
+    expect(translate).toHaveBeenCalledWith(
+      "streamRetry.usageLimitResume.bulkCounts.eligible",
+      { count: 11 },
+    );
+    expect(
+      counts.queryByText("streamRetry.usageLimitResume.bulkCounts.loadable"),
+    ).not.toBeInTheDocument();
+    expect(
+      counts.queryByText("streamRetry.usageLimitResume.bulkCounts.unconfirmed"),
+    ).not.toBeInTheDocument();
+    expect(invoke.mock.calls).toEqual([["get_codex_usage_limit_resume_count"]]);
     expect(action).toBeEnabled();
     await user.click(action);
 
     await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith("resume_codex_interrupted_turns", {
-        heads: interruptedHeads,
-      }),
+      expect(invoke).toHaveBeenCalledWith("resume_codex_recoverable_turns"),
     );
     expect(showInfo).toHaveBeenCalledWith(
-      "streamRetry.usageLimitResume.interruptedResult",
+      "streamRetry.usageLimitResume.result",
+    );
+    expect(translate).toHaveBeenCalledWith(
+      "streamRetry.usageLimitResume.result",
+      {
+        ...result,
+        desktopUnavailable: undefined,
+      },
     );
   });
 
-  it("shows the interruption list for mixed ready and passive heads while batching ready heads only", async () => {
+  it.each([
+    { detected: 6, ready: 1, loadable: 2 },
+    { detected: 0, ready: 0, loadable: 0 },
+  ])(
+    "shows unconfirmed saved chats separately with $detected detected",
+    async ({ detected, ready, loadable }) => {
+      invoke.mockResolvedValue({
+        count: 0,
+        bulkRecovery: eligibleRecovery(ready, loadable, detected),
+        interruptedCount: 2,
+        savedInterruptedUnconfirmedCount: 2,
+        complete: true,
+      });
+      const user = userEvent.setup();
+      renderCodexHeader();
+
+      const counts = within(
+        await screen.findByTestId("codex-bulk-recovery-counts"),
+      );
+      expect(
+        screen.getByTestId("codex-usage-limit-resume-count"),
+      ).toHaveTextContent(String(detected));
+      expect(
+        counts.getByText("streamRetry.usageLimitResume.bulkCounts.unconfirmed"),
+      ).toBeVisible();
+      expect(translate).toHaveBeenCalledWith(
+        "streamRetry.usageLimitResume.bulkCounts.unconfirmed",
+        { count: 2 },
+      );
+      expect(translate).toHaveBeenCalledWith(
+        "streamRetry.usageLimitResume.bulkCounts.eligible",
+        { count: ready + loadable },
+      );
+      const action = screen.getByTestId("codex-usage-limit-resume-button");
+      if (ready + loadable > 0) {
+        expect(action).toBeEnabled();
+      } else {
+        expect(action).toBeDisabled();
+      }
+
+      await user.click(screen.getByTestId("codex-usage-limit-details-button"));
+      expect(
+        within(screen.getByRole("dialog")).getByText(
+          "streamRetry.usageLimitResume.savedInterruptedUnconfirmed",
+        ),
+      ).toBeVisible();
+      expect(invoke.mock.calls).toEqual([
+        ["get_codex_usage_limit_resume_count"],
+      ]);
+    },
+  );
+
+  it("shows unconfirmed saved chats while the detected total is pending", async () => {
+    invoke.mockResolvedValue({
+      count: 0,
+      bulkRecovery: eligibleRecovery(0),
+      interruptedCount: 2,
+      savedInterruptedUnconfirmedCount: 2,
+      complete: false,
+      scanState: "partial",
+    });
+    renderCodexHeader();
+
+    const counts = within(
+      await screen.findByTestId("codex-bulk-recovery-counts"),
+    );
+    expect(
+      screen.getByTestId("codex-usage-limit-resume-count"),
+    ).toHaveTextContent("…");
+    expect(
+      counts.queryByText("streamRetry.usageLimitResume.bulkCounts.eligible"),
+    ).not.toBeInTheDocument();
+    expect(
+      counts.getByText("streamRetry.usageLimitResume.bulkCounts.unconfirmed"),
+    ).toBeVisible();
+    expect(
+      screen.getByTestId("codex-usage-limit-resume-button"),
+    ).toBeDisabled();
+  });
+
+  it.each([0, 1])(
+    "only enables detected saved-only chats when loadable (loadable=%s)",
+    async (loadableCount) => {
+      invoke.mockResolvedValue({
+        count: 0,
+        bulkRecovery: eligibleRecovery(0, loadableCount, 2),
+        complete: true,
+      });
+      renderCodexHeader();
+
+      await screen.findByTestId("codex-bulk-recovery-counts");
+      expect(
+        screen.getByTestId("codex-usage-limit-resume-count"),
+      ).toHaveTextContent(/^2$/);
+      const action = screen.getByTestId("codex-usage-limit-resume-button");
+      if (loadableCount) {
+        expect(action).toBeEnabled();
+      } else {
+        expect(action).toBeDisabled();
+      }
+      expect(invoke.mock.calls).toEqual([
+        ["get_codex_usage_limit_resume_count"],
+      ]);
+    },
+  );
+
+  it("keeps the interruption list available for detected chats outside the eligible batch", async () => {
     const ready = {
       threadId: "00000000-0000-4000-8000-000000000101",
       turnId: "10000000-0000-4000-8000-000000000101",
@@ -993,6 +1322,7 @@ describe("StreamRetryHeaderToggle", () => {
     };
     const eligibility = {
       count: 0,
+      bulkRecovery: eligibleRecovery(1, 0, 2),
       interruptedCount: 2,
       interruptedHeads: [ready],
       openInterruptedHeads: [passive],
@@ -1012,7 +1342,7 @@ describe("StreamRetryHeaderToggle", () => {
     renderCodexHeader();
 
     const list = await screen.findByRole("button", {
-      name: "streamRetry.usageLimitResume.interruptedListAction",
+      name: "streamRetry.usageLimitResume.details",
     });
     await user.click(list);
     expect(
@@ -1023,13 +1353,11 @@ describe("StreamRetryHeaderToggle", () => {
 
     await user.click(
       screen.getByRole("button", {
-        name: "streamRetry.usageLimitResume.interruptedAction",
+        name: "streamRetry.usageLimitResume.action",
       }),
     );
     await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith("resume_codex_interrupted_turns", {
-        heads: [ready],
-      }),
+      expect(invoke).toHaveBeenCalledWith("resume_codex_recoverable_turns"),
     );
   });
 
@@ -1069,6 +1397,92 @@ describe("StreamRetryHeaderToggle", () => {
     ).toBeVisible();
   });
 
+  it("does not show Play guidance when every open interruption is ready", async () => {
+    const ready = {
+      threadId: "00000000-0000-4000-8000-000000000106",
+      turnId: "10000000-0000-4000-8000-000000000106",
+      readAtMs: 10_005,
+    };
+    invoke.mockResolvedValue({
+      count: 0,
+      interruptedCount: 1,
+      interruptedHeads: [ready],
+      openInterruptedHeads: [ready],
+      complete: true,
+    });
+    renderCodexHeader();
+
+    await screen.findByTestId("codex-usage-limit-interrupted-count");
+    expect(
+      screen.queryByText("streamRetry.usageLimitResume.nativePlayAction"),
+    ).not.toBeInTheDocument();
+  });
+
+  it.each([1, 2])(
+    "counts passive and saved interruptions once per thread with backend count %i",
+    async (interruptedCount) => {
+      const passive = {
+        threadId: "00000000-0000-4000-8000-000000000107",
+        turnId: "10000000-0000-4000-8000-000000000107",
+      };
+      const saved = {
+        threadId: "00000000-0000-4000-8000-000000000108",
+        turnId: "10000000-0000-4000-8000-000000000108",
+      };
+      invoke
+        .mockResolvedValueOnce({
+          count: 0,
+          interruptedCount,
+          openInterruptedHeads: [passive],
+          savedInterruptedHeads: [
+            { ...passive, turnId: "10000000-0000-4000-8000-000000000109" },
+            saved,
+          ],
+          complete: true,
+        })
+        .mockResolvedValueOnce(true);
+      const user = userEvent.setup();
+      renderCodexHeader();
+
+      expect(
+        await screen.findByTestId("codex-usage-limit-interrupted-count"),
+      ).toHaveTextContent("streamRetry.usageLimitResume.interruptedStatus");
+      expect(translate).toHaveBeenCalledWith(
+        "streamRetry.usageLimitResume.interruptedStatus",
+        { count: 2 },
+      );
+      await user.click(screen.getByTestId("codex-usage-limit-details-button"));
+      const list = screen.getByRole("list", {
+        name: "streamRetry.usageLimitResume.interruptedLabel",
+      });
+      const buttons = within(list).getAllByRole("button");
+      expect(buttons).toHaveLength(2);
+      await user.click(buttons[0]);
+      expect(invoke).toHaveBeenCalledWith(
+        "open_codex_interrupted_chat",
+        passive,
+      );
+    },
+  );
+
+  it("keeps an unverified observer visible while scanning saved interruptions", async () => {
+    invoke.mockResolvedValue({
+      count: 0,
+      complete: false,
+      scanState: "unverified",
+      savedInterruptedScanInProgress: true,
+    });
+    const user = userEvent.setup();
+    renderCodexHeader();
+    await screen.findByText(
+      "streamRetry.usageLimitResume.observerWaitingStatus",
+    );
+    await user.click(screen.getByTestId("codex-usage-limit-details-button"));
+    expect(
+      screen.getByText("streamRetry.usageLimitResume.observerWaitingScan"),
+    ).toBeVisible();
+  });
+
   it("reports an unavailable saved interruption read without disabling live recovery", async () => {
     const ready = {
       threadId: "00000000-0000-4000-8000-000000000103",
@@ -1077,6 +1491,7 @@ describe("StreamRetryHeaderToggle", () => {
     };
     invoke.mockResolvedValue({
       count: 0,
+      bulkRecovery: eligibleRecovery(1),
       interruptedCount: 1,
       interruptedHeads: [ready],
       savedInterruptedUnavailable: true,
@@ -1086,7 +1501,7 @@ describe("StreamRetryHeaderToggle", () => {
     renderCodexHeader();
 
     const action = await screen.findByRole("button", {
-      name: "streamRetry.usageLimitResume.interruptedAction",
+      name: "streamRetry.usageLimitResume.action",
     });
     expect(action).toBeEnabled();
     await user.click(
@@ -1099,9 +1514,14 @@ describe("StreamRetryHeaderToggle", () => {
         "streamRetry.usageLimitResume.savedInterruptedUnavailable",
       ),
     ).toBeVisible();
+    expect(
+      within(screen.getByRole("dialog")).getByText(
+        "streamRetry.usageLimitResume.scanPartial",
+      ),
+    ).toBeVisible();
   });
 
-  it("shows a localized version mismatch when interrupted resume is unsupported", async () => {
+  it("shows a localized version mismatch when bulk recovery is unsupported", async () => {
     const head = {
       threadId: "00000000-0000-4000-8000-000000000104",
       turnId: "10000000-0000-4000-8000-000000000104",
@@ -1110,13 +1530,15 @@ describe("StreamRetryHeaderToggle", () => {
     invoke
       .mockResolvedValueOnce({
         count: 0,
+        bulkRecovery: eligibleRecovery(1),
         interruptedCount: 1,
         interruptedHeads: [head],
         complete: true,
       })
-      .mockRejectedValueOnce("Command resume_codex_interrupted_turns not found")
+      .mockRejectedValueOnce("Command resume_codex_recoverable_turns not found")
       .mockResolvedValue({
         count: 0,
+        bulkRecovery: eligibleRecovery(1),
         interruptedCount: 1,
         interruptedHeads: [head],
         complete: true,
@@ -1125,16 +1547,16 @@ describe("StreamRetryHeaderToggle", () => {
     renderCodexHeader();
     await user.click(
       await screen.findByRole("button", {
-        name: "streamRetry.usageLimitResume.interruptedAction",
+        name: "streamRetry.usageLimitResume.action",
       }),
     );
 
     await waitFor(() =>
       expect(showError).toHaveBeenCalledWith(
-        "streamRetry.usageLimitResume.errors.interruptedResumeUnsupported.status",
+        "streamRetry.usageLimitResume.errors.bulkResumeUnsupported.status",
         {
           description:
-            "streamRetry.usageLimitResume.errors.interruptedResumeUnsupported.description",
+            "streamRetry.usageLimitResume.errors.bulkResumeUnsupported.description",
         },
       ),
     );
@@ -1145,7 +1567,7 @@ describe("StreamRetryHeaderToggle", () => {
     );
     expect(
       screen.getByText(
-        "streamRetry.usageLimitResume.errors.interruptedResumeUnsupported.description",
+        "streamRetry.usageLimitResume.errors.bulkResumeUnsupported.description",
       ),
     ).toBeVisible();
   });
@@ -1224,6 +1646,14 @@ describe("StreamRetryHeaderToggle", () => {
         threadId: "not-a-uuid",
         turnId: "10000000-0000-4000-8000-000000000001",
       },
+      {
+        threadId: "00000000-0000-0000-0000-000000000000",
+        turnId: "10000000-0000-4000-8000-000000000001",
+      },
+      {
+        threadId: "019CC369-BD7C-7891-8E2F-7A5B6C4D3E2F",
+        turnId: "019CC369-BD7C-7892-8E2F-7A5B6C4D3E2F",
+      },
     ];
     invoke.mockResolvedValueOnce({
       count: 0,
@@ -1250,45 +1680,58 @@ describe("StreamRetryHeaderToggle", () => {
     );
   });
 
-  it("keeps Send Continue and both kinds of manual guidance visible in a mixed scan", async () => {
+  it("keeps manual guidance available for chats outside the batch", async () => {
     invoke.mockResolvedValue({
       count: 1,
+      bulkRecovery: eligibleRecovery(1, 2, 6),
       interruptedCount: 3,
       unloadedFailureCount: 2,
       complete: true,
     });
+    const user = userEvent.setup();
     renderCodexHeader();
 
-    await screen.findByTestId("codex-usage-limit-interrupted-count");
+    await screen.findByTestId("codex-bulk-recovery-counts");
     const action = screen.getByTestId("codex-usage-limit-resume-button");
     expect(action).toBeEnabled();
     expect(action).toHaveAccessibleName("streamRetry.usageLimitResume.action");
     expect(
       screen.getByTestId("codex-usage-limit-resume-status-text"),
-    ).toHaveTextContent("streamRetry.usageLimitResume.readyStatus");
+    ).toHaveTextContent("streamRetry.usageLimitResume.scanComplete");
     expect(
       screen.getByTestId("codex-usage-limit-resume-count"),
-    ).toHaveTextContent(/^1$/);
-    expect(
-      screen.getByTestId("codex-usage-limit-unloaded-failure-count"),
-    ).toBeVisible();
-    expect(translate).toHaveBeenCalledWith(
-      "streamRetry.usageLimitResume.unloadedFailureStatus",
-      { count: 2 },
-    );
-    expect(
-      screen.getByText("streamRetry.usageLimitResume.nativePlayAction"),
-    ).toBeVisible();
-    expect(
-      screen.getByText("streamRetry.usageLimitResume.openChatAction"),
-    ).toBeVisible();
-    expect(
-      screen.getByRole("button", {
-        name: "streamRetry.usageLimitResume.details",
-      }),
-    ).toHaveAccessibleDescription(
+    ).toHaveTextContent(/^6$/);
+    const details = screen.getByRole("button", {
+      name: "streamRetry.usageLimitResume.details",
+    });
+    expect(details).toHaveAccessibleDescription(
       "streamRetry.usageLimitResume.nativePlayHelp streamRetry.usageLimitResume.openChatHelp",
     );
+    await user.click(details);
+    const dialog = within(screen.getByRole("dialog"));
+    expect(screen.getByRole("dialog")).toHaveAccessibleName(
+      "streamRetry.usageLimitResume.detailsTitle",
+    );
+    expect(
+      dialog.queryByText("streamRetry.usageLimitResume.readyLabel"),
+    ).not.toBeInTheDocument();
+    expect(
+      dialog.getByText("streamRetry.usageLimitResume.bulkCounts.ready")
+        .parentElement,
+    ).toHaveTextContent("1");
+    expect(
+      dialog.getByText("streamRetry.usageLimitResume.bulkCounts.loadable")
+        .parentElement,
+    ).toHaveTextContent("2");
+    expect(
+      dialog.getByText("streamRetry.usageLimitResume.bulkCounts.help"),
+    ).toBeVisible();
+    expect(
+      dialog.getByText("streamRetry.usageLimitResume.nativePlayHelp"),
+    ).toBeVisible();
+    expect(
+      dialog.getByText("streamRetry.usageLimitResume.openChatHelp"),
+    ).toBeVisible();
   });
 
   it("shows how to open saved failed chats when none can receive Continue", async () => {
@@ -1335,7 +1778,7 @@ describe("StreamRetryHeaderToggle", () => {
     expect(
       dialog.getByText("streamRetry.usageLimitResume.openChatHelp"),
     ).toBeVisible();
-    expect(invoke).not.toHaveBeenCalledWith("resume_codex_usage_limited_turns");
+    expect(invoke).not.toHaveBeenCalledWith("resume_codex_recoverable_turns");
   });
 
   it("opens the latest proxy failure with an unverified Desktop observer", async () => {
@@ -1423,6 +1866,7 @@ describe("StreamRetryHeaderToggle", () => {
     invoke
       .mockResolvedValueOnce({
         count: 1,
+        bulkRecovery: eligibleRecovery(1, 0, 3),
         interruptedCount: 2,
         proxyFailureCount: 1,
         complete: false,
@@ -1432,16 +1876,18 @@ describe("StreamRetryHeaderToggle", () => {
     const user = userEvent.setup();
     renderCodexHeader();
 
-    const openChat = await screen.findByRole("button", {
-      name: "streamRetry.usageLimitResume.proxyFailureOpenAction",
-    });
-    const resume = screen.getByRole("button", {
+    const resume = await screen.findByRole("button", {
       name: "streamRetry.usageLimitResume.action",
     });
     expect(resume).toBeEnabled();
-    expect(
-      screen.getByText("streamRetry.usageLimitResume.nativePlayAction"),
-    ).toBeVisible();
+    const details = screen.getByTestId("codex-usage-limit-details-button");
+    expect(details).toHaveAccessibleDescription(
+      "streamRetry.usageLimitResume.nativePlayHelp",
+    );
+    await user.click(details);
+    const openChat = within(screen.getByRole("dialog")).getByRole("button", {
+      name: "streamRetry.usageLimitResume.proxyFailureOpenAction",
+    });
     await user.click(openChat);
     expect(showError).toHaveBeenCalledWith(
       "streamRetry.usageLimitResume.proxyFailureOpenFailed",
@@ -1459,6 +1905,7 @@ describe("StreamRetryHeaderToggle", () => {
     let eligibility: {
       count: number;
       complete: boolean;
+      bulkRecovery?: ReturnType<typeof eligibleRecovery>;
       scanState?: "complete" | "partial" | "incomplete" | "unverified";
     } = { count: 0, complete: false, scanState: "unverified" };
     invoke.mockImplementation(async () => eligibility);
@@ -1523,7 +1970,12 @@ describe("StreamRetryHeaderToggle", () => {
 
       // Verified candidates stay actionable while the observer is unverified;
       // only the description changes.
-      eligibility = { count: 1, complete: false, scanState: "unverified" };
+      eligibility = {
+        count: 1,
+        complete: false,
+        bulkRecovery: eligibleRecovery(1),
+        scanState: "unverified",
+      };
       await advance(5_000);
       expect(button).toBeEnabled();
       expect(button).toHaveAccessibleName(
@@ -1534,7 +1986,7 @@ describe("StreamRetryHeaderToggle", () => {
         "streamRetry.usageLimitResume.description",
       );
       expect(statusText).toHaveTextContent(
-        "streamRetry.usageLimitResume.observerWaitingReadyStatus",
+        "streamRetry.usageLimitResume.observerWaitingScan",
       );
       expect(count).toHaveTextContent(/^1$/);
       fireEvent.click(screen.getByTestId("codex-usage-limit-details-button"));
@@ -1543,12 +1995,17 @@ describe("StreamRetryHeaderToggle", () => {
       ).toBeInTheDocument();
       fireEvent.click(screen.getByTestId("codex-usage-limit-details-button"));
 
-      eligibility = { count: 1, complete: false, scanState: "partial" };
+      eligibility = {
+        count: 1,
+        complete: false,
+        bulkRecovery: eligibleRecovery(1),
+        scanState: "partial",
+      };
       await advance(5_000);
       expect(button).toBeEnabled();
       expect(count).toHaveTextContent(/^1$/);
       expect(statusText).toHaveTextContent(
-        "streamRetry.usageLimitResume.scanningReadyStatus",
+        "streamRetry.usageLimitResume.scanPartial",
       );
 
       eligibility = { count: 0, complete: false, scanState: "incomplete" };
@@ -1566,13 +2023,18 @@ describe("StreamRetryHeaderToggle", () => {
         screen.getByText("streamRetry.usageLimitResume.incompleteZeroDetails"),
       ).toBeInTheDocument();
 
-      eligibility = { count: 2, complete: false, scanState: "incomplete" };
+      eligibility = {
+        count: 2,
+        complete: false,
+        bulkRecovery: eligibleRecovery(2),
+        scanState: "incomplete",
+      };
       await advance(5_000);
       expect(button).toBeEnabled();
       expect(count).toHaveTextContent(/^2$/);
-      expect(
-        screen.getByText("streamRetry.usageLimitResume.scanIncomplete"),
-      ).toBeInTheDocument();
+      expect(statusText).toHaveTextContent(
+        "streamRetry.usageLimitResume.scanIncomplete",
+      );
     } finally {
       cleanup();
       client.clear();
@@ -1580,9 +2042,65 @@ describe("StreamRetryHeaderToggle", () => {
     }
   });
 
+  it("shows a completed zero-eligible result when saved interruptions remain unconfirmed", async () => {
+    invoke.mockResolvedValue({
+      count: 0,
+      bulkRecovery: eligibleRecovery(0, 0, 22),
+      interruptedCount: 22,
+      savedInterruptedUnconfirmedCount: 22,
+      complete: true,
+      scanState: "complete",
+      savedInterruptedScanInProgress: false,
+    });
+    renderCodexHeader();
+    const button = await screen.findByTestId("codex-usage-limit-resume-button");
+    await waitFor(() =>
+      expect(button).toHaveAccessibleName(
+        "streamRetry.usageLimitResume.emptyAction",
+      ),
+    );
+    expect(button).toBeDisabled();
+    expect(
+      screen.getByTestId("codex-usage-limit-resume-status"),
+    ).toHaveTextContent("streamRetry.usageLimitResume.scanComplete");
+    expect(screen.getByTestId("codex-bulk-recovery-counts")).toHaveTextContent(
+      "streamRetry.usageLimitResume.bulkCounts.unconfirmed",
+    );
+    expect(
+      screen.queryByText("streamRetry.usageLimitResume.partialEmptyAction"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("does not show waiting while a completed native scan paginates saved history", async () => {
+    invoke.mockResolvedValue({
+      count: 0,
+      bulkRecovery: eligibleRecovery(0, 0, 22),
+      interruptedCount: 22,
+      savedInterruptedUnconfirmedCount: 22,
+      savedInterruptedScanInProgress: true,
+      complete: true,
+      scanState: "complete",
+    });
+    renderCodexHeader();
+    const button = await screen.findByTestId("codex-usage-limit-resume-button");
+    await waitFor(() =>
+      expect(button).toHaveAccessibleName(
+        "streamRetry.usageLimitResume.emptyAction",
+      ),
+    );
+    expect(
+      screen.getByTestId("codex-usage-limit-resume-status-text"),
+    ).toHaveTextContent("streamRetry.usageLimitResume.scanComplete");
+    expect(button).toBeDisabled();
+  });
+
   it("updates complete and partial usage limit counts without remounting", async () => {
     vi.useFakeTimers();
-    let eligibility = { count: 0, complete: false };
+    let eligibility: {
+      count: number;
+      complete: boolean;
+      bulkRecovery?: ReturnType<typeof eligibleRecovery>;
+    } = { count: 0, complete: false };
     invoke.mockImplementation(async () => eligibility);
     const client = renderCodexHeader();
     const button = screen.getByTestId("codex-usage-limit-resume-button");
@@ -1634,7 +2152,11 @@ describe("StreamRetryHeaderToggle", () => {
       ).toHaveTextContent("streamRetry.usageLimitResume.emptyStatus");
       expect(button).toBeDisabled();
 
-      eligibility = { count: 2, complete: true };
+      eligibility = {
+        count: 2,
+        complete: true,
+        bulkRecovery: eligibleRecovery(2),
+      };
       await advance(5_000);
       expect(translate).toHaveBeenCalledWith(
         "streamRetry.usageLimitResume.readyStatus",
@@ -1642,10 +2164,14 @@ describe("StreamRetryHeaderToggle", () => {
       );
       expect(
         screen.getByTestId("codex-usage-limit-resume-status-text"),
-      ).toHaveTextContent("streamRetry.usageLimitResume.readyStatus");
+      ).toHaveTextContent("streamRetry.usageLimitResume.scanComplete");
       expect(button).toBeEnabled();
 
-      eligibility = { count: 2, complete: false };
+      eligibility = {
+        count: 2,
+        complete: false,
+        bulkRecovery: eligibleRecovery(2),
+      };
       await advance(5_000);
       expect(count).toHaveTextContent(/^2$/);
       expect(button).toHaveAccessibleName(
@@ -1661,7 +2187,7 @@ describe("StreamRetryHeaderToggle", () => {
       );
       expect(
         screen.getByTestId("codex-usage-limit-resume-status-text"),
-      ).toHaveTextContent("streamRetry.usageLimitResume.partialStatus");
+      ).toHaveTextContent("streamRetry.usageLimitResume.scanPartial");
       expect(button).toBeEnabled();
 
       eligibility = { count: 0, complete: false };
@@ -1699,6 +2225,66 @@ describe("StreamRetryHeaderToggle", () => {
     }
   });
 
+  it("polls faster only while scanning saved interruptions and never auto-submits", async () => {
+    vi.useFakeTimers();
+    const saved = {
+      threadId: "00000000-0000-4000-8000-000000000110",
+      turnId: "10000000-0000-4000-8000-000000000110",
+    };
+    invoke
+      .mockResolvedValueOnce({
+        count: 1,
+        complete: true,
+        interruptedCount: 0,
+        savedInterruptedScanInProgress: true,
+      })
+      .mockResolvedValue({
+        count: 1,
+        complete: true,
+        interruptedCount: 1,
+        savedInterruptedHeads: [saved],
+      });
+    const client = renderCodexHeader();
+    const advance = (milliseconds: number) =>
+      act(async () => {
+        await vi.advanceTimersByTimeAsync(milliseconds);
+      });
+
+    try {
+      await advance(20);
+      expect(invoke).toHaveBeenCalledTimes(1);
+      expect(
+        screen.queryByTestId("codex-usage-limit-interrupted-count"),
+      ).not.toBeInTheDocument();
+      fireEvent.click(screen.getByTestId("codex-usage-limit-details-button"));
+      expect(
+        screen.getByText("streamRetry.usageLimitResume.scanComplete"),
+      ).toBeVisible();
+      await advance(1_050);
+      expect(invoke).toHaveBeenCalledTimes(2);
+      expect(
+        screen.getByText("streamRetry.usageLimitResume.scanComplete"),
+      ).toBeVisible();
+      expect(
+        screen.getByTestId("codex-usage-limit-interrupted-count"),
+      ).toHaveTextContent(
+        "streamRetry.usageLimitResume.savedInterruptedStatus",
+      );
+      await advance(4_000);
+      expect(invoke).toHaveBeenCalledTimes(2);
+      await advance(1_000);
+      expect(invoke.mock.calls).toEqual([
+        ["get_codex_usage_limit_resume_count"],
+        ["get_codex_usage_limit_resume_count"],
+        ["get_codex_usage_limit_resume_count"],
+      ]);
+    } finally {
+      client.clear();
+      cleanup();
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps discovering stalled sessions while the window is hidden", async () => {
     vi.useFakeTimers();
     const visibilityState = Object.getOwnPropertyDescriptor(
@@ -1710,10 +2296,14 @@ describe("StreamRetryHeaderToggle", () => {
       value: "hidden",
     });
     let count = 0;
-    invoke.mockImplementation(async () => ({
-      count: count++,
-      complete: true,
-    }));
+    invoke.mockImplementation(async () => {
+      const readyCount = count++;
+      return {
+        count: readyCount,
+        complete: true,
+        bulkRecovery: eligibleRecovery(readyCount),
+      };
+    });
     const client = renderCodexHeader();
 
     try {
@@ -1751,7 +2341,11 @@ describe("StreamRetryHeaderToggle", () => {
     onlineManager.setOnline(false);
     invoke
       .mockResolvedValueOnce({ count: 0, complete: true })
-      .mockResolvedValueOnce({ count: 1, complete: true })
+      .mockResolvedValueOnce({
+        count: 1,
+        complete: true,
+        bulkRecovery: eligibleRecovery(1),
+      })
       .mockResolvedValueOnce({
         candidateCount: 1,
         submitted: 1,
@@ -1783,7 +2377,7 @@ describe("StreamRetryHeaderToggle", () => {
       expect(invoke.mock.calls).toEqual([
         ["get_codex_usage_limit_resume_count"],
         ["get_codex_usage_limit_resume_count"],
-        ["resume_codex_usage_limited_turns"],
+        ["resume_codex_recoverable_turns"],
         ["get_codex_usage_limit_resume_count"],
       ]);
     } finally {
@@ -1808,7 +2402,11 @@ describe("StreamRetryHeaderToggle", () => {
       finishResume = resolve;
     });
     invoke
-      .mockResolvedValueOnce({ count: 2, complete: true })
+      .mockResolvedValueOnce({
+        count: 2,
+        complete: true,
+        bulkRecovery: eligibleRecovery(2),
+      })
       .mockReturnValueOnce(resume)
       .mockResolvedValue({ count: 0, complete: true });
     const client = renderCodexHeader();
@@ -1830,7 +2428,7 @@ describe("StreamRetryHeaderToggle", () => {
       await advance(16_000);
       expect(invoke.mock.calls).toEqual([
         ["get_codex_usage_limit_resume_count"],
-        ["resume_codex_usage_limited_turns"],
+        ["resume_codex_recoverable_turns"],
       ]);
       expect(
         screen.getByTestId("codex-usage-limit-resume-count"),
@@ -1862,9 +2460,17 @@ describe("StreamRetryHeaderToggle", () => {
       .spyOn(focusManager, "isFocused")
       .mockReturnValue(false);
     invoke
-      .mockResolvedValueOnce({ count: 2, complete: true })
+      .mockResolvedValueOnce({
+        count: 2,
+        complete: true,
+        bulkRecovery: eligibleRecovery(2),
+      })
       .mockRejectedValueOnce(new Error("local count read failed"))
-      .mockResolvedValueOnce({ count: 1, complete: true });
+      .mockResolvedValueOnce({
+        count: 1,
+        complete: true,
+        bulkRecovery: eligibleRecovery(1),
+      });
     const client = renderCodexHeader(
       new QueryClient({ defaultOptions: { queries: { retry: 1 } } }),
     );
@@ -1917,7 +2523,11 @@ describe("StreamRetryHeaderToggle", () => {
       skipped: 1,
       uncertain: 1,
     };
-    const eligibility = { count: 4, complete: true };
+    const eligibility = {
+      count: 4,
+      complete: true,
+      bulkRecovery: eligibleRecovery(4),
+    };
     let finishResume!: (value: typeof result) => void;
     const resume = new Promise<typeof result>((resolve) => {
       finishResume = resolve;
@@ -1925,7 +2535,11 @@ describe("StreamRetryHeaderToggle", () => {
     invoke
       .mockResolvedValueOnce(eligibility)
       .mockReturnValueOnce(resume)
-      .mockResolvedValueOnce({ count: 1, complete: true });
+      .mockResolvedValueOnce({
+        count: 1,
+        complete: true,
+        bulkRecovery: eligibleRecovery(1),
+      });
     const client = renderCodexHeader();
 
     await waitFor(() =>
@@ -1950,7 +2564,7 @@ describe("StreamRetryHeaderToggle", () => {
     expect(button).toBeDisabled();
     expect(invoke.mock.calls).toEqual([
       ["get_codex_usage_limit_resume_count"],
-      ["resume_codex_usage_limited_turns"],
+      ["resume_codex_recoverable_turns"],
     ]);
 
     await act(async () => finishResume(result));
@@ -1985,7 +2599,11 @@ describe("StreamRetryHeaderToggle", () => {
   });
 
   it("reports a failed recovery submission without exposing the backend error", async () => {
-    const eligibility = { count: 1, complete: true };
+    const eligibility = {
+      count: 1,
+      complete: true,
+      bulkRecovery: eligibleRecovery(1),
+    };
     invoke
       .mockResolvedValueOnce(eligibility)
       .mockRejectedValueOnce(new Error("resume failed"))
@@ -2027,9 +2645,17 @@ describe("StreamRetryHeaderToggle", () => {
       finishResume = resolve;
     });
     invoke
-      .mockResolvedValueOnce({ count: 5, complete: false })
+      .mockResolvedValueOnce({
+        count: 5,
+        complete: false,
+        bulkRecovery: eligibleRecovery(5),
+      })
       .mockReturnValueOnce(resume)
-      .mockResolvedValueOnce({ count: 2, complete: true });
+      .mockResolvedValueOnce({
+        count: 2,
+        complete: true,
+        bulkRecovery: eligibleRecovery(2),
+      });
     const user = userEvent.setup();
     renderCodexHeader();
 
@@ -2046,7 +2672,7 @@ describe("StreamRetryHeaderToggle", () => {
 
     await waitFor(() => expect(button).toBeEnabled());
     expect(screen.getByRole("status")).toHaveTextContent(
-      "streamRetry.usageLimitResume.readyStatus",
+      "streamRetry.usageLimitResume.scanComplete",
     );
     expect(
       screen.getByTestId("codex-usage-limit-resume-count"),
@@ -2075,6 +2701,164 @@ describe("StreamRetryHeaderToggle", () => {
       "streamRetry.usageLimitResume.desktopUnavailableDetails",
       { count: result.desktopUnavailable },
     );
+  });
+
+  it("reports a delayed verification scan without Desktop reconnect advice", async () => {
+    invoke
+      .mockResolvedValueOnce({
+        count: 2,
+        complete: true,
+        bulkRecovery: eligibleRecovery(2),
+      })
+      .mockResolvedValueOnce({
+        candidateCount: 2,
+        submitted: 0,
+        deferred: 2,
+        skipped: 0,
+        uncertain: 0,
+        desktopUnavailable: 0,
+        blockers: { scan_in_progress: 2 },
+      })
+      .mockResolvedValueOnce({
+        count: 2,
+        complete: true,
+        bulkRecovery: eligibleRecovery(2),
+      });
+    const user = userEvent.setup();
+    renderCodexHeader();
+
+    await user.click(
+      await screen.findByRole("button", {
+        name: "streamRetry.usageLimitResume.action",
+      }),
+    );
+    await waitFor(() =>
+      expect(showInfo).toHaveBeenCalledWith(
+        "streamRetry.usageLimitResume.result",
+        { description: "streamRetry.usageLimitResume.blockerSummary" },
+      ),
+    );
+    expect(translate).toHaveBeenCalledWith(
+      "streamRetry.usageLimitResume.blockers.scan",
+      { count: 2 },
+    );
+    expect(translate).toHaveBeenCalledWith(
+      "streamRetry.usageLimitResume.blockerSummary",
+      { details: "streamRetry.usageLimitResume.blockers.scan" },
+    );
+
+    await user.click(screen.getByTestId("codex-usage-limit-details-button"));
+    const details = within(screen.getByRole("dialog"));
+    expect(
+      details.getByText("streamRetry.usageLimitResume.blockerSummary"),
+    ).toBeVisible();
+    expect(
+      details.queryByText(
+        "streamRetry.usageLimitResume.desktopUnavailableDetails",
+      ),
+    ).not.toBeInTheDocument();
+    expect(
+      details.queryByText("streamRetry.usageLimitResume.desktopReconnectHelp"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("localizes allowlisted and unknown blocker counts for bulk recovery", async () => {
+    const head = {
+      threadId: "00000000-0000-4000-8000-000000000107",
+      turnId: "10000000-0000-4000-8000-000000000107",
+      readAtMs: 10_006,
+    };
+    const result = {
+      candidateCount: 8,
+      submitted: 0,
+      deferred: 5,
+      skipped: 2,
+      uncertain: 1,
+      desktopUnavailable: 1,
+      blockers: {
+        thread_active: 2,
+        observation_expired: 1,
+        observation_unavailable: 1,
+        submission_uncertain: 1,
+        thread_load_unconfirmed: 1,
+        future_private_code: 1,
+        constructor: 1,
+        thread_not_loaded: -1,
+        thread_pending_work: 0.5,
+      },
+    };
+    invoke
+      .mockResolvedValueOnce({
+        count: 0,
+        bulkRecovery: eligibleRecovery(1, 0, 8),
+        interruptedCount: 1,
+        interruptedHeads: [head],
+        complete: true,
+      })
+      .mockResolvedValueOnce(result)
+      .mockResolvedValueOnce({ count: 0, complete: true });
+    const user = userEvent.setup();
+    renderCodexHeader();
+
+    await user.click(
+      await screen.findByRole("button", {
+        name: "streamRetry.usageLimitResume.action",
+      }),
+    );
+    await waitFor(() =>
+      expect(showInfo).toHaveBeenCalledWith(
+        "streamRetry.usageLimitResume.result",
+        {
+          description:
+            "streamRetry.usageLimitResume.desktopUnavailableDetails · streamRetry.usageLimitResume.blockerSummary",
+        },
+      ),
+    );
+    expect(translate).toHaveBeenCalledWith(
+      "streamRetry.usageLimitResume.blockers.active",
+      { count: 2 },
+    );
+    expect(translate).toHaveBeenCalledWith(
+      "streamRetry.usageLimitResume.blockers.observation",
+      { count: 2 },
+    );
+    expect(translate).toHaveBeenCalledWith(
+      "streamRetry.usageLimitResume.blockers.uncertain",
+      { count: 1 },
+    );
+    expect(translate).toHaveBeenCalledWith(
+      "streamRetry.usageLimitResume.blockers.unknown",
+      { count: 2 },
+    );
+    expect(translate).toHaveBeenCalledWith(
+      "streamRetry.usageLimitResume.blockers.loadUnconfirmed",
+      { count: 1 },
+    );
+    expect(translate).toHaveBeenCalledWith(
+      "streamRetry.usageLimitResume.blockerSummary",
+      {
+        details: [
+          "active",
+          "observation",
+          "uncertain",
+          "loadUnconfirmed",
+          "unknown",
+        ]
+          .map((group) => `streamRetry.usageLimitResume.blockers.${group}`)
+          .join(" · "),
+      },
+    );
+    expect(JSON.stringify(translate.mock.calls)).not.toContain(
+      "future_private_code",
+    );
+
+    await user.click(screen.getByTestId("codex-usage-limit-details-button"));
+    expect(
+      within(screen.getByRole("dialog")).getByText(
+        "streamRetry.usageLimitResume.blockerSummary",
+      ),
+    ).toBeVisible();
+    expect(screen.queryByText("future_private_code")).not.toBeInTheDocument();
   });
 
   it("disables settings changes while persistence is pending", async () => {

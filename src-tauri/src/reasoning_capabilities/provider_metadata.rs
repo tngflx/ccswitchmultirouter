@@ -162,7 +162,7 @@ fn detect_platform_from_label(identity: &str) -> Option<&'static str> {
     }
 }
 
-fn detect_platform_from_url(base_url: &str) -> Option<&'static str> {
+pub(crate) fn detect_platform_from_url(base_url: &str) -> Option<&'static str> {
     let url = reqwest::Url::parse(base_url).ok()?;
     if !matches!(url.scheme(), "https" | "http") {
         return None;

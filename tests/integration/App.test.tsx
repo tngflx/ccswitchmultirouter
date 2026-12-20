@@ -1311,7 +1311,7 @@ describe("App integration with MSW", () => {
     await waitFor(() =>
       expect(
         screen.getByTestId("codex-usage-limit-resume-button"),
-      ).toHaveTextContent("No main chats ready"),
+      ).toHaveTextContent("No eligible chats"),
     );
     expect(
       screen.getByTestId("codex-usage-limit-resume-button"),
@@ -1845,7 +1845,7 @@ describe("App integration with MSW", () => {
     expect(screen.getByTestId("codex-router-workspace")).toBeInTheDocument();
   });
 
-  it("targets the cockpit's expanded retry activity from the Codex header", async () => {
+  it("targets the cockpit's inline retry activity from the Codex header", async () => {
     setSettings({ firstRunNoticeConfirmed: true });
     mockRequestHealthReads();
     const { default: App } = await import("@/App");
@@ -1857,8 +1857,8 @@ describe("App integration with MSW", () => {
     );
 
     expect(
-      await screen.findByRole("button", { name: "Live reconnect activity" }),
-    ).toHaveAttribute("aria-expanded", "true");
+      await screen.findByTestId("stream-retry-activity-panel"),
+    ).toBeInTheDocument();
     expect(
       screen.queryByTestId("codex-router-workspace"),
     ).not.toBeInTheDocument();
@@ -1908,6 +1908,52 @@ describe("App integration with MSW", () => {
       ).toBeInTheDocument();
     },
   );
+
+  it("opens Codex Shutdown as a main page from Providers", async () => {
+    setSettings({ firstRunNoticeConfirmed: true, language: "en" });
+    server.use(
+      http.post("http://tauri.local/get_codex_shutdown_status", () =>
+        HttpResponse.json({
+          phase: "disarmed",
+          dryRun: true,
+          secondsRemaining: null,
+          blockers: [],
+          error: null,
+        }),
+      ),
+      http.post("http://tauri.local/get_proxy_config_for_app", () =>
+        HttpResponse.json({
+          appType: "codex",
+          enabled: false,
+          autoFailoverEnabled: false,
+          capacityRetryEnabled: false,
+          maxRetries: 0,
+        }),
+      ),
+      http.post("http://tauri.local/get_auto_failover_enabled", () =>
+        HttpResponse.json(false),
+      ),
+    );
+    const { default: App } = await import("@/App");
+    renderApp(App);
+    const navigation = screen.getByRole("navigation", { name: "Main pages" });
+    const shutdownButton = within(navigation).getByRole("button", {
+      name: "Codex Shutdown",
+    });
+
+    await userEvent.click(shutdownButton);
+
+    expect(shutdownButton).toHaveAttribute("aria-current", "page");
+    await waitFor(() => expect(screen.getByText("Disarmed")).toBeVisible());
+    expect(localStorage.getItem("cc-switch-last-view")).toBe("codexShutdown");
+
+    await userEvent.click(
+      within(navigation).getByRole("button", { name: "Providers" }),
+    );
+    expect(
+      within(navigation).getByRole("button", { name: "Providers" }),
+    ).toHaveAttribute("aria-current", "page");
+  });
 
   it("opens the cockpit from Settings independent of the selected app", async () => {
     setSettings({ firstRunNoticeConfirmed: true, language: "en" });
@@ -2011,6 +2057,12 @@ describe("App integration with MSW", () => {
           name: "Open stream retry activity",
         }),
       );
+      await screen.findByRole("heading", { name: "Operations overview" });
+      fireEvent.click(
+        screen.getByText("Proxy request logs", {
+          selector: "summary",
+        }),
+      );
 
       await waitFor(() => {
         expect(
@@ -2030,6 +2082,16 @@ describe("App integration with MSW", () => {
 
   it("shows the recovery ribbon only on the Codex Providers page", async () => {
     setSettings({ firstRunNoticeConfirmed: true });
+    server.use(
+      http.post("http://tauri.local/get_codex_usage_limit_resume_count", () =>
+        HttpResponse.json({
+          count: 0,
+          complete: false,
+          scanState: "unverified",
+          scanError: "desktopNotLinked",
+        }),
+      ),
+    );
     const { default: App } = await import("@/App");
     const { container } = renderApp(App);
     const header = container.querySelector("header")!;
@@ -2047,12 +2109,17 @@ describe("App integration with MSW", () => {
     expect(screen.getByRole("region", recoveryRegion)).toBeVisible();
     expect(
       within(screen.getByRole("region", recoveryRegion)).getByText(
-        "Verified main chats with no automatic retries left",
+        "Codex session recovery",
       ),
     ).toBeInTheDocument();
-    expect(header).toHaveStyle({ height: "120px" });
+    expect(
+      await within(screen.getByRole("region", recoveryRegion)).findByText(
+        "Codex Desktop needs linking",
+      ),
+    ).toBeVisible();
+    expect(header).toHaveStyle({ height: "136px" });
     expect(header.parentElement).toHaveStyle({
-      paddingTop: `${dragBarHeight + 120}px`,
+      paddingTop: `${dragBarHeight + 136}px`,
     });
     await waitFor(() =>
       expect(screen.getByTestId("provider-list").textContent).toContain(
@@ -2078,28 +2145,39 @@ describe("App integration with MSW", () => {
       ),
     );
     expect(screen.getByRole("region", recoveryRegion)).toBeVisible();
-    expect(header).toHaveStyle({ height: "120px" });
+    expect(header).toHaveStyle({ height: "136px" });
   }, 15_000);
 
   it("sends Continue to verified Codex main chats with proxy and Stream Retry off", async () => {
     setSettings({ enableLocalProxy: false, streamRetryMode: "off" });
-    let eligibility = { count: 2, complete: false };
+    let eligibility = {
+      count: 2,
+      complete: false,
+      scanState: "incomplete",
+      bulkRecovery: { detectedCount: 2, loadableCount: 0, readyCount: 2 },
+    };
     const resumeRequests: unknown[] = [];
     server.use(
       http.post("http://tauri.local/get_codex_usage_limit_resume_count", () =>
         HttpResponse.json(eligibility),
       ),
       http.post(
-        "http://tauri.local/resume_codex_usage_limited_turns",
+        "http://tauri.local/resume_codex_recoverable_turns",
         async ({ request }) => {
           resumeRequests.push(await request.json());
-          eligibility = { count: 0, complete: true };
+          eligibility = {
+            count: 0,
+            complete: true,
+            scanState: "complete",
+            bulkRecovery: { detectedCount: 0, loadableCount: 0, readyCount: 0 },
+          };
           return HttpResponse.json({
             candidateCount: 3,
             submitted: 2,
             deferred: 0,
             skipped: 1,
             uncertain: 0,
+            blockers: { binding_changed: 1 },
           });
         },
       ),
@@ -2113,16 +2191,20 @@ describe("App integration with MSW", () => {
     ).toBeInTheDocument();
     const resumeButton = screen.getByTestId("codex-usage-limit-resume-button");
     await waitFor(() =>
-      expect(resumeButton).toHaveAccessibleName("Send Continue"),
+      expect(resumeButton).toHaveAccessibleName("Retry all eligible"),
     );
     expect(
       screen.getByTestId("codex-usage-limit-resume-status-text"),
-    ).toHaveTextContent("2 verified main chats found · scan incomplete");
+    ).toHaveTextContent(/^Incomplete$/);
+    expect(screen.getByText("2 eligible")).toBeVisible();
     expect(resumeButton).toBeEnabled();
-    expect(document.querySelector("header")).toHaveStyle({ height: "120px" });
+    expect(document.querySelector("header")).toHaveStyle({ height: "136px" });
     expect(screen.getByTestId("codex-usage-limit-resume-row")).toHaveStyle({
-      height: "56px",
+      height: "72px",
     });
+    expect(
+      screen.getByTestId("codex-usage-limit-resume-control").parentElement,
+    ).toHaveClass("h-full");
     expect(screen.getByTestId("codex-usage-limit-resume-row")).toContainElement(
       resumeButton,
     );
@@ -2133,7 +2215,7 @@ describe("App integration with MSW", () => {
     fireEvent.click(resumeButton);
 
     await waitFor(() =>
-      expect(resumeButton).toHaveTextContent("No main chats ready"),
+      expect(resumeButton).toHaveTextContent("No eligible chats"),
     );
     expect(resumeButton).toBeDisabled();
     expect(resumeRequests).toEqual([{}]);
@@ -2142,6 +2224,9 @@ describe("App integration with MSW", () => {
       await screen.findByText(
         "Continue sent to 2 of 3 main chats. Skipped 1, deferred 0, unconfirmed 0.",
       ),
+    ).toBeVisible();
+    expect(
+      screen.getByText("Reasons: Turn or chat settings changed (1)"),
     ).toBeVisible();
   });
 

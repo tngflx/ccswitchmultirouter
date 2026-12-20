@@ -20,6 +20,7 @@ use crate::codex_config::{
     codex_model_catalog_matches_live_snapshot, codex_model_catalog_revision_from_config,
 };
 use crate::codex_multirouter::catalog::{CatalogModelIndex, CatalogModelLookup};
+use crate::process_identity::{process_identity, ProcessIdentity};
 use crate::proxy::codex_turn_recovery::{
     proxy_recovery_request_model, valid_continuation_identifier, ObservedUsageLimitTurn,
     ProxyUsageLimitTurn, UnreadyUsageLimitTurn,
@@ -1108,6 +1109,7 @@ pub(crate) struct CodexCdpDiscovery {
     pub(crate) complete: bool,
     pub(crate) pending_port: Option<u16>,
     attempted_ports: Vec<u16>,
+    listener_pids_by_port: HashMap<u16, Vec<u32>>,
 }
 
 impl CodexCdpDiscovery {
@@ -1188,7 +1190,8 @@ where
         .await;
         match pages {
             Ok(pages) => {
-                if read_listener(port).await == Ok(Some(owners)) {
+                if read_listener(port).await == Ok(Some(owners.clone())) {
+                    discovery.listener_pids_by_port.insert(port, owners);
                     discovery.pages_by_port.push((port, pages));
                 } else {
                     discovery.complete = false;
@@ -1268,15 +1271,20 @@ where
         let verified = pages
             .first()
             .and_then(|page| page.source_endpoint)
-            .is_some_and(|endpoint| {
-                before_http
-                    .verified_owners(*port, endpoint)
-                    .is_some_and(|owners| {
-                        after_http.verified_owners(*port, endpoint) == Some(owners)
-                    })
+            .and_then(|endpoint| {
+                let owners = before_http.verified_owners(*port, endpoint)?;
+                (after_http.verified_owners(*port, endpoint).as_ref() == Some(&owners))
+                    .then_some(owners)
             });
-        discovery.complete &= verified;
-        verified
+        if let Some(owners) = verified {
+            discovery
+                .listener_pids_by_port
+                .insert(*port, owners.into_iter().map(|(pid, _, _)| pid).collect());
+            true
+        } else {
+            discovery.complete = false;
+            false
+        }
     });
     discovery.pages_by_port = discovered;
     discovery
@@ -2317,6 +2325,22 @@ async fn evaluate_cdp_expression_with_options(
     session.evaluate(expression, await_promise).await.map(Some)
 }
 
+async fn evaluate_cdp_expression_before_commit(
+    websocket_url: &str,
+    expression: &str,
+    await_promise: bool,
+    authorize: &(impl Fn(bool) -> bool + Sync),
+) -> Result<Option<Value>, String> {
+    if !authorize(false) {
+        return Ok(None);
+    }
+    let mut session = connect_cdp_runtime(websocket_url).await?;
+    if !authorize(false) {
+        return Ok(None);
+    }
+    session.evaluate(expression, await_promise).await.map(Some)
+}
+
 async fn connect_cdp_runtime(
     websocket_url: &str,
 ) -> Result<CdpSession<WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>>, String> {
@@ -2742,6 +2766,38 @@ pub(crate) struct CodexContinuationResult {
     pub message: String,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum CodexContinuationStage {
+    Ticket,
+    Reservation,
+    DesktopDiscovery,
+    Preparation,
+    LoadConfirmation,
+    FinalRead,
+    Authorization,
+    CommitAcknowledgement,
+}
+
+impl CodexContinuationStage {
+    pub(crate) fn log_label(self) -> &'static str {
+        match self {
+            Self::Ticket => "ticket",
+            Self::Reservation => "reservation",
+            Self::DesktopDiscovery => "desktop_discovery",
+            Self::Preparation => "preparation",
+            Self::LoadConfirmation => "load_confirmation",
+            Self::FinalRead => "final_read",
+            Self::Authorization => "authorization",
+            Self::CommitAcknowledgement => "commit_acknowledgement",
+        }
+    }
+}
+
+pub(crate) struct CodexContinuationDispatch<'a> {
+    pub(crate) authorize: &'a (dyn Fn(bool) -> bool + Send + Sync),
+    pub(crate) stage: &'a mut CodexContinuationStage,
+}
+
 fn codex_continuation_core_script() -> &'static str {
     static SCRIPT: OnceLock<String> = OnceLock::new();
     SCRIPT
@@ -2768,7 +2824,374 @@ fn codex_continuation_bridge_script(method: &str, arguments: &str) -> String {
     )
 }
 
+#[derive(Debug)]
+pub(crate) struct CodexShutdownDesktopActivity {
+    pub(crate) complete: bool,
+    pub(crate) active: bool,
+    pub(crate) all_threads_terminal: bool,
+    pub(crate) pending_work: bool,
+    pub(crate) failed_turns: Vec<(String, String)>,
+    pub(crate) observed_threads: usize,
+    pub(crate) terminal_failures: usize,
+    pub(crate) revision: String,
+    pub(crate) verified_desktops: Vec<ProcessIdentity>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CodexShutdownRendererActivity {
+    complete: bool,
+    active: bool,
+    all_threads_terminal: bool,
+    pending_work: bool,
+    observed_threads: usize,
+    terminal_failures: usize,
+    latest_heads: Vec<(String, Option<String>, Option<String>, bool)>,
+    revision: String,
+}
+
+/// A short renderer admission lease owned by the final shutdown sample.
+/// Dropping a canceled or completed sample releases every contacted renderer.
+pub(crate) struct CodexShutdownDesktopHandoff {
+    token: String,
+    sockets: Vec<String>,
+}
+
+impl CodexShutdownDesktopHandoff {
+    pub(crate) fn new() -> Self {
+        Self {
+            token: Uuid::new_v4().simple().to_string(),
+            sockets: Vec::new(),
+        }
+    }
+
+    pub(crate) fn confirm(&self) -> bool {
+        let script = codex_continuation_bridge_script(
+            "confirmCodexShutdownHandoff",
+            &serde_json::json!(self.token).to_string(),
+        );
+        self.sockets.iter().all(|socket| {
+            let evaluation = tauri::async_runtime::block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    evaluate_cdp_expression_with_options(socket, &script, false, &|_| true),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+            });
+            evaluation
+                .as_ref()
+                .and_then(|value| value.pointer("/result/exceptionDetails"))
+                .is_none()
+                && evaluation
+                    .as_ref()
+                    .and_then(|value| value.pointer("/result/result/value/confirmed"))
+                    .and_then(Value::as_bool)
+                    == Some(true)
+        })
+    }
+}
+
+impl Drop for CodexShutdownDesktopHandoff {
+    fn drop(&mut self) {
+        let script = codex_continuation_bridge_script(
+            "releaseCodexShutdownHandoff",
+            &serde_json::json!(self.token).to_string(),
+        );
+        for socket in std::mem::take(&mut self.sockets) {
+            let script = script.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    evaluate_cdp_expression_with_options(&socket, &script, false, &|_| true),
+                )
+                .await;
+            });
+        }
+    }
+}
+
+async fn codex_shutdown_verified_desktops(
+    discovery: &CodexCdpDiscovery,
+) -> Option<Vec<ProcessIdentity>> {
+    let owners = discovery
+        .listener_pids_by_port
+        .values()
+        .flatten()
+        .copied()
+        .collect::<BTreeSet<_>>();
+    if !discovery.complete || owners.is_empty() || owners.len() > 32 {
+        return None;
+    }
+    run_codex_native_query(move || {
+        owners
+            .into_iter()
+            .map(|pid| {
+                let identity = process_identity(pid)?;
+                (identity.started_at_ticks != 0
+                    && is_codex_desktop_executable_path(Path::new(&identity.executable_path)))
+                .then_some(identity)
+            })
+            .collect::<Option<Vec<_>>>()
+    })
+    .await?
+}
+
+fn codex_shutdown_renderer_targets(discovery: &CodexCdpDiscovery) -> Vec<(&str, &str)> {
+    let mut targets: Vec<_> = discovery
+        .pages_by_port
+        .iter()
+        .flat_map(|(_, pages)| pages)
+        .filter_map(|page| Some((page.id.as_str(), page.web_socket_debugger_url.as_deref()?)))
+        .collect();
+    targets.sort_unstable();
+    targets
+}
+
+/// Read the loaded threads and exact recovery references on every verified
+/// renderer. Missing or changing provenance leaves Desktop activity unknown.
+pub(crate) async fn codex_shutdown_desktop_activity(
+    recovery_thread_ids: &[String],
+    handoff: Option<&mut CodexShutdownDesktopHandoff>,
+) -> Option<CodexShutdownDesktopActivity> {
+    if recovery_thread_ids.len() > 256
+        || !recovery_thread_ids
+            .iter()
+            .all(|id| valid_continuation_identifier(id))
+    {
+        return None;
+    }
+    let discovery = discover_codex_page_targets().await;
+    let targets = codex_shutdown_renderer_targets(&discovery);
+    if targets.is_empty() || targets.len() > 32 {
+        return None;
+    }
+    let verified_desktops = codex_shutdown_verified_desktops(&discovery).await?;
+    let handoff_token = handoff.map(|handoff| {
+        // Record targets before sending so timeout/cancellation releases even a
+        // renderer whose acquisition response never reaches this process.
+        handoff.sockets = targets
+            .iter()
+            .map(|(_, socket)| (*socket).to_string())
+            .collect();
+        handoff.token.clone()
+    });
+    let references = if let Some(token) = handoff_token.as_ref() {
+        serde_json::json!({ "recoveryThreadIds": recovery_thread_ids, "handoffToken": token })
+            .to_string()
+    } else {
+        serde_json::to_string(recovery_thread_ids).ok()?
+    };
+    let script = codex_continuation_bridge_script("collectCodexShutdownActivity", &references);
+    let reports = futures::future::try_join_all(targets.iter().map(|&(_, socket)| {
+        let script = &script;
+        let handoff_token = &handoff_token;
+        async move {
+            let evaluation = evaluate_cdp_expression_with_options(socket, script, true, &|_| true)
+                .await?
+                .ok_or("Codex shutdown activity is unavailable")?;
+            if evaluation.pointer("/result/exceptionDetails").is_some() {
+                return Err("Codex shutdown activity evaluation failed".to_string());
+            }
+            if let Some(token) = handoff_token {
+                if evaluation
+                    .pointer("/result/result/value/handoffToken")
+                    .and_then(Value::as_str)
+                    != Some(token.as_str())
+                {
+                    return Err("Codex shutdown admission could not be reserved".to_string());
+                }
+            }
+            evaluation
+                .pointer("/result/result/value")
+                .and_then(|value| serde_json::from_value(value.clone()).ok())
+                .ok_or_else(|| "Codex shutdown activity receipt is unavailable".to_string())
+        }
+    }))
+    .await
+    .ok()?;
+
+    let after = discover_codex_page_targets().await;
+    if targets != codex_shutdown_renderer_targets(&after)
+        || discovery.listener_pids_by_port != after.listener_pids_by_port
+        || verified_desktops != codex_shutdown_verified_desktops(&after).await?
+    {
+        return None;
+    }
+    merge_codex_shutdown_renderer_activity(
+        &targets,
+        reports,
+        verified_desktops,
+        recovery_thread_ids,
+    )
+}
+
+fn merge_codex_shutdown_renderer_activity(
+    targets: &[(&str, &str)],
+    reports: Vec<CodexShutdownRendererActivity>,
+    verified_desktops: Vec<ProcessIdentity>,
+    recovery_thread_ids: &[String],
+) -> Option<CodexShutdownDesktopActivity> {
+    if targets.is_empty() || reports.len() != targets.len() || verified_desktops.is_empty() {
+        return None;
+    }
+    let complete = reports.iter().all(|report| report.complete);
+    let mut result = CodexShutdownDesktopActivity {
+        complete,
+        active: reports.iter().any(|report| report.active),
+        all_threads_terminal: false,
+        pending_work: reports.iter().any(|report| report.pending_work),
+        failed_turns: Vec::new(),
+        observed_threads: 0,
+        terminal_failures: 0,
+        revision: String::new(),
+        verified_desktops,
+    };
+    if !complete {
+        return Some(result);
+    }
+
+    let mut thread_heads = std::collections::BTreeMap::new();
+    let mut revisions = Vec::with_capacity(reports.len());
+    let mut observed_threads = None;
+    let mut all_threads_terminal = None;
+    let mut terminal_failures = None;
+    let recovery_thread_ids: HashSet<_> = recovery_thread_ids.iter().map(String::as_str).collect();
+    for report in reports {
+        if report.revision.is_empty() || report.revision.len() > 128 {
+            return None;
+        }
+        revisions.push(report.revision);
+        for (slot, value) in [
+            (&mut observed_threads, report.observed_threads),
+            (
+                &mut all_threads_terminal,
+                report.all_threads_terminal as usize,
+            ),
+            (&mut terminal_failures, report.terminal_failures),
+        ] {
+            if let Some(prior) = *slot {
+                if prior != value {
+                    result.complete = false;
+                    return Some(result);
+                }
+            } else {
+                *slot = Some(value);
+            }
+        }
+        result.pending_work |= report.pending_work || report.active;
+        if !recovery_thread_ids.is_empty() {
+            let resolved_ids = report
+                .latest_heads
+                .iter()
+                .filter_map(|(thread_id, turn_id, _, _)| {
+                    turn_id.as_ref().map(|_| thread_id.as_str())
+                })
+                .collect::<HashSet<_>>();
+            if !recovery_thread_ids.is_subset(&resolved_ids) {
+                result.complete = false;
+                return Some(result);
+            }
+        }
+        for (thread_id, turn_id, status, blocking_failure) in report.latest_heads {
+            if !valid_continuation_identifier(&thread_id) {
+                return None;
+            }
+            match (turn_id.as_deref(), status.as_deref()) {
+                (None, None) => {}
+                (Some(turn_id), Some("completed" | "interrupted" | "failed" | "inProgress"))
+                    if valid_continuation_identifier(turn_id) => {}
+                _ => return None,
+            }
+            if blocking_failure
+                && (!matches!(status.as_deref(), Some("failed" | "interrupted"))
+                    || !recovery_thread_ids.contains(thread_id.as_str()))
+            {
+                return None;
+            }
+            result.active |= status.as_deref() == Some("inProgress");
+            result.pending_work |= status.as_deref() == Some("inProgress");
+            let head = (turn_id, status, blocking_failure);
+            if thread_heads
+                .get(&thread_id)
+                .is_some_and(|prior| prior != &head)
+            {
+                result.complete = false;
+                return Some(result);
+            }
+            thread_heads.insert(thread_id, head);
+        }
+    }
+    result.observed_threads = thread_heads.len();
+    let reported_observed_threads = observed_threads.unwrap_or(0);
+    let reported_all_threads_terminal = all_threads_terminal.unwrap_or(0) != 0;
+    let reported_terminal_failures = terminal_failures.unwrap_or(0);
+    if reported_observed_threads != result.observed_threads
+        || (reported_all_threads_terminal && reported_observed_threads == 0)
+        || reported_terminal_failures > reported_observed_threads
+    {
+        result.complete = false;
+        return Some(result);
+    }
+    result.all_threads_terminal = reported_all_threads_terminal;
+    result.terminal_failures = reported_terminal_failures;
+    result.failed_turns = thread_heads
+        .into_iter()
+        .filter_map(|(thread_id, (turn_id, status, blocking_failure))| {
+            if blocking_failure
+                || (status.as_deref() == Some("failed")
+                    && !recovery_thread_ids.contains(thread_id.as_str()))
+            {
+                Some((thread_id, turn_id?))
+            } else {
+                None
+            }
+        })
+        .collect();
+    result.revision = hex::encode(Sha256::digest(
+        serde_json::to_vec(&(targets, revisions, &result.verified_desktops)).ok()?,
+    ));
+    Some(result)
+}
+
 const NATIVE_USAGE_LIMIT_COLLECT_METHOD: &str = "collectCodexNativeUsageLimitCandidates";
+
+#[derive(Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NativeUsageLimitPeerHead {
+    #[serde(flatten)]
+    pub(crate) turn: UnreadyUsageLimitTurn,
+    pub(crate) blocks_same_turn: bool,
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DisplacedSavedInterruption {
+    #[serde(flatten)]
+    pub(crate) head: crate::codex_state_db::SavedThreadHead,
+    pub(crate) read_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NativeLoadableRecoveryTurn {
+    #[serde(flatten)]
+    pub(crate) turn: UnreadyUsageLimitTurn,
+    /// Latest verification of the original turn receipt.
+    pub(crate) verified_at_ms: i64,
+}
+
+#[cfg(test)]
+impl NativeLoadableRecoveryTurn {
+    pub(crate) fn from_turn_for_test(turn: UnreadyUsageLimitTurn) -> Self {
+        Self {
+            verified_at_ms: turn.read_at_ms,
+            turn,
+        }
+    }
+}
 
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct NativeUsageLimitSnapshot {
@@ -2777,8 +3200,12 @@ pub(crate) struct NativeUsageLimitSnapshot {
     pub(crate) unready_turns: Vec<UnreadyUsageLimitTurn>,
     pub(crate) interrupted_turns: Vec<UnreadyUsageLimitTurn>,
     pub(crate) ready_interrupted_turns: Vec<UnreadyUsageLimitTurn>,
+    pub(crate) loadable_interrupted_turns: Vec<NativeLoadableRecoveryTurn>,
+    pub(crate) loadable_usage_limit_turns: Vec<NativeLoadableRecoveryTurn>,
     pub(crate) unloaded_failure_turns: Vec<UnreadyUsageLimitTurn>,
     pub(crate) conflicting_thread_ids: Vec<String>,
+    pub(crate) current_thread_heads: Vec<NativeUsageLimitPeerHead>,
+    pub(crate) displaced_saved_interruptions: Vec<DisplacedSavedInterruption>,
     pub(crate) stale_proxy_turns: Vec<ProxyUsageLimitTurn>,
     pub(crate) blocked_proxy_turns: Vec<ProxyUsageLimitTurn>,
     pub(crate) completed_proxy_turns: Vec<ProxyUsageLimitTurn>,
@@ -2790,12 +3217,19 @@ pub(crate) struct NativeUsageLimitSnapshot {
 fn codex_native_usage_limit_collect_script(
     proxy_turns_json: &str,
     scan_id: Option<Uuid>,
+    include_peer_heads: bool,
+    saved_probes_json: &str,
 ) -> String {
+    // Only a coordinated guardian inventory can finish a paged cold sweep.
+    let include_cold_heads = scan_id.is_some();
     let scan_id = scan_id.map_or_else(|| "null".to_owned(), |id| format!("\"{id}\""));
-    codex_continuation_bridge_script(
-        NATIVE_USAGE_LIMIT_COLLECT_METHOD,
-        &format!("{proxy_turns_json}, {scan_id}"),
-    )
+    let mut arguments =
+        format!("{proxy_turns_json}, {scan_id}, {include_cold_heads}, {include_peer_heads}");
+    if include_cold_heads {
+        arguments.push_str(", ");
+        arguments.push_str(saved_probes_json);
+    }
+    codex_continuation_bridge_script(NATIVE_USAGE_LIMIT_COLLECT_METHOD, &arguments)
 }
 
 fn codex_native_recovery_install_script() -> &'static str {
@@ -2834,9 +3268,16 @@ pub(crate) async fn collect_native_usage_limit_candidates(
     websocket_url: &str,
     proxy_turns_json: &str,
     scan_id: Option<Uuid>,
+    include_peer_heads: bool,
+    saved_probes_json: &str,
     authorize: &(impl Fn(bool) -> bool + Sync),
 ) -> Option<NativeUsageLimitSnapshot> {
-    let script = codex_native_usage_limit_collect_script(proxy_turns_json, scan_id);
+    let script = codex_native_usage_limit_collect_script(
+        proxy_turns_json,
+        scan_id,
+        include_peer_heads,
+        saved_probes_json,
+    );
     let evaluation = evaluate_cdp_expression_with_options(websocket_url, &script, true, authorize)
         .await
         .ok()
@@ -2891,25 +3332,60 @@ fn native_usage_limit_candidates_from_evaluation(
         Some(_) => false,
     };
     let mut conflicting_thread_ids = Vec::new();
-    let read_turn_receipts = |field: &str| match snapshot.get(field) {
-        None => (Vec::new(), true),
-        Some(Value::Array(rows)) => {
-            let turns: Vec<_> = rows
-                .iter()
-                .filter_map(|value| UnreadyUsageLimitTurn::deserialize(value).ok())
-                .filter(UnreadyUsageLimitTurn::is_valid)
-                .collect();
-            let valid = turns.len() == rows.len();
-            (turns, valid)
+    fn read_receipts<T: serde::de::DeserializeOwned>(
+        snapshot: &Value,
+        field: &str,
+        is_valid: impl FnMut(&T) -> bool,
+    ) -> (Vec<T>, bool) {
+        match snapshot.get(field) {
+            None => (Vec::new(), true),
+            Some(Value::Array(rows)) => {
+                let turns: Vec<_> = rows
+                    .iter()
+                    .filter_map(|value| T::deserialize(value).ok())
+                    .filter(is_valid)
+                    .collect();
+                let valid = turns.len() == rows.len();
+                (turns, valid)
+            }
+            Some(_) => (Vec::new(), false),
         }
-        Some(_) => (Vec::new(), false),
+    }
+    let read_turn_receipts =
+        |field: &str| read_receipts(snapshot, field, UnreadyUsageLimitTurn::is_valid);
+    let read_loadable_receipts = |field: &str| {
+        read_receipts(snapshot, field, |receipt: &NativeLoadableRecoveryTurn| {
+            receipt.turn.is_valid() && receipt.verified_at_ms >= receipt.turn.read_at_ms
+        })
     };
     let (unready_turns, unready_turns_valid) = read_turn_receipts("unreadyTurns");
     let (interrupted_turns, interrupted_turns_valid) = read_turn_receipts("interruptedTurns");
     let (ready_interrupted_turns, ready_interrupted_turns_valid) =
         read_turn_receipts("readyInterruptedTurns");
+    let (loadable_interrupted_turns, loadable_interrupted_turns_valid) =
+        read_loadable_receipts("loadableInterruptedTurns");
+    let (loadable_usage_limit_turns, loadable_usage_limit_turns_valid) =
+        read_loadable_receipts("loadableUsageLimitTurns");
     let (unloaded_failure_turns, unloaded_failure_turns_valid) =
         read_turn_receipts("unloadedFailureTurns");
+    let (displaced_saved_interruptions, displaced_saved_interruptions_valid) = read_receipts(
+        snapshot,
+        "displacedSavedInterruptions",
+        |receipt: &DisplacedSavedInterruption| receipt.read_at_ms > 0,
+    );
+    let mut current_thread_heads = Vec::new();
+    let peer_heads_valid = match snapshot.get("currentThreadHeads") {
+        None => true,
+        Some(Value::Array(rows)) => {
+            current_thread_heads.extend(
+                rows.iter()
+                    .filter_map(|row| NativeUsageLimitPeerHead::deserialize(row).ok())
+                    .filter(|head| head.turn.is_valid()),
+            );
+            current_thread_heads.len() == rows.len()
+        }
+        Some(_) => false,
+    };
     let conflicts_valid = match snapshot.get("conflictingThreadIds") {
         None => true,
         Some(Value::Array(ids)) => {
@@ -2944,6 +3420,7 @@ fn native_usage_limit_candidates_from_evaluation(
         read_proxy_turns("unlistedProxyTurns")?;
     let projection_valid = candidates.len() == values.len()
         && conflicts_valid
+        && peer_heads_valid
         && stale_proxy_turns_valid
         && blocked_proxy_turns_valid
         && completed_proxy_turns_valid
@@ -2952,7 +3429,10 @@ fn native_usage_limit_candidates_from_evaluation(
         && unready_turns_valid
         && interrupted_turns_valid
         && ready_interrupted_turns_valid
-        && unloaded_failure_turns_valid;
+        && loadable_interrupted_turns_valid
+        && loadable_usage_limit_turns_valid
+        && unloaded_failure_turns_valid
+        && displaced_saved_interruptions_valid;
     Some(NativeUsageLimitSnapshot {
         complete: complete && projection_valid,
         scan_in_progress: !complete
@@ -2963,8 +3443,12 @@ fn native_usage_limit_candidates_from_evaluation(
         unready_turns,
         interrupted_turns,
         ready_interrupted_turns,
+        loadable_interrupted_turns,
+        loadable_usage_limit_turns,
         unloaded_failure_turns,
         conflicting_thread_ids,
+        current_thread_heads,
+        displaced_saved_interruptions,
         stale_proxy_turns,
         blocked_proxy_turns,
         completed_proxy_turns,
@@ -2988,8 +3472,11 @@ enum CodexContinuationIntent<'a> {
         expected_turn_id: &'a str,
         evidence: CodexRibbonEvidence,
     },
-    InterruptedResume {
+    LoadableResume {
         expected_turn_id: &'a str,
+        usage_limited: bool,
+        load_required: bool,
+        action_cutoff_ms: i64,
     },
 }
 
@@ -3005,13 +3492,17 @@ pub(crate) async fn submit_codex_continuation(
     expected_turn_id: Option<&str>,
     authorize: impl Fn(bool) -> bool + Send + Sync,
 ) -> Result<CodexContinuationResult, String> {
+    let mut stage = CodexContinuationStage::DesktopDiscovery;
     submit_codex_continuation_with_intent(
         thread_id,
         recovery_id,
         Some(expected_model),
         observed_at_ms,
         CodexContinuationIntent::Aggressive { expected_turn_id },
-        authorize,
+        CodexContinuationDispatch {
+            authorize: &authorize,
+            stage: &mut stage,
+        },
     )
     .await
 }
@@ -3023,7 +3514,7 @@ pub(crate) async fn submit_codex_usage_limit_continuation(
     observed_at_ms: i64,
     expected_turn_id: &str,
     evidence: CodexRibbonEvidence,
-    authorize: impl Fn(bool) -> bool + Send + Sync,
+    dispatch: CodexContinuationDispatch<'_>,
 ) -> Result<CodexContinuationResult, String> {
     if expected_turn_id.trim().is_empty() {
         return Err("The usage-limited Codex turn is required".to_string());
@@ -3037,28 +3528,31 @@ pub(crate) async fn submit_codex_usage_limit_continuation(
             expected_turn_id,
             evidence,
         },
-        authorize,
+        dispatch,
     )
     .await
 }
 
-pub(crate) async fn submit_codex_interrupted_continuation(
-    thread_id: &str,
+pub(crate) async fn submit_codex_loadable_continuation(
+    head: &UnreadyUsageLimitTurn,
     recovery_id: &str,
-    observed_at_ms: i64,
-    expected_turn_id: &str,
-    authorize: impl Fn(bool) -> bool + Send + Sync,
+    action_cutoff_ms: i64,
+    usage_limited: bool,
+    load_required: bool,
+    dispatch: CodexContinuationDispatch<'_>,
 ) -> Result<CodexContinuationResult, String> {
-    if expected_turn_id.trim().is_empty() {
-        return Err("The interrupted Codex turn is required".to_string());
-    }
     submit_codex_continuation_with_intent(
-        thread_id,
+        &head.thread_id,
         recovery_id,
         None,
-        observed_at_ms,
-        CodexContinuationIntent::InterruptedResume { expected_turn_id },
-        authorize,
+        head.read_at_ms,
+        CodexContinuationIntent::LoadableResume {
+            expected_turn_id: &head.turn_id,
+            usage_limited,
+            load_required,
+            action_cutoff_ms,
+        },
+        dispatch,
     )
     .await
 }
@@ -3078,7 +3572,7 @@ fn codex_continuation_start_script(
         CodexContinuationIntent::UsageLimit {
             evidence: CodexRibbonEvidence::NativeUsageLimit,
             ..
-        } | CodexContinuationIntent::InterruptedResume { .. }
+        } | CodexContinuationIntent::LoadableResume { .. }
     );
     let expected_model = match expected_model.map(str::trim) {
         Some(model) if !model.is_empty() && !model.eq_ignore_ascii_case("unknown") => Some(model),
@@ -3124,15 +3618,28 @@ fn codex_continuation_start_script(
                 &format!("{arguments}, {turn_id_json}, {require_native_observation}, {allow_missing_proxy_model}"),
             )
         }
-        CodexContinuationIntent::InterruptedResume { expected_turn_id } => {
+        CodexContinuationIntent::LoadableResume {
+            expected_turn_id,
+            usage_limited,
+            load_required,
+            action_cutoff_ms,
+        } => {
             if !valid_continuation_identifier(expected_turn_id) {
-                return Err("An exact interrupted Codex turn id is required".to_string());
+                return Err("An exact recoverable Codex turn id is required".to_string());
+            }
+            if action_cutoff_ms <= 0 || action_cutoff_ms > observed_at_ms {
+                return Err("The Codex continuation action cutoff is invalid".to_string());
             }
             let turn_id_json =
                 serde_json::to_string(expected_turn_id).map_err(|error| error.to_string())?;
+            let kind = if usage_limited {
+                "usageLimit"
+            } else {
+                "interrupted"
+            };
             codex_continuation_bridge_script(
-                "startCodexInterruptedContinuation",
-                &format!("{thread_id_json}, {recovery_id_json}, {observed_at_ms}, {turn_id_json}"),
+                "startCodexLoadableContinuation",
+                &format!("{thread_id_json}, {recovery_id_json}, {observed_at_ms}, {turn_id_json}, {kind:?}, {load_required}, {action_cutoff_ms}"),
             )
         }
         CodexContinuationIntent::Aggressive { expected_turn_id } => {
@@ -3157,8 +3664,9 @@ async fn submit_codex_continuation_with_intent(
     expected_model: Option<&str>,
     observed_at_ms: i64,
     intent: CodexContinuationIntent<'_>,
-    authorize: impl Fn(bool) -> bool + Send + Sync,
+    mut dispatch: CodexContinuationDispatch<'_>,
 ) -> Result<CodexContinuationResult, String> {
+    *dispatch.stage = CodexContinuationStage::DesktopDiscovery;
     let (start_script, recovery_id_json) = codex_continuation_start_script(
         thread_id,
         recovery_id,
@@ -3166,14 +3674,21 @@ async fn submit_codex_continuation_with_intent(
         observed_at_ms,
         intent,
     )?;
+    let expected_load_turn = match intent {
+        CodexContinuationIntent::LoadableResume {
+            expected_turn_id, ..
+        } => Some(expected_turn_id),
+        _ => None,
+    };
     let mut diagnostics = Vec::new();
     for (port, targets) in discover_codex_page_targets().await.pages_by_port {
-        if let Some(result) = submit_codex_continuation_to_targets(
+        if let Some(result) = submit_codex_continuation_to_targets_with_load(
             targets,
             port,
             &start_script,
             &recovery_id_json,
-            &authorize,
+            expected_load_turn,
+            &mut dispatch,
             &mut diagnostics,
         )
         .await?
@@ -3295,6 +3810,7 @@ async fn reconcile_committed_continuation_job(
         if status == Some("completed")
             && submitted == Some(false)
             && mutation_attempted == Some(false)
+            && value.get("turnId").is_none_or(Value::is_null)
         {
             return Some(CodexContinuationResult {
                 submitted: false,
@@ -3320,16 +3836,45 @@ async fn reconcile_committed_continuation_job(
     }
 }
 
+#[cfg(test)]
 async fn submit_codex_continuation_to_targets(
     targets: Vec<CdpTarget>,
     port: u16,
     start_script: &str,
     recovery_id_json: &str,
-    authorize: &(impl Fn(bool) -> bool + Sync),
+    authorize: &(impl Fn(bool) -> bool + Send + Sync),
     diagnostics: &mut Vec<String>,
 ) -> Result<Option<CodexContinuationResult>, String> {
+    let mut stage = CodexContinuationStage::Preparation;
+    submit_codex_continuation_to_targets_with_load(
+        targets,
+        port,
+        start_script,
+        recovery_id_json,
+        None,
+        &mut CodexContinuationDispatch {
+            authorize,
+            stage: &mut stage,
+        },
+        diagnostics,
+    )
+    .await
+}
+
+async fn submit_codex_continuation_to_targets_with_load(
+    targets: Vec<CdpTarget>,
+    port: u16,
+    start_script: &str,
+    recovery_id_json: &str,
+    expected_load_turn: Option<&str>,
+    dispatch: &mut CodexContinuationDispatch<'_>,
+    diagnostics: &mut Vec<String>,
+) -> Result<Option<CodexContinuationResult>, String> {
+    let authorize = dispatch.authorize;
     let poll_script =
         codex_continuation_bridge_script("readCodexContinuationJob", recovery_id_json);
+    let load_script = expected_load_turn
+        .map(|_| codex_continuation_bridge_script("loadCodexContinuation", recovery_id_json));
     let confirm_script =
         codex_continuation_bridge_script("confirmCodexContinuation", recovery_id_json);
     let commit_script =
@@ -3340,12 +3885,14 @@ async fn submit_codex_continuation_to_targets(
         let Some(websocket_url) = target.web_socket_debugger_url.as_deref() else {
             continue;
         };
+        *dispatch.stage = CodexContinuationStage::Preparation;
         let pending_diagnostic = || {
             format!(
                 "target {}: continuation is still pending; no second submission was attempted",
                 target.id
             )
         };
+        let mut load_requested = false;
         let diagnostic = 'preparation: {
             // Only these read-only operations can abandon this renderer.
             let evaluation = match evaluate_cdp_expression(websocket_url, start_script).await {
@@ -3438,8 +3985,8 @@ async fn submit_codex_continuation_to_targets(
                     .cloned()
                     .unwrap_or(Value::Null);
                 let status = value.get("status").and_then(Value::as_str);
-                let is_ribbon_resume =
-                    value.get("intent").and_then(Value::as_str) == Some("UsageLimitResume");
+                load_requested |= value.get("loadRequested").and_then(Value::as_bool) == Some(true);
+                let intent = value.get("intent").and_then(Value::as_str);
                 let submitted = value.get("submitted").and_then(Value::as_bool) == Some(true);
                 let attempted =
                     value.get("mutationAttempted").and_then(Value::as_bool) == Some(true);
@@ -3448,6 +3995,9 @@ async fn submit_codex_continuation_to_targets(
                     .and_then(Value::as_str)
                     .filter(|turn_id| !turn_id.trim().is_empty())
                     .map(str::to_owned);
+                let has_turn_evidence = value
+                    .get("turnId")
+                    .is_some_and(|turn_id| !turn_id.is_null());
                 let completed_submission =
                     status == Some("completed") && submitted && attempted && turn_id.is_some();
                 // start can reattach to a previous job. Its mutation evidence
@@ -3483,7 +4033,8 @@ async fn submit_codex_continuation_to_targets(
                         if commit_requested
                             && (value.get("submitted").and_then(Value::as_bool) != Some(false)
                                 || value.get("mutationAttempted").and_then(Value::as_bool)
-                                    != Some(false))
+                                    != Some(false)
+                                || has_turn_evidence)
                         {
                             return Err(format!("target {}: CDP continuation commit failed: completion acknowledgement is incomplete; result is uncertain", target.id));
                         }
@@ -3491,18 +4042,28 @@ async fn submit_codex_continuation_to_targets(
                             .get("reason")
                             .and_then(Value::as_str)
                             .unwrap_or("Codex did not confirm the targeted continuation");
-                        let usage_limit_read_unavailable = is_ribbon_resume
+                        let usage_limit_read_unavailable = intent == Some("UsageLimitResume")
                             && value
                                 .get("usageLimitReadUnavailable")
                                 .and_then(Value::as_bool)
                                 == Some(true)
                             && value.get("usageLimitDeferred").and_then(Value::as_bool)
                                 == Some(true);
+                        let interrupted_renderer_miss = !confirmation_requested
+                            && value.get("intent").and_then(Value::as_str)
+                                == Some("InterruptedResume")
+                            && value
+                                .get("interruptedRendererMiss")
+                                .and_then(Value::as_bool)
+                                == Some(true)
+                            && reason == "This Codex renderer does not own the interrupted turn";
                         if !commit_requested
+                            && !load_requested
                             && value.get("submitted").and_then(Value::as_bool) == Some(false)
                             && value.get("mutationAttempted").and_then(Value::as_bool)
                                 == Some(false)
                             && (usage_limit_read_unavailable
+                                || interrupted_renderer_miss
                                 || reason.starts_with("Codex Desktop request client was not found"))
                         {
                             break 'preparation format!("target {}: {reason}", target.id);
@@ -3522,7 +4083,44 @@ async fn submit_codex_continuation_to_targets(
                             message: reason.to_string(),
                         }));
                     }
+                    Some("awaitingLoad") if !load_requested && !confirmation_requested => {
+                        *dispatch.stage = CodexContinuationStage::LoadConfirmation;
+                        let Some(load_script) = load_script.as_deref().filter(|_| {
+                            value.get("baseTurnId").and_then(Value::as_str) == expected_load_turn
+                        }) else {
+                            break 'preparation "Unexpected Codex continuation load request"
+                                .to_string();
+                        };
+                        // A load is preparation and cannot charge the send
+                        // reservation. Recheck it after the CDP socket opens.
+                        load_requested = true;
+                        let load = tokio::time::timeout_at(
+                            preparation_deadline,
+                            evaluate_cdp_expression_before_commit(
+                                websocket_url,
+                                load_script,
+                                false,
+                                &|_| authorize(false),
+                            ),
+                        )
+                        .await;
+                        match load {
+                            Ok(Ok(Some(value)))
+                                if value
+                                    .pointer("/result/result/value/started")
+                                    .and_then(Value::as_bool)
+                                    == Some(true) => {}
+                            Ok(Ok(None)) => {
+                                break 'preparation "Continuation authorization was revoked"
+                                    .to_string();
+                            }
+                            _ => {
+                                break 'preparation "Codex did not confirm loading the recoverable chat".to_string();
+                            }
+                        }
+                    }
                     Some("prepared") if !confirmation_requested && !commit_requested => {
+                        *dispatch.stage = CodexContinuationStage::FinalRead;
                         // Final renderer reads are preparation only. Complete
                         // them before native policy and budget authorization;
                         // the confirmed sender has no await before turn/start.
@@ -3558,6 +4156,7 @@ async fn submit_codex_continuation_to_targets(
                         }
                     }
                     Some("confirmed") if confirmation_requested && !commit_requested => {
+                        *dispatch.stage = CodexContinuationStage::Authorization;
                         // Only this invocation's completed confirmation can
                         // authorize its send; never reuse an older final read.
                         let session = if authorize(false) {
@@ -3611,6 +4210,7 @@ async fn submit_codex_continuation_to_targets(
                         // The recovery journal now owns the mutation. Keep
                         // polling this renderer within a fresh deadline.
                         commit_requested = true;
+                        *dispatch.stage = CodexContinuationStage::CommitAcknowledgement;
                         deadline = tokio::time::Instant::now() + CODEX_CONTINUATION_ACK_TIMEOUT;
                         let committed = match tokio::time::timeout_at(
                             deadline,
@@ -3653,10 +4253,53 @@ async fn submit_codex_continuation_to_targets(
                             }
                             return Err(diagnostic);
                         }
-                        let started = committed
-                            .pointer("/result/result/value/started")
-                            .and_then(Value::as_bool);
-                        if started.is_none() {
+                        let acknowledgement = committed
+                            .pointer("/result/result/value")
+                            .unwrap_or(&Value::Null);
+                        let started = acknowledgement.get("started").and_then(Value::as_bool);
+                        if started != Some(true) {
+                            let no_send_acknowledged = started == Some(false)
+                                && acknowledgement
+                                    .get("mutationAttempted")
+                                    .and_then(Value::as_bool)
+                                    == Some(false)
+                                && matches!(
+                                    acknowledgement.get("submitted"),
+                                    None | Some(Value::Bool(false))
+                                )
+                                && acknowledgement.get("turnId").is_none_or(Value::is_null);
+                            if no_send_acknowledged {
+                                // A vanished preparation can be retried by a later click.
+                                let missing_preparation =
+                                    acknowledgement.get("status").and_then(Value::as_str)
+                                        == Some("missingPreparation");
+                                let is_ribbon_resume = matches!(
+                                    intent,
+                                    Some("UsageLimitResume" | "InterruptedResume")
+                                );
+                                return Ok(Some(CodexContinuationResult {
+                                    submitted: false,
+                                    mutation_attempted: false,
+                                    usage_limit_deferred: is_ribbon_resume && missing_preparation,
+                                    turn_id: None,
+                                    debug_port: Some(port),
+                                    target_id: Some(target.id),
+                                    message: acknowledgement
+                                        .get("reason")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("Codex continuation commit was not started")
+                                        .to_string(),
+                                }));
+                            }
+                            let has_mutation_evidence = acknowledgement
+                                .get("mutationAttempted")
+                                .and_then(Value::as_bool)
+                                == Some(true)
+                                || acknowledgement.get("submitted").and_then(Value::as_bool)
+                                    == Some(true)
+                                || acknowledgement
+                                    .get("turnId")
+                                    .is_some_and(|turn_id| !turn_id.is_null());
                             let diagnostic = format!("target {}: CDP continuation commit failed: acknowledgement is incomplete; result is uncertain", target.id);
                             if let Some(result) = reconcile_committed_continuation_job(
                                 websocket_url,
@@ -3666,35 +4309,11 @@ async fn submit_codex_continuation_to_targets(
                                 &target.id,
                             )
                             .await
+                            .filter(|result| !has_mutation_evidence || result.mutation_attempted)
                             {
                                 return Ok(Some(result));
                             }
                             return Err(diagnostic);
-                        }
-                        if started == Some(false) {
-                            // A positive no-mutation acknowledgement for a lost
-                            // preparation must not retire this still-failed turn.
-                            let missing_preparation = committed
-                                .pointer("/result/result/value/status")
-                                .and_then(Value::as_str)
-                                == Some("missingPreparation")
-                                && committed
-                                    .pointer("/result/result/value/mutationAttempted")
-                                    .and_then(Value::as_bool)
-                                    == Some(false);
-                            return Ok(Some(CodexContinuationResult {
-                                submitted: false,
-                                mutation_attempted: false,
-                                usage_limit_deferred: is_ribbon_resume && missing_preparation,
-                                turn_id: None,
-                                debug_port: Some(port),
-                                target_id: Some(target.id),
-                                message: committed
-                                    .pointer("/result/result/value/reason")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("Codex continuation commit was not started")
-                                    .to_string(),
-                            }));
                         }
                     }
                     Some("pending") | Some("submitting") if commit_requested => {}
@@ -3731,6 +4350,9 @@ async fn submit_codex_continuation_to_targets(
             }
             pending_diagnostic()
         };
+        // A load keeps this operation on its renderer. Preserve the actual
+        // preparation failure for the recovery blocker's redacted classification.
+        let stop_after_load = load_requested.then(|| diagnostic.clone());
         if let Some(result) = abandon_codex_continuation_preparation(
             &target,
             port,
@@ -3741,6 +4363,17 @@ async fn submit_codex_continuation_to_targets(
         .await
         {
             return Ok(Some(result));
+        }
+        if let Some(message) = stop_after_load {
+            return Ok(Some(CodexContinuationResult {
+                submitted: false,
+                mutation_attempted: false,
+                usage_limit_deferred: true,
+                turn_id: None,
+                debug_port: Some(port),
+                target_id: Some(target.id),
+                message,
+            }));
         }
     }
     Ok(None)

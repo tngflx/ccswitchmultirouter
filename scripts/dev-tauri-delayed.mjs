@@ -81,7 +81,8 @@ export {
 
 // A four-hour quiet period keeps the running Tauri binary stable during normal
 // development while still rebuilding automatically after sustained backend
-// editing. Use --delay 0 when an immediate backend rebuild is intentional.
+// editing. Startup always runs the Tauri/Cargo build; --delay controls only
+// rebuilds triggered by later edits. Use --delay 0 for immediate edit rebuilds.
 const DEFAULT_DELAY_MS = 14_400_000;
 const DEFAULT_FRONTEND_PORT = 3000;
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -3538,12 +3539,14 @@ async function runDevWorker(args) {
   if (args.includes("--help") || args.includes("-h")) {
     console.log(`Usage: pnpm dev:delayed -- [--delay milliseconds] [--no-rebuild]
 
-Runs Vite with immediate frontend HMR and rebuilds the Tauri backend only after
-backend files have remained unchanged for the configured quiet period.
+Runs Vite with immediate frontend HMR and always builds the Tauri backend once
+on startup. Later backend edits rebuild only after they remain unchanged for
+the configured quiet period.
 
 Options:
   -d, --delay <ms>  Quiet period before a backend rebuild (default: 14400000 / 4 hours)
-  --no-rebuild      Disable source-edit rebuilds (watchdog crash recovery still applies)
+  --no-rebuild      Disable rebuilds triggered by later source edits; startup
+                    still builds the backend (watchdog recovery still applies)
 
 Watchdog:
   watchdogEnabled recovers unexpected process exits, up to

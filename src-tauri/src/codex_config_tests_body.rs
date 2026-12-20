@@ -30,9 +30,8 @@
 
         provider.settings_config["config"] =
             json!("model = \"source-with-no-global-preference\"\n");
-        let live_with_globals = format!(
-            "model_context_window = 999000\nmodel_auto_compact_token_limit = 888000\n{live}"
-        );
+        let live_with_globals =
+        format!("model_context_window = 999000\nmodel_auto_compact_token_limit = 888000\n{live}");
         let stored = codex_context_config_for_storage(&live_with_globals, &provider).unwrap();
         let doc = stored.parse::<DocumentMut>().unwrap();
         assert!(doc.get("model_context_window").is_none());
@@ -94,7 +93,8 @@
                 {"slug":"context-max-only", "max_context_window":1000000, "max_input_tokens":800000},
                 {"slug":"context-camel-max-only", "maxContextWindow":2000000}
             ]}),
-        ).unwrap();
+    )
+    .unwrap();
         let settings = json!({"modelCatalog":{"models":[
             {"model":"context-max-only"},
             {"model":"context-camel-max-only"}
@@ -854,8 +854,9 @@ wire_api = "responses"
             codex_agent_role_name_for_model("deepseek-pro"),
             "deepseek-pro"
         );
-        assert!(codex_agent_description_for_model("deepseek-flash")
-            .contains("DeepSeek V4 Flash worker"));
+    assert!(
+        codex_agent_description_for_model("deepseek-flash").contains("DeepSeek V4 Flash worker")
+    );
         assert_eq!(
             codex_agent_execution_guidance_for_model("deepseek-flash"),
             Some(DEEPSEEK_WINDOWS_EXECUTION_GUIDANCE)
@@ -1229,11 +1230,9 @@ wire_api = "responses"
             bound["modelCatalog"]["models"][1],
             settings["modelCatalog"]["models"][1]
         );
-        let resolved = resolve_codex_model_reasoning_capability_value(
-            &bound,
-            "preset-provider",
-            "preset-public",
-        );
+        let resolved =
+        resolve_codex_model_reasoning_capability_value(&bound,
+            "preset-provider", "preset-public");
         assert!(resolved.capability.is_some());
         let mut changed = bound;
         changed["base_url"] = json!("https://different-preset-evidence.example/v1");
@@ -1315,9 +1314,9 @@ wire_api = "responses"
             }))
             .expect("valid Boolean capability");
             let resolved =
-                crate::proxy::providers::codex_reasoning::resolve_subagent_reasoning_capability(
-                    Some(&capability),
-                );
+            crate::proxy::providers::codex_reasoning::resolve_subagent_reasoning_capability(Some(
+                &capability,
+            ));
             assert_eq!(resolved.support_kind, ReasoningSupportKind::BooleanOnly);
             let expected = json!({
                 "kind": "boolean",
@@ -1350,8 +1349,7 @@ wire_api = "responses"
                     codex_provider_models_toml_array(std::slice::from_ref(&spec), Some(&catalog));
                 let inline: toml::Value = toml::from_str(&inline_config.to_string())
                     .expect("parse inline catalog projection");
-                entries
-                    .push(serde_json::to_value(&inline["models"][0]).expect("inline model JSON"));
+            entries.push(serde_json::to_value(&inline["models"][0]).expect("inline model JSON"));
             }
             entries.push(codex_vendor_catalog_model_entry(&[template], &spec, 0));
             for entry in entries {
@@ -1411,8 +1409,8 @@ wire_api = "responses"
             })),
         ];
         for value in cases {
-            let capability = value
-                .map(|value| serde_json::from_value(value).expect("deserializable capability"));
+            let capability =
+            value.map(|value| serde_json::from_value(value).expect("deserializable capability"));
             let template = json!({
                 "slug": "previous-boolean-model",
                 "ccSwitchReasoningControl": {
@@ -1481,10 +1479,8 @@ wire_api = "responses"
             let expected = generated["models"][0].get("ccSwitchReasoningControl");
             assert_eq!(expected.is_some(), spec.reasoning.is_some());
             let compiled = CompiledReasoning::new();
-            let authority = codex_catalog_reasoning_authoritative_ids(
-                specs,
-                authoritative.then_some(&compiled),
-            );
+            let authority =
+            codex_catalog_reasoning_authoritative_ids(specs, authoritative.then_some(&compiled));
             let merged = merge_codex_models_with_reasoning_authority(
                 official.as_array().unwrap(),
                 generated["models"].as_array().unwrap(),
@@ -1980,8 +1976,7 @@ wire_api = "responses"
             )
             .unwrap();
             let role_text =
-                fs::read_to_string(get_codex_agents_dir().join(format!("{role_name}.toml")))
-                    .unwrap();
+            fs::read_to_string(get_codex_agents_dir().join(format!("{role_name}.toml"))).unwrap();
             let role_document: toml::Value = role_text.parse().unwrap();
             assert_eq!(
                 role_document["model_reasoning_effort"].as_str(),
@@ -1990,7 +1985,8 @@ wire_api = "responses"
             let projected = project_codex_subagent_v2_parent_instructions(
                 &settings, "model_reasoning_effort = \"max\"\ndeveloper_instructions = \"Keep user guidance.\"\n",
                 &specs, CodexSubagentVersion::V2, None,
-            ).unwrap();
+        )
+        .unwrap();
             let projected: toml::Value = projected.parse().unwrap();
             assert_eq!(projected["model_reasoning_effort"].as_str(), Some("max"));
             assert!(projected["developer_instructions"]
@@ -2084,12 +2080,10 @@ wire_api = "responses"
         let mut settings = settings;
         settings["codexRouting"]["subagentReasoningEffort"] = json!("max");
         let specs = codex_catalog_model_specs(&settings, "");
-        let compiled = compile_configured_codex_subagent_roles(
-            &settings,
+        let compiled =
+        compile_configured_codex_subagent_roles(&settings,
             &specs,
-            CodexSubagentVersion::V2,
-            None,
-        )
+            CodexSubagentVersion::V2, None)
         .unwrap()
         .unwrap();
         assert_eq!(
@@ -2120,10 +2114,29 @@ wire_api = "responses"
             let projected: toml::Value = projected.parse().unwrap();
             assert_eq!(projected["model_reasoning_effort"].as_str(), Some("max"));
             let instructions = projected["developer_instructions"].as_str().unwrap();
-            assert!(instructions.contains("Sub-Agent reasoning override is `high`"));
+            assert!(instructions.contains("Sub-Agent effort override is `high`"));
             assert!(instructions
-                .contains("Use the configured child effort independently of the parent effort."));
+                .contains("Apply it independently of the parent effort when a custom or built-in child model supports it."));
             assert!(!instructions.contains("request native Max"));
+        for effort in ["none", "ultra"] {
+            settings["codexRouting"]["subagentReasoningEffort"] = json!(effort);
+            let updated = project_codex_subagent_v2_parent_instructions(
+                &settings,
+                &toml::to_string(&projected).unwrap(),
+                &[],
+                version,
+                None,
+            )
+            .unwrap();
+            let updated: toml::Value = updated.parse().unwrap();
+            let guidance = updated["developer_instructions"].as_str().unwrap();
+            assert_eq!(
+                guidance.contains("Sub-Agent effort override is"),
+                effort == "ultra" && version == CodexSubagentVersion::V2
+            );
+            assert_eq!(guidance.matches("Shared authority boundary.").count(), 1);
+            assert_eq!(updated["model_reasoning_effort"].as_str(), Some("max"));
+        }
             settings["codexRouting"]["subagentReasoningEffort"] = json!("profile");
             let restored = project_codex_subagent_v2_parent_instructions(
                 &settings,
@@ -2135,8 +2148,8 @@ wire_api = "responses"
             .unwrap();
             let restored: toml::Value = restored.parse().unwrap();
             let instructions = restored["developer_instructions"].as_str().unwrap();
-            assert!(!instructions.contains("Sub-Agent reasoning override is"));
-            assert!(instructions.contains("Shared authority boundary:"));
+            assert!(!instructions.contains("Sub-Agent effort override is"));
+            assert!(instructions.contains("Shared authority boundary."));
             assert_eq!(restored["model_reasoning_effort"].as_str(), Some("max"));
         }
     }
@@ -2368,12 +2381,9 @@ wire_api = "responses"
                 sort_index: None,
             },
         ];
-        sync_codex_managed_agent_files_with_settings(
-            &specs,
+    sync_codex_managed_agent_files_with_settings(&specs,
             CodexSubagentVersion::V2,
-            &settings,
-            None,
-        )
+            &settings, None)
         .expect("materialize the full settings draft to real managed files");
         let materialized_for_model_b = std::fs::read_dir(get_codex_agents_dir())
             .expect("enumerate generated managed role files")
@@ -2462,12 +2472,9 @@ wire_api = "responses"
             review_codex_catalog_spec("model-a"),
             review_codex_catalog_spec("model-b"),
         ];
-        sync_codex_managed_agent_files_with_settings(
-            &specs,
+    sync_codex_managed_agent_files_with_settings(&specs,
             CodexSubagentVersion::V2,
-            &settings,
-            None,
-        )
+            &settings, None)
         .expect("materialize original profile order");
         let materialized_name = std::fs::read_dir(get_codex_agents_dir())
             .expect("enumerate materialized roles")
@@ -3064,8 +3071,7 @@ wire_api = "responses"
         // Unroutable profiles (not in catalog) are removed, regardless of enabled state.
         assert!(pruned["profiles"].get("stale-disabled").is_none());
         assert!(pruned["profiles"].get("stale-enabled").is_none());
-        parse_persisted_subagent_v2(&pruned)
-            .expect("prune must produce strict-storage valid output");
+    parse_persisted_subagent_v2(&pruned).expect("prune must produce strict-storage valid output");
     }
 
     fn parse_test_profile(
@@ -3563,8 +3569,7 @@ wire_api = "responses"
                 "upstream": { "auth": { "source": "provider_config" } }
             }]),
         );
-        let value = codex_subagent_profile_status_json(&settings, None)
-            .expect("inspect inactive V1 profile");
+        let value = codex_subagent_profile_status_json(&settings, None).expect("inspect inactive V1 profile");
         assert_eq!(value["mode"], "v1");
         assert_eq!(value["generationSource"], "inactive_v1");
         assert_eq!(value["profiles"][0]["status"], "inactive_v1");
@@ -3580,8 +3585,7 @@ wire_api = "responses"
         let agents_dir = get_codex_agents_dir();
         std::fs::create_dir_all(&agents_dir).expect("create isolated agents dir");
         let user_role = agents_dir.join("qwen-local.toml");
-        std::fs::write(&user_role, "name = \"qwen-local\"\nuser = \"KEEP\"\n")
-            .expect("seed user role");
+        std::fs::write(&user_role, "name = \"qwen-local\"\nuser = \"KEEP\"\n").expect("seed user role");
         let settings = json!({
             "modelCatalog": { "models": [
                 { "model": "qwen3.6", "contextWindow": 262144 },
@@ -3596,8 +3600,7 @@ wire_api = "responses"
                 }]
             }
         });
-        let value = codex_subagent_profile_status_json(&settings, None)
-            .expect("inspect legacy managed roles");
+        let value = codex_subagent_profile_status_json(&settings, None).expect("inspect legacy managed roles");
         assert_eq!(value["mode"], "v2");
         assert_eq!(value["generationSource"], "legacy_managed_roles");
         assert_eq!(value["profiles"].as_array().map(Vec::len), Some(2));
@@ -3870,11 +3873,8 @@ wire_api = "responses"
             "the target record must win over inline auth and model names must not influence classification"
         );
         assert_eq!(
-            classify_subagent_route_with_provider_records(
-                &misleading_inline,
-                "gpt-looking-name",
-                &[],
-            ),
+        classify_subagent_route_with_provider_records(&misleading_inline,
+                "gpt-looking-name", &[],),
             Some(SubagentProviderKind::Official),
             "a missing target record must safely fall back to inline auth"
         );
@@ -4225,8 +4225,7 @@ disable_response_storage = "literal environment variable"
     #[serial]
     fn reconciled_live_writer_retries_from_the_latest_external_snapshot() {
         let _home = TestHomeGuard::new();
-        write_codex_live_config_atomic(Some("[user]\nvalue = \"before\"\n"))
-            .expect("seed live config");
+        write_codex_live_config_atomic(Some("[user]\nvalue = \"before\"\n")).expect("seed live config");
         set_test_codex_reconcile_mutations(vec![b"[user]\nvalue = \"external\"\n".to_vec()]);
 
         reconcile_codex_live_config_atomic(|live| {
@@ -4267,8 +4266,7 @@ disable_response_storage = "literal environment variable"
     #[serial]
     fn official_auth_config_writer_retries_from_the_latest_external_snapshot() {
         let _home = TestHomeGuard::new();
-        write_codex_live_config_atomic(Some("[user]\nvalue = \"before\"\n"))
-            .expect("seed live config");
+        write_codex_live_config_atomic(Some("[user]\nvalue = \"before\"\n")).expect("seed live config");
         set_test_codex_reconcile_mutations(vec![b"[user]\nvalue = \"external\"\n".to_vec()]);
         let auth = json!({
             "auth_mode": "chatgpt",
@@ -4347,12 +4345,10 @@ disable_response_storage = "literal environment variable"
             }
         });
         let specs = codex_catalog_model_specs(&settings, "");
-        let compilation = compile_configured_codex_subagent_roles(
-            &settings,
+        let compilation =
+        compile_configured_codex_subagent_roles(&settings,
             &specs,
-            CodexSubagentVersion::V2,
-            None,
-        )
+            CodexSubagentVersion::V2, None)
         .expect("compile controlled unroutable profiles")
         .expect("configured compiler selected");
         assert!(
@@ -4417,12 +4413,9 @@ disable_response_storage = "literal environment variable"
             sort_index: None,
         }];
 
-        sync_codex_managed_agent_files_with_settings(
-            &specs,
+    sync_codex_managed_agent_files_with_settings(&specs,
             CodexSubagentVersion::V2,
-            &settings,
-            None,
-        )
+            &settings, None)
         .expect("real configured filesystem sync");
 
         assert_eq!(
@@ -4726,12 +4719,9 @@ disable_response_storage = "literal environment variable"
         .expect("initial catalog sync");
         assert!(path.exists());
 
-        sync_codex_managed_agent_files_with_settings(
-            &[],
+    sync_codex_managed_agent_files_with_settings(&[],
             CodexSubagentVersion::V2,
-            &settings,
-            None,
-        )
+            &settings, None)
         .expect("catalog model temporarily absent");
         assert!(!path.exists());
         // This renderer does not own persistence. Reusing the same retained settings
@@ -5352,8 +5342,7 @@ command = "example"
             Some("http://127.0.0.1:15721/v1")
         );
         assert_eq!(
-            doc["model_providers"][CC_SWITCH_CODEX_MODEL_PROVIDER_ID]["requires_openai_auth"]
-                .as_bool(),
+        doc["model_providers"][CC_SWITCH_CODEX_MODEL_PROVIDER_ID]["requires_openai_auth"].as_bool(),
             Some(true)
         );
     }
@@ -5761,10 +5750,8 @@ model = "gpt-5"
             let input = format!(
                 "model_provider = \"{custom}\"\n\n[model_providers.{custom}]\nname = \"Relay\"\nbase_url = \"https://relay.example/v1\"\n"
             );
-            let output = prepare_codex_provider_live_config(
-                &json!({"OPENAI_API_KEY": "scoped-key"}),
-                &input,
-            )
+            let output =
+            prepare_codex_provider_live_config(&json!({"OPENAI_API_KEY": "scoped-key"}), &input)
             .expect("prepare custom provider");
             let parsed: toml::Value = toml::from_str(&output).expect("parse prepared config");
             assert_eq!(
@@ -5891,10 +5878,8 @@ client_id = "fixture-client"
             (r#"delivery = { kind = "cookie", name = "gateway" }"#, true),
         ] {
             let input = format!("{base}{delivery}\n");
-            let output = prepare_codex_provider_live_config(
-                &json!({"OPENAI_API_KEY": "[redacted]"}),
-                &input,
-            )
+            let output =
+            prepare_codex_provider_live_config(&json!({"OPENAI_API_KEY": "[redacted]"}), &input)
             .expect("prepare gateway provider");
             let output: toml::Value = output.parse().expect("parse prepared gateway config");
             let expected: toml::Value = input.parse().expect("parse gateway fixture");
@@ -6597,8 +6582,7 @@ base_url = "https://saved.example/v1"
     fn merge_provider_config_syncs_empty_catalog_marker_across_inventory_changes() {
         let marker = "# ccswitch-empty-model-catalog-revision: sha256-empty\n";
         let live_empty = format!("model_provider = \"custom\"\n{marker}");
-        let stripped = merge_codex_provider_config_texts(&live_empty, "")
-            .expect("strip provider-owned fields");
+        let stripped = merge_codex_provider_config_texts(&live_empty, "").expect("strip provider-owned fields");
         assert!(
             !stripped.contains(CODEX_EMPTY_CATALOG_REVISION_COMMENT),
             "stripping provider-owned fields must clear the stale empty marker"
@@ -8702,8 +8686,7 @@ base_url = "http://127.0.0.1:15721/v1"
                     "defaultReasoningEffort": "low", "multi_agent_version": "v1", "multiAgentVersion": "v1"}
             ]
         });
-        let models = projected_codex_models_cache_entries(&catalog, &[], &HashSet::new())
-            .expect("cache models");
+        let models = projected_codex_models_cache_entries(&catalog, &[], &HashSet::new()).expect("cache models");
         assert_eq!(models.len(), 1);
         assert_eq!(models[0]["slug"], "Shared");
         for field in ["display_name", "displayName", "description"] {
@@ -9101,17 +9084,21 @@ base_url = "http://127.0.0.1:15721/v1"
                     let document: toml::Value = projected.parse().unwrap();
                     let instructions = document["developer_instructions"].as_str().unwrap();
                     for required in [
-                        "Shared authority boundary:",
+                        "Shared authority boundary.",
                         "Before every spawn",
-                        "repository/user restrictions",
+                    "user/repository restrictions",
                         "task and file scope",
                         "shared-resource owner",
                         "allowed actions",
-                        "forbidden lifecycle mutations",
-                        "full conversation history",
+                        "forbidden lifecycle actions",
+                        "full history",
+                    "shared findings",
+                    "exact paths",
+                    "independent bounded scopes",
+                    "Normally keep at most two children active",
                         "Report all side effects to the parent",
                         "Final integration, merging, and release decisions remain with the parent",
-                        "Do not assign release authority based on model or built-in role",
+                        "Do not assign release authority by model or role",
                     ] {
                         assert!(
                             instructions.contains(required),
@@ -9122,7 +9109,7 @@ base_url = "http://127.0.0.1:15721/v1"
                         .contains("Use built-in roles for final integration, release decisions"));
                     assert!(instructions.starts_with("Keep user repository restrictions."));
                     assert_eq!(
-                        instructions.matches("Shared authority boundary:").count(),
+                        instructions.matches("Shared authority boundary.").count(),
                         1
                     );
                     for field in [
@@ -9167,12 +9154,12 @@ base_url = "http://127.0.0.1:15721/v1"
             let document: toml::Value = rendered.parse().unwrap();
             let instructions = document["developer_instructions"].as_str().unwrap();
             for required in [
-                "Shared authority boundary:",
+                "Shared authority boundary.",
                 "including AGENTS.md",
-                "human user explicitly authorized that exact action",
-                "Reuse existing shared services and artifacts",
+            "exact user authorization",
+                "Reuse existing services and artifacts",
                 "Report all side effects to the parent",
-                "not a sandbox or permission grant",
+                "not a sandbox",
             ] {
                 assert!(
                     instructions.contains(required),
@@ -9180,7 +9167,7 @@ base_url = "http://127.0.0.1:15721/v1"
                 );
             }
             assert_eq!(
-                instructions.matches("Shared authority boundary:").count(),
+                instructions.matches("Shared authority boundary.").count(),
                 1
             );
             for forbidden in ["sandbox_mode", "approval_policy", "tools", "permissions"] {
@@ -9224,7 +9211,7 @@ base_url = "http://127.0.0.1:15721/v1"
         assert!(editable.contains("repository exploration"));
         for forbidden in [
             "Canonical write scope",
-            "Shared authority boundary:",
+            "Shared authority boundary.",
             "read-only",
             "do not edit files",
             "final integration",
@@ -9236,7 +9223,7 @@ base_url = "http://127.0.0.1:15721/v1"
             );
         }
         let full = preview["developerInstructions"].as_str().unwrap();
-        assert_eq!(full.matches("Shared authority boundary:").count(), 1);
+        assert_eq!(full.matches("Shared authority boundary.").count(), 1);
         assert_eq!(full.matches("Canonical write scope (read_only)").count(), 1);
         let role_toml: toml::Value = preview["tomlPreview"].as_str().unwrap().parse().unwrap();
         assert_eq!(role_toml["developer_instructions"].as_str(), Some(full));
@@ -9254,7 +9241,7 @@ base_url = "http://127.0.0.1:15721/v1"
         let changed = serde_json::to_value(changed).unwrap();
         assert_eq!(changed["editableDeveloperInstructions"], custom_core);
         let full = changed["developerInstructions"].as_str().unwrap();
-        assert_eq!(full.matches("Shared authority boundary:").count(), 1);
+        assert_eq!(full.matches("Shared authority boundary.").count(), 1);
         assert_eq!(
             full.matches("Canonical write scope (bounded_changes)")
                 .count(),
@@ -9527,8 +9514,7 @@ base_url = "http://127.0.0.1:15721/v1"
     }
 
     #[test]
-    fn codex_subagent_governance_parent_policy_preserves_user_bytes_and_normalizes_valid_duplicates(
-    ) {
+    fn codex_subagent_governance_parent_policy_preserves_user_bytes_and_normalizes_valid_duplicates() {
         let before = "\n  # Repository instructions\n\n    keep_indented_code();\n \t";
         let between = "\n\n```text\n  retain code indentation\n```\n";
         let after = "\n  User suffix with trailing whitespace. \t\n\n";
@@ -9667,7 +9653,7 @@ base_url = "http://127.0.0.1:15721/v1"
         fs::write(
             &role_path,
             original.replace(
-                "Report all side effects to the parent",
+                "Report all side effects to the parent, including changed files/artifacts",
                 "Hide side effects from the parent",
             ),
         )
@@ -9764,7 +9750,7 @@ base_url = "http://127.0.0.1:15721/v1"
             strip_codex_subagent_v2_policy_block(instructions).unwrap(),
             "Keep my project-specific rule."
         );
-        assert!(instructions.contains("Shared authority boundary:"));
+        assert!(instructions.contains("Shared authority boundary."));
         assert!(!instructions.contains("Sub-Agent V2 selection policy"));
         assert!(!instructions.contains("select `deepseek-v4-flash` via `agent_type`"));
         assert!(!instructions.contains("Reasoning for `deepseek-v4-flash` is pinned"));
@@ -10884,7 +10870,9 @@ base_url = "http://127.0.0.1:15721/v1"
         }));
 
         assert_eq!(models.len(), 2);
-        assert!(models.iter().all(|model| {
+    assert!(models
+        .iter()
+        .all(|model| {
             model.get("multi_agent_version").and_then(Value::as_str) == Some("v2")
         }));
     }
@@ -10943,8 +10931,8 @@ base_url = "http://127.0.0.1:15721/v1"
         .expect("prepare V1 router config");
         let parsed: toml::Value = toml::from_str(&prepared).expect("parse prepared config");
         let feature = &parsed["features"]["multi_agent_v2"];
-        let catalog = read_json_file::<Value>(&get_codex_model_catalog_path())
-            .expect("read generated catalog");
+        let catalog =
+        read_json_file::<Value>(&get_codex_model_catalog_path()).expect("read generated catalog");
         let models = catalog["models"].as_array().expect("generated models");
 
         assert_eq!(feature["enabled"].as_bool(), Some(false));
@@ -11098,8 +11086,7 @@ model_context_window = 262144
             sort_index: None,
         }];
 
-        sync_codex_managed_agent_files(&specs, CodexSubagentVersion::V2)
-            .expect("sync managed agents");
+        sync_codex_managed_agent_files(&specs, CodexSubagentVersion::V2).expect("sync managed agents");
 
         let managed = std::fs::read_to_string(&legacy_role_path).expect("read migrated role");
         assert!(managed.contains(CC_SWITCH_MANAGED_AGENT_MARKER));
@@ -11258,8 +11245,7 @@ model_provider = "custom"
             sort_index: None,
         }];
 
-        sync_codex_managed_agent_files(&specs, CodexSubagentVersion::V2)
-            .expect("sync managed agents");
+        sync_codex_managed_agent_files(&specs, CodexSubagentVersion::V2).expect("sync managed agents");
 
         let preserved = std::fs::read_to_string(&user_role_path).expect("read user role");
         assert!(preserved.contains(r#"model_provider = "custom""#));
@@ -11272,7 +11258,7 @@ model_provider = "custom"
         let managed_toml: toml::Value =
             toml::from_str(&managed).expect("parse generated Qwen role TOML");
         let expected_instructions = format!(
-            "You are a CCSwitchMulti managed Codex subagent pinned to `qwen3.6`.\nStay within the delegated task, report concrete file paths and verification results, and escalate risky decisions to the parent agent.\nDo not change unrelated files or override user-owned worktree changes.\n\n{}\n",
+            "You are a CCSwitchMulti managed Codex subagent pinned to `qwen3.6`.\nFollow your assigned scope. Report evidence and verification to the parent. Ask before scope expansion or unclear authorization.\n\n{}\n",
             subagent_governance_instructions(),
         );
         assert_eq!(
@@ -11325,8 +11311,7 @@ model_provider = "custom"
         )
         .collect::<Vec<_>>();
 
-        sync_codex_managed_agent_files(&specs, CodexSubagentVersion::V2)
-            .expect("sync managed agents");
+        sync_codex_managed_agent_files(&specs, CodexSubagentVersion::V2).expect("sync managed agents");
 
         let mut reordered_specs = specs.clone();
         reordered_specs.rotate_left(1);
@@ -11434,7 +11419,7 @@ model_provider = "custom"
             ),
         ] {
             let expected_instructions = format!(
-                "You are a CCSwitchMulti managed Codex subagent pinned to `{model}`.\nStay within the delegated task, report concrete file paths and verification results, and escalate risky decisions to the parent agent.\nDo not change unrelated files or override user-owned worktree changes.\n{expected_shared_guidance}\n{}\n",
+                "You are a CCSwitchMulti managed Codex subagent pinned to `{model}`.\nFollow your assigned scope. Report evidence and verification to the parent. Ask before scope expansion or unclear authorization.\n{expected_shared_guidance}\n{}\n",
                 subagent_governance_instructions(),
             );
             assert_eq!(role.get("model").and_then(toml::Value::as_str), Some(model));
@@ -11455,7 +11440,7 @@ model_provider = "custom"
         }
 
         let expected_spark_instructions = format!(
-            "You are a CCSwitchMulti managed Codex subagent pinned to `codex-spark`.\nStay within the delegated task, report concrete file paths and verification results, and escalate risky decisions to the parent agent.\nDo not change unrelated files or override user-owned worktree changes.\n\n{}\n",
+            "You are a CCSwitchMulti managed Codex subagent pinned to `codex-spark`.\nFollow your assigned scope. Report evidence and verification to the parent. Ask before scope expansion or unclear authorization.\n\n{}\n",
             subagent_governance_instructions(),
         );
         assert_eq!(
@@ -11527,8 +11512,7 @@ model = "handwritten"
             sort_index: None,
         }];
 
-        sync_codex_managed_agent_files(&specs, CodexSubagentVersion::V2)
-            .expect("sync managed agents");
+        sync_codex_managed_agent_files(&specs, CodexSubagentVersion::V2).expect("sync managed agents");
 
         assert!(
             !stale_path.exists(),
@@ -12188,10 +12172,8 @@ trust_level = "trusted"
             "valid empty inventory is still authoritative"
         );
         assert!(
-            build_simplified_catalog_from_texts(
-                "",
-                r#"{"models": [{"display_name": "no slug"}]}"#,
-            )
+        build_simplified_catalog_from_texts("",
+                r#"{"models": [{"display_name": "no slug"}]}"#,)
             .is_none(),
             "entries lacking slug are skipped; a fully-skipped catalog yields None"
         );
@@ -12766,12 +12748,12 @@ trust_level = "trusted"
             directory.path().join("codex-home"),
         );
         assert_eq!(
-            load_codex_consumer_profile_with(
-                &missing,
+        load_codex_consumer_profile_with(&missing,
                 &cache,
                 std::time::Instant::now(),
-                |_| panic!("missing explicit paths must never execute")
-            )
+                |_| panic!(
+            "missing explicit paths must never execute"
+        ))
             .unwrap(),
             None
         );
@@ -12806,9 +12788,7 @@ trust_level = "trusted"
             })
             .collect::<Vec<_>>();
         assert_eq!(packages.len(), 3);
-        assert!(
-            windows_store_codex_package_version("OpenAI.Codex_26.1100_x64__publisher").is_none()
-        );
+    assert!(windows_store_codex_package_version("OpenAI.Codex_26.1100_x64__publisher").is_none());
         let context = codex_consumer_context_from_inputs(
             None,
             None,
@@ -14195,8 +14175,8 @@ base_url = "https://provider.example/v1"
 
     #[test]
     fn packaged_official_catalog_keeps_astra_available_without_new_codex_cli() {
-        let models = load_codex_packaged_official_models()
-            .expect("CCSM must ship an official fallback catalog");
+        let models =
+        load_codex_packaged_official_models().expect("CCSM must ship an official fallback catalog");
         let astra = models
             .iter()
             .find(|model| codex_model_stable_id(model).as_deref() == Some("gpt-6-astra"))
@@ -14983,8 +14963,7 @@ model_catalog_json = "cc-switch-model-catalog.json"
             "models": [{"slug": "qwen3.8"}]
         });
         write_json_file(&get_codex_models_cache_path(), &owned).expect("write owned cache");
-        write_json_file(&get_codex_models_cache_backup_path(), &owned)
-            .expect("write poisoned backup");
+        write_json_file(&get_codex_models_cache_backup_path(), &owned).expect("write poisoned backup");
 
         sync_codex_models_cache_with_cc_switch_catalog(&json!({
             "models": [{"model": "gpt-6-astra"}]
@@ -15016,8 +14995,7 @@ model_catalog_json = "cc-switch-model-catalog.json"
             "models": [{"slug": "qwen3.8"}]
         });
         write_json_file(&get_codex_models_cache_path(), &owned).expect("write owned cache");
-        write_json_file(&get_codex_models_cache_backup_path(), &owned)
-            .expect("write poisoned backup");
+        write_json_file(&get_codex_models_cache_backup_path(), &owned).expect("write poisoned backup");
 
         restore_codex_models_cache_if_cc_switch_owned().expect("restore cache");
 
@@ -15116,8 +15094,8 @@ wire_api = "responses"
             }
         });
 
-        let read_back = publish_codex_multirouter_projection(&settings)
-            .expect("publish projection with read-back");
+        let read_back =
+        publish_codex_multirouter_projection(&settings).expect("publish projection with read-back");
 
         assert_eq!(read_back.dependency_fingerprint, "fingerprint-v2");
         assert!(read_back.catalog_verified);
@@ -15564,8 +15542,7 @@ wire_api = "responses"
                 "compact" => document["model_auto_compact_token_limit"] = toml_edit::value(32000),
                 _ => unreachable!(),
             }
-            write_codex_live_config_atomic(Some(&document.to_string()))
-                .expect("write config drift");
+        write_codex_live_config_atomic(Some(&document.to_string())).expect("write config drift");
             let readback = read_back_codex_multirouter_projection_impl(&settings, None)
                 .expect("read config drift");
             assert!(!readback.config_verified, "config mutation {mutation}");
@@ -15826,8 +15803,7 @@ wire_api = "responses"
             settings.enabled = enabled;
             db.save_orchestration_settings(&settings).unwrap();
             let artifact =
-                crate::codex_multirouter::projection::build_projection_artifact(&db, "router")
-                    .unwrap();
+                crate::codex_multirouter::projection::build_projection_artifact(&db, "router").unwrap();
             let compiled_reasoning =
                 compiled_reasoning_for_projection(&artifact.projection_settings, &artifact)
                     .expect("compiler and sanctioned orchestration identities validate together");
@@ -15844,8 +15820,7 @@ wire_api = "responses"
                     .unwrap();
                 derived["reasoning"] = json!({"supportedEfforts": ["high"]});
                 assert!(
-                    compiled_reasoning_for_projection(&forged.projection_settings, &forged)
-                        .is_err(),
+                    compiled_reasoning_for_projection(&forged.projection_settings, &forged).is_err(),
                     "editing a sanctioned alias cannot grant a native reasoning capability"
                 );
             }
@@ -15858,9 +15833,7 @@ wire_api = "responses"
                 "a reserved prefix is not proof that an extra row was derived from a valid orchestration profile");
             let readback =
                 publish_codex_multirouter_projection_for_database(&db, &artifact).unwrap();
-            assert!(
-                readback.catalog_verified && readback.cache_verified && readback.config_verified
-            );
+        assert!(readback.catalog_verified && readback.cache_verified && readback.config_verified);
             for path in [
                 get_codex_model_catalog_path(),
                 get_codex_models_cache_path(),
@@ -16069,8 +16042,7 @@ wire_api = "responses"
 
     #[test]
     #[serial]
-    fn included_model_reasoning_fixture_reaches_all_picker_projections_without_cross_provider_leaks(
-    ) {
+    fn included_model_reasoning_fixture_reaches_all_picker_projections_without_cross_provider_leaks() {
         let _home = TestHomeGuard::new();
         let _cli = TestCodexCliPathGuard::new(None);
         let fixture: Value = serde_json::from_str(include_str!(
@@ -16591,9 +16563,7 @@ wire_api = "responses"
         );
         let read_back = publish_codex_multirouter_projection_for_database(&db, &artifact)
             .expect("publish grouped picker projection");
-        assert!(
-            read_back.catalog_verified && read_back.cache_verified && read_back.config_verified
-        );
+    assert!(read_back.catalog_verified && read_back.cache_verified && read_back.config_verified);
         for path in [
             get_codex_model_catalog_path(),
             get_codex_models_cache_path(),
@@ -16740,9 +16710,7 @@ wire_api = "responses"
         });
         for _ in 0..2 {
             let readback = publish_codex_multirouter_projection(&settings).expect("publish");
-            assert!(
-                readback.catalog_verified && readback.config_verified && readback.cache_verified
-            );
+        assert!(readback.catalog_verified && readback.config_verified && readback.cache_verified);
             let catalog: Value = read_json_file(&get_codex_model_catalog_path()).expect("catalog");
             let cache: Value = read_json_file(&get_codex_models_cache_path()).expect("cache");
             for output in [catalog, cache] {
@@ -16940,8 +16908,7 @@ wire_api = "responses"
             }
             db.save_provider("codex", &router).unwrap();
             let artifact =
-                crate::codex_multirouter::projection::build_projection_artifact(&db, "router")
-                    .unwrap();
+                crate::codex_multirouter::projection::build_projection_artifact(&db, "router").unwrap();
             let settings = &artifact.projection_settings;
             assert_eq!(
                 settings["modelCatalog"]["models"][0]["reasoning"]["defaultEffort"],
@@ -17525,8 +17492,7 @@ wire_api = "responses"
             &backup_path,
             None,
             |_| {
-                std::fs::write(&cache_path, b"new-cache-before-failure")
-                    .expect("simulate cache write");
+                std::fs::write(&cache_path, b"new-cache-before-failure").expect("simulate cache write");
                 std::fs::write(&backup_path, b"new-backup-before-failure")
                     .expect("simulate backup write");
                 Err(AppError::Message("cache sync failed".to_string()))
@@ -17701,8 +17667,7 @@ wire_api = "responses"
 
         assert_eq!(desktop_reasoning_efforts(&merged), floor);
         assert_eq!(
-            merged.parse::<toml::Value>().expect("parse merged")["desktop"]
-                ["composerPlainTextMode"]
+            merged.parse::<toml::Value>().expect("parse merged")["desktop"]["composerPlainTextMode"]
                 .as_bool(),
             Some(true),
             "existing desktop settings must survive"

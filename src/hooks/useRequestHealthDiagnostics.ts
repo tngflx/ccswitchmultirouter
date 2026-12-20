@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { proxyApi } from "@/lib/api/proxy";
 import type {
   RequestHealthConfig,
+  RequestHealthAgentScope,
   RequestHealthSnapshot,
   ThroughputMinutes,
 } from "@/types/proxy";
@@ -13,12 +14,13 @@ const snapshotFilter = { queryKey: snapshotKey, exact: true } as const;
 export function useRequestHealthOverview(
   active: boolean,
   throughputMinutes: ThroughputMinutes = 1,
+  agentScope: RequestHealthAgentScope = "all",
 ) {
   const { data, isFetching, isError, refetch } = useQuery({
-    queryKey: ["request-health-overview", throughputMinutes],
+    queryKey: ["request-health-overview", throughputMinutes, agentScope],
     queryFn: ({ signal }) => {
       signal.throwIfAborted();
-      return proxyApi.getRequestHealthOverview(throughputMinutes);
+      return proxyApi.getRequestHealthOverview(throughputMinutes, agentScope);
     },
     placeholderData: (previous) =>
       previous && { ...previous, throughput: undefined },

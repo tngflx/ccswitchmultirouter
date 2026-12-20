@@ -47,6 +47,23 @@ describe("four-locale source-of-truth contract", () => {
     ]);
   });
 
+  it.each(Object.entries({ en, zh, "zh-TW": zhTW, ja }))(
+    "%s defines labels for recent Cockpit failures",
+    (_language, messages) => {
+      const localized = flattenMessages(messages);
+      for (const key of [
+        "cockpitDashboard.sessionLabel",
+        "cockpitDashboard.providerLabel",
+        "cockpitDashboard.modelLabel",
+        "cockpitDashboard.failureProviderId",
+        "cockpitDashboard.generationWindow",
+        "requestHealthThroughput.ttft",
+      ]) {
+        expect(localized[key], key).toBeTruthy();
+      }
+    },
+  );
+
   it.each(Object.entries({ zh, "zh-TW": zhTW, ja }))(
     "%s preserves audited presentation interpolation parameters",
     (_language, messages) => {
@@ -62,6 +79,7 @@ describe("four-locale source-of-truth contract", () => {
             "codexCompatibilitySummary.",
             "codexProtocolProbe.",
             "codexSessionTraffic.",
+            "cockpitPagination.",
           ].some((prefix) => key.startsWith(prefix))
         )
           continue;

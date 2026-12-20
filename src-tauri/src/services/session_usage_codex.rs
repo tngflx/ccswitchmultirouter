@@ -98,6 +98,7 @@ fn run_codex_snapshot_test_hook(file_path: &Path) {
 #[derive(Debug)]
 struct CodexCheckpoint {
     source_path: String,
+    needs_compaction: bool,
     last_byte_offset: i64,
     file_size: i64,
     head_window_len: Option<i64>,
@@ -343,6 +344,11 @@ enum CodexReplayVerification {
     PaginatedSubagentRoot,
 }
 
+const CODEX_MAX_CHECKPOINT_LANES: usize = 64;
+const CODEX_INCREMENTAL_VERSION: u8 = 1;
+// Older readers must reject a checkpoint missing its per-source dedup state.
+const CODEX_REPLAY_ONLY_VERSION: u8 = 2;
+
 /// Persisted semantic parser state for append-only Codex JSONL files.  This is
 /// deliberately a bounded state machine, never an event cache.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -366,8 +372,7 @@ struct CodexParserState {
     continuation_reset_pending: bool,
     #[serde(skip)]
     saw_total_without_last: bool,
-    // JSON object keys cannot be Option<String>; the empty string is the
-    // exact on-disk representation of the parser's None rate-limit lane.
+    // The empty key tracks legacy token_count snapshots without a limit_id.
     last_signature_by_source: HashMap<String, TokenUsageSignature>,
     previous_token_signature: Option<TokenUsageSignature>,
     event_index: u32,
@@ -389,7 +394,7 @@ struct CodexCheckpointProof {
 impl CodexParserState {
     fn initial(root_thread_id: Option<String>) -> Self {
         Self {
-            version: 1,
+            version: CODEX_INCREMENTAL_VERSION,
             root_thread_id,
             meta_thread_id: None,
             root_meta_seen: false,
@@ -413,9 +418,30 @@ impl CodexParserState {
         }
     }
 
+    // Only compact after accounting for every event. An unchanged file can
+    // reuse its prefix proof, but new records need the original lane history.
+    fn compact_checkpoint_lanes(&mut self) -> bool {
+        if self.version != CODEX_INCREMENTAL_VERSION
+            || self.last_signature_by_source.len() <= CODEX_MAX_CHECKPOINT_LANES
+        {
+            return false;
+        }
+        self.last_signature_by_source = HashMap::new();
+        self.version = CODEX_REPLAY_ONLY_VERSION;
+        true
+    }
+
     fn valid(&self) -> bool {
-        self.version == 1
-            && self.last_signature_by_source.len() <= 64
+        let valid_state = match self.version {
+            CODEX_INCREMENTAL_VERSION => {
+                self.last_signature_by_source.len() <= CODEX_MAX_CHECKPOINT_LANES
+            }
+            CODEX_REPLAY_ONLY_VERSION => {
+                self.last_signature_by_source.is_empty() && self.checkpoint_proof.is_some()
+            }
+            _ => false,
+        };
+        valid_state
             && !matches!(self.replay_verification, Some(CodexReplayVerification::Copied { first_live_line }) if first_live_line < 2)
     }
 
@@ -431,7 +457,8 @@ impl CodexParserState {
     }
 
     fn append_authorized(&self) -> bool {
-        self.root_meta_seen
+        self.version == CODEX_INCREMENTAL_VERSION
+            && self.root_meta_seen
             && (matches!(self.parent, ParentResolution::None)
                 || (matches!(self.parent, ParentResolution::Parent(_))
                     && matches!(
@@ -469,6 +496,8 @@ struct CodexParseSnapshot {
     parsed: ParsedCodexFile,
     state: CodexParserState,
     complete_bytes: i64,
+    // Line and event cursors reconstructed at the verified byte boundary.
+    verified_prefix_cursors: Option<(i64, u32)>,
     file_size: i64,
     file_modified: i64,
     head_window_len: i64,
@@ -581,14 +610,15 @@ pub(crate) fn read_verified_codex_rollout_usage(
     file_path: &Path,
     rollout_index: &RolloutIndex,
 ) -> Result<Option<Vec<VerifiedCodexRolloutUsageEvent>>, AppError> {
+    let readable = rollout_index.readable(file_path)?;
+    let file_path = readable.path();
     let snapshot = parse_codex_snapshot(file_path, None)?;
     let parsed = snapshot.parsed;
     let Ok((replay_prefix, _)) = resolve_codex_replay(
-        file_path,
+        ReplayChild::File(file_path, snapshot.file_stamp),
         snapshot.complete_bytes,
         &parsed,
         rollout_index,
-        snapshot.file_stamp,
         &mut None,
     ) else {
         return Ok(None);
@@ -613,6 +643,7 @@ pub(crate) fn read_verified_codex_rollout_usage(
             output_tokens: event.delta.output as u64,
         });
     }
+    readable.validate().map_err(AppError::Config)?;
     Ok(Some(events))
 }
 
@@ -634,6 +665,7 @@ enum PendingReason {
 struct PendingEntry {
     modified: i64,
     size: u64,
+    compressed_revision: Option<FileRevision>,
     reason: PendingReason,
 }
 
@@ -648,6 +680,7 @@ const MAX_RETRYABLE_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Debug)]
 struct CachedRetryableSnapshot {
     path: PathBuf,
+    compressed_revision: Option<FileRevision>,
     snapshot: CodexParseSnapshot,
     records: usize,
     estimated_bytes: usize,
@@ -711,19 +744,43 @@ impl CodexParseSnapshot {
 }
 
 impl CodexReplayCaches {
-    fn take_retryable_snapshot(&mut self, path: &Path) -> Option<CodexParseSnapshot> {
+    fn remove_retryable_snapshot(&mut self, path: &Path) {
+        if let Some(index) = self
+            .retryable_snapshots
+            .iter()
+            .position(|entry| entry.path == path)
+        {
+            self.retryable_snapshots.remove(index);
+        }
+    }
+
+    fn take_retryable_snapshot(
+        &mut self,
+        path: &Path,
+        compressed_revision: Option<FileRevision>,
+    ) -> Option<(CodexParseSnapshot, bool)> {
         let index = self
             .retryable_snapshots
             .iter()
             .position(|entry| entry.path == path)?;
+        if self.retryable_snapshots[index].compressed_revision != compressed_revision {
+            self.retryable_snapshots.remove(index);
+            return None;
+        }
         self.retryable_snapshots
             .remove(index)
-            .map(|entry| entry.snapshot)
+            .map(|entry| (entry.snapshot, entry.compressed_revision.is_some()))
     }
 
-    fn retain_retryable_snapshot(&mut self, path: &Path, snapshot: CodexParseSnapshot) {
-        // Remove stale ownership first, even when this replacement is too big.
-        let _ = self.take_retryable_snapshot(path);
+    fn retain_retryable_snapshot(
+        &mut self,
+        path: &Path,
+        snapshot: CodexParseSnapshot,
+        compressed_revision: Option<FileRevision>,
+    ) {
+        // Remove stale ownership first, even when this replacement is too big
+        // or the compressed source revision changed since it was retained.
+        self.remove_retryable_snapshot(path);
         let Some(snapshot_bytes) = snapshot.retryable_retained_allocation_estimate() else {
             return;
         };
@@ -757,6 +814,7 @@ impl CodexReplayCaches {
         }
         self.retryable_snapshots.push_back(CachedRetryableSnapshot {
             path,
+            compressed_revision,
             snapshot,
             records,
             estimated_bytes,
@@ -928,7 +986,16 @@ pub(crate) fn clear_codex_replay_caches() {
     }
 }
 
+pub(crate) fn clear_codex_discovery() {
+    if let Some(cache) = CODEX_DISCOVERY.get() {
+        if let Ok(mut cache) = cache.lock() {
+            *cache = None;
+        }
+    }
+}
+
 fn is_rollout_filename(file_name: &str) -> bool {
+    let file_name = file_name.strip_suffix(".zst").unwrap_or(file_name);
     if !file_name.starts_with("rollout-") || !file_name.ends_with(".jsonl") {
         return false;
     }
@@ -1057,6 +1124,7 @@ impl Database {
                     })?;
                 drop(conn);
                 clear_codex_replay_caches();
+                clear_codex_discovery();
                 Ok(())
             }
             Err(error) => {
@@ -1075,8 +1143,15 @@ fn non_empty_string(value: Option<&serde_json::Value>) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn rollout_stem(path: &Path) -> Option<&str> {
+    let name = path.file_name()?.to_str()?;
+    name.strip_suffix(".zst")
+        .unwrap_or(name)
+        .strip_suffix(".jsonl")
+}
+
 fn thread_id_from_filename(path: &Path) -> Option<String> {
-    let stem = path.file_stem()?.to_str()?;
+    let stem = rollout_stem(path)?;
     let candidate = stem.get(stem.len().checked_sub(36)?..)?;
     uuid::Uuid::parse_str(candidate)
         .ok()
@@ -1086,7 +1161,7 @@ fn thread_id_from_filename(path: &Path) -> Option<String> {
 /// Return the logical thread UUID in a resumed/reverted rollout filename of
 /// the form `<thread-id>_<physical-rollout-id>`. Single-UUID names return None.
 fn leading_thread_id_from_filename(path: &Path) -> Option<String> {
-    let stem = path.file_stem()?.to_str()?;
+    let stem = rollout_stem(path)?;
     let len = stem.len();
     if !stem.get(len.checked_sub(37)?..)?.starts_with('_') {
         return None;
@@ -1224,20 +1299,35 @@ fn parse_token_signature(info: &serde_json::Value) -> Option<TokenUsageSignature
     (total.is_some() || last.is_some()).then_some(TokenUsageSignature { total, last })
 }
 
-fn token_snapshot_source(payload: &serde_json::Value) -> Option<String> {
-    payload
+fn token_snapshot_source(record: &serde_json::Value) -> Option<String> {
+    // Resolve before normalization so unscoped per-response records neither
+    // consume a lane per response ID nor overwrite the legacy unnamed lane.
+    let kind = record.get("type")?.as_str()?;
+    record
+        .get("payload")?
         .get("rate_limits")
         .and_then(|rate_limits| rate_limits.get("limit_id"))
         .and_then(serde_json::Value::as_str)
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
-        .or_else(|| {
-            payload
-                .get("response_id")
-                .and_then(serde_json::Value::as_str)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned)
-        })
+        .or_else(|| (kind == "event_msg").then(String::new))
+}
+
+fn observe_token_snapshot(
+    lanes: &mut HashMap<String, TokenUsageSignature>,
+    previous: &mut Option<TokenUsageSignature>,
+    source: Option<String>,
+    signature: &TokenUsageSignature,
+    has_total: bool,
+) -> bool {
+    let repeated_lane = source
+        .filter(|_| has_total)
+        .and_then(|key| lanes.insert(key, signature.clone()))
+        .as_ref()
+        == Some(signature);
+    let repeated = has_total && (repeated_lane || previous.as_ref() == Some(signature));
+    *previous = Some(signature.clone());
+    repeated
 }
 
 /// Normalize current per-response records to the legacy token_count shape.
@@ -1365,12 +1455,18 @@ fn read_codex_checkpoint_payload(
     #[cfg(test)]
     count_codex_lookup_work(4);
     let state_text: String = row.get(6)?;
-    let state = serde_json::from_str::<CodexParserState>(&state_text).ok();
-    let Some(state) = state.filter(CodexParserState::valid) else {
+    let Ok(mut state) = serde_json::from_str::<CodexParserState>(&state_text) else {
         return Ok(None);
     };
+    // Preserve a legacy oversized row's digest until the file has been
+    // verified. Only the normal checkpoint transaction may replace the row.
+    let needs_compaction = state.compact_checkpoint_lanes();
+    if !state.valid() {
+        return Ok(None);
+    }
     Ok(Some(CodexCheckpoint {
         source_path: row.get(0)?,
+        needs_compaction,
         last_byte_offset: row.get(1)?,
         file_size: row.get(2)?,
         head_window_len: row.get(3)?,
@@ -1478,7 +1574,26 @@ impl CodexSyncPass {
             return Some(&row.path);
         }
         let name = file.file_name()?.to_str()?.to_ascii_lowercase();
-        let (_, _, source) = self.checkpoint_names.get(&name)?.last()?;
+        // The physical rollout keeps its UUID when compressed or restored.
+        // A candidate still needs its decoded prefix verified before adoption.
+        let alternate = is_rollout_filename(&name).then(|| {
+            if let Some(plain) = name.strip_suffix(".zst") {
+                plain.to_owned()
+            } else {
+                format!("{name}.zst")
+            }
+        });
+        if let Some(other) = &alternate {
+            let sibling = file.with_file_name(other);
+            if let Some(row) = self.checkpoints.get(sibling.to_string_lossy().as_ref()) {
+                return Some(&row.path);
+            }
+        }
+        let (_, _, source) = self
+            .checkpoint_names
+            .get(&name)
+            .or_else(|| self.checkpoint_names.get(alternate.as_ref()?))?
+            .last()?;
         #[cfg(test)]
         count_codex_lookup_work(2);
         Some(source)
@@ -1534,6 +1649,9 @@ fn save_codex_checkpoint_on_conn(
     byte_offset: i64,
     facts: &CodexCheckpointFacts,
 ) -> Result<(), AppError> {
+    if !state.valid() {
+        return Err(AppError::Config("无效的 Codex checkpoint 状态".to_string()));
+    }
     let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)
@@ -1709,7 +1827,145 @@ fn parse_cumulative_tokens(total_usage: &serde_json::Value) -> Option<Cumulative
     })
 }
 
-pub(crate) type RolloutIndex = HashMap<String, Vec<PathBuf>>;
+#[derive(Default)]
+pub(crate) struct RolloutIndex {
+    paths: HashMap<String, Vec<PathBuf>>,
+    // Bounded, lazy, and dropped with this scan. A parent may be shared by
+    // many children, but most indexed archives need no decoding at all.
+    decoded: std::cell::RefCell<VecDeque<Arc<DecodedRollout>>>,
+}
+
+#[derive(Debug)]
+struct DecodedRollout {
+    source: PathBuf,
+    revision: FileRevision,
+    path: PathBuf,
+    bytes: u64,
+    _directory: tempfile::TempDir,
+}
+
+#[cfg(test)]
+thread_local! {
+    static CODEX_DECODED_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn is_compressed_rollout(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".jsonl.zst"))
+}
+
+impl RolloutIndex {
+    fn contains_key(&self, id: &str) -> bool {
+        self.paths.contains_key(id)
+    }
+
+    fn readable<'a>(&self, path: &'a Path) -> Result<RolloutInput<'a>, AppError> {
+        if !is_compressed_rollout(path) {
+            return Ok(RolloutInput {
+                source: path,
+                decoded: None,
+            });
+        }
+        let source = fs::File::open(path)
+            .map_err(|e| AppError::Config(format!("无法打开压缩 Codex rollout: {e}")))?;
+        let revision = FileRevision::from_file(&source)
+            .ok_or_else(|| AppError::Config("无法验证压缩 Codex rollout 文件身份".into()))?;
+        let mut cache = self.decoded.borrow_mut();
+        if let Some(hit) = cache
+            .iter()
+            .find(|item| item.source == path && item.revision == revision)
+        {
+            return Ok(RolloutInput {
+                source: path,
+                decoded: Some(hit.clone()),
+            });
+        }
+        cache.retain(|item| item.source != path);
+        let directory = tempfile::tempdir()
+            .map_err(|e| AppError::Config(format!("无法创建 Codex rollout 临时目录: {e}")))?;
+        // Preserve the JSONL basename (including both UUIDs) for proof readers.
+        // Separate directories isolate same-name candidates from different roots.
+        let decoded_path = directory.path().join(
+            path.file_stem()
+                .ok_or_else(|| AppError::Config("invalid compressed rollout filename".into()))?,
+        );
+        let mut decoder = zstd::stream::read::Decoder::new(&source)
+            .map_err(|e| AppError::Config(format!("无法解压 Codex rollout: {e}")))?;
+        let mut output = fs::File::create(&decoded_path)
+            .map_err(|e| AppError::Config(format!("无法创建解压 Codex rollout: {e}")))?;
+        let bytes = std::io::copy(&mut decoder, &mut output)
+            .map_err(|e| AppError::Config(format!("无法读取压缩 Codex rollout: {e}")))?;
+        drop(output);
+        validated_rollout_revision(&source, path, Some(revision)).map_err(AppError::Config)?;
+        #[cfg(test)]
+        CODEX_DECODED_BYTES.with(|count| count.set(count.get() + bytes));
+        let decoded = Arc::new(DecodedRollout {
+            source: path.to_path_buf(),
+            revision,
+            path: decoded_path,
+            bytes,
+            _directory: directory,
+        });
+        const MAX_CACHED_BYTES: u64 = 64 * 1024 * 1024;
+        if bytes <= MAX_CACHED_BYTES {
+            while cache.len() >= 8
+                || cache.iter().map(|item| item.bytes).sum::<u64>() + bytes > MAX_CACHED_BYTES
+            {
+                cache.pop_front();
+            }
+            cache.push_back(decoded.clone());
+        }
+        Ok(RolloutInput {
+            source: path,
+            decoded: Some(decoded),
+        })
+    }
+}
+
+struct RolloutInput<'a> {
+    source: &'a Path,
+    decoded: Option<Arc<DecodedRollout>>,
+}
+
+#[derive(Clone, Copy)]
+struct RolloutSource<'a> {
+    path: &'a Path,
+    compressed_revision: Option<FileRevision>,
+}
+
+impl RolloutSource<'_> {
+    fn validate(self) -> Result<(), String> {
+        if self
+            .compressed_revision
+            .is_some_and(|revision| FileRevision::read(self.path) != Some(revision))
+        {
+            return Err("compressed Codex rollout changed during sync".into());
+        }
+        Ok(())
+    }
+}
+
+impl RolloutInput<'_> {
+    fn path(&self) -> &Path {
+        self.decoded.as_ref().map_or(self.source, |item| &item.path)
+    }
+
+    fn compressed_revision(&self) -> Option<FileRevision> {
+        self.decoded.as_ref().map(|item| item.revision)
+    }
+
+    fn origin(&self) -> RolloutSource<'_> {
+        RolloutSource {
+            path: self.source,
+            compressed_revision: self.compressed_revision(),
+        }
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        self.origin().validate()
+    }
+}
 
 #[derive(Debug)]
 struct CodexDiscoveryOwner {
@@ -1775,11 +2031,11 @@ struct CodexFileSyncResult {
 pub fn sync_codex_usage(db: &Database) -> Result<SessionSyncResult, AppError> {
     let codex_dir = get_codex_config_dir();
     let files = discover_codex_session_files(&codex_dir)?;
+    let mut pass = CodexSyncPass::load(db)?;
     let rollout_index = build_rollout_index(&files);
     if let Ok(mut caches) = replay_caches().lock() {
         caches.retain_discovered_replay_derivatives(&files);
     }
-    let mut pass = CodexSyncPass::load(db)?;
 
     let mut result = SessionSyncResult {
         imported: 0,
@@ -1852,13 +2108,13 @@ fn collect_codex_session_files(codex_dir: &Path) -> Vec<PathBuf> {
 }
 
 pub(crate) fn build_rollout_index(files: &[PathBuf]) -> RolloutIndex {
-    let mut index = RolloutIndex::new();
+    let mut index = RolloutIndex::default();
     for path in files {
         if let Some(thread_id) = thread_id_from_filename(path) {
-            index.entry(thread_id).or_default().push(path.clone());
+            index.paths.entry(thread_id).or_default().push(path.clone());
         }
     }
-    for paths in index.values_mut() {
+    for paths in index.paths.values_mut() {
         paths.sort();
     }
     index
@@ -1907,7 +2163,7 @@ fn parse_codex_file(
     // full snapshot; cross-source repeats must match the immediately preceding
     // token event. Do not compare against other sources' older snapshots:
     // those stale signatures can legitimately recur after a counter reset.
-    let mut last_signature_by_source: HashMap<Option<String>, TokenUsageSignature> = HashMap::new();
+    let mut last_signature_by_source = HashMap::new();
     let mut previous_token_signature = None;
     let mut event_index = 0u32;
     let mut token_events = Vec::new();
@@ -1942,6 +2198,7 @@ fn parse_codex_file(
             Ok(value) => value,
             Err(_) => continue,
         };
+        let snapshot_source = token_snapshot_source(&value);
         let value = normalize_token_usage_record(value);
         let Some(event_type) = value.get("type").and_then(serde_json::Value::as_str) else {
             continue;
@@ -2049,7 +2306,6 @@ fn parse_codex_file(
                     current_model = normalize_codex_model(model);
                 }
 
-                let snapshot_source = token_snapshot_source(payload);
                 let total = info
                     .get("total_token_usage")
                     .and_then(parse_cumulative_tokens);
@@ -2059,14 +2315,13 @@ fn parse_codex_file(
                 if total.is_none() && last.is_none() {
                     continue;
                 }
-                let has_total_snapshot = total.is_some();
-                let duplicate_snapshot = has_total_snapshot
-                    && (last_signature_by_source.get(&snapshot_source) == Some(&signature)
-                        || previous_token_signature.as_ref() == Some(&signature));
-                if has_total_snapshot {
-                    last_signature_by_source.insert(snapshot_source, signature.clone());
-                }
-                previous_token_signature = Some(signature.clone());
+                let duplicate_snapshot = observe_token_snapshot(
+                    &mut last_signature_by_source,
+                    &mut previous_token_signature,
+                    snapshot_source,
+                    &signature,
+                    total.is_some(),
+                );
 
                 let delta = if duplicate_snapshot {
                     DeltaTokens {
@@ -2182,7 +2437,9 @@ fn parse_codex_incremental_line(
     if skips_literal_types && !line.contains("\\u") {
         return None;
     }
-    let value = normalize_token_usage_record(serde_json::from_str(line).ok()?);
+    let value = serde_json::from_str(line).ok()?;
+    let snapshot_source = token_snapshot_source(&value);
+    let value = normalize_token_usage_record(value);
     let event_type = value.get("type")?.as_str()?;
     match event_type {
         "session_meta" if !state.root_meta_seen => {
@@ -2293,8 +2550,6 @@ fn parse_codex_incremental_line(
             {
                 state.current_model = normalize_codex_model(model);
             }
-            let snapshot_source = token_snapshot_source(payload);
-            let lane = snapshot_source.clone().unwrap_or_default();
             let total = info
                 .get("total_token_usage")
                 .and_then(parse_cumulative_tokens);
@@ -2315,7 +2570,6 @@ fn parse_codex_incremental_line(
                 );
                 return None;
             }
-            let has_total_snapshot = total.is_some();
             let continuation_counter_reset = state.continuation_reset_pending
                 && state.continuation.is_some()
                 && state.total_high_water.is_some()
@@ -2325,16 +2579,13 @@ fn parse_codex_incremental_line(
                         .as_ref()
                         .is_some_and(|baseline| total.input < baseline.input)
                 });
-            let duplicate_snapshot = has_total_snapshot
-                && !continuation_counter_reset
-                && (state.last_signature_by_source.get(&lane) == Some(&signature)
-                    || state.previous_token_signature.as_ref() == Some(&signature));
-            if has_total_snapshot {
-                state
-                    .last_signature_by_source
-                    .insert(lane, signature.clone());
-            }
-            state.previous_token_signature = Some(signature.clone());
+            let duplicate_snapshot = observe_token_snapshot(
+                &mut state.last_signature_by_source,
+                &mut state.previous_token_signature,
+                snapshot_source,
+                &signature,
+                total.is_some(),
+            ) && !continuation_counter_reset;
             let delta = if duplicate_snapshot {
                 DeltaTokens {
                     input: 0,
@@ -2487,6 +2738,7 @@ fn parse_codex_snapshot_with_baseline(
     let mut line_offset = 0i64;
     let complete_digest;
     let mut unmatched_prefix = checkpoint_prefix.filter(|(offset, _)| *offset > 0);
+    let mut verified_prefix_cursors = None;
     let changed_prefix =
         || AppError::Config("Codex checkpoint prefix 在重放期间变化；下轮重试".to_string());
     loop {
@@ -2559,6 +2811,9 @@ fn parse_codex_snapshot_with_baseline(
                     }
                 }
             }
+        }
+        if checkpoint_prefix.is_some_and(|(offset, _)| complete_bytes == offset) {
+            verified_prefix_cursors = Some((line_offset, state.event_index));
         }
         // The first accepted paginated metadata and a billable token record
         // are sufficient to reject a page with no history_base. Certify only
@@ -2642,6 +2897,7 @@ fn parse_codex_snapshot_with_baseline(
         parsed,
         state,
         complete_bytes,
+        verified_prefix_cursors,
         file_size,
         file_modified,
         head_window_len,
@@ -2797,6 +3053,7 @@ fn read_continuation_source(
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
             continue;
         };
+        let value = normalize_token_usage_record(value);
         match value.get("type").and_then(serde_json::Value::as_str) {
             Some("session_meta") if meta_id.is_none() => {
                 let payload = value.get("payload").unwrap_or(&serde_json::Value::Null);
@@ -2913,6 +3170,7 @@ fn resolve_continuation_baseline(
             return Err(format!("history_base chain contains a cycle at {base_id}"));
         }
         let candidates = rollout_index
+            .paths
             .get(&base_id)
             .ok_or_else(|| format!("missing history_base predecessor {base_id}"))?;
         if candidates.len() != 1 {
@@ -2921,7 +3179,11 @@ fn resolve_continuation_baseline(
                 candidates.len()
             ));
         }
-        let source = sources.read(&candidates[0], &next_link)?;
+        let input = rollout_index
+            .readable(&candidates[0])
+            .map_err(|e| e.to_string())?;
+        let source = sources.read(input.path(), &next_link)?;
+        input.validate()?;
         if source.meta_id != logical_id {
             return Err(format!(
                 "history_base predecessor {base_id} belongs to logical thread {}, expected {logical_id}",
@@ -3011,36 +3273,69 @@ fn validate_parent_bytes(
     Ok(digest.finalize().into())
 }
 
+#[cfg(test)]
 fn parent_signatures_before(
     parent_path: &Path,
     cutoff: DateTime<Utc>,
 ) -> Result<Vec<TokenUsageSignature>, String> {
-    match load_parent_timeline(parent_path) {
-        Ok(timeline) => timeline.signatures_before(parent_path, cutoff),
+    indexed_parent_signatures(&RolloutIndex::default(), parent_path, cutoff)
+}
+
+fn indexed_parent_signatures(
+    index: &RolloutIndex,
+    path: &Path,
+    cutoff: DateTime<Utc>,
+) -> Result<Vec<TokenUsageSignature>, String> {
+    match load_parent_timeline(index, path) {
+        Ok(timeline) => timeline.signatures_before(path, cutoff),
         Err(error) => {
             if let Ok(mut caches) = replay_caches().lock() {
-                caches.parent_timelines.remove(parent_path);
+                caches.parent_timelines.remove(path);
             }
             Err(error)
         }
     }
 }
 
-fn load_parent_timeline(parent_path: &Path) -> Result<Arc<ParentTokenTimeline>, String> {
-    let mut file = fs::File::open(parent_path)
-        .map_err(|error| format!("无法打开父 rollout {}: {error}", parent_path.display()))?;
+fn load_parent_timeline(
+    index: &RolloutIndex,
+    cache_path: &Path,
+) -> Result<Arc<ParentTokenTimeline>, String> {
+    // A new decode would have a different temporary file identity on every
+    // poll. Match the original archive before creating any temporary file.
+    if is_compressed_rollout(cache_path) {
+        let source = fs::File::open(cache_path)
+            .map_err(|error| format!("无法打开父 rollout {}: {error}", cache_path.display()))?;
+        if let Some(revision) = FileRevision::from_file(&source) {
+            let hit = replay_caches().lock().ok().and_then(|caches| {
+                caches
+                    .parent_timelines
+                    .get(cache_path)
+                    .filter(|entry| entry.revision == Some(revision))
+                    .map(|entry| Arc::clone(&entry.timeline))
+            });
+            if let Some(timeline) = hit {
+                validated_rollout_revision(&source, cache_path, Some(revision))?;
+                return Ok(timeline);
+            }
+        }
+    }
+    let input = index.readable(cache_path).map_err(|e| e.to_string())?;
+    let readable_path = input.path();
+    let mut file = fs::File::open(readable_path)
+        .map_err(|error| format!("无法打开父 rollout {}: {error}", cache_path.display()))?;
     let revision = FileRevision::from_file(&file);
     let stamp = ParentFileStamp::from_file(&file)
-        .ok_or_else(|| format!("无法验证父 rollout {} 的文件身份", parent_path.display()))?;
+        .ok_or_else(|| format!("无法验证父 rollout {} 的文件身份", cache_path.display()))?;
     let cached_timeline = replay_caches().lock().ok().and_then(|mut caches| {
         if caches
             .parent_timelines
-            .get(parent_path)
-            .is_some_and(|entry| entry.stamp != stamp)
+            .get(cache_path)
+            .is_some_and(|entry| input.compressed_revision().is_some() || entry.stamp != stamp)
         {
-            caches.parent_timelines.remove(parent_path);
+            caches.parent_timelines.remove(cache_path);
         }
-        caches.parent_timelines.get(parent_path).map(|entry| {
+        caches.parent_timelines.get(cache_path).map(|entry| {
             (
                 Arc::clone(&entry.timeline),
                 entry.content_digest,
@@ -3056,13 +3351,13 @@ fn load_parent_timeline(parent_path: &Path) -> Result<Arc<ParentTokenTimeline>, 
             {
                 change();
             }
-            validated_rollout_revision(&file, parent_path, Some(revision))?;
+            validated_rollout_revision(&file, readable_path, Some(revision))?;
             return Ok(timeline);
         }
-        if validate_parent_timeline_bytes(&mut file, parent_path, stamp)? == content_digest {
-            let verified_revision = validated_rollout_revision(&file, parent_path, revision)?;
+        if validate_parent_timeline_bytes(&mut file, readable_path, stamp)? == content_digest {
+            let verified_revision = validated_rollout_revision(&file, readable_path, revision)?;
             if let Ok(mut caches) = replay_caches().lock() {
-                if let Some(entry) = caches.parent_timelines.get_mut(parent_path) {
+                if let Some(entry) = caches.parent_timelines.get_mut(cache_path) {
                     if Arc::ptr_eq(&entry.timeline, &timeline) {
                         entry.revision = verified_revision;
                     }
@@ -3071,11 +3366,11 @@ fn load_parent_timeline(parent_path: &Path) -> Result<Arc<ParentTokenTimeline>, 
             return Ok(timeline);
         }
         if let Ok(mut caches) = replay_caches().lock() {
-            caches.parent_timelines.remove(parent_path);
+            caches.parent_timelines.remove(cache_path);
         }
     }
     file.seek(SeekFrom::Start(0))
-        .map_err(|error| format!("无法定位父 rollout {}: {error}", parent_path.display()))?;
+        .map_err(|error| format!("无法定位父 rollout {}: {error}", cache_path.display()))?;
     #[cfg(test)]
     CODEX_PARENT_TIMELINE_PARSES.with(|count| count.set(count.get() + 1));
     let mut events = Vec::new();
@@ -3090,7 +3385,7 @@ fn load_parent_timeline(parent_path: &Path) -> Result<Arc<ParentTokenTimeline>, 
         line.clear();
         let read = reader
             .read_until(b'\n', &mut line)
-            .map_err(|error| format!("无法读取父 rollout {}: {error}", parent_path.display()))?;
+            .map_err(|error| format!("无法读取父 rollout {}: {error}", cache_path.display()))?;
         if read == 0 {
             break;
         }
@@ -3109,6 +3404,7 @@ fn load_parent_timeline(parent_path: &Path) -> Result<Arc<ParentTokenTimeline>, 
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
+        let value = normalize_token_usage_record(value);
         let timestamp = parse_timestamp(value.get("timestamp"));
         if let Some(timestamp) = timestamp {
             max_timestamp = Some(max_timestamp.map_or(timestamp, |current| current.max(timestamp)));
@@ -3151,21 +3447,23 @@ fn load_parent_timeline(parent_path: &Path) -> Result<Arc<ParentTokenTimeline>, 
         rewrite();
     }
     if remaining != 0
-        || validate_parent_timeline_bytes(&mut file, parent_path, stamp)? != content_digest
+        || validate_parent_timeline_bytes(&mut file, readable_path, stamp)? != content_digest
     {
         return Err(format!(
             "父 rollout {} 在解析期间变化；下轮重试",
-            parent_path.display()
+            cache_path.display()
         ));
     }
-    let revision = validated_rollout_revision(&file, parent_path, revision)?;
+    let revision = validated_rollout_revision(&file, readable_path, revision)?;
+    input.validate()?;
+    let revision = input.compressed_revision().or(revision);
     let timeline = Arc::new(ParentTokenTimeline {
         events,
         max_timestamp,
         has_token_without_timestamp,
     });
     if let Ok(mut caches) = replay_caches().lock() {
-        caches.retain_parent_timeline(parent_path, stamp, revision, content_digest, &timeline);
+        caches.retain_parent_timeline(cache_path, stamp, revision, content_digest, &timeline);
     }
     Ok(timeline)
 }
@@ -3175,13 +3473,13 @@ fn resolve_parent_signatures(
     cutoff: DateTime<Utc>,
     rollout_index: &RolloutIndex,
 ) -> Result<Vec<TokenUsageSignature>, String> {
-    let Some(candidates) = rollout_index.get(parent_id) else {
+    let Some(candidates) = rollout_index.paths.get(parent_id) else {
         return Err(format!("找不到父 rollout: {parent_id}"));
     };
 
     let mut snapshots = Vec::with_capacity(candidates.len());
     for candidate in candidates {
-        snapshots.push(parent_signatures_before(candidate, cutoff)?);
+        snapshots.push(indexed_parent_signatures(rollout_index, candidate, cutoff)?);
     }
     let Some(first) = snapshots.first() else {
         return Err(format!("找不到父 rollout: {parent_id}"));
@@ -3210,16 +3508,20 @@ fn matching_replay_prefix(child: &[ParsedTokenEvent], parent: &[TokenUsageSignat
     matched
 }
 
+enum ReplayChild<'a> {
+    File(&'a Path, Option<ParentFileStamp>),
+    CachedArchive(&'a Path, FileRevision),
+}
+
 /// Resolve inherited usage from the rollout layout and its replay authority.
 /// Copied layouts without authoritative ordinals stay deferred, even if a
 /// later resume marker and token payloads match. Truly legacy layouts without
 /// copied metadata retain timestamp/signature checks, never append authority.
 fn resolve_codex_replay(
-    file_path: &Path,
+    child: ReplayChild<'_>,
     complete_bytes: i64,
     parsed: &ParsedCodexFile,
     rollout_index: &RolloutIndex,
-    expected_stamp: Option<ParentFileStamp>,
     copied_inspection: &mut Option<CachedCopiedInspection>,
 ) -> Result<(usize, Option<CodexReplayVerification>), PendingReason> {
     let parent_id = match &parsed.parent {
@@ -3249,13 +3551,17 @@ fn resolve_codex_replay(
     let proof = if let Some(cached) = *copied_inspection {
         // The exact-content-validated snapshot already established this
         // child-local fact. Preserve the certifier's later path/identity guard.
-        let current = fs::File::open(file_path)
-            .ok()
-            .and_then(|file| ParentFileStamp::from_file(&file));
-        if !current
-            .zip(expected_stamp)
-            .is_some_and(|(current, expected)| expected.same_identity_and_not_shrunk(&current))
-        {
+        let valid = match child {
+            ReplayChild::CachedArchive(path, revision) => {
+                FileRevision::read(path) == Some(revision)
+            }
+            ReplayChild::File(path, expected) => fs::File::open(path)
+                .ok()
+                .and_then(|file| ParentFileStamp::from_file(&file))
+                .zip(expected)
+                .is_some_and(|(current, expected)| expected.same_identity_and_not_shrunk(&current)),
+        };
+        if !valid {
             return Err(PendingReason::Retryable(
                 "无法验证 copied rollout 的稳定内容边界；下轮重试".to_string(),
             ));
@@ -3267,6 +3573,11 @@ fn resolve_codex_replay(
             }
         }
     } else {
+        let ReplayChild::File(file_path, expected_stamp) = child else {
+            return Err(PendingReason::Retryable(
+                "missing decoded child proof".into(),
+            ));
+        };
         #[cfg(test)]
         CODEX_COPIED_CHILD_INSPECTION_CALLS.with(|count| count.set(count.get() + 1));
         let proof = certify_copied_rollout(
@@ -3369,14 +3680,16 @@ const CODEX_CHECKPOINT_REWRITE_REASON: &str =
     "rollout 非追加式重写/截断；保留已验证账本，需受控 Codex 重建";
 
 fn mark_deferred(
-    file_path: &Path,
+    source: RolloutSource<'_>,
     modified: i64,
     size: u64,
     reason: PendingReason,
 ) -> CodexFileSyncResult {
+    let file_path = source.path;
     let entry = PendingEntry {
         modified,
         size,
+        compressed_revision: source.compressed_revision,
         reason,
     };
     let should_warn = replay_caches()
@@ -3515,7 +3828,7 @@ fn read_codex_checkpoint_prefix(file: &mut fs::File, offset: i64) -> Result<Sha2
 
 fn sync_codex_append(
     db: &Database,
-    file_path: &Path,
+    rollout: &RolloutInput<'_>,
     checkpoint: CodexCheckpoint,
     mut input: CodexCheckpointFile,
     mut digest: Sha256,
@@ -3523,6 +3836,7 @@ fn sync_codex_append(
     pass: &mut CodexSyncPass,
 ) -> Result<CodexFileSyncResult, AppError> {
     // Prefix verification leaves the handle at the committed cursor.
+    let file_path = rollout.source;
     let remaining = (input.file_size - checkpoint.last_byte_offset) as u64;
     let mut reader = BufReader::new((&mut input.file).take(remaining));
     if !checkpoint.state.append_authorized() {
@@ -3567,22 +3881,21 @@ fn sync_codex_append(
     }
     if let ParentResolution::Deferred(reason) = &state.parent {
         return Ok(mark_deferred(
-            file_path,
+            rollout.origin(),
             input.file_modified,
             input.file_size as u64,
             PendingReason::Retryable(reason.clone()),
         ));
     }
-    if !state.valid() {
-        return Err(AppError::Config(
-            "Codex parser state exceeded bounded lane limit; requires full rebuild".to_string(),
-        ));
-    }
     let committed_tail_fingerprint = codex_tail_before(&mut input.file, offset)?;
     let prefix_digest = digest.finalize().into();
-    input.verify_digest(file_path, offset, prefix_digest)?;
+    input.verify_digest(rollout.path(), offset, prefix_digest)?;
+    rollout.validate().map_err(AppError::Config)?;
     state.checkpoint_proof = Some(CodexCheckpointProof {
-        revision: input.revision.map(|revision| revision.fingerprint()),
+        revision: rollout
+            .compressed_revision()
+            .or(input.revision)
+            .map(|revision| revision.fingerprint()),
         prefix_digest,
     });
     let checkpoint_facts = CodexCheckpointFacts {
@@ -3625,62 +3938,11 @@ fn sync_codex_append(
         }
     }
     save_codex_session_metadata_on_conn(&tx, file_path, &state)?;
+    state.compact_checkpoint_lanes();
     save_codex_checkpoint_on_conn(&tx, file_path, &state, offset, &checkpoint_facts)?;
     tx.commit()
         .map_err(|e| AppError::Database(format!("提交 Codex append 事务失败: {e}")))?;
     pass.refresh_checkpoint_on_conn(&conn, file_path)?;
-    Ok(result)
-}
-
-/// Compressed rollouts are immutable snapshots. Decode them into an OS
-/// temporary file for the existing parser, then remove byte checkpoints so a
-/// future pass cannot treat compressed-byte offsets as JSONL offsets.
-fn sync_compressed_codex_file(
-    db: &Database,
-    file_path: &Path,
-    rollout_index: &RolloutIndex,
-    pass: &mut CodexSyncPass,
-) -> Result<CodexFileSyncResult, AppError> {
-    let source = fs::File::open(file_path)
-        .map_err(|e| AppError::Config(format!("无法打开压缩 Codex rollout: {e}")))?;
-    let mut decoder = zstd::stream::read::Decoder::new(source)
-        .map_err(|e| AppError::Config(format!("无法解压 Codex rollout: {e}")))?;
-    let temp_dir = tempfile::tempdir()
-        .map_err(|e| AppError::Config(format!("无法创建 Codex rollout 临时目录: {e}")))?;
-    let name = file_path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("rollout.jsonl.zst")
-        .strip_suffix(".zst")
-        .unwrap_or("rollout.jsonl");
-    let decoded = temp_dir.path().join(name);
-    let mut output = fs::File::create(&decoded)
-        .map_err(|e| AppError::Config(format!("无法创建解压 Codex rollout: {e}")))?;
-    std::io::copy(&mut decoder, &mut output)
-        .map_err(|e| AppError::Config(format!("无法读取压缩 Codex rollout: {e}")))?;
-    drop(output);
-
-    let result = sync_single_codex_file(db, &decoded, rollout_index, pass)?;
-    let source_path = file_path.to_string_lossy().to_string();
-    let decoded_path = decoded.to_string_lossy().to_string();
-    let conn = lock_conn!(db.conn);
-    conn.execute(
-        "UPDATE codex_usage_sessions SET file_path=?1 WHERE file_path=?2",
-        rusqlite::params![source_path, decoded_path],
-    )
-    .map_err(|e| AppError::Database(format!("更新压缩 Codex 会话路径失败: {e}")))?;
-    conn.execute(
-        "DELETE FROM codex_usage_file_checkpoints WHERE file_path=?1",
-        [&decoded_path],
-    )
-    .map_err(|e| AppError::Database(format!("清理压缩 Codex checkpoint 失败: {e}")))?;
-    conn.execute(
-        "DELETE FROM session_log_sync WHERE file_path=?1",
-        [&decoded_path],
-    )
-    .map_err(|e| AppError::Database(format!("清理压缩 Codex cursor 失败: {e}")))?;
-    pass.remove_checkpoint(&decoded_path);
-    pass.remove_cursor(&decoded_path);
     Ok(result)
 }
 
@@ -3741,6 +4003,27 @@ fn checkpoint_root_is_paginated(file_path: &Path) -> Result<bool, AppError> {
     Ok(state.continuation.is_some())
 }
 
+fn checkpoint_rewrite_pending(
+    path: &Path,
+    checkpoint: &CodexCheckpoint,
+    revision: FileRevision,
+) -> bool {
+    let Some(proof) = checkpoint.state.checkpoint_proof else {
+        return false;
+    };
+    let reason = PendingReason::CheckpointRewrite {
+        revision,
+        offset: checkpoint.last_byte_offset,
+        expected: proof.prefix_digest,
+    };
+    replay_caches().lock().ok().is_some_and(|caches| {
+        caches
+            .pending
+            .get(path)
+            .is_some_and(|entry| entry.reason == reason)
+    })
+}
+
 /// 同步单个 Codex JSONL 文件。
 fn sync_single_codex_file(
     db: &Database,
@@ -3748,21 +4031,97 @@ fn sync_single_codex_file(
     rollout_index: &RolloutIndex,
     pass: &mut CodexSyncPass,
 ) -> Result<CodexFileSyncResult, AppError> {
-    if file_path.to_string_lossy().ends_with(".jsonl.zst") {
-        return sync_compressed_codex_file(db, file_path, rollout_index, pass);
+    let mut checkpoint = pass.checkpoint(db, file_path)?;
+    // Offsets, sizes and prefix digests describe the decoded JSONL. Only the
+    // source revision and the persisted key refer to the compressed file.
+    if is_compressed_rollout(file_path) {
+        if let Some(revision) = FileRevision::read(file_path) {
+            if let Some(saved) = checkpoint.as_ref() {
+                let state = &saved.state;
+                let retry_baseline = state.continuation.as_ref().is_some_and(|page| {
+                    page.history_base
+                        .as_ref()
+                        .is_some_and(|link| rollout_index.contains_key(&link.physical_id))
+                }) && !state.has_billable_tokens
+                    && state.total_high_water.is_none();
+                if saved.source_path == file_path.to_string_lossy()
+                    && !saved.needs_compaction
+                    && state.replay_contract_current()
+                    && !retry_baseline
+                    && state
+                        .checkpoint_proof
+                        .is_some_and(|proof| proof.revision == Some(revision.fingerprint()))
+                {
+                    return Ok(CodexFileSyncResult::default());
+                }
+                if checkpoint_rewrite_pending(file_path, saved, revision) {
+                    return Ok(CodexFileSyncResult {
+                        deferred: true,
+                        ..Default::default()
+                    });
+                }
+            } else if replay_caches().lock().ok().is_some_and(|caches| {
+                caches.pending.get(file_path).is_some_and(|entry| {
+                    entry.compressed_revision == Some(revision)
+                        && match &entry.reason {
+                            PendingReason::MissingParent(parent) => {
+                                !rollout_index.contains_key(parent)
+                            }
+                            PendingReason::MissingParentPrefix(_)
+                            | PendingReason::MissingContinuationBase(_)
+                            | PendingReason::Stable(_) => true,
+                            _ => false,
+                        }
+                })
+            }) {
+                return Ok(CodexFileSyncResult {
+                    deferred: true,
+                    ..Default::default()
+                });
+            } else {
+                // A validated child classification needs no plaintext across
+                // polls. Always resolve the parent against this scan's index.
+                let cached = replay_caches().lock().ok().and_then(|mut caches| {
+                    caches.take_retryable_snapshot(file_path, Some(revision))
+                });
+                if let Some((snapshot, true)) = cached {
+                    #[cfg(test)]
+                    if let Some(rewrite) = BEFORE_CODEX_SNAPSHOT_REUSE.with(|hook| hook.take()) {
+                        rewrite();
+                    }
+                    let source = RolloutSource {
+                        path: file_path,
+                        compressed_revision: Some(revision),
+                    };
+                    if snapshot.copied_inspection.is_some() && source.validate().is_ok() {
+                        let (_, last_offset) = get_codex_sync_state(db, file_path, pass)?;
+                        return finish_codex_snapshot(
+                            db,
+                            source,
+                            ReplayChild::CachedArchive(file_path, revision),
+                            snapshot,
+                            rollout_index,
+                            pass,
+                            last_offset,
+                        );
+                    }
+                }
+            }
+        }
     }
+    let rollout = rollout_index.readable(file_path)?;
+    let readable = rollout.path();
     let file_path_str = file_path.to_string_lossy().to_string();
 
     // 获取文件元数据
-    let metadata = fs::metadata(file_path)
-        .map_err(|e| AppError::Config(format!("无法读取文件元数据: {e}")))?;
+    let metadata =
+        fs::metadata(readable).map_err(|e| AppError::Config(format!("无法读取文件元数据: {e}")))?;
     let mut file_modified = metadata_modified_nanos(&metadata);
     let mut file_size = metadata.len();
 
-    let mut checkpoint = pass.checkpoint(db, file_path)?;
     if checkpoint.is_some() {
         if let Ok(mut caches) = replay_caches().lock() {
-            let _ = caches.take_retryable_snapshot(file_path);
+            caches.remove_retryable_snapshot(file_path);
         }
     }
     if let Some(value) = checkpoint.as_ref() {
@@ -3773,10 +4132,10 @@ fn sync_single_codex_file(
         let legacy_page = leading_thread_id_from_filename(file_path)
             .is_some_and(|id| Some(&id) == value.state.meta_thread_id.as_ref())
             && (value.state.continuation.is_none() || continuation_state_incomplete);
-        if legacy_page && checkpoint_root_is_paginated(file_path)? {
+        if legacy_page && checkpoint_root_is_paginated(readable)? {
             let Some(physical_id) = thread_id_from_filename(file_path) else {
                 return Ok(mark_deferred(
-                    file_path,
+                    rollout.origin(),
                     file_modified,
                     file_size,
                     PendingReason::Stable("continuation filename has no physical UUID".to_string()),
@@ -3796,7 +4155,7 @@ fn sync_single_codex_file(
                     AppError::Database(format!("提交 Codex continuation 账本检查失败: {error}"))
                 })?;
                 return Ok(mark_deferred(
-                    file_path,
+                    rollout.origin(),
                     file_modified,
                     file_size,
                     PendingReason::Stable(
@@ -3848,10 +4207,11 @@ fn sync_single_codex_file(
         }
     }
     let mut checkpoint_prefix = None;
+    let mut replay_event_index = None;
     if let Some(mut checkpoint) = checkpoint {
         let Some(head_window_len) = checkpoint.head_window_len else {
             return Ok(mark_deferred(
-                file_path,
+                rollout.origin(),
                 file_modified,
                 file_size,
                 PendingReason::Stable(
@@ -3859,39 +4219,32 @@ fn sync_single_codex_file(
                 ),
             ));
         };
-        let mut input = CodexCheckpointFile::open(file_path)?;
+        let mut input = CodexCheckpointFile::open(readable)?;
         let same_size = input.file_size == checkpoint.file_size;
         let current_contract = checkpoint.state.replay_contract_current();
         let proof = checkpoint.state.checkpoint_proof;
-        let revision = input.revision.map(|revision| revision.fingerprint());
-        if same_size
+        let source_revision = rollout.compressed_revision().or(input.revision);
+        let revision = source_revision.map(|revision| revision.fingerprint());
+        if checkpoint.source_path == file_path_str
+            && !checkpoint.needs_compaction
+            && same_size
             && current_contract
             && revision.is_some()
             && proof.is_some_and(|proof| proof.revision == revision)
         {
             return Ok(CodexFileSyncResult::default());
         }
-        if let (Some(revision), Some(proof)) = (input.revision, proof) {
-            let reason = PendingReason::CheckpointRewrite {
-                revision,
-                offset: checkpoint.last_byte_offset,
-                expected: proof.prefix_digest,
-            };
-            if replay_caches().lock().ok().is_some_and(|caches| {
-                caches
-                    .pending
-                    .get(file_path)
-                    .is_some_and(|entry| entry.reason == reason)
-            }) {
-                return Ok(CodexFileSyncResult {
-                    deferred: true,
-                    ..CodexFileSyncResult::default()
-                });
-            }
+        if source_revision
+            .is_some_and(|revision| checkpoint_rewrite_pending(file_path, &checkpoint, revision))
+        {
+            return Ok(CodexFileSyncResult {
+                deferred: true,
+                ..CodexFileSyncResult::default()
+            });
         }
         let rewritten = |reason| {
             mark_deferred(
-                file_path,
+                rollout.origin(),
                 input.file_modified,
                 input.file_size as u64,
                 reason,
@@ -3920,8 +4273,9 @@ fn sync_single_codex_file(
         let digest = read_codex_checkpoint_prefix(&mut input.file, checkpoint.last_byte_offset)?;
         let prefix_digest: [u8; 32] = digest.clone().finalize().into();
         if let Some(proof) = proof.filter(|proof| proof.prefix_digest != prefix_digest) {
-            let reason = if let Some(revision) = input.revision {
-                input.verify_digest(file_path, checkpoint.last_byte_offset, prefix_digest)?;
+            let reason = if let Some(revision) = source_revision {
+                input.verify_digest(readable, checkpoint.last_byte_offset, prefix_digest)?;
+                rollout.validate().map_err(AppError::Config)?;
                 PendingReason::CheckpointRewrite {
                     revision,
                     offset: checkpoint.last_byte_offset,
@@ -3936,7 +4290,7 @@ fn sync_single_codex_file(
         if input.file_size > checkpoint.last_byte_offset && checkpoint.state.append_authorized() {
             return sync_codex_append(
                 db,
-                file_path,
+                &rollout,
                 checkpoint,
                 input,
                 digest,
@@ -3944,9 +4298,19 @@ fn sync_single_codex_file(
                 pass,
             );
         }
-        input.verify_digest(file_path, checkpoint.last_byte_offset, prefix_digest)?;
-        if same_size && current_contract {
-            if checkpoint.source_path == file_path_str && (revision.is_some() || proof.is_none()) {
+        input.verify_digest(readable, checkpoint.last_byte_offset, prefix_digest)?;
+        rollout.validate().map_err(AppError::Config)?;
+        let replay_only = checkpoint.state.version == CODEX_REPLAY_ONLY_VERSION;
+        let replay_tail = replay_only && input.file_size > checkpoint.last_byte_offset;
+        if same_size && current_contract && !replay_tail {
+            let adopt_archive = checkpoint.source_path != file_path_str
+                && (replay_only
+                    || is_compressed_rollout(file_path)
+                    || is_compressed_rollout(Path::new(&checkpoint.source_path)));
+            if adopt_archive
+                || (checkpoint.source_path == file_path_str
+                    && (checkpoint.needs_compaction || revision.is_some() || proof.is_none()))
+            {
                 checkpoint.state.checkpoint_proof = Some(CodexCheckpointProof {
                     revision,
                     prefix_digest,
@@ -3959,20 +4323,38 @@ fn sync_single_codex_file(
                     tail_fingerprint: old_tail,
                 };
                 let conn = lock_conn!(db.conn);
+                let tx = conn.unchecked_transaction()?;
+                if adopt_archive {
+                    // Multiple physical pages can share one logical session.
+                    // Never move metadata that already points to a newer page.
+                    tx.execute(
+                        "UPDATE codex_usage_sessions SET file_path=?1 WHERE file_path=?2",
+                        [&file_path_str, &checkpoint.source_path],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO session_log_sync (file_path,last_modified,last_line_offset,last_synced_at)
+                         SELECT ?1,last_modified,last_line_offset,last_synced_at FROM session_log_sync
+                         WHERE file_path=?2 ON CONFLICT(file_path) DO NOTHING",
+                        [&file_path_str, &checkpoint.source_path],
+                    )?;
+                }
                 save_codex_checkpoint_on_conn(
-                    &conn,
+                    &tx,
                     file_path,
                     &checkpoint.state,
                     checkpoint.last_byte_offset,
                     &facts,
                 )?;
+                tx.commit()?;
                 pass.refresh_checkpoint_on_conn(&conn, file_path)?;
             }
             return Ok(CodexFileSyncResult::default());
         }
-        // Legacy parented checkpoints (including metadata-only v1 states)
-        // cannot authorize appends. Reparse the same verified physical prefix
-        // and certify it without deleting facts or renumbering event IDs.
+        // Reconstruct missing lane history or legacy parent authorization
+        // from the verified prefix without renumbering event IDs.
+        if replay_only {
+            replay_event_index = Some(checkpoint.state.event_index);
+        }
         checkpoint_prefix = Some((checkpoint.last_byte_offset, prefix_digest));
     }
 
@@ -3987,13 +4369,16 @@ fn sync_single_codex_file(
                 drop(caches);
                 // Child-local rejection remains decisive across tail appends.
                 // The witness checks identity, non-shrinkage and exact bytes.
-                if prefix.still_matches(file_path) {
+                if prefix.still_matches(readable) {
                     return Ok(CodexFileSyncResult {
                         deferred: true,
                         ..CodexFileSyncResult::default()
                     });
                 }
-            } else if pending.modified == file_modified && pending.size == file_size {
+            } else if pending.compressed_revision == rollout.compressed_revision()
+                && pending.modified == file_modified
+                && pending.size == file_size
+            {
                 match &pending.reason {
                     PendingReason::MissingParent(parent) if !rollout_index.contains_key(parent) => {
                         return Ok(CodexFileSyncResult {
@@ -4020,41 +4405,48 @@ fn sync_single_codex_file(
         }
     }
 
-    let cached_snapshot = if checkpoint_prefix.is_none() {
+    let cached_snapshot = if checkpoint_prefix.is_none() && rollout.compressed_revision().is_none()
+    {
         replay_caches()
             .lock()
             .ok()
-            .and_then(|mut caches| caches.take_retryable_snapshot(file_path))
+            .and_then(|mut caches| caches.take_retryable_snapshot(file_path, None))
     } else {
         None
     };
     let mut parse_snapshot = || {
         parse_codex_snapshot_with_baseline(
-            file_path,
+            readable,
             Some((rollout_index, &mut pass.continuation_sources)),
             None,
             checkpoint_prefix,
         )
     };
-    let (preliminary, content_already_verified) = if let Some(mut snapshot) = cached_snapshot {
-        #[cfg(test)]
-        if let Some(rewrite) = BEFORE_CODEX_SNAPSHOT_REUSE.with(|hook| hook.take()) {
-            rewrite();
-        }
-        if snapshot.verify_reusable_content(file_path).is_ok() {
-            (snapshot, true)
+    let (preliminary, content_already_verified) =
+        if let Some((mut snapshot, false)) = cached_snapshot {
+            #[cfg(test)]
+            if let Some(rewrite) = BEFORE_CODEX_SNAPSHOT_REUSE.with(|hook| hook.take()) {
+                rewrite();
+            }
+            if snapshot.verify_reusable_content(readable).is_ok() {
+                (snapshot, true)
+            } else {
+                // Content, identity or boundary changed. This derivative owns no
+                // authority: discard it and recover through the normal parser.
+                (parse_snapshot()?, false)
+            }
         } else {
-            // Content, identity or boundary changed. This derivative owns no
-            // authority: discard it and recover through the normal parser.
             (parse_snapshot()?, false)
-        }
-    } else {
-        (parse_snapshot()?, false)
-    };
+        };
     file_modified = preliminary.file_modified;
     file_size = preliminary.file_size.max(0) as u64;
     if let Some(reason) = preliminary.continuation_error {
-        return Ok(mark_deferred(file_path, file_modified, file_size, reason));
+        return Ok(mark_deferred(
+            rollout.origin(),
+            file_modified,
+            file_size,
+            reason,
+        ));
     }
     if preliminary.parsed.has_billable_tokens
         && preliminary
@@ -4064,7 +4456,7 @@ fn sync_single_codex_file(
             .is_some_and(|page| page.history_base.is_none())
     {
         return Ok(mark_deferred(
-            file_path,
+            rollout.origin(),
             file_modified,
             file_size,
             preliminary
@@ -4083,40 +4475,100 @@ fn sync_single_codex_file(
         if let Some(rewrite) = BEFORE_CODEX_SNAPSHOT_REUSE.with(|hook| hook.take()) {
             rewrite();
         }
-        snapshot.verify_reusable_content(file_path)?;
+        snapshot.verify_reusable_content(readable)?;
     }
+    let child = ReplayChild::File(readable, snapshot.file_stamp);
+    // Incremental appends advance the durable byte proof, but the older
+    // line cursor can lag. Never reinsert rows already covered by the proof.
+    let last_offset = if let Some(expected) = replay_event_index {
+        match snapshot.verified_prefix_cursors {
+            Some((lines, actual)) if actual == expected => lines,
+            _ => {
+                rollout.validate().map_err(AppError::Config)?;
+                return Ok(mark_deferred(
+                    rollout.origin(),
+                    file_modified,
+                    file_size,
+                    PendingReason::Stable(
+                        "Codex 重放事件序号与已验证的 checkpoint 不一致".to_string(),
+                    ),
+                ));
+            }
+        }
+    } else {
+        last_offset
+    };
+    finish_codex_snapshot(
+        db,
+        rollout.origin(),
+        child,
+        snapshot,
+        rollout_index,
+        pass,
+        last_offset,
+    )
+}
+
+fn finish_codex_snapshot(
+    db: &Database,
+    source: RolloutSource<'_>,
+    child: ReplayChild<'_>,
+    mut snapshot: CodexParseSnapshot,
+    rollout_index: &RolloutIndex,
+    pass: &mut CodexSyncPass,
+    last_offset: i64,
+) -> Result<CodexFileSyncResult, AppError> {
+    let file_path = source.path;
+    let file_path_str = file_path.to_string_lossy().to_string();
+    let file_modified = snapshot.file_modified;
+    let file_size = snapshot.file_size.max(0) as u64;
     let checkpoint_facts = snapshot.checkpoint_facts();
     snapshot.state.checkpoint_proof = Some(CodexCheckpointProof {
-        revision: snapshot
-            .verified_revision
+        revision: source
+            .compressed_revision
+            .or(snapshot.verified_revision)
             .map(|revision| revision.fingerprint()),
         prefix_digest: snapshot.complete_digest,
     });
     // Parent ownership must be resolved even for a metadata-only initial
     // snapshot. Otherwise its checkpoint could later bill inherited appends.
     let (replay_prefix, verification) = match resolve_codex_replay(
-        file_path,
+        child,
         snapshot.complete_bytes,
         &snapshot.parsed,
         rollout_index,
-        snapshot.file_stamp,
         &mut snapshot.copied_inspection,
     ) {
         Ok(resolution) => resolution,
         Err(reason) => {
-            let retryable = matches!(reason, PendingReason::Retryable(_));
-            let result = mark_deferred(file_path, file_modified, file_size, reason);
+            source.validate().map_err(AppError::Config)?;
+            let retryable = if source.compressed_revision.is_some() {
+                snapshot.copied_inspection.is_some()
+                    && matches!(
+                        reason,
+                        PendingReason::Retryable(_) | PendingReason::MissingParent(_)
+                    )
+            } else {
+                matches!(reason, PendingReason::Retryable(_))
+            };
+            let result = mark_deferred(source, file_modified, file_size, reason);
             if retryable {
                 if let Ok(mut caches) = replay_caches().lock() {
-                    caches.retain_retryable_snapshot(file_path, snapshot);
+                    caches.retain_retryable_snapshot(
+                        file_path,
+                        snapshot,
+                        source.compressed_revision,
+                    );
                 }
             }
             return Ok(result);
         }
     };
+    source.validate().map_err(AppError::Config)?;
     let parsed = snapshot.parsed;
     snapshot.state.replay_verification = verification;
     reset_codex_live_activity(&mut snapshot.state, &parsed.token_events, replay_prefix);
+    snapshot.state.compact_checkpoint_lanes();
     if let Ok(mut caches) = replay_caches().lock() {
         caches.pending.remove(file_path);
     }
@@ -4142,7 +4594,7 @@ fn sync_single_codex_file(
     }
     let Some(root_thread_id) = parsed.root_thread_id.as_deref() else {
         return Ok(mark_deferred(
-            file_path,
+            source,
             file_modified,
             file_size,
             PendingReason::Stable("文件名缺少有效的尾部 UUID".to_string()),
@@ -4150,7 +4602,7 @@ fn sync_single_codex_file(
     };
     if !parsed.root_meta_seen {
         return Ok(mark_deferred(
-            file_path,
+            source,
             file_modified,
             file_size,
             PendingReason::Stable("含计费 token 但尚无 session_meta".to_string()),
@@ -4817,6 +5269,24 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn usage_reset_discovers_new_historical_rollouts_immediately() -> Result<(), AppError> {
+        let dir = tempdir().unwrap();
+        let historical = dir.path().join("sessions/2020/01/01");
+        fs::create_dir_all(&historical).unwrap();
+        assert!(discover_codex_session_files(dir.path())?.is_empty());
+        let file = rollout_path(&historical, PARENT_ID);
+        write_jsonl(&file, &[session_meta(PARENT_ID)]);
+        assert!(discover_codex_session_files(dir.path())?.is_empty());
+        Database::memory()?.reset_codex_usage()?;
+        assert_eq!(
+            discover_codex_session_files(dir.path())?,
+            vec![fs::canonicalize(&file).unwrap()]
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn discovery_follows_changed_codex_root_without_process_restart() -> Result<(), AppError> {
         let first = tempdir().unwrap();
         let second = tempdir().unwrap();
@@ -4864,11 +5334,13 @@ mod tests {
     #[test]
     fn repeated_retryable_defer_with_new_file_stamp_does_not_spam_warning() {
         let previous = PendingEntry {
+            compressed_revision: None,
             modified: 1,
             size: 10,
             reason: PendingReason::Retryable("父 rollout 尚未写到 child fork 时刻".to_string()),
         };
         let next = PendingEntry {
+            compressed_revision: None,
             modified: 2,
             size: 20,
             reason: previous.reason.clone(),
@@ -4878,6 +5350,7 @@ mod tests {
         assert!(should_warn_for_pending(
             Some(&previous),
             &PendingEntry {
+                compressed_revision: None,
                 modified: 2,
                 size: 20,
                 reason: PendingReason::Retryable("父 rollout 已更新但仍无法验证".to_string()),
@@ -5296,6 +5769,58 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn retryable_snapshot_revision_guard_rejects_stale_compressed_source() -> Result<(), AppError> {
+        clear_codex_replay_caches();
+        let dir = tempdir().unwrap();
+        let parent = rollout_path(dir.path(), PARENT_ID);
+        let child = rollout_path(dir.path(), CHILD_A_ID);
+        write_retryable_snapshot_fixture(&parent, &child, 0);
+
+        let source_a = dir.path().join("compressed-a.jsonl");
+        let source_b = dir.path().join("compressed-b.jsonl");
+        std::fs::write(&source_a, b"revision a").unwrap();
+        std::fs::write(&source_b, b"revision b").unwrap();
+        let revision_a = FileRevision::from_file(&fs::File::open(&source_a).unwrap()).unwrap();
+        let revision_b = FileRevision::from_file(&fs::File::open(&source_b).unwrap()).unwrap();
+        assert_ne!(revision_a, revision_b);
+
+        let mut caches = CodexReplayCaches::default();
+        caches.retain_retryable_snapshot(
+            &child,
+            parse_codex_snapshot(&child, None)?,
+            Some(revision_a),
+        );
+        assert_eq!(caches.retryable_snapshots.len(), 1);
+        assert!(caches
+            .take_retryable_snapshot(&child, Some(revision_b))
+            .is_none());
+        assert!(caches.retryable_snapshots.is_empty());
+
+        caches.retain_retryable_snapshot(
+            &child,
+            parse_codex_snapshot(&child, None)?,
+            Some(revision_a),
+        );
+        caches.retain_retryable_snapshot(
+            &child,
+            parse_codex_snapshot(&child, None)?,
+            Some(revision_b),
+        );
+        assert_eq!(caches.retryable_snapshots.len(), 1);
+        assert_eq!(
+            caches.retryable_snapshots[0].compressed_revision,
+            Some(revision_b)
+        );
+        let (_, cached_compressed) = caches
+            .take_retryable_snapshot(&child, Some(revision_b))
+            .unwrap();
+        assert!(cached_compressed);
+        assert!(caches.take_retryable_snapshot(&child, None).is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn retryable_child_snapshot_admission_eviction_and_discovery_are_bounded(
     ) -> Result<(), AppError> {
         clear_codex_replay_caches();
@@ -5306,16 +5831,16 @@ mod tests {
         let mut caches = CodexReplayCaches::default();
         let mut snapshot = parse_codex_snapshot(&child, None)?;
         snapshot.state.current_model = "x".repeat(MAX_RETRYABLE_SNAPSHOT_BYTES);
-        caches.retain_retryable_snapshot(&child, snapshot);
+        caches.retain_retryable_snapshot(&child, snapshot, None);
         assert!(caches.retryable_snapshots.is_empty());
         let mut snapshot = parse_codex_snapshot(&child, None)?;
         snapshot.parsed.token_events =
             vec![snapshot.parsed.token_events[0].clone(); MAX_RETRYABLE_SNAPSHOT_RECORDS + 1];
-        caches.retain_retryable_snapshot(&child, snapshot);
+        caches.retain_retryable_snapshot(&child, snapshot, None);
         assert!(caches.retryable_snapshots.is_empty());
         for ordinal in 0..MAX_RETRYABLE_SNAPSHOTS + 3 {
             let path = dir.path().join(format!("cache-key-{ordinal}"));
-            caches.retain_retryable_snapshot(&path, parse_codex_snapshot(&child, None)?);
+            caches.retain_retryable_snapshot(&path, parse_codex_snapshot(&child, None)?, None);
             assert!(caches.retryable_snapshots.len() <= MAX_RETRYABLE_SNAPSHOTS);
             assert!(
                 caches
@@ -5342,7 +5867,7 @@ mod tests {
         let retained = caches.retryable_snapshots.back().unwrap().path.clone();
         caches.retain_discovered_replay_derivatives(std::slice::from_ref(&retained));
         assert_eq!(caches.retryable_snapshots.len(), 1);
-        assert!(caches.take_retryable_snapshot(&retained).is_some());
+        assert!(caches.take_retryable_snapshot(&retained, None).is_some());
         assert!(caches.retryable_snapshots.is_empty());
         for budget in ["records", "allocations"] {
             caches = CodexReplayCaches::default();
@@ -5359,6 +5884,7 @@ mod tests {
                 caches.retain_retryable_snapshot(
                     &dir.path().join(format!("budget-key-{ordinal}")),
                     snapshot,
+                    None,
                 );
                 assert!(
                     caches
@@ -5411,6 +5937,7 @@ mod tests {
             caches.pending.insert(
                 path,
                 PendingEntry {
+                    compressed_revision: None,
                     modified: 0,
                     size: 3,
                     reason: PendingReason::MissingParent(PARENT_ID.to_string()),
@@ -5851,7 +6378,8 @@ mod tests {
             .map(|path| path.to_path_buf())
             .collect::<Vec<_>>();
         let mut pass = CodexSyncPass::load(db)?;
-        sync_single_codex_file(db, file, &build_rollout_index(&files), &mut pass)
+        let rollout_index = build_rollout_index(&files);
+        sync_single_codex_file(db, file, &rollout_index, &mut pass)
     }
 
     #[test]
@@ -7057,6 +7585,191 @@ mod tests {
         Ok(())
     }
 
+    fn lane_event(lane: u64) -> serde_json::Value {
+        token_count_with_last_at(
+            100 + lane,
+            0,
+            10,
+            100 + lane,
+            0,
+            10,
+            &format!("lane-{lane}"),
+            "2026-07-10T03:00:02Z",
+        )
+    }
+
+    fn lane_rollout(count: u64) -> Vec<serde_json::Value> {
+        let mut values = vec![session_meta(PARENT_ID), turn_context()];
+        values.extend((0..count).map(lane_event));
+        values
+    }
+
+    fn assert_replay_only_polls(db: &Database, file: &Path) -> Result<(), AppError> {
+        clear_codex_replay_caches();
+        let saved = load_codex_checkpoint(db, file)?.unwrap();
+        assert!(!saved.needs_compaction);
+        assert!(saved.state.last_signature_by_source.is_empty());
+        assert!(saved.state.checkpoint_proof.is_some());
+        assert!(!saved.state.append_authorized());
+        CODEX_SNAPSHOT_PARSE_COUNT.with(|count| count.set(0));
+        CODEX_CHECKPOINT_PREFIX_BYTES_READ.with(|bytes| bytes.set(0));
+        for _ in 0..3 {
+            let poll = sync_test_file(db, file, &[file])?;
+            assert_eq!((poll.imported, poll.skipped, poll.deferred), (0, 0, false));
+        }
+        CODEX_SNAPSHOT_PARSE_COUNT.with(|count| assert_eq!(count.get(), 0));
+        assert_eq!(take_codex_append_bytes_read(file), 0);
+        if FileRevision::read(file).is_some() {
+            CODEX_CHECKPOINT_PREFIX_BYTES_READ.with(|bytes| assert_eq!(bytes.get(), 0));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn bounded_lane_snapshot_and_append_preserve_usage_without_reparsing() -> Result<(), AppError> {
+        for initial in [64, 65, 256] {
+            let dir = tempdir().unwrap();
+            let file = rollout_path(dir.path(), PARENT_ID);
+            let db = Database::memory()?;
+            write_jsonl(&file, &lane_rollout(initial));
+            let first = sync_test_file(&db, &file, &[&file])?;
+            assert_eq!((first.imported, first.deferred), (initial as u32, false));
+            if initial == 64 {
+                let saved = load_codex_checkpoint(&db, &file)?.unwrap();
+                assert!(saved.state.append_authorized());
+                assert_eq!(saved.state.last_signature_by_source.len(), 64);
+                let appended = format!("{}\n", lane_event(64));
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open(&file)
+                    .unwrap()
+                    .write_all(appended.as_bytes())
+                    .unwrap();
+                let overflow = sync_test_file(&db, &file, &[&file])?;
+                assert_eq!((overflow.imported, overflow.deferred), (1, false));
+                assert_eq!(take_codex_append_bytes_read(&file), appended.len() as u64);
+            }
+            assert_replay_only_polls(&db, &file)?;
+
+            // A duplicate from the oldest lane must still be recognized after
+            // compaction, even when real usage follows it in the same append.
+            let next = initial.max(65);
+            let tail = format!("{}\n{}\n", lane_event(0), lane_event(next));
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&file)
+                .unwrap()
+                .write_all(tail.as_bytes())
+                .unwrap();
+            let changed = sync_test_file(&db, &file, &[&file])?;
+            assert_eq!(
+                (changed.imported, changed.skipped, changed.deferred),
+                (1, 0, false)
+            );
+            CODEX_SNAPSHOT_PARSE_COUNT.with(|count| assert_eq!(count.get(), 1));
+            assert_replay_only_polls(&db, &file)?;
+            let totals: (u64, u64) = lock_conn!(db.conn).query_row(
+                "SELECT COUNT(*), SUM(input_tokens) FROM proxy_request_logs WHERE data_source='codex_session'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(totals, (next + 1, (100..=100 + next).sum()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn bounded_lane_checkpoint_handles_same_size_tail_and_rejects_prefix_rewrite(
+    ) -> Result<(), AppError> {
+        let dir = tempdir().unwrap();
+        let file = rollout_path(dir.path(), PARENT_ID);
+        let db = Database::memory()?;
+        write_jsonl(&file, &lane_rollout(65));
+        let mut contents = fs::read_to_string(&file).unwrap();
+        contents.push_str(&format!("{} ", lane_event(65)));
+        fs::write(&file, &contents).unwrap();
+        assert_eq!(sync_test_file(&db, &file, &[&file])?.imported, 65);
+        contents.pop();
+        contents.push('\n');
+        rewrite_with_restored_mtime(&file, || fs::write(&file, &contents).unwrap());
+        assert_eq!(sync_test_file(&db, &file, &[&file])?.imported, 1);
+        assert_replay_only_polls(&db, &file)?;
+        let changed = contents.replace("lane-32", "lane-99");
+        assert_ne!(changed, contents);
+        rewrite_with_restored_mtime(&file, || fs::write(&file, &changed).unwrap());
+        let rejected = sync_test_file(&db, &file, &[&file])?;
+        assert_eq!((rejected.imported, rejected.deferred), (0, true));
+        CODEX_SNAPSHOT_PARSE_COUNT.with(|count| assert_eq!(count.get(), 0));
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn legacy_oversized_lane_checkpoint_is_verified_and_compacted_once() -> Result<(), AppError> {
+        let dir = tempdir().unwrap();
+        let file = rollout_path(dir.path(), PARENT_ID);
+        let db = Database::memory()?;
+        write_jsonl(&file, &lane_rollout(65));
+        assert_eq!(sync_test_file(&db, &file, &[&file])?.imported, 65);
+        let mut old = load_codex_checkpoint(&db, &file)?.unwrap().state;
+        old.version = 1;
+        old.last_signature_by_source = parse_codex_snapshot(&file, None)?
+            .state
+            .last_signature_by_source;
+        assert_eq!(old.last_signature_by_source.len(), 65);
+        lock_conn!(db.conn).execute(
+            "UPDATE codex_usage_file_checkpoints SET parser_state=?1 WHERE file_path=?2",
+            rusqlite::params![serde_json::to_string(&old).unwrap(), file.to_string_lossy()],
+        )?;
+        CODEX_SNAPSHOT_PARSE_COUNT.with(|count| count.set(0));
+        CODEX_CHECKPOINT_PREFIX_BYTES_READ.with(|bytes| bytes.set(0));
+        let migrated = sync_test_file(&db, &file, &[&file])?;
+        assert_eq!((migrated.imported, migrated.deferred), (0, false));
+        CODEX_SNAPSHOT_PARSE_COUNT.with(|count| assert_eq!(count.get(), 0));
+        CODEX_CHECKPOINT_PREFIX_BYTES_READ.with(|bytes| assert!(bytes.get() > 0));
+        assert_replay_only_polls(&db, &file)?;
+
+        let archive = dir.path().join("archived_sessions");
+        fs::create_dir(&archive).unwrap();
+        let moved = archive.join(file.file_name().unwrap());
+        fs::rename(&file, &moved).unwrap();
+        assert_eq!(sync_test_file(&db, &moved, &[&moved])?.imported, 0);
+        let saved = load_codex_checkpoint(&db, &moved)?.unwrap();
+        assert_eq!(saved.source_path, moved.to_string_lossy());
+        assert_replay_only_polls(&db, &moved)
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn replay_only_checkpoint_rejects_inconsistent_event_indices() -> Result<(), AppError> {
+        let dir = tempdir().unwrap();
+        let file = rollout_path(dir.path(), PARENT_ID);
+        let db = Database::memory()?;
+        write_jsonl(&file, &lane_rollout(65));
+        assert_eq!(sync_test_file(&db, &file, &[&file])?.imported, 65);
+        let mut saved = load_codex_checkpoint(&db, &file)?.unwrap().state;
+        saved.event_index -= 1;
+        lock_conn!(db.conn).execute(
+            "UPDATE codex_usage_file_checkpoints SET parser_state=?1 WHERE file_path=?2",
+            rusqlite::params![
+                serde_json::to_string(&saved).unwrap(),
+                file.to_string_lossy()
+            ],
+        )?;
+        let mut writer = fs::OpenOptions::new().append(true).open(&file).unwrap();
+        writeln!(writer, "{}", lane_event(65)).unwrap();
+        drop(writer);
+        CODEX_SNAPSHOT_PARSE_COUNT.with(|count| count.set(0));
+        for _ in 0..3 {
+            let rejected = sync_test_file(&db, &file, &[&file])?;
+            assert_eq!((rejected.imported, rejected.deferred), (0, true));
+        }
+        CODEX_SNAPSHOT_PARSE_COUNT.with(|count| assert_eq!(count.get(), 1));
+        Ok(())
+    }
+
     #[test]
     #[serial_test::serial]
     fn initial_sync_retries_in_place_middle_rewrite_with_restored_mtime() -> Result<(), AppError> {
@@ -7988,6 +8701,58 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
+    fn unnamed_snapshot_replay_after_named_lane_survives_checkpoint() -> Result<(), AppError> {
+        use std::io::Write;
+
+        for padding in [0, 64 * 1024] {
+            let dir = tempdir().unwrap();
+            let file = rollout_path(dir.path(), PARENT_ID);
+            let mut unnamed =
+                token_count_with_last_at(100, 0, 10, 10, 0, 1, "", "2026-07-10T03:00:01Z");
+            unnamed["payload"]
+                .as_object_mut()
+                .unwrap()
+                .remove("rate_limits");
+            write_jsonl(
+                &file,
+                &[
+                    session_meta(PARENT_ID),
+                    turn_context(),
+                    json!({"type": "fixture", "payload": "x".repeat(padding)}),
+                    unnamed.clone(),
+                    token_count_with_last_at(200, 0, 20, 20, 0, 2, "codex", "2026-07-10T03:00:02Z"),
+                ],
+            );
+            let db = Database::memory()?;
+            assert_eq!(sync_test_file(&db, &file, &[&file])?.imported, 2);
+            clear_codex_replay_caches();
+            unnamed["timestamp"] = json!("2026-07-10T03:00:03Z");
+            let appended = unnamed.to_string() + "\n";
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&file)
+                .unwrap()
+                .write_all(appended.as_bytes())
+                .unwrap();
+            CODEX_SNAPSHOT_PARSE_COUNT.with(|count| count.set(0));
+            for _ in 0..3 {
+                let result = sync_test_file(&db, &file, &[&file])?;
+                assert_eq!((result.imported, result.deferred), (0, false));
+            }
+            CODEX_SNAPSHOT_PARSE_COUNT.with(|count| assert_eq!(count.get(), 0));
+            assert_eq!(take_codex_append_bytes_read(&file), appended.len() as u64);
+            let total: i64 = lock_conn!(db.conn).query_row(
+                "SELECT SUM(input_tokens) FROM proxy_request_logs WHERE data_source='codex_session'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(total, 30);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_stale_cross_source_signature_does_not_swallow_reset() -> Result<(), AppError> {
         let dir = tempdir().unwrap();
         let file = rollout_path(dir.path(), PARENT_ID);
@@ -8897,6 +9662,299 @@ mod tests {
     }
 
     #[test]
+    fn compressed_rollout_cache_isolates_names_and_revalidates_same_stamp_changes(
+    ) -> Result<(), AppError> {
+        let dir = tempdir().unwrap();
+        let path = rollout_path(dir.path(), PARENT_ID).with_extension("jsonl.zst");
+        let archive = dir.path().join("archived_sessions");
+        fs::create_dir(&archive).unwrap();
+        let other = archive.join(path.file_name().unwrap());
+        let encode = |value: &str| zstd::encode_all(value.as_bytes(), 1).unwrap();
+        fs::write(&path, encode("100\n")).unwrap();
+        fs::write(&other, encode("200\n")).unwrap();
+        let index = build_rollout_index(&[path.clone(), other.clone()]);
+        assert_eq!(index.paths[PARENT_ID].len(), 2);
+        assert!(is_codex_cursor_path(&other.to_string_lossy(), dir.path()));
+        let first = index.readable(&path)?;
+        let sibling = index.readable(&other)?;
+        assert_ne!(first.path(), sibling.path());
+        assert_eq!(fs::read(first.path()).unwrap(), b"100\n");
+        assert_eq!(fs::read(sibling.path()).unwrap(), b"200\n");
+        rewrite_with_restored_mtime(&path, || fs::write(&path, encode("300\n")).unwrap());
+        assert!(first.validate().is_err());
+        assert_eq!(fs::read(index.readable(&path)?.path()).unwrap(), b"300\n");
+        assert_eq!(index.readable(&other)?.path(), sibling.path());
+        let replacement = dir.path().join("replacement");
+        fs::write(&replacement, encode("400\n")).unwrap();
+        fs::rename(replacement, &path).unwrap();
+        assert_eq!(fs::read(index.readable(&path)?.path()).unwrap(), b"400\n");
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn compressed_parent_reappears_without_replaying_unchanged_archives() -> Result<(), AppError> {
+        clear_codex_replay_caches();
+        for padding in [0, 64 * 1024] {
+            let dir = tempdir().unwrap();
+            let db = Database::memory()?;
+            let child = rollout_path(dir.path(), CHILD_A_ID).with_extension("jsonl.zst");
+            let parent = rollout_path(dir.path(), PARENT_ID).with_extension("jsonl.zst");
+            let shared = json!({
+                "timestamp":"2026-07-10T03:00:01Z", "type":"token_usage_record",
+                "payload":{"usage":{"input_tokens":100},"thread_token_usage":{"input_tokens":100}}
+            });
+            let bytes = jsonl_contents(&[
+                session_meta_at(CHILD_A_ID, None, Some(PARENT_ID), "2026-07-10T03:00:05Z"),
+                shared.clone(),
+                token_count_at(160, 0, 0, "2026-07-10T03:00:06Z"),
+                json!({"timestamp":"2026-07-10T03:00:07Z", "type":"fixture", "payload":"x".repeat(padding)}),
+            ]);
+            fs::write(&child, zstd::encode_all(bytes.as_bytes(), 1).unwrap()).unwrap();
+            CODEX_PENDING_WARNING_PATHS.with(|paths| paths.borrow_mut().clear());
+            CODEX_DECODED_BYTES.with(|count| count.set(0));
+            for _ in 0..3 {
+                replay_caches()
+                    .lock()
+                    .unwrap()
+                    .retain_discovered_replay_derivatives(std::slice::from_ref(&child));
+                assert!(sync_test_file(&db, &child, &[&child])?.deferred);
+            }
+            CODEX_PENDING_WARNING_PATHS
+                .with(|paths| assert_eq!(paths.borrow().as_slice(), std::slice::from_ref(&child)));
+            CODEX_DECODED_BYTES.with(|count| assert_eq!(count.get(), bytes.len() as u64));
+            assert!(load_codex_checkpoint(&db, &child)?.is_none());
+            let before = jsonl_contents(&[
+                session_meta(PARENT_ID),
+                shared,
+                turn_context_at("2026-07-10T03:00:10Z"),
+            ]);
+            fs::write(&parent, zstd::encode_all(before.as_bytes(), 1).unwrap()).unwrap();
+            let files = [child.clone(), parent.clone()];
+            CODEX_DECODED_BYTES.with(|count| count.set(0));
+            {
+                let index = build_rollout_index(&files);
+                let mut pass = CodexSyncPass::load(&db)?;
+                let result = sync_single_codex_file(&db, &child, &index, &mut pass)?;
+                assert_eq!(
+                    (result.imported, result.skipped, result.deferred),
+                    (1, 1, false)
+                );
+                assert_eq!(
+                    sync_single_codex_file(&db, &parent, &index, &mut pass)?.imported,
+                    1
+                );
+            }
+            CODEX_DECODED_BYTES
+                // The child archive was already validated in the previous
+                // poll. Only the newly available parent needs expansion.
+                .with(|count| assert_eq!(count.get(), before.len() as u64));
+            clear_codex_replay_caches();
+            CODEX_DECODED_BYTES.with(|count| count.set(0));
+            CODEX_SNAPSHOT_PARSE_COUNT.with(|count| count.set(0));
+            for _ in 0..2 {
+                for file in &files {
+                    let result = sync_test_file(&db, file, &[&child, &parent])?;
+                    assert_eq!((result.imported, result.deferred), (0, false));
+                }
+            }
+            CODEX_DECODED_BYTES.with(|count| assert_eq!(count.get(), 0));
+            CODEX_SNAPSHOT_PARSE_COUNT.with(|count| assert_eq!(count.get(), 0));
+            let saved = load_codex_checkpoint(&db, &child)?.unwrap();
+            assert_eq!(saved.source_path, child.to_string_lossy());
+            assert_eq!(saved.last_byte_offset, bytes.len() as i64);
+            let total: i64 = lock_conn!(db.conn).query_row(
+                "SELECT SUM(input_tokens) FROM proxy_request_logs WHERE data_source='codex_session'",
+                [], |row| row.get(0))?;
+            assert_eq!(total, 160);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn compressed_retryable_parent_reuses_poll_cache_and_recovers() -> Result<(), AppError> {
+        for padding in [0, 32 * 1024] {
+            clear_codex_replay_caches();
+            let dir = tempdir().unwrap();
+            let db = Database::memory()?;
+            let plain_parent = rollout_path(dir.path(), PARENT_ID);
+            let plain_child = rollout_path(dir.path(), CHILD_A_ID);
+            write_retryable_snapshot_fixture(&plain_parent, &plain_child, padding);
+            let parent_bytes = fs::read(&plain_parent).unwrap();
+            let child_bytes = fs::read(&plain_child).unwrap();
+            let parent = plain_parent.with_extension("jsonl.zst");
+            let child = plain_child.with_extension("jsonl.zst");
+            fs::write(
+                &parent,
+                zstd::encode_all(parent_bytes.as_slice(), 1).unwrap(),
+            )
+            .unwrap();
+            fs::write(&child, zstd::encode_all(child_bytes.as_slice(), 1).unwrap()).unwrap();
+            fs::remove_file(plain_parent).unwrap();
+            fs::remove_file(plain_child).unwrap();
+            let files = [child.clone(), parent.clone()];
+            CODEX_DECODED_BYTES.with(|count| count.set(0));
+            CODEX_SNAPSHOT_PARSE_COUNT.with(|count| count.set(0));
+            CODEX_PARENT_TIMELINE_PARSES.with(|count| count.set(0));
+            CODEX_PENDING_WARNING_PATHS.with(|paths| paths.borrow_mut().clear());
+            for poll in 0..3 {
+                replay_caches()
+                    .lock()
+                    .unwrap()
+                    .retain_discovered_replay_derivatives(&files);
+                let index = build_rollout_index(&files);
+                let mut pass = CodexSyncPass::load(&db)?;
+                assert!(sync_single_codex_file(&db, &child, &index, &mut pass)?.deferred);
+                let paths: Vec<_> = index
+                    .decoded
+                    .borrow()
+                    .iter()
+                    .map(|item| item.path.parent().unwrap().to_owned())
+                    .collect();
+                assert_eq!(paths.len(), if poll == 0 { 2 } else { 0 });
+                drop(index);
+                assert!(paths.iter().all(|path| !path.exists()));
+            }
+            CODEX_DECODED_BYTES.with(|count| {
+                assert_eq!(count.get(), (parent_bytes.len() + child_bytes.len()) as u64)
+            });
+            CODEX_SNAPSHOT_PARSE_COUNT.with(|count| assert_eq!(count.get(), 1));
+            CODEX_PARENT_TIMELINE_PARSES.with(|count| assert_eq!(count.get(), 1));
+            CODEX_PENDING_WARNING_PATHS
+                .with(|paths| assert_eq!(paths.borrow().as_slice(), std::slice::from_ref(&child)));
+
+            let completed = jsonl_contents(&[
+                session_meta(PARENT_ID),
+                token_count_at(100, 50, 10, "2026-07-10T03:00:01Z"),
+                turn_context_at("2026-07-10T03:00:10Z"),
+            ]);
+            fs::write(&parent, zstd::encode_all(completed.as_bytes(), 1).unwrap()).unwrap();
+            let files = [child.as_path(), parent.as_path()];
+            let recovered = sync_test_file(&db, &child, &files)?;
+            assert_eq!((recovered.imported, recovered.deferred), (1, false));
+            assert_eq!(sync_test_file(&db, &child, &files)?.imported, 0);
+            assert_eq!(sync_test_file(&db, &parent, &files)?.imported, 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn compression_preserves_verified_prefix_and_moved_archive_cursor() -> Result<(), AppError> {
+        clear_codex_replay_caches();
+        let dir = tempdir().unwrap();
+        let db = Database::memory()?;
+        let plain = rollout_path(dir.path(), PARENT_ID);
+        let compressed = plain.with_extension("jsonl.zst");
+        let original = jsonl_contents(&[session_meta(PARENT_ID), token_count(100, 0, 1)]);
+        fs::write(&plain, &original).unwrap();
+        assert_eq!(sync_test_file(&db, &plain, &[&plain])?.imported, 1);
+        let cursor = get_sync_state(&db, &plain.to_string_lossy())?;
+        fs::remove_file(&plain).unwrap();
+        let encode = |s: &str| zstd::encode_all(s.as_bytes(), 1).unwrap();
+        let changed = jsonl_contents(&[session_meta(PARENT_ID), token_count(200, 0, 1)]);
+        assert_eq!(original.len(), changed.len());
+        fs::write(&compressed, encode(&changed)).unwrap();
+        CODEX_DECODED_BYTES.with(|count| count.set(0));
+        for _ in 0..3 {
+            assert!(sync_test_file(&db, &compressed, &[&compressed])?.deferred);
+        }
+        CODEX_DECODED_BYTES.with(|count| assert_eq!(count.get(), changed.len() as u64));
+        assert_eq!(get_sync_state(&db, &compressed.to_string_lossy())?, (0, 0));
+        assert_eq!(
+            load_codex_checkpoint(&db, &compressed)?
+                .unwrap()
+                .source_path,
+            plain.to_string_lossy()
+        );
+
+        fs::write(&compressed, encode(&original)).unwrap();
+        let archive_dir = dir.path().join("archived_sessions");
+        fs::create_dir(&archive_dir).unwrap();
+        let moved = archive_dir.join(compressed.file_name().unwrap());
+        for path in [&compressed, &moved] {
+            if path == &moved {
+                fs::rename(&compressed, &moved).unwrap();
+            }
+            CODEX_SNAPSHOT_PARSE_COUNT.with(|count| count.set(0));
+            CODEX_DECODED_BYTES.with(|count| count.set(0));
+            for _ in 0..3 {
+                let result = sync_test_file(&db, path, &[path])?;
+                assert_eq!((result.imported, result.deferred), (0, false));
+                clear_codex_replay_caches();
+            }
+            CODEX_SNAPSHOT_PARSE_COUNT.with(|count| assert_eq!(count.get(), 0));
+            CODEX_DECODED_BYTES.with(|count| assert_eq!(count.get(), original.len() as u64));
+            assert_eq!(
+                load_codex_checkpoint(&db, path)?.unwrap().source_path,
+                path.to_string_lossy()
+            );
+            assert_eq!(get_sync_state(&db, &path.to_string_lossy())?, cursor);
+            let owner: String = lock_conn!(db.conn).query_row(
+                "SELECT file_path FROM codex_usage_sessions WHERE session_id=?1",
+                [PARENT_ID],
+                |row| row.get(0),
+            )?;
+            assert_eq!(owner, path.to_string_lossy());
+        }
+        let appended = jsonl_contents(&[
+            session_meta(PARENT_ID),
+            token_count(100, 0, 1),
+            token_count(150, 0, 2),
+        ]);
+        fs::write(&moved, encode(&appended)).unwrap();
+        assert_eq!(sync_test_file(&db, &moved, &[&moved])?.imported, 1);
+        let total: i64 = lock_conn!(db.conn).query_row(
+            "SELECT SUM(input_tokens) FROM proxy_request_logs WHERE data_source='codex_session'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(total, 150);
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn compressed_continuation_uses_decoded_cutoff_and_rejects_corrupt_parent(
+    ) -> Result<(), AppError> {
+        clear_codex_replay_caches();
+        let dir = tempdir().unwrap();
+        let db = Database::memory()?;
+        let parent = rollout_path(dir.path(), CHILD_A_ID).with_extension("jsonl.zst");
+        let page = rollout_path(dir.path(), &format!("{CHILD_A_ID}_{CHILD_A_PAGE_1_ID}"))
+            .with_extension("jsonl.zst");
+        let original = paginated_jsonl_contents(&[
+            session_meta(CHILD_A_ID),
+            token_count_at(100, 0, 0, "2026-07-10T03:00:01Z"),
+        ]);
+        let continuation = paginated_jsonl_contents(&[
+            paginated_session_meta_at(
+                CHILD_A_ID,
+                None,
+                Some(CHILD_A_ID),
+                Some((2, original.len() as u64)),
+                "2026-07-10T03:01:00Z",
+            ),
+            token_count_at(140, 0, 0, "2026-07-10T03:01:01Z"),
+        ]);
+        fs::write(&page, zstd::encode_all(continuation.as_bytes(), 1).unwrap()).unwrap();
+        fs::write(&parent, b"bad archive").unwrap();
+        let files = [page.as_path(), parent.as_path()];
+        assert!(sync_test_file(&db, &page, &files)?.deferred);
+        assert!(load_codex_checkpoint(&db, &page)?.is_none());
+        fs::write(&parent, zstd::encode_all(original.as_bytes(), 1).unwrap()).unwrap();
+        assert_eq!(sync_test_file(&db, &page, &files)?.imported, 1);
+        let total: i64 = lock_conn!(db.conn).query_row(
+            "SELECT SUM(input_tokens) FROM proxy_request_logs WHERE data_source='codex_session'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(total, 40);
+        Ok(())
+    }
+
+    #[test]
     #[serial_test::serial]
     fn test_missing_parent_is_deferred_and_recovered_without_child_change() -> Result<(), AppError>
     {
@@ -9474,5 +10532,82 @@ mod tests {
         assert_eq!(first_event.delta.cached_input, 20);
         assert_eq!(first_event.delta.output, 10);
         assert!(second_event.delta.is_zero());
+    }
+
+    #[test]
+    fn response_records_do_not_consume_persisted_counter_lanes() {
+        let path = PathBuf::from("rollout-019cc369-bd7c-7891-b371-7b20b4fe0b18.jsonl");
+        let mut state = CodexParserState::initial(thread_id_from_filename(&path));
+
+        for index in 0..128u64 {
+            let line = serde_json::json!({
+                "timestamp": format!("2026-07-10T03:00:{:02}Z", index % 60),
+                "type": "token_usage_record",
+                "payload": {
+                    "usage": {
+                        "input_tokens": index + 1,
+                        "cached_input_tokens": 0,
+                        "output_tokens": 1,
+                        "total_tokens": index + 2
+                    },
+                    "thread_token_usage": {
+                        "input_tokens": index + 1,
+                        "cached_input_tokens": 0,
+                        "output_tokens": 1,
+                        "total_tokens": index + 2
+                    },
+                    "response_id": format!("resp-{index}"),
+                    "model": "gpt-5-codex"
+                }
+            })
+            .to_string();
+
+            parse_codex_incremental_line(&path, &mut state, &line, index as i64 + 1)
+                .expect("response usage record");
+        }
+
+        assert!(state.valid());
+        assert!(state.last_signature_by_source.is_empty());
+    }
+
+    #[test]
+    fn response_records_can_append_to_a_full_legacy_lane_checkpoint() {
+        let path = PathBuf::from("rollout-019cc369-bd7c-7891-b371-7b20b4fe0b18.jsonl");
+        let mut state = CodexParserState::initial(thread_id_from_filename(&path));
+        for index in 0..64 {
+            state.last_signature_by_source.insert(
+                format!("legacy-lane-{index}"),
+                TokenUsageSignature {
+                    total: None,
+                    last: None,
+                },
+            );
+        }
+
+        let line = serde_json::json!({
+            "timestamp": "2026-07-10T03:02:00Z",
+            "type": "token_usage_record",
+            "payload": {
+                "usage": {
+                    "input_tokens": 10,
+                    "cached_input_tokens": 0,
+                    "output_tokens": 1,
+                    "total_tokens": 11
+                },
+                "thread_token_usage": {
+                    "input_tokens": 10,
+                    "cached_input_tokens": 0,
+                    "output_tokens": 1,
+                    "total_tokens": 11
+                },
+                "response_id": "resp-new",
+                "model": "gpt-5-codex"
+            }
+        })
+        .to_string();
+
+        parse_codex_incremental_line(&path, &mut state, &line, 1).expect("response usage record");
+        assert!(state.valid());
+        assert_eq!(state.last_signature_by_source.len(), 64);
     }
 }

@@ -1,4 +1,4 @@
-import { useId } from "react";
+import { useId, type ReactNode } from "react";
 import {
   useMutation,
   useQuery,
@@ -12,6 +12,8 @@ import {
   codexAgentActivityApi,
   type CodexAgentActivityStatus,
 } from "@/lib/api/codexAgentActivity";
+import { PaginationControls, usePaginatedItems } from "./Pagination";
+import type { RequestHealthOverview } from "@/types/proxy";
 
 const activityKey = ["codex-agent-activity"] as const;
 
@@ -76,10 +78,31 @@ function ActivityMetrics({
   );
 }
 
+function ActivityTextMetrics({
+  values,
+}: {
+  values: readonly (readonly [label: string, value: ReactNode])[];
+}) {
+  return (
+    <dl className="grid grid-cols-2 gap-2">
+      {values.map(([label, value]) => (
+        <div key={label} className="min-w-0 rounded-md bg-muted/60 px-3 py-2">
+          <dt className="text-xs text-muted-foreground">{label}</dt>
+          <dd className="mt-0.5 text-sm font-semibold tabular-nums">{value}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
 export function CodexSubAgentActivityCard({
   activity,
+  overview,
+  children,
 }: {
   activity: CodexAgentActivityQuery;
+  overview?: RequestHealthOverview;
+  children?: ReactNode;
 }) {
   const { t } = useTranslation();
   const { number, time } = useActivityFormat();
@@ -95,6 +118,16 @@ export function CodexSubAgentActivityCard({
     },
   });
   const { data } = activity;
+  const subAgentCohort = overview?.runtime?.cohorts.subAgent;
+  const contextIntegrity = overview?.contextIntegrity;
+  const hasTransportMetrics = subAgentCohort?.requests != null;
+  const hasContextMetrics =
+    contextIntegrity != null && (contextIntegrity.markedChildren ?? 0) > 0;
+  const metric = (value: number | null | undefined) =>
+    value == null
+      ? t("cockpitDashboard.metricUnavailable")
+      : number.format(value);
+  const agentPages = usePaginatedItems(data?.recentAgents ?? [], 6);
   const state = activityState(activity);
   const observedLifecycle =
     data &&
@@ -139,6 +172,142 @@ export function CodexSubAgentActivityCard({
       {state ? (
         <p className="text-xs text-muted-foreground">{t(state)}</p>
       ) : null}
+      {overview?.runtime && (
+        <div className="space-y-1 text-xs text-muted-foreground">
+          <p>
+            {t("cockpitDashboard.agentActivity.runtimeWindow", {
+              time:
+                overview.runtime.startedAt == null
+                  ? t("cockpitDashboard.metricUnavailable")
+                  : time.format(Date.parse(overview.runtime.startedAt)),
+              count: number.format(overview.runtime.retainedRequests),
+            })}
+          </p>
+          {overview.runtime.sampleCapped && (
+            <p>
+              {t("cockpitDashboard.agentActivity.runtimeCapped", {
+                limit: number.format(overview.runtime.limit),
+              })}
+            </p>
+          )}
+          {!overview.runtime.diagnosticsEnabled && (
+            <p>{t("cockpitDashboard.agentActivity.diagnosticsOff")}</p>
+          )}
+        </div>
+      )}
+      <div className="grid min-w-0 gap-3 sm:grid-cols-2">
+        <div className="space-y-2">
+          <h5 className="text-xs font-medium">
+            {t("cockpitDashboard.agentActivity.transport")}
+          </h5>
+          {hasTransportMetrics && subAgentCohort ? (
+            <ActivityTextMetrics
+              values={[
+                [
+                  t("cockpitDashboard.agentActivity.requests"),
+                  metric(subAgentCohort.requests),
+                ],
+                [
+                  t("cockpitDashboard.agentActivity.upstreamSuccesses"),
+                  metric(subAgentCohort.upstreamSuccesses),
+                ],
+                [
+                  t("cockpitDashboard.agentActivity.observedRateLimited"),
+                  subAgentCohort.upstreamResponses != null &&
+                  subAgentCohort.upstreamResponses > 0
+                    ? `${number.format(subAgentCohort.upstream429s ?? 0)} / ${number.format(subAgentCohort.upstreamResponses)}`
+                    : t("cockpitDashboard.metricUnavailable"),
+                ],
+                [
+                  t("cockpitDashboard.agentActivity.capacityEvents"),
+                  metric(subAgentCohort.capacityEvents),
+                ],
+                [
+                  t("cockpitDashboard.agentActivity.queueWaitP95"),
+                  subAgentCohort.queueWaitP95Ms == null
+                    ? t("cockpitDashboard.metricUnavailable")
+                    : t("cockpitDashboard.milliseconds", {
+                        value: number.format(subAgentCohort.queueWaitP95Ms),
+                      }),
+                ],
+                [
+                  t("cockpitDashboard.agentActivity.admissionReacquisitions"),
+                  metric(subAgentCohort.admissionReacquisitions),
+                ],
+              ]}
+            />
+          ) : (
+            <p className="text-xs text-muted-foreground">
+              {t("cockpitDashboard.agentActivity.transportUnavailable")}
+            </p>
+          )}
+        </div>
+        <div className="space-y-2">
+          <h5 className="text-xs font-medium">
+            {t("cockpitDashboard.agentActivity.contextIntegrity")}
+          </h5>
+          {hasContextMetrics && contextIntegrity ? (
+            <ActivityTextMetrics
+              values={[
+                [
+                  t("cockpitDashboard.agentActivity.markedChildren"),
+                  metric(contextIntegrity.markedChildren),
+                ],
+                [
+                  t("cockpitDashboard.agentActivity.scopeObservedRequests"),
+                  metric(contextIntegrity.scopeObservedRequests),
+                ],
+                [
+                  t("cockpitDashboard.agentActivity.ownThreadRequests"),
+                  metric(contextIntegrity.ownThreadRequests),
+                ],
+                [
+                  t("cockpitDashboard.agentActivity.legacyScopeRequests"),
+                  metric(contextIntegrity.legacyScopeRequests),
+                ],
+                [
+                  t(
+                    "cockpitDashboard.agentActivity.missingOrAmbiguousRequests",
+                  ),
+                  metric(contextIntegrity.missingOrAmbiguousRequests),
+                ],
+                [
+                  t("cockpitDashboard.agentActivity.historyObservedRequests"),
+                  metric(contextIntegrity.historyObservedRequests),
+                ],
+                [
+                  t("cockpitDashboard.agentActivity.restoredItems"),
+                  metric(contextIntegrity.restoredItems),
+                ],
+                [
+                  t("cockpitDashboard.agentActivity.enrichedItems"),
+                  metric(contextIntegrity.enrichedItems),
+                ],
+                [
+                  t("cockpitDashboard.agentActivity.duplicateObservedRequests"),
+                  metric(contextIntegrity.duplicateObservedRequests),
+                ],
+                [
+                  t("cockpitDashboard.agentActivity.exactDuplicatesDropped"),
+                  metric(contextIntegrity.exactDuplicatesDropped),
+                ],
+                [
+                  t("cockpitDashboard.agentActivity.taskObservedRequests"),
+                  metric(contextIntegrity.taskObservedRequests),
+                ],
+                [
+                  t("cockpitDashboard.agentActivity.tasksForwarded"),
+                  metric(contextIntegrity.tasksForwarded),
+                ],
+              ]}
+            />
+          ) : (
+            <p className="text-xs text-muted-foreground">
+              {t("cockpitDashboard.agentActivity.contextUnavailable")}
+            </p>
+          )}
+        </div>
+      </div>
       {data && !state ? (
         <>
           <p className="text-xs text-muted-foreground">
@@ -177,7 +346,7 @@ export function CodexSubAgentActivityCard({
                     {t("cockpitDashboard.agentActivity.recent")}
                   </h5>
                   <ul className="divide-y divide-border text-xs">
-                    {data.recentAgents.map((agent) => (
+                    {agentPages.pageItems.map((agent) => (
                       <li key={agent.id} className="space-y-1 py-2">
                         <div className="flex flex-wrap items-baseline gap-x-2">
                           {agent.role ? <span>{agent.role}</span> : null}
@@ -204,6 +373,14 @@ export function CodexSubAgentActivityCard({
                       </li>
                     ))}
                   </ul>
+                  <PaginationControls
+                    page={agentPages.page}
+                    pageCount={agentPages.pageCount}
+                    range={agentPages.range}
+                    onPrev={agentPages.prev}
+                    onNext={agentPages.next}
+                    compact
+                  />
                 </div>
               ) : null}
             </>
@@ -219,6 +396,7 @@ export function CodexSubAgentActivityCard({
           )}
         </>
       ) : null}
+      {children}
     </section>
   );
 }
@@ -232,6 +410,7 @@ export function CodexGuidelineSignalsCard({
   const { number, time } = useActivityFormat();
   const headingId = useId();
   const { data } = activity;
+  const flagPages = usePaginatedItems(data?.recentFlags ?? [], 6);
   const state = activityState(activity);
   const observedToolRequests =
     data &&
@@ -296,7 +475,7 @@ export function CodexGuidelineSignalsCard({
                   {t("cockpitDashboard.guidelineSignals.recent")}
                 </h5>
                 <ul className="divide-y divide-border text-xs">
-                  {data.recentFlags.map((flag, index) => (
+                  {flagPages.pageItems.map((flag, index) => (
                     <li
                       key={`${flag.session}:${flag.at}:${flag.kind}:${index}`}
                       className="flex flex-wrap items-baseline gap-x-2 py-2"
@@ -311,6 +490,14 @@ export function CodexGuidelineSignalsCard({
                     </li>
                   ))}
                 </ul>
+                <PaginationControls
+                  page={flagPages.page}
+                  pageCount={flagPages.pageCount}
+                  range={flagPages.range}
+                  onPrev={flagPages.prev}
+                  onNext={flagPages.next}
+                  compact
+                />
               </div>
             ) : null}
           </>

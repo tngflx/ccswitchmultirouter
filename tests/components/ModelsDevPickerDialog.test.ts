@@ -119,7 +119,7 @@ describe("flattenModels", () => {
         models: {
           "Vendor/Some-Model:free": {
             release_date: "2025-01",
-            cost: { input: 0.1 },
+            cost: { input: 0.1, output: 0 },
           },
         },
       },
@@ -136,12 +136,12 @@ describe("flattenModels", () => {
     expect(newModel.cacheRead).toBe(0.3);
     expect(newModel.cacheWrite).toBe(3.75);
 
-    // 没有 name 的 provider 用 id 兜底；缺失的成本字段补 0
+    // 没有 name 的 provider 用 id 兜底；显式的零成本仍然保留
     const bareModel = entries[1];
     expect(bareModel.providerName).toBe("bare");
     expect(bareModel.normalizedId).toBe("some-model");
     expect(bareModel.output).toBe(0);
-    expect(bareModel.cacheRead).toBe(0);
+    expect(bareModel.cacheRead).toBeUndefined();
 
     // 完全没有定价的模型被过滤
     expect(entries.some((e) => e.modelId === "free-model")).toBe(false);
@@ -184,6 +184,20 @@ describe("flattenModels", () => {
     });
 
     expect(entries.map((entry) => entry.modelId)).toEqual(["multimodal-chat"]);
+  });
+
+  it("rejects rows with missing, negative, or non-finite input/output prices", () => {
+    const entries = flattenModels({
+      provider: {
+        models: {
+          missing: { cost: { input: 1 } },
+          negative: { cost: { input: -1, output: 2 } },
+          infinite: { cost: { input: Infinity, output: 2 } },
+          valid: { cost: { input: 0, output: 2 } },
+        },
+      },
+    });
+    expect(entries.map((entry) => entry.modelId)).toEqual(["valid"]);
   });
 
   it("selects a bounded canonical set of common model families", () => {
@@ -323,6 +337,72 @@ describe("flattenModels", () => {
       modelId: "gpt-5",
       displayName: "GPT-5 Official",
       inputCostPerMillion: "1",
+    });
+  });
+
+  it("adds active model ids and prefers the manufacturer row for duplicate ids", () => {
+    const entries = flattenModels({
+      anthropic: {
+        models: {
+          "claude-sonnet-4": {
+            name: "Anthropic Claude",
+            release_date: "2025-01-01",
+            cost: { input: 3, output: 15 },
+          },
+        },
+      },
+      relay: {
+        models: {
+          "claude-sonnet-4": {
+            name: "Relay Claude",
+            release_date: "2026-01-01",
+            cost: { input: 99, output: 99 },
+          },
+          "custom-active": {
+            name: "Active Custom",
+            release_date: "2025-01-01",
+            cost: { input: 1, output: 2 },
+          },
+        },
+      },
+    });
+    const selected = resolveModelsDevSelection(
+      entries,
+      {
+        autoSyncEnabled: true,
+        includeCommonModels: false,
+        selectedModelKeys: ["relay/claude-sonnet-4"],
+        excludedCommonModelKeys: [],
+        lastSyncAt: null,
+        lastSyncError: null,
+      },
+      ["custom-active", "claude-sonnet-4"],
+    );
+    expect(selected.map((entry) => entry.key)).toEqual([
+      "anthropic/claude-sonnet-4",
+      "relay/custom-active",
+    ]);
+  });
+
+  it("omits absent cache costs and attaches models.dev provenance", () => {
+    const [entry] = flattenModels({
+      openai: {
+        models: {
+          "gpt-5": { cost: { input: 1, output: 2 } },
+        },
+      },
+    });
+    expect(toModelPricing([entry], 1234)[0]).toEqual({
+      modelId: "gpt-5",
+      displayName: "gpt-5",
+      inputCostPerMillion: "1",
+      outputCostPerMillion: "2",
+      provenance: {
+        source: "models_dev",
+        sourceModelKey: "openai/gpt-5",
+        fetchedAt: 1234,
+        confidence: "reference",
+      },
     });
   });
 });

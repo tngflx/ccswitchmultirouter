@@ -1538,6 +1538,121 @@ fn reasoning_text_replay_is_opt_in_for_responses_dialect() {
 }
 
 #[test]
+fn deepseek_responses_forces_replay_and_keeps_encrypted_only_reasoning() {
+    let mut provider = third_party_provider("openai_responses");
+    provider.settings_config["base_url"] = json!("https://api.deepseek.com/v1");
+    let policy = CodexThirdPartyRequestPolicy::compile(&provider).expect("compile DeepSeek policy");
+    let body = json!({
+        "model": "visible-model",
+        "input": [
+            {"type": "reasoning", "id": "rs_encrypted", "summary": [],
+             "encrypted_content": "opaque-fixture"},
+            {"type": "reasoning", "summary": []},
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Check the tool."}]},
+            {"type": "function_call", "name": "lookup", "call_id": "c1", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c1", "output": "fixture output"}
+        ]
+    });
+    let options = CodexRequestOptions {
+        history_replay: Some(HistoryReplay::NativeOnly),
+        ..CodexRequestOptions::default()
+    };
+    let prepared = policy
+        .prepare(
+            CodexRequestTransport::Responses,
+            body.clone(),
+            options.clone(),
+        )
+        .expect("prepare DeepSeek request");
+    let input = prepared.body["input"].as_array().unwrap();
+    assert_eq!(input.len(), 4);
+    assert_eq!(
+        input[0],
+        json!({"type": "reasoning", "id": "rs_encrypted", "summary": [],
+            "content": [{"type": "reasoning_text", "text": " "}]})
+    );
+    assert_eq!(input[1]["content"][0]["text"], "Check the tool.");
+    assert_eq!(input[2], body["input"][3]);
+    assert_eq!(input[3], body["input"][4]);
+    assert_eq!(
+        policy
+            .finalize_body(
+                CodexRequestTransport::Responses,
+                prepared.body.clone(),
+                &options
+            )
+            .expect("repeat finalization"),
+        prepared.body,
+    );
+
+    provider.settings_config["base_url"] = json!("https://api.deepseek.com.relay.example/v1");
+    let generic_policy =
+        CodexThirdPartyRequestPolicy::compile(&provider).expect("compile relay policy");
+    let generic = generic_policy
+        .prepare(
+            CodexRequestTransport::Responses,
+            body,
+            CodexRequestOptions {
+                history_replay: Some(HistoryReplay::ResponsesReasoningTextContent),
+                ..options
+            },
+        )
+        .expect("prepare generic request");
+    assert_eq!(generic.body["input"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        generic.body["input"][0]["content"][0]["text"],
+        "Check the tool."
+    );
+}
+
+#[test]
+fn only_known_incompatible_native_responses_strips_tool_search_extensions() {
+    let body = json!({
+        "model": "visible-model",
+        "tools": [
+            {"type": "tool_search"},
+            {"type": "function", "name": "lookup", "parameters": {"type": "object"}}
+        ],
+        "tool_choice": {"type": "tool_search"},
+        "input": [
+            {"type": "tool_search_call", "call_id": "search_1", "arguments": {"query": "lookup"}},
+            {"type": "tool_search_output", "call_id": "search_1", "tools": []},
+            {"type": "function_call", "name": "lookup", "call_id": "c1", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c1", "output": "fixture output"}
+        ]
+    });
+    for (base_url, should_strip) in [
+        ("http://vllm.local:8000/v1", true),
+        ("https://api.openai.com/v1", false),
+        ("https://gateway.example/vllm/v1", false),
+    ] {
+        let mut provider = third_party_provider("openai_responses");
+        provider.settings_config["base_url"] = json!(base_url);
+        let policy = CodexThirdPartyRequestPolicy::compile(&provider).expect("compile policy");
+        let prepared = policy
+            .prepare(
+                CodexRequestTransport::Responses,
+                body.clone(),
+                CodexRequestOptions::default(),
+            )
+            .expect("prepare native Responses request");
+        if should_strip {
+            assert_eq!(prepared.body["tools"].as_array().unwrap().len(), 1);
+            assert_eq!(prepared.body["tools"][0]["name"], "lookup");
+            assert!(prepared.body.get("tool_choice").is_none());
+            assert_eq!(
+                prepared.body["input"],
+                json!([body["input"][2], body["input"][3]])
+            );
+        } else {
+            assert_eq!(prepared.body["tools"][0]["type"], "tool_search");
+            assert_eq!(prepared.body["tool_choice"], body["tool_choice"]);
+            assert_eq!(prepared.body["input"], body["input"]);
+        }
+    }
+}
+
+#[test]
 fn reasoning_summary_only_replay_removes_content_but_preserves_summary_and_encryption() {
     let policy = CodexThirdPartyRequestPolicy::compile(&third_party_provider("openai_responses"))
         .expect("compile third-party request policy");

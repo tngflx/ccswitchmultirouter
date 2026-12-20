@@ -56,6 +56,9 @@ pub fn codex_stream_usage_event_filter(data: &str) -> bool {
         || data.contains("\"response.done\"")
         || data.contains("\"response.failed\"")
         || data.contains("\"response.error\"")
+        || data.contains("\"response.cancelled\"")
+        || data.contains("\"response.canceled\"")
+        || data.contains("\"response.aborted\"")
         || data.contains("\"error\"")
         || data.contains("\"usage\"")
 }

@@ -4091,6 +4091,7 @@ export function CodexFormFields({
                     <CodexProtocolAdvancedSettings
                       mode={protocolMode}
                       apiFormat={apiFormat}
+                      baseUrl={codexBaseUrl}
                       reasoningProjection={reasoningProjection}
                       toolSchemaDialect={toolSchemaDialect}
                       historyReplay={historyReplay}

@@ -713,6 +713,10 @@ const codexScopedRpcFacade = (binding) => {
               : first && typeof first === "object"
                 ? first.threadId || first.thread_id || first.id
                 : undefined;
+          const finishShutdownMutation =
+            typeof beginCodexShutdownMutation === "function"
+              ? beginCodexShutdownMutation(activityMethods[key], { threadId })
+              : undefined;
           if (typeof rememberCodexUserTurnAction === "function")
             rememberCodexUserTurnAction(activityMethods[key], { threadId });
           const acknowledgeTurnStart =
@@ -726,13 +730,29 @@ const codexScopedRpcFacade = (binding) => {
                   typeof first === "string" ? { threadId } : first,
                 )
               : undefined;
-          const result = invoke(...args);
-          if (acknowledgeTurnStart) {
+          let result;
+          try {
+            result = invoke(...args);
+          } catch (error) {
+            finishShutdownMutation?.();
+            throw error;
+          }
+          if (acknowledgeTurnStart || finishShutdownMutation) {
             try {
+              const acknowledge = (value) => {
+                try {
+                  acknowledgeTurnStart?.(value);
+                } finally {
+                  finishShutdownMutation?.();
+                }
+              };
               const then = result?.then;
               if (typeof then === "function")
-                Reflect.apply(then, result, [acknowledgeTurnStart, () => {}]);
-              else acknowledgeTurnStart(result);
+                Reflect.apply(then, result, [
+                  acknowledge,
+                  () => finishShutdownMutation?.(),
+                ]);
+              else acknowledge(result);
             } catch {
               // Observation must preserve the original RPC result.
             }
@@ -1402,6 +1422,16 @@ const codexRendererScopeBindingIsCurrent = (scope) => {
 // A settled capped walk can confirm an exact path, while canonical hints must
 // still supply the inventory. Offer the paths to reconciliation once per walk.
 let codexCappedRendererScopeScan = null;
+// A scheduling hint only. Never extend the lifetime of one-shot bindings or
+// certify an incomplete inventory as current. Explicit retries bypass this.
+let codexSettledCappedScanAt = null;
+const codexCappedScopeScanCanWait = (now) =>
+  codexSettledCappedScanAt !== null &&
+  now >= codexSettledCappedScanAt &&
+  now - codexSettledCappedScanAt < 30000 &&
+  state.scopedAppServerScopeMutationGeneration ===
+    codexRendererMutationGeneration() &&
+  codexRendererScopeRootsMatchCurrent();
 const codexTakeCappedRendererScopeBindings = () => {
   const scan = codexCappedRendererScopeScan;
   codexCappedRendererScopeScan = null;
@@ -1465,6 +1495,7 @@ const codexDiscoverRendererScopeCandidates = async () => {
   state.scopedAppServerScopeScanComplete = false;
   state.scopedAppServerScopeProvenance = null;
   codexCappedRendererScopeScan = null;
+  codexSettledCappedScanAt = null;
   publishTraversal("scanning");
   const rootSnapshots = currentRootIdentities.map(
     codexRendererScopeRootSnapshot,
@@ -1680,8 +1711,10 @@ const codexDiscoverRendererScopeCandidates = async () => {
   state.scopedAppServerScopeScanComplete = complete;
   state.scopedAppServerScopeMutationGeneration = mutationGeneration;
   state.scopedAppServerRootIdentities = rootSnapshots;
-  if (scanWasCapped && scanStayedCurrent)
+  if (scanWasCapped && scanStayedCurrent) {
+    codexSettledCappedScanAt = scanStartedAt;
     codexCappedRendererScopeScan = { mutationGeneration, scopeBindings };
+  }
   visitedFiberCount = seenFibers.size;
   scopeCount = current.length;
   publishTraversal(

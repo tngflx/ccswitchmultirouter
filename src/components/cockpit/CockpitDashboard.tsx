@@ -32,6 +32,7 @@ import {
 import { cn } from "@/lib/utils";
 import type {
   RequestHealthDiagnostic,
+  RequestHealthAgentScope,
   RequestHealthOverview,
   RequestHealthSnapshot,
   ThroughputMinutes,
@@ -41,6 +42,7 @@ import { RequestOutcomesChart } from "./RequestOutcomesChart";
 import { CockpitThroughput, throughputWindowLabel } from "./CockpitThroughput";
 import { CockpitReasoningEffort } from "./CockpitReasoningEffort";
 import { CockpitCardLayout } from "./CockpitCardLayout";
+import { PaginationControls, usePaginatedItems } from "./Pagination";
 import { CockpitOpenAIStatusCard } from "./CockpitOpenAIStatusCard";
 import { WatchdogStatusPanel } from "./WatchdogStatusPanel";
 
@@ -78,6 +80,45 @@ function useMetricsFormat() {
 }
 
 type SectionTarget = { id?: string; headingRef?: Ref<HTMLHeadingElement> };
+
+function focusDetail(heading: HTMLHeadingElement | null) {
+  let ancestor = heading?.parentElement;
+  while (ancestor) {
+    if (ancestor instanceof HTMLDetailsElement) ancestor.open = true;
+    ancestor = ancestor.parentElement;
+  }
+  heading?.focus();
+}
+
+function EmbeddedPanel({ children }: { children: ReactNode }) {
+  return (
+    <div className="min-w-0 [&>*]:rounded-none [&>*]:border-0 [&>*]:bg-transparent [&>*]:p-0 [&>*]:shadow-none">
+      {children}
+    </div>
+  );
+}
+
+function Drilldown({
+  title,
+  children,
+}: {
+  title: string;
+  children: ReactNode;
+}) {
+  return (
+    <details
+      data-cockpit-drilldown={title}
+      className="min-w-0 border-t border-border pt-3"
+    >
+      <summary className="cursor-pointer rounded-sm text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+        {title}
+      </summary>
+      <div className="min-w-0 pt-3">
+        <EmbeddedPanel>{children}</EmbeddedPanel>
+      </div>
+    </details>
+  );
+}
 
 function Section({
   icon,
@@ -154,13 +195,35 @@ function ReadState({
   );
 }
 
+function failureCategoryTone(category?: string): string {
+  switch (category) {
+    case "rate_limit":
+    case "capacity":
+    case "auth":
+    case "timeout":
+    case "local_queue":
+      return "text-amber-700 dark:text-amber-300";
+    case "upstream":
+    case "stream":
+    case "transport":
+    case "protocol":
+    case "protocol_mismatch":
+    case "model":
+      return "text-destructive";
+    default:
+      return "text-muted-foreground";
+  }
+}
+
 function RequestLogSection({
   requestLog,
+  admission,
   ...target
-}: Pick<RequestHealthOverview, "requestLog"> & SectionTarget) {
+}: Pick<RequestHealthOverview, "requestLog" | "admission"> & SectionTarget) {
   const { t } = useTranslation();
   const format = useMetricsFormat();
   const { loggingEnabled, metrics } = requestLog;
+  const failurePages = usePaginatedItems(metrics?.recentFailures ?? [], 8);
 
   return (
     <Section
@@ -205,6 +268,16 @@ function RequestLogSection({
                 value: format.number(metrics.rateLimited),
               },
               {
+                label: t("cockpitDashboard.localQueue"),
+                value: format.number(metrics.localQueue ?? 0),
+                alert: (metrics.localQueue ?? 0) > 0,
+              },
+              {
+                label: t("cockpitDashboard.capacityErrors"),
+                value: format.number(metrics.capacityErrors ?? 0),
+                alert: (metrics.capacityErrors ?? 0) > 0,
+              },
+              {
                 label: t("cockpitDashboard.serverErrors"),
                 value: format.number(metrics.serverErrors),
               },
@@ -226,50 +299,310 @@ function RequestLogSection({
                   ]),
             ]}
           />
+          {metrics.cohorts && (
+            <div className="space-y-2 border-t border-border pt-3">
+              <p className="text-xs font-medium">
+                {t("cockpitDashboard.roleComparison")}
+              </p>
+              <div className="overflow-x-auto rounded-md border border-border">
+                <table className="w-full text-xs">
+                  <thead className="bg-muted/60 text-left text-muted-foreground">
+                    <tr>
+                      <th className="px-2 py-1.5 font-medium">
+                        {t("cockpitDashboard.role")}
+                      </th>
+                      <th className="px-2 py-1.5 text-right font-medium">
+                        {t("cockpitDashboard.roleRequests")}
+                      </th>
+                      <th className="px-2 py-1.5 text-right font-medium">
+                        {t("cockpitDashboard.roleRateLimited")}
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border">
+                    {(
+                      [
+                        ["main", metrics.cohorts.main, "roleMain"],
+                        ["subAgent", metrics.cohorts.subAgent, "roleSubAgent"],
+                        ["unknown", metrics.cohorts.unknown, "roleUnknown"],
+                      ] as const
+                    ).map(([role, cohort, labelKey]) => {
+                      if (!cohort) return null;
+                      const rate =
+                        cohort.requestCount > 0
+                          ? `${((cohort.rateLimited / cohort.requestCount) * 100).toFixed(1)}%`
+                          : format.number(0);
+                      return (
+                        <tr key={role}>
+                          <th className="px-2 py-1.5 text-left font-medium">
+                            {t(`cockpitDashboard.${labelKey}`)}
+                          </th>
+                          <td className="px-2 py-1.5 text-right tabular-nums">
+                            {format.number(cohort.requestCount)}
+                          </td>
+                          <td className="px-2 py-1.5 text-right tabular-nums">
+                            {format.number(cohort.rateLimited)} ({rate})
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                {t("cockpitDashboard.roleRateLimitedHint")}
+              </p>
+            </div>
+          )}
+          {admission && (
+            <div className="space-y-2 border-t border-border pt-3">
+              <h5 className="text-xs font-medium">
+                {t("cockpitDashboard.admissionTitle")}
+              </h5>
+              {admission.routes > 0 ? (
+                <>
+                  <p className="text-xs text-muted-foreground">
+                    {t("cockpitDashboard.admissionScope", {
+                      routes: format.number(admission.routes),
+                      ceiling: format.number(admission.ceiling),
+                    })}
+                  </p>
+                  <MetricGrid
+                    metrics={[
+                      {
+                        label: t("cockpitDashboard.admissionSlots"),
+                        value: `${format.number(admission.active)} / ${format.number(admission.effectiveLimit)}`,
+                      },
+                      {
+                        label: t("cockpitDashboard.admissionWaiting"),
+                        value: format.number(admission.waiting),
+                        alert: admission.nearTimeout,
+                      },
+                      {
+                        label: t("cockpitDashboard.admissionOldestWait"),
+                        value:
+                          admission.oldestWaitMs === null
+                            ? t("cockpitDashboard.admissionNoWait")
+                            : format.duration(admission.oldestWaitMs),
+                        alert: admission.nearTimeout,
+                      },
+                      {
+                        label: t("cockpitDashboard.admissionWaitBudget"),
+                        value: format.duration(admission.waitBudgetMs),
+                      },
+                      {
+                        label: t("cockpitDashboard.admissionCooldown"),
+                        value:
+                          admission.coolingRoutes > 0
+                            ? format.duration(admission.maxCooldownRemainingMs)
+                            : t("cockpitDashboard.admissionNoCooldown"),
+                        alert: admission.coolingRoutes > 0,
+                      },
+                      {
+                        label: t("cockpitDashboard.admissionProbeUps"),
+                        value: format.number(admission.probeUps),
+                      },
+                      {
+                        label: t("cockpitDashboard.admissionDowngrades"),
+                        value: format.number(admission.capacityDowngrades),
+                        alert: admission.capacityDowngrades > 0,
+                      },
+                    ]}
+                  />
+                  {admission.nearTimeout && (
+                    <p
+                      role="alert"
+                      className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive"
+                    >
+                      {t("cockpitDashboard.admissionNearTimeout")}
+                    </p>
+                  )}
+                </>
+              ) : (
+                <ReadState>{t("cockpitDashboard.admissionNoRoutes")}</ReadState>
+              )}
+            </div>
+          )}
           {metrics.recentFailures.length > 0 ? (
             <div className="space-y-2">
               <h5 className="text-xs font-medium">
                 {t("cockpitDashboard.recentFailures")}
               </h5>
-              <ul className="max-h-52 divide-y overflow-auto rounded-md border border-border text-xs">
-                {metrics.recentFailures.map((failure, index) => (
+              <ul className="divide-y rounded-md border border-border text-xs">
+                {failurePages.pageItems.map((failure, index) => (
                   <li
                     key={`${failure.requestId}-${failure.at}-${index}`}
-                    className="flex flex-wrap items-center gap-x-3 gap-y-1 p-2"
+                    className="space-y-1 p-2"
                   >
-                    <time
-                      dateTime={failure.at}
-                      className="text-muted-foreground"
-                    >
-                      {format.time(failure.at)}
-                    </time>
-                    <Badge variant="outline" className="text-destructive">
-                      {t("cockpitDashboard.statusCode", {
-                        code: failure.statusCode,
-                      })}
-                    </Badge>
-                    {failure.recordedError && (
-                      <span className="font-medium text-destructive">
-                        {t("cockpitDashboard.recordedError")}
-                      </span>
-                    )}
-                    <span>{failure.appType}</span>
-                    <span>
-                      {t(
-                        failure.streaming
-                          ? "cockpitDashboard.stream"
-                          : "cockpitDashboard.buffered",
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                      <time
+                        dateTime={failure.at}
+                        className="text-muted-foreground"
+                      >
+                        {format.time(failure.at)}
+                      </time>
+                      <Badge variant="outline" className="text-destructive">
+                        {t(
+                          failure.failureSource ||
+                            failure.upstreamStatus != null
+                            ? "cockpitDashboard.recordedStatusCode"
+                            : "cockpitDashboard.statusCode",
+                          { code: failure.statusCode },
+                        )}
+                      </Badge>
+                      {failure.upstreamStatus != null && (
+                        <Badge
+                          variant="outline"
+                          className="text-muted-foreground"
+                        >
+                          {t("cockpitDashboard.upstreamStatusCode", {
+                            code: failure.upstreamStatus,
+                          })}
+                        </Badge>
                       )}
-                    </span>
-                    <span>{format.duration(failure.latencyMs)}</span>
+                      <span
+                        className={cn(
+                          "font-medium",
+                          failureCategoryTone(failure.category),
+                        )}
+                      >
+                        {t(
+                          `cockpitDashboard.failureCategories.${failure.category || "other"}`,
+                          {
+                            defaultValue: failure.category?.replace(/_/g, " "),
+                          },
+                        )}
+                      </span>
+                      {failure.recordedError && (
+                        <span className="font-medium text-destructive">
+                          {t("cockpitDashboard.recordedError")}
+                        </span>
+                      )}
+                      <span>{failure.appType}</span>
+                      <span>
+                        {t(
+                          failure.streaming
+                            ? "cockpitDashboard.stream"
+                            : "cockpitDashboard.buffered",
+                        )}
+                      </span>
+                      <span>{format.duration(failure.latencyMs)}</span>
+                    </div>
+                    {(failure.failureSource || failure.failureCode) && (
+                      <div className="flex flex-wrap gap-x-3 text-[11px] text-muted-foreground">
+                        {failure.failureSource && (
+                          <span>
+                            {t(
+                              `cockpitDashboard.failureSources.${failure.failureSource}`,
+                            )}
+                          </span>
+                        )}
+                        {failure.failureCode && (
+                          <span className="break-all">
+                            {t("cockpitDashboard.failureCode")}{" "}
+                            <code>{failure.failureCode}</code>
+                          </span>
+                        )}
+                      </div>
+                    )}
+                    <div className="min-w-0 break-words text-[11px]">
+                      <span className="text-muted-foreground">
+                        {t("cockpitDashboard.sessionLabel")}{" "}
+                      </span>
+                      <span className="font-medium">
+                        {failure.sessionTitle ||
+                          (failure.sessionId
+                            ? `${failure.sessionId.slice(0, 8)}…`
+                            : t("common.unknown"))}
+                      </span>
+                      {failure.sessionTitle && failure.sessionId && (
+                        <span className="text-muted-foreground">
+                          {" "}
+                          · {failure.sessionId.slice(0, 8)}…
+                        </span>
+                      )}
+                    </div>
+                    <div className="min-w-0 break-words text-[11px] text-muted-foreground">
+                      <span>{t("cockpitDashboard.providerLabel")} </span>
+                      <span className="text-foreground">
+                        {failure.providerName ||
+                          (failure.providerId
+                            ? t("cockpitDashboard.failureProviderId", {
+                                id: failure.providerId
+                                  .split("::")
+                                  .pop()
+                                  ?.slice(0, 8),
+                              })
+                            : t("common.unknown"))}
+                      </span>
+                      <span> · </span>
+                      <span>{t("cockpitDashboard.modelLabel")} </span>
+                      <span className="text-foreground">
+                        {failure.model ||
+                          failure.requestModel ||
+                          t("common.unknown")}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-x-3 text-[11px] text-muted-foreground">
+                      {failure.firstTokenMs !== null &&
+                        failure.firstTokenMs !== undefined && (
+                          <span>
+                            {t("requestHealthThroughput.ttft")}{" "}
+                            {format.duration(failure.firstTokenMs)}
+                          </span>
+                        )}
+                      {failure.durationMs !== null &&
+                        failure.durationMs !== undefined && (
+                          <span>
+                            {t("cockpitDashboard.generationWindow")}{" "}
+                            {format.duration(failure.durationMs)}
+                          </span>
+                        )}
+                      {failure.inputTokens !== null &&
+                        failure.inputTokens !== undefined && (
+                          <span>
+                            {t("usage.inputTokens")}{" "}
+                            {format.number(failure.inputTokens)}
+                          </span>
+                        )}
+                      {failure.outputTokens !== null &&
+                        failure.outputTokens !== undefined && (
+                          <span>
+                            {t("usage.outputTokens")}{" "}
+                            {format.number(failure.outputTokens)}
+                          </span>
+                        )}
+                    </div>
+                    {failure.error && (
+                      <p
+                        className="min-w-0 break-words text-[11px] text-destructive/90"
+                        title={failure.error}
+                      >
+                        {failure.error}
+                      </p>
+                    )}
+                    {failure.traceId && (
+                      <div className="break-words text-[10px] text-muted-foreground">
+                        {t("cockpitDashboard.failureTraceId")}{" "}
+                        <code className="break-all">{failure.traceId}</code>
+                      </div>
+                    )}
                     {failure.requestId && (
-                      <code className="break-all text-muted-foreground">
+                      <code className="block break-all text-[10px] text-muted-foreground">
                         {failure.requestId}
                       </code>
                     )}
                   </li>
                 ))}
               </ul>
+              <PaginationControls
+                page={failurePages.page}
+                pageCount={failurePages.pageCount}
+                range={failurePages.range}
+                onPrev={failurePages.prev}
+                onNext={failurePages.next}
+                compact
+              />
             </div>
           ) : (
             <ReadState>
@@ -750,6 +1083,8 @@ interface CockpitDashboardProps {
   overview?: RequestHealthOverview;
   overviewRefreshing: boolean;
   overviewFailed: boolean;
+  agentScope?: RequestHealthAgentScope;
+  onAgentScopeChange?: (scope: RequestHealthAgentScope) => void;
   throughputMinutes?: ThroughputMinutes;
   onThroughputMinutesChange?: (minutes: ThroughputMinutes) => void;
   snapshot?: RequestHealthSnapshot;
@@ -759,7 +1094,12 @@ interface CockpitDashboardProps {
   retryActivity?: ReactNode;
   codexCompatibility?: ReactNode;
   codexStorageHygiene?: ReactNode;
-  codexAgentActivity?: ReactNode;
+  codexAgentActivity?:
+    | ReactNode
+    | ((
+        overview: RequestHealthOverview | undefined,
+        drilldowns: ReactNode,
+      ) => ReactNode);
   codexGuidelineSignals?: ReactNode;
   agentsTemplate?: ReactNode;
   responsesContract?: ReactNode;
@@ -770,6 +1110,8 @@ export function CockpitDashboard({
   overview,
   overviewRefreshing,
   overviewFailed,
+  agentScope,
+  onAgentScopeChange,
   throughputMinutes,
   onThroughputMinutesChange,
   snapshot,
@@ -835,7 +1177,7 @@ export function CockpitDashboard({
   const watchdogId = `${sectionId}-watchdog`;
   const focusWatchdog = watchdog?.focusOnMount;
   useEffect(() => {
-    if (focusWatchdog) watchdogHeading.current?.focus();
+    if (focusWatchdog) focusDetail(watchdogHeading.current);
   }, [focusWatchdog]);
   const targets = {
     throughput: throughputHeading,
@@ -859,12 +1201,105 @@ export function CockpitDashboard({
 
   function showTimeline(scope?: RequestHealthFindingScope) {
     setFindingScope(scope);
-    timelineHeading.current?.focus();
+    focusDetail(timelineHeading.current);
   }
 
   function showDetail(target: CockpitDetailTarget) {
-    targets[target].current?.focus();
+    focusDetail(targets[target].current);
   }
+
+  const timelineContent = (
+    <Section
+      id={timelineId}
+      headingRef={timelineHeading}
+      icon={
+        <ShieldAlert className="size-4 shrink-0 text-primary" aria-hidden />
+      }
+      title={t("settings.requestHealth.timeline")}
+    >
+      <p className="text-xs text-muted-foreground">
+        {t("cockpitDashboard.observationsWindow", {
+          limit: RETAINED_OBSERVATIONS_LIMIT,
+        })}
+      </p>
+      {findingScope && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/40 px-3 py-2">
+          <p className="min-w-0 break-words text-xs" role="status">
+            {t("cockpitDashboard.findingScope", {
+              model: findingScope.model,
+              provider: findingScope.providerId,
+              start: format.time(new Date(findingScope.startMs).toISOString()),
+              end: format.time(new Date(findingScope.endMs).toISOString()),
+            })}
+          </p>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => showTimeline()}
+          >
+            {t("cockpitDashboard.clearFindingScope")}
+          </Button>
+        </div>
+      )}
+      {observationsFailed && (
+        <ReadState alert>
+          {t(
+            snapshot
+              ? "cockpitDashboard.advisoryStale"
+              : "cockpitDashboard.advisoryUnavailable",
+          )}
+        </ReadState>
+      )}
+      {snapshot ? (
+        snapshot.config.enabled ? (
+          <RequestObservations
+            key={findingScope ? JSON.stringify(findingScope) : "all"}
+            diagnostics={snapshot.diagnostics}
+            scope={findingScope}
+          />
+        ) : (
+          <ReadState>{t("cockpitDashboard.advisoryOff")}</ReadState>
+        )
+      ) : !observationsFailed ? (
+        <p role="status" className="text-xs text-muted-foreground">
+          {t("cockpitDashboard.advisoryLoading")}
+        </p>
+      ) : null}
+    </Section>
+  );
+
+  const agentDrilldowns = (
+    <>
+      {codexGuidelineSignals && (
+        <Drilldown title={t("cockpitDashboard.guidelineSignals.title")}>
+          {codexGuidelineSignals}
+        </Drilldown>
+      )}
+      {codexStorageHygiene && (
+        <Drilldown title={t("cockpitDashboard.storageHygiene.title")}>
+          {codexStorageHygiene}
+        </Drilldown>
+      )}
+      {agentsTemplate && (
+        <Drilldown title={t("cockpitDashboard.agentsTemplate.title")}>
+          {agentsTemplate}
+        </Drilldown>
+      )}
+    </>
+  );
+  const agentActivityContent =
+    typeof codexAgentActivity === "function" ? (
+      codexAgentActivity(overview, agentDrilldowns)
+    ) : (
+      <Section
+        icon={<Activity className="size-4 text-primary" aria-hidden />}
+        title={t("cockpitDashboard.agentActivity.title")}
+      >
+        <EmbeddedPanel>{codexAgentActivity}</EmbeddedPanel>
+        {agentDrilldowns}
+      </Section>
+    );
 
   return (
     <div className="min-w-0 space-y-4">
@@ -888,7 +1323,7 @@ export function CockpitDashboard({
               size="sm"
               variant="outline"
               aria-controls={watchdogId}
-              onClick={() => watchdogHeading.current?.focus()}
+              onClick={() => focusDetail(watchdogHeading.current)}
               className="gap-1.5"
             >
               <ShieldCheck className="size-4" aria-hidden="true" />
@@ -941,21 +1376,8 @@ export function CockpitDashboard({
       <CockpitCardLayout
         items={[
           {
-            id: "responses-contract",
-            label: t("settings.requestHealth.contractTitle"),
-            width: "full",
-            placeFirstIfNew: true,
-            content: responsesContract,
-          },
-          {
-            id: "openai-status",
-            label: t("requestHealthThroughput.publicTitle"),
-            width: "full",
-            placeFirstIfNew: true,
-            content: <CockpitOpenAIStatusCard windows={incidentWindows} />,
-          },
-          {
             id: "throughput",
+            legacyIds: ["reasoning-effort"],
             label: t("requestHealthThroughput.title"),
             width: "wide",
             content: (
@@ -963,6 +1385,8 @@ export function CockpitDashboard({
                 sectionId={controls.throughput}
                 headingRef={throughputHeading}
                 metrics={throughput}
+                agentScope={agentScope}
+                onAgentScopeChange={onAgentScopeChange}
                 throughputMinutes={throughputMinutes}
                 onThroughputMinutesChange={onThroughputMinutesChange}
                 refreshing={overviewRefreshing}
@@ -973,170 +1397,131 @@ export function CockpitDashboard({
                   !observationsFailed && !observationsRefreshing
                 }
                 timeline={{ id: timelineId, inspectFindings: showTimeline }}
-              />
+              >
+                <Drilldown title={t("cockpitEffort.title")}>
+                  <CockpitReasoningEffort embedded />
+                </Drilldown>
+              </CockpitThroughput>
             ),
-          },
-          {
-            id: "request-outcomes",
-            label: t("cockpitDashboard.requestOutcomes"),
-            content: (
-              <RequestOutcomesChart
-                requestLog={overview?.requestLog}
-                requestDetailsId={controls.requests}
-                onOpenRequests={() => showDetail("requests")}
-              />
-            ),
-          },
-          {
-            id: "reasoning-effort",
-            label: t("cockpitEffort.title"),
-            width: "full",
-            content: <CockpitReasoningEffort />,
           },
           {
             id: "request-log",
-            label: t("cockpitDashboard.proxyTitle"),
-            content: overview && (
-              <RequestLogSection
-                id={controls.requests}
-                headingRef={requestHeading}
-                requestLog={overview.requestLog}
-              />
+            legacyIds: [
+              "requests",
+              "request-outcomes",
+              "retries",
+              "recovery",
+              "timeline",
+            ],
+            label: t("cockpitDashboard.sections.requests"),
+            width: "full",
+            content: (
+              <Section
+                icon={<Activity className="size-4 text-primary" aria-hidden />}
+                title={t("cockpitDashboard.sections.requests")}
+              >
+                <EmbeddedPanel>
+                  <RequestOutcomesChart
+                    requestLog={overview?.requestLog}
+                    requestDetailsId={controls.requests}
+                    onOpenRequests={() => showDetail("requests")}
+                  />
+                </EmbeddedPanel>
+                {overview && (
+                  <Drilldown title={t("cockpitDashboard.proxyTitle")}>
+                    <RequestLogSection
+                      id={controls.requests}
+                      headingRef={requestHeading}
+                      requestLog={overview.requestLog}
+                      admission={overview.admission}
+                    />
+                  </Drilldown>
+                )}
+                <Drilldown title={t("cockpitDashboard.retryTitle")}>
+                  <RetrySection
+                    id={controls.retries}
+                    headingRef={retryHeading}
+                    retries={overview?.retries}
+                  >
+                    {retryActivity}
+                  </RetrySection>
+                </Drilldown>
+                <Drilldown title={t("settings.requestHealth.timeline")}>
+                  {timelineContent}
+                </Drilldown>
+              </Section>
             ),
           },
           {
-            id: "retries",
-            label: t("cockpitDashboard.retryTitle"),
-            content: (overview || retryActivity) && (
-              <RetrySection
-                id={controls.retries}
-                headingRef={retryHeading}
-                retries={overview?.retries}
+            id: "codex-agent-activity",
+            legacyIds: [
+              "codex-agent-operations",
+              "codex-storage-hygiene",
+              "codex-guideline-signals",
+              "agents-template",
+            ],
+            label: t("cockpitDashboard.agentActivity.title"),
+            width: "full",
+            content: agentActivityContent,
+          },
+          {
+            id: "codex-compatibility",
+            legacyIds: ["compatibility", "responses-contract", "openai-status"],
+            label: t("cockpitDashboard.sections.compatibility"),
+            width: "full",
+            content: (
+              <Section
+                icon={
+                  <ShieldCheck className="size-4 text-primary" aria-hidden />
+                }
+                title={t("cockpitDashboard.sections.compatibility")}
               >
-                {retryActivity}
-              </RetrySection>
+                <EmbeddedPanel>
+                  <CockpitOpenAIStatusCard windows={incidentWindows} />
+                </EmbeddedPanel>
+                {responsesContract && (
+                  <Drilldown title={t("settings.requestHealth.contractTitle")}>
+                    {responsesContract}
+                  </Drilldown>
+                )}
+                {codexCompatibility && (
+                  <Drilldown title={t("codexCompatibility.title")}>
+                    {codexCompatibility}
+                  </Drilldown>
+                )}
+              </Section>
             ),
           },
           {
             id: "lifecycle",
-            label: t("cockpitDashboard.lifecycleTitle"),
-            content: overview && (
-              <LifecycleSection
-                id={controls.lifecycle}
-                headingRef={lifecycleHeading}
-                lifecycle={overview.lifecycle}
-              />
-            ),
-          },
-          {
-            id: "codex-compatibility",
-            label: t("codexCompatibility.title"),
-            content: codexCompatibility,
-          },
-          {
-            id: "codex-storage-hygiene",
-            label: t("cockpitDashboard.storageHygiene.title"),
-            content: codexStorageHygiene,
-          },
-          {
-            id: "codex-agent-activity",
-            label: t("cockpitDashboard.agentActivity.title"),
-            content: codexAgentActivity,
-          },
-          {
-            id: "codex-guideline-signals",
-            label: t("cockpitDashboard.guidelineSignals.title"),
-            content: codexGuidelineSignals,
-          },
-          {
-            id: "agents-template",
-            label: t("cockpitDashboard.agentsTemplate.title"),
-            width: "wide",
-            content: agentsTemplate,
-          },
-          {
-            id: "watchdog",
-            label: t("cockpitDashboard.watchdogTitle"),
-            width: "wide",
-            content: watchdog && (
-              <WatchdogStatusPanel
-                id={watchdogId}
-                headingRef={watchdogHeading}
-                refreshVersion={watchdog.refreshVersion}
-                onOpenSettings={watchdog.onOpenSettings}
-                onLoadingChange={watchdog.onLoadingChange}
-              />
-            ),
-          },
-          {
-            id: "timeline",
-            label: t("settings.requestHealth.timeline"),
+            legacyIds: ["lifecycle-recovery", "watchdog"],
+            label: t("cockpitDashboard.sections.lifecycle"),
             width: "full",
             content: (
               <Section
-                id={timelineId}
-                headingRef={timelineHeading}
-                icon={
-                  <ShieldAlert
-                    className="size-4 shrink-0 text-primary"
-                    aria-hidden
-                  />
-                }
-                title={t("settings.requestHealth.timeline")}
+                icon={<Clock3 className="size-4 text-primary" aria-hidden />}
+                title={t("cockpitDashboard.sections.lifecycle")}
               >
-                <p className="text-xs text-muted-foreground">
-                  {t("cockpitDashboard.observationsWindow", {
-                    limit: RETAINED_OBSERVATIONS_LIMIT,
-                  })}
-                </p>
-                {findingScope && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/40 px-3 py-2">
-                    <p className="min-w-0 break-words text-xs" role="status">
-                      {t("cockpitDashboard.findingScope", {
-                        model: findingScope.model,
-                        provider: findingScope.providerId,
-                        start: format.time(
-                          new Date(findingScope.startMs).toISOString(),
-                        ),
-                        end: format.time(
-                          new Date(findingScope.endMs).toISOString(),
-                        ),
-                      })}
-                    </p>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      onClick={() => showTimeline()}
-                    >
-                      {t("cockpitDashboard.clearFindingScope")}
-                    </Button>
-                  </div>
-                )}
-                {observationsFailed && (
-                  <ReadState alert>
-                    {t(
-                      snapshot
-                        ? "cockpitDashboard.advisoryStale"
-                        : "cockpitDashboard.advisoryUnavailable",
-                    )}
-                  </ReadState>
-                )}
-                {snapshot ? (
-                  snapshot.config.enabled ? (
-                    <RequestObservations
-                      key={findingScope ? JSON.stringify(findingScope) : "all"}
-                      diagnostics={snapshot.diagnostics}
-                      scope={findingScope}
+                {watchdog && (
+                  <EmbeddedPanel>
+                    <WatchdogStatusPanel
+                      id={watchdogId}
+                      headingRef={watchdogHeading}
+                      refreshVersion={watchdog.refreshVersion}
+                      onOpenSettings={watchdog.onOpenSettings}
+                      onLoadingChange={watchdog.onLoadingChange}
                     />
-                  ) : (
-                    <ReadState>{t("cockpitDashboard.advisoryOff")}</ReadState>
-                  )
-                ) : !observationsFailed ? (
-                  <p role="status" className="text-xs text-muted-foreground">
-                    {t("cockpitDashboard.advisoryLoading")}
-                  </p>
-                ) : null}
+                  </EmbeddedPanel>
+                )}
+                {overview && (
+                  <Drilldown title={t("cockpitDashboard.lifecycleTitle")}>
+                    <LifecycleSection
+                      id={controls.lifecycle}
+                      headingRef={lifecycleHeading}
+                      lifecycle={overview.lifecycle}
+                    />
+                  </Drilldown>
+                )}
               </Section>
             ),
           },

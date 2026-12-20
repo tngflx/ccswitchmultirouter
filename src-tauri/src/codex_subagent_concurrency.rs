@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use crate::error::AppError;
 
-pub const DEFAULT_MAX_CONCURRENT_THREADS: i64 = 6;
+pub const DEFAULT_MAX_CONCURRENT_THREADS: i64 = 2;
 pub const MAX_CONCURRENT_THREADS: i64 = 6;
 const CANONICAL_FIELD: &str = "max_concurrent_threads_per_session";
 const LEGACY_FIELD: &str = "max_threads";
@@ -32,20 +32,38 @@ fn parse_config(config_text: &str) -> Result<toml_edit::DocumentMut, AppError> {
     }
 }
 
-fn configured_threads(doc: &toml_edit::DocumentMut) -> Option<i64> {
-    doc.get("agents")
-        .and_then(toml_edit::Item::as_table)
-        .and_then(|agents| {
-            agents
-                .get(CANONICAL_FIELD)
-                .or_else(|| agents.get(LEGACY_FIELD))
-        })
+fn configured_threads(agents: &toml_edit::Table) -> Option<i64> {
+    agents
+        .get(CANONICAL_FIELD)
         .and_then(toml_edit::Item::as_integer)
+        .or_else(|| {
+            agents
+                .get(LEGACY_FIELD)
+                .and_then(toml_edit::Item::as_integer)
+        })
+}
+
+fn write_threads(agents: &mut toml_edit::Table, threads: i64) {
+    agents.remove(LEGACY_FIELD);
+    agents[CANONICAL_FIELD] = toml_edit::value(threads);
+}
+
+pub(crate) fn project_threads(agents: &mut toml_edit::Table, cap: Option<i64>) {
+    let configured = configured_threads(agents);
+    let current = configured.unwrap_or(DEFAULT_MAX_CONCURRENT_THREADS);
+    let projected = cap.map_or(current, |limit| match configured {
+        Some(value) if (1..=MAX_CONCURRENT_THREADS).contains(&value) => value,
+        _ => current.min(limit),
+    });
+    write_threads(agents, projected);
 }
 
 pub fn read_config_text(config_text: &str) -> Result<CodexSubagentConcurrency, AppError> {
     let doc = parse_config(config_text)?;
-    let configured = configured_threads(&doc);
+    let configured = doc
+        .get("agents")
+        .and_then(toml_edit::Item::as_table)
+        .and_then(configured_threads);
     let effective = configured.unwrap_or(DEFAULT_MAX_CONCURRENT_THREADS);
     Ok(CodexSubagentConcurrency {
         effective,
@@ -68,8 +86,7 @@ pub fn set_config_text(config_text: &str, requested: i64) -> Result<String, AppE
         .get_mut("agents")
         .and_then(toml_edit::Item::as_table_mut)
         .ok_or_else(|| AppError::Message("Codex agents must be a table".to_string()))?;
-    agents.remove(LEGACY_FIELD);
-    agents[CANONICAL_FIELD] = toml_edit::value(requested);
+    write_threads(agents, requested);
     Ok(doc.to_string())
 }
 
@@ -103,9 +120,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn missing_setting_defaults_to_six() {
+    fn missing_setting_defaults_to_two() {
         let result = read_config_text("model = 'gpt-5'\n").unwrap();
-        assert_eq!(result.effective, 6);
+        assert_eq!(result.effective, 2);
         assert!(result.defaulted);
         assert_eq!(result.configured, None);
     }
@@ -114,15 +131,15 @@ mod tests {
     fn legacy_alias_is_read_and_migrated_on_write() {
         let result = read_config_text("[agents]\nmax_threads = 4\n").unwrap();
         assert_eq!(result.effective, 4);
-        let output = set_config_text("[agents]\nmax_threads = 4\n", 6).unwrap();
+        let output = set_config_text("[agents]\nmax_threads = 4\n", 2).unwrap();
         assert!(!output.contains("max_threads"));
-        assert!(output.contains("max_concurrent_threads_per_session = 6"));
+        assert!(output.contains("max_concurrent_threads_per_session = 2"));
     }
 
     #[test]
-    fn six_is_valid() {
-        let output = set_config_text("", 6).unwrap();
-        assert!(output.contains("max_concurrent_threads_per_session = 6"));
+    fn two_is_valid() {
+        let output = set_config_text("", 2).unwrap();
+        assert!(output.contains("max_concurrent_threads_per_session = 2"));
     }
 
     #[test]

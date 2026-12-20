@@ -3,20 +3,40 @@
 use crate::proxy::error::ProxyError;
 use base64::Engine as _;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 
 /// Project Codex-private `agent_message` items into third-party Responses input.
-///
-pub(crate) fn project_codex_agent_messages_for_third_party(
+#[cfg(test)]
+fn project_codex_agent_messages_for_third_party(
     body: &mut Value,
     managed_plaintext_policy: bool,
 ) -> Result<usize, ProxyError> {
+    project_codex_agent_messages_with_stats(body, managed_plaintext_policy)
+        .map(|stats| stats.projected.saturating_add(stats.duplicates_dropped))
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct AgentProjectionStats {
+    pub projected: usize,
+    pub duplicates_dropped: usize,
+}
+
+pub(crate) fn project_codex_agent_messages_with_stats(
+    body: &mut Value,
+    managed_plaintext_policy: bool,
+) -> Result<AgentProjectionStats, ProxyError> {
     let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) else {
-        return Ok(0);
+        return Ok(AgentProjectionStats::default());
     };
 
-    let mut changed = 0;
-    for item in input {
+    let original = std::mem::take(input);
+    let mut projected_items = Vec::with_capacity(original.len());
+    let mut seen_messages = HashSet::new();
+    let mut projected = 0;
+    let mut duplicates_dropped = 0;
+    for mut item in original {
         if item.get("type").and_then(Value::as_str) != Some("agent_message") {
+            projected_items.push(item);
             continue;
         }
 
@@ -59,15 +79,26 @@ pub(crate) fn project_codex_agent_messages_for_third_party(
             return Err(unreadable_agent_payload_error());
         }
 
-        *item = json!({
+        item = json!({
             "type": "message",
             "role": "user",
             "content": projected_content
         });
-        changed += 1;
+        let fingerprint = serde_json::to_string(&item).unwrap_or_else(|_| item.to_string());
+        if !seen_messages.insert(fingerprint) {
+            duplicates_dropped += 1;
+            continue;
+        }
+        projected_items.push(item);
+        projected += 1;
     }
 
-    Ok(changed)
+    *input = projected_items;
+
+    Ok(AgentProjectionStats {
+        projected,
+        duplicates_dropped,
+    })
 }
 
 pub(crate) fn looks_like_codex_opaque_encrypted_content(value: &str) -> bool {
@@ -141,6 +172,23 @@ mod tests {
                 "content": [{"type": "input_text", "text": task}]
             })
         );
+    }
+
+    #[test]
+    fn drops_duplicate_agent_packets_before_third_party_projection() {
+        let task = "Message Type: NEW_TASK\nPayload:\nDEDUP_PACKET";
+        let mut request = json!({
+            "input": [
+                {"type": "agent_message", "author": "/root", "recipient": "/a", "content": [{"type": "input_text", "text": task}]},
+                {"type": "agent_message", "author": "/root", "recipient": "/b", "content": [{"type": "input_text", "text": task}]}
+            ]
+        });
+
+        let changed = project_codex_agent_messages_for_third_party(&mut request, false).unwrap();
+
+        assert_eq!(changed, 2);
+        assert_eq!(request["input"].as_array().unwrap().len(), 1);
+        assert_eq!(request["input"][0]["content"][0]["text"], task);
     }
 
     #[test]

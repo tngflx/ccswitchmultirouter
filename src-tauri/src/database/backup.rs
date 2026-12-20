@@ -170,31 +170,23 @@ impl Database {
 
     /// 从 SQL 字符串导入，返回生成的备份 ID（若无备份则为空字符串）
     pub fn import_sql_string(&self, sql_raw: &str) -> Result<String, AppError> {
-        self.import_sql_string_inner(sql_raw, &[])
+        self.import_sql_string_inner(sql_raw, &[], || Ok(()))
     }
 
     /// Import SQL generated for sync, then restore local-only tables from the
-    /// current device snapshot before replacing the main database.
+    /// live connection immediately before replacing the main database.
     pub(crate) fn import_sql_string_for_sync(&self, sql_raw: &str) -> Result<String, AppError> {
-        self.import_sql_string_inner(sql_raw, SYNC_PRESERVE_TABLES)
+        self.import_sql_string_inner(sql_raw, SYNC_PRESERVE_TABLES, || Ok(()))
     }
 
     fn import_sql_string_inner(
         &self,
         sql_raw: &str,
         preserve_tables: &[&str],
+        before_replace: impl FnOnce() -> Result<(), AppError>,
     ) -> Result<String, AppError> {
         let sql_content = sql_raw.trim_start_matches('\u{feff}');
         Self::validate_cc_switch_sql_export(sql_content)?;
-
-        // 导入前备份现有数据库
-        let backup_path = self.backup_database_file()?;
-
-        let local_snapshot = if preserve_tables.is_empty() {
-            None
-        } else {
-            Some(self.snapshot_to_memory()?)
-        };
 
         // 在临时数据库执行导入，确保失败不会污染主库
         let temp_file = NamedTempFile::new().map_err(|e| AppError::IoContext {
@@ -239,13 +231,17 @@ impl Database {
         }
         Self::create_tables_on_conn(&temp_conn)?;
         Self::apply_schema_migrations_on_conn(&temp_conn)?;
-        if let Some(local_snapshot) = local_snapshot.as_ref() {
-            Self::restore_tables(local_snapshot, &temp_conn, preserve_tables)?;
-        }
+        before_replace()?;
 
-        // 使用 Backup 将临时库原子写回主库
-        {
+        let backup_path = {
+            // Keep application writes out from the safety backup through publication.
+            let backup_file_guard = lock_backup_file_operations()?;
             let mut main_conn = lock_conn!(self.conn);
+            let backup_path =
+                Self::backup_database_file_from_conn(&backup_file_guard, &main_conn, &[])?;
+            if !preserve_tables.is_empty() {
+                Self::restore_tables(&main_conn, &temp_conn, preserve_tables)?;
+            }
             let backup = Backup::new(&temp_conn, &mut main_conn)
                 .map_err(|e| AppError::Database(e.to_string()))?;
             Self::complete_backup(&backup, "替换主数据库")?;
@@ -257,7 +253,8 @@ impl Database {
             if preserve_tables.is_empty() {
                 crate::services::auto_sync::notify_database_changed();
             }
-        }
+            backup_path
+        };
 
         let backup_id = backup_path
             .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()))
@@ -1517,12 +1514,15 @@ fn is_secret_key(key: &str) -> bool {
 mod tests {
     use super::{
         current_home_string, localize_portable_paths, scrub_sync_secret_text, Database,
-        PORTABLE_HOME_TOKEN,
+        PORTABLE_HOME_TOKEN, SYNC_PRESERVE_TABLES,
     };
+    use crate::config::get_app_config_dir;
+    use crate::database::lock_conn;
     use crate::error::AppError;
     use crate::settings::{get_settings, update_settings, AppSettings};
     use rusqlite::Connection;
     use serial_test::serial;
+    use std::fs;
 
     struct TestHomeGuard {
         previous_test_home: Option<std::ffi::OsString>,
@@ -1590,6 +1590,102 @@ mod tests {
         fn drop(&mut self) {
             let _ = update_settings(self.previous.clone());
         }
+    }
+
+    #[test]
+    #[serial]
+    fn startup_rejects_future_database_before_schema_writes() -> Result<(), AppError> {
+        let _test_home = TestHomeGuard::new();
+        let path = get_app_config_dir().join("cc-switch.db");
+        let future_version = crate::database::SCHEMA_VERSION + 1;
+        {
+            let conn = Connection::open(&path)?;
+            conn.execute_batch(
+                "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT);
+                 INSERT INTO settings VALUES ('current_profile_id', 'legacy');
+                 INSERT INTO settings VALUES ('current_profile_id_claude', 'current');",
+            )?;
+            Database::set_user_version(&conn, future_version)?;
+        }
+        let original = fs::read(&path).map_err(|e| AppError::io(&path, e))?;
+
+        let Err(error) = Database::init() else {
+            panic!("future database must fail");
+        };
+        assert!(
+            matches!(&error, AppError::Database(message)
+                if message.contains("数据库版本过新")
+                    && message.contains(&future_version.to_string())),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read(&path).map_err(|e| AppError::io(&path, e))?,
+            original
+        );
+        assert!(Database::list_backups()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn startup_retains_untouched_unversioned_backup_through_auto_vacuum() -> Result<(), AppError> {
+        let _test_home = TestHomeGuard::new();
+        let _settings = SettingsGuard::with_backup_retain_count(1);
+        let config_dir = get_app_config_dir();
+        {
+            let conn = Connection::open(config_dir.join("cc-switch.db"))?;
+            conn.execute("PRAGMA auto_vacuum = NONE;", [])?;
+            Database::create_tables_on_conn(&conn)?;
+            conn.execute(
+                "INSERT INTO settings VALUES ('current_profile_id', 'legacy-profile')",
+                [],
+            )?;
+        }
+
+        let db = Database::init()?;
+        assert_eq!(db.get_setting("current_profile_id")?, None);
+        assert_eq!(
+            db.get_setting("current_profile_id_claude")?.as_deref(),
+            Some("legacy-profile")
+        );
+        let conn = lock_conn!(db.conn);
+        assert_eq!(
+            Database::get_user_version(&conn)?,
+            crate::database::SCHEMA_VERSION
+        );
+        assert_eq!(Database::get_auto_vacuum_mode(&conn)?, 2);
+        drop(conn);
+
+        let backups = Database::list_backups()?;
+        assert_eq!(backups.len(), 1);
+        let backup = Connection::open(config_dir.join("backups").join(&backups[0].filename))?;
+        assert_eq!(Database::get_user_version(&backup)?, 0);
+        assert_eq!(Database::get_auto_vacuum_mode(&backup)?, 0);
+        let settings: (Option<String>, Option<String>) = backup.query_row(
+            "SELECT (SELECT value FROM settings WHERE key = 'current_profile_id'),
+                    (SELECT value FROM settings WHERE key = 'current_profile_id_claude')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(settings, (Some("legacy-profile".into()), None));
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn startup_initializes_an_empty_existing_database_without_backup() -> Result<(), AppError> {
+        let _test_home = TestHomeGuard::new();
+        let db = Database::init()?;
+        let conn = lock_conn!(db.conn);
+        assert_eq!(
+            Database::get_user_version(&conn)?,
+            crate::database::SCHEMA_VERSION
+        );
+        assert_eq!(Database::get_auto_vacuum_mode(&conn)?, 2);
+        assert!(Database::table_exists(&conn, "providers")?);
+        drop(conn);
+        assert!(Database::list_backups()?.is_empty());
+        Ok(())
     }
 
     #[test]
@@ -2222,6 +2318,56 @@ mod tests {
             |row| row.get(0),
         )?;
         assert!(request_exists, "文件 API 必须完整恢复导出数据");
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn sync_import_preserves_local_writes_completed_while_staging() -> Result<(), AppError> {
+        let _test_home = TestHomeGuard::new();
+        let source = Database::memory()?;
+        source.set_setting("sync-test-marker", "remote")?;
+        let remote_sql = source.export_sql_string_for_sync(true)?;
+        let live = Database::init()?;
+        live.set_setting("sync-test-marker", "local")?;
+
+        let backup_id = live.import_sql_string_inner(&remote_sql, SYNC_PRESERVE_TABLES, || {
+            let conn = lock_conn!(live.conn);
+            conn.execute(
+                "INSERT INTO session_log_sync
+                    (file_path, last_modified, last_line_offset, last_synced_at)
+                 VALUES ('late.jsonl', 1, 42, 1)",
+                [],
+            )?;
+            Ok(())
+        })?;
+
+        assert_eq!(
+            live.get_setting("sync-test-marker")?.as_deref(),
+            Some("remote")
+        );
+        assert!(!backup_id.is_empty());
+        let backup = Connection::open(
+            get_app_config_dir()
+                .join("backups")
+                .join(format!("{backup_id}.db")),
+        )?;
+        let backup_marker: String = backup.query_row(
+            "SELECT value FROM settings WHERE key = 'sync-test-marker'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(backup_marker, "local");
+
+        let conn = lock_conn!(live.conn);
+        for connection in [&*conn, &backup] {
+            let offset: i64 = connection.query_row(
+                "SELECT last_line_offset FROM session_log_sync WHERE file_path = 'late.jsonl'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(offset, 42);
+        }
         Ok(())
     }
 

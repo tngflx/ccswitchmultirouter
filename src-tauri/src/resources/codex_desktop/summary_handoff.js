@@ -1,3 +1,9 @@
+const codexHandoffThreadStatusType = (value) => {
+  const raw = value && typeof value === "object" ? value.type : value;
+  return raw === "paused" ? "idle" : raw;
+};
+const codexHandoffTurnStatus = (value) =>
+  value === "paused" ? "interrupted" : value;
 const rememberHandoffClient = (client) => {
   if (!client || typeof client.sendRequest !== "function") return;
   state.appServerClients = Array.isArray(state.appServerClients)
@@ -77,10 +83,10 @@ const runSummarizeSession = async (threadId) => {
       let before = null;
       while (Date.now() < idleDeadline) {
         before = await readExactHandoffThread(client, normalizedThreadId, true);
-        if (String(before?.status?.type || "") !== "active") break;
+        if (codexHandoffThreadStatusType(before?.status) !== "active") break;
         await new Promise((resolve) => setTimeout(resolve, 250));
       }
-      if (String(before?.status?.type || "") === "active")
+      if (codexHandoffThreadStatusType(before?.status) === "active")
         throw new Error(
           "The source Codex turn is still active. Wait for it to finish before creating a handover.",
         );
@@ -105,7 +111,9 @@ const runSummarizeSession = async (threadId) => {
         const turn = (current?.turns || []).find(
           (candidate) => candidate?.id === summaryTurnId,
         );
-        const status = String(turn?.status || "").toLowerCase();
+        const status = String(
+          codexHandoffTurnStatus(turn?.status) || "",
+        ).toLowerCase();
         if (status === "completed") {
           const summary = [...new Set(extractAssistantText(turn))]
             .map((value) => String(value).trim())
@@ -240,7 +248,9 @@ const runFreshSessionFromSummary = async (sourceThreadId, summary) => {
         const turn = (current?.turns || []).find(
           (candidate) => candidate?.id === turnId,
         );
-        const status = String(turn?.status || "").toLowerCase();
+        const status = String(
+          codexHandoffTurnStatus(turn?.status) || "",
+        ).toLowerCase();
         if (status === "completed") {
           freshName =
             verifyFreshHandoff(

@@ -1091,6 +1091,36 @@ fn schema_create_tables_include_pricing_model_columns() {
 }
 
 #[test]
+fn schema_create_tables_include_pricing_provenance_columns() {
+    let conn = Connection::open_in_memory().expect("open memory db");
+    Database::create_tables_on_conn(&conn).expect("create tables");
+
+    let source = get_column_info(&conn, "model_pricing", "source");
+    assert_eq!(source.r#type, "TEXT");
+    assert_eq!(source.notnull, 1);
+    assert_eq!(
+        normalize_default(&source.default).as_deref(),
+        Some("built_in")
+    );
+
+    assert_eq!(
+        get_column_info(&conn, "model_pricing", "source_model_key").notnull,
+        0
+    );
+    assert_eq!(
+        get_column_info(&conn, "model_pricing", "fetched_at").notnull,
+        0
+    );
+    let confidence = get_column_info(&conn, "model_pricing", "confidence");
+    assert_eq!(confidence.r#type, "TEXT");
+    assert_eq!(confidence.notnull, 1);
+    assert_eq!(
+        normalize_default(&confidence.default).as_deref(),
+        Some("reference")
+    );
+}
+
+#[test]
 fn schema_migration_v4_adds_pricing_model_columns() {
     let conn = Connection::open_in_memory().expect("open memory db");
     conn.execute_batch(
@@ -1748,6 +1778,7 @@ fn schema_model_pricing_seeds_current_upstream_price_rows() {
     let expected = [
         ("gpt-6.2-sol", "2", "10", "0.10", "2.50"),
         ("gpt-6.2-astra", "8", "40", "0.40", "10"),
+        ("gpt-6.3-astra", "8", "40", "0.40", "10"),
         ("grok-4.6", "2", "6", "0.50", "0"),
         ("grok-4.5", "2", "6", "0.30", "0"),
         ("deepseek-v4-flash-0731", "0.44", "1.32", "0.014", "0"),
@@ -1917,6 +1948,37 @@ fn late_arrival_pricing_seed_does_not_overwrite_user_prices() {
             "{model_id} custom pricing was overwritten"
         );
     }
+}
+
+#[test]
+fn gpt_6_3_astra_reseed_adds_missing_default() {
+    let db = Database::memory().expect("create memory db");
+    {
+        let conn = db.conn.lock().expect("lock conn");
+        conn.execute(
+            "DELETE FROM model_pricing WHERE model_id = 'gpt-6.3-astra'",
+            [],
+        )
+        .expect("simulate a pre-upgrade database");
+    }
+
+    db.ensure_model_pricing_seeded()
+        .expect("append GPT-6.3 Astra pricing on upgrade");
+
+    let conn = db.conn.lock().expect("lock conn");
+    let actual: (String, String, String, String) = conn
+        .query_row(
+            "SELECT input_cost_per_million, output_cost_per_million,
+                    cache_read_cost_per_million, cache_creation_cost_per_million
+             FROM model_pricing WHERE model_id = 'gpt-6.3-astra'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .expect("GPT-6.3 Astra pricing should be reseeded");
+    assert_eq!(
+        actual,
+        ("8".into(), "40".into(), "0.40".into(), "10".into())
+    );
 }
 
 #[test]

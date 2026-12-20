@@ -53,6 +53,12 @@ impl CodexRequestTransport {
     }
 }
 
+pub(crate) fn is_deepseek_api_url(base_url: &str) -> bool {
+    Url::parse(base_url).ok().is_some_and(|url| {
+        matches!(url.scheme(), "https" | "http") && url.host_str() == Some("api.deepseek.com")
+    })
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CodexRequestOptions {
     pub hosted_web_search_enabled: bool,
@@ -304,9 +310,17 @@ impl CodexThirdPartyRequestPolicy {
             crate::proxy::codex_reasoning_controls::CodexReasoningProjection::capture(&body);
         let mut body = self.apply_body_policy(body);
         if transport == CodexRequestTransport::Responses {
-            body = match options.history_replay.unwrap_or(HistoryReplay::NativeOnly) {
+            let deepseek = is_deepseek_api_url(&self.base_url);
+            let history_replay = if deepseek {
+                HistoryReplay::ResponsesReasoningTextContent
+            } else {
+                options.history_replay.unwrap_or(HistoryReplay::NativeOnly)
+            };
+            body = match history_replay {
                 HistoryReplay::ResponsesReasoningTextContent => {
-                    super::openai_compat::normalize_third_party_responses_reasoning_items(body)
+                    super::openai_compat::normalize_third_party_responses_reasoning_items_with_placeholder(
+                        body, deepseek,
+                    )
                 }
                 HistoryReplay::ResponsesReasoningSummaryOnly => {
                     super::openai_compat::normalize_third_party_responses_reasoning_summary_only(
@@ -316,6 +330,12 @@ impl CodexThirdPartyRequestPolicy {
                 HistoryReplay::Omit => omit_responses_reasoning_items(body),
                 HistoryReplay::NativeOnly | HistoryReplay::ChatReasoningContent => body,
             };
+            if crate::reasoning_capabilities::provider_metadata::detect_platform_from_url(
+                &self.base_url,
+            ) == Some("vllm")
+            {
+                super::transform_codex_responses_namespace::strip_tool_search_extensions(&mut body);
+            }
         }
         super::codex_tool_schema::compile_tool_schemas(
             &mut body,

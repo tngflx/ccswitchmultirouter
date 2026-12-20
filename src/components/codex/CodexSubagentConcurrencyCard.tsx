@@ -1,13 +1,19 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AlertTriangle, Save } from "lucide-react";
-import { codexSubagentConcurrencyApi } from "@/lib/api/codexSubagentConcurrency";
+import {
+  CODEX_SUBAGENT_CONCURRENCY_LIMIT,
+  CODEX_SUBAGENT_CONCURRENCY_RECOMMENDED,
+  codexSubagentConcurrencyApi,
+} from "@/lib/api/codexSubagentConcurrency";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
 export function CodexSubagentConcurrencyCard() {
   const { t } = useTranslation();
-  const [value, setValue] = useState("6");
+  const [value, setValue] = useState(
+    String(CODEX_SUBAGENT_CONCURRENCY_RECOMMENDED),
+  );
   const [effective, setEffective] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -34,7 +40,11 @@ export function CodexSubagentConcurrencyCard() {
 
   const save = async () => {
     const parsed = Number(value);
-    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 6) {
+    if (
+      !Number.isInteger(parsed) ||
+      parsed < 1 ||
+      parsed > CODEX_SUBAGENT_CONCURRENCY_LIMIT
+    ) {
       setError(t("codexSubagentConcurrency.invalid"));
       return;
     }
@@ -66,12 +76,22 @@ export function CodexSubagentConcurrencyCard() {
           <p className="text-xs text-muted-foreground">
             {t("codexSubagentConcurrency.description")}
           </p>
+          <p
+            className="text-xs text-muted-foreground"
+            data-subagent-recommended-concurrency={
+              CODEX_SUBAGENT_CONCURRENCY_RECOMMENDED
+            }
+          >
+            {t("codexSubagentConcurrency.recommended", {
+              value: CODEX_SUBAGENT_CONCURRENCY_RECOMMENDED,
+            })}
+          </p>
         </div>
         <span className="text-xs text-muted-foreground">
           {loading
             ? t("codexSubagentConcurrency.loading")
             : t("codexSubagentConcurrency.effective", {
-                value: effective ?? 6,
+                value: effective ?? CODEX_SUBAGENT_CONCURRENCY_RECOMMENDED,
               })}
         </span>
       </div>
@@ -80,7 +100,7 @@ export function CodexSubagentConcurrencyCard() {
           aria-label={t("codexSubagentConcurrency.input")}
           type="number"
           min={1}
-          max={6}
+          max={CODEX_SUBAGENT_CONCURRENCY_LIMIT}
           value={value}
           onChange={(event) => setValue(event.target.value)}
           className="w-24"

@@ -57,6 +57,44 @@ describe("Cockpit card layout", () => {
     expect(localStorage.getItem(COCKPIT_CARD_ORDER_KEY)).toBeNull();
   });
 
+  it("maps merged card aliases to one group at the first saved position", () => {
+    localStorage.setItem(
+      COCKPIT_CARD_ORDER_KEY,
+      JSON.stringify([
+        "timeline",
+        "openai-status",
+        "request-log",
+        "requests",
+        "responses-contract",
+        "throughput",
+      ]),
+    );
+    render(
+      <CockpitCardLayout
+        items={[
+          {
+            id: "throughput",
+            label: "Throughput",
+            content: <h4>Throughput</h4>,
+          },
+          {
+            id: "request-log",
+            legacyIds: ["timeline", "requests"],
+            label: "Requests",
+            content: <h4>Requests</h4>,
+          },
+          {
+            id: "codex-compatibility",
+            legacyIds: ["openai-status", "responses-contract"],
+            label: "Compatibility",
+            content: <h4>Compatibility</h4>,
+          },
+        ]}
+      />,
+    );
+    expect(cardNames()).toEqual(["Requests", "Compatibility", "Throughput"]);
+  });
+
   it("allows moving a focused card with the keyboard and keeps the result on remount", async () => {
     const originalMeasure = HTMLElement.prototype.getBoundingClientRect;
     vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(

@@ -70,8 +70,18 @@ const nativeSelect = (raw: typeof rawModels) => {
 };
 type PickerData = ReturnType<typeof nativeSelect>;
 type RuntimeState = {
+  collectCodexShutdownActivity?: (
+    input:
+      | string[]
+      | {
+          recoveryThreadIds: string[];
+          handoffToken: string;
+        },
+  ) => Promise<{ complete: boolean; revision: string; handoffToken?: string }>;
+  releaseCodexShutdownHandoff?: (token: string) => boolean;
   appServerClients?: unknown[];
   appServerPatchInstalled?: boolean;
+  scopedAppServerScopeScan?: { status?: string; reason?: string } | null;
   reasoningQueryCaches?: Map<object, { dispose?: () => void }>;
   reasoningObserverPrototypes?: Map<object, { dispose: () => void }>;
   readCodexModelPickerDiagnostics?: () => Record<string, unknown>;
@@ -172,6 +182,7 @@ const createHarness = (
     numericImport?: Promise<object>;
     runtimeFingerprint?: string;
     recoveryOnly?: boolean;
+    useRealTimeouts?: boolean;
     state?: RuntimeState;
   } = {},
 ) => {
@@ -255,6 +266,7 @@ const createHarness = (
     "globalThis",
     `return ${assembleRuntime(options.catalog ?? payload(), options.runtimeFingerprint ?? runtimeFingerprint, options.recoveryOnly)}`,
   );
+  const useRealTimeouts = options.recoveryOnly || options.useRealTimeouts;
   const execute = async () => {
     const result = await run(
       window,
@@ -269,13 +281,13 @@ const createHarness = (
       importModule,
       setInterval,
       () => {},
-      options.recoveryOnly
+      useRealTimeouts
         ? setTimeout
         : (callback: () => void) => {
             callback();
             return 1;
           },
-      options.recoveryOnly ? clearTimeout : () => {},
+      useRealTimeouts ? clearTimeout : () => {},
       { crypto: globalThis.crypto },
     );
     // Module/scope discovery intentionally must not block installation. Let
@@ -1353,7 +1365,7 @@ describe("Codex Desktop current numeric-bundle runtime integration", () => {
     }
   });
 
-  it("discovers a late mounted continuation client while an earlier entry remains pending", async () => {
+  it("verifies recovery through the 24th module while an earlier entry remains pending", async () => {
     const queryClient = new QueryClient();
     const atomScope = {};
     const statusAtom = {
@@ -1377,7 +1389,11 @@ describe("Codex Desktop current numeric-bundle runtime integration", () => {
     };
     webpack.factories.manager = managerFactory;
     const rpc = Object.assign(function rpc() {}, {
-      sendRequest: vi.fn(async () => ({ data: [], nextCursor: null })),
+      sendRequest: vi.fn(async () => ({
+        data: [],
+        readStates: {},
+        nextCursor: null,
+      })),
       getCompatibleThreadSortKey() {},
       supportsPaginatedThreadHistory() {},
     });
@@ -1406,14 +1422,24 @@ describe("Codex Desktop current numeric-bundle runtime integration", () => {
       resolveFirstImport = resolve;
     });
     const lateUrl = "https://codex.test/assets/348411.fixture.js";
-    const scripts = [{ src: entryUrl, type: "module" }];
+    const bootstrapUrls = Array.from(
+      { length: 22 },
+      (_, index) => `https://codex.test/assets/${350000 + index}.fixture.js`,
+    );
+    const earlierUrls = [entryUrl, ...bootstrapUrls];
+    const scripts = earlierUrls.map((src) => ({ src, type: "module" }));
+    const moduleNamespaces = Object.fromEntries(
+      bootstrapUrls.map((url) => [url, {}]),
+    );
+    moduleNamespaces[lateUrl] = webpack.namespace;
     const harness = createHarness(
       {},
       {
         reactScope: scope,
         scripts,
         numericImport,
-        moduleNamespaces: { [lateUrl]: webpack.namespace },
+        moduleNamespaces,
+        useRealTimeouts: true,
       },
     );
     const startedAt = Date.now();
@@ -1421,13 +1447,21 @@ describe("Codex Desktop current numeric-bundle runtime integration", () => {
     try {
       await harness.execute();
       expect(harness.state.appServerClients).toEqual([]);
+      expect(
+        await harness.state.collectCodexNativeUsageLimitCandidates?.(),
+      ).toBeNull();
       const firstDiscovery = harness.state.webpackPickerDiscoveryPromise;
 
       scripts.push({ src: lateUrl, type: "module" });
+      const expectedImports = [...earlierUrls, lateUrl].map((url) => [url]);
       now.mockReturnValue(startedAt + 6000);
       await harness.tick();
-      expect(harness.importModule.mock.calls).toEqual([[entryUrl], [lateUrl]]);
+      expect(harness.importModule.mock.calls).toEqual(expectedImports);
+      expect(harness.state.appServerPatchInstalled).toBe(true);
       expect(harness.state.appServerClients).toHaveLength(1);
+      expect(
+        await harness.state.collectCodexNativeUsageLimitCandidates?.(),
+      ).toEqual({ candidates: [], complete: true });
       const lateDiscovery = harness.state.webpackPickerDiscoveryPromise;
       expect(lateDiscovery).toBeInstanceOf(Promise);
       expect(lateDiscovery).not.toBe(firstDiscovery);
@@ -1436,9 +1470,9 @@ describe("Codex Desktop current numeric-bundle runtime integration", () => {
       now.mockReturnValue(startedAt + 12000);
       await harness.tick();
       expect(harness.state.webpackPickerDiscoveryPromise).toBe(lateDiscovery);
-      expect(harness.importModule.mock.calls).toEqual([[entryUrl], [lateUrl]]);
+      expect(harness.importModule.mock.calls).toEqual(expectedImports);
 
-      scripts.pop();
+      scripts.splice(1);
       now.mockReturnValue(startedAt + 18000);
       await harness.tick();
       expect(harness.state.webpackPickerDiscoveryPromise).toBeNull();
@@ -1833,6 +1867,115 @@ describe("Codex Desktop current numeric-bundle runtime integration", () => {
       harness.dispose();
       picker.dispose();
       client.clear();
+    }
+  });
+
+  it("observes a newly mounted running turn while the named signals import is pending", async () => {
+    const url =
+      "https://codex.test/assets/app-server-manager-signals-fixture.js";
+    let resolveImport!: (namespace: object) => void;
+    const pendingImport = new Promise<object>((resolve) => {
+      resolveImport = resolve;
+    });
+    const threadId = "fixture-thread";
+    const turnId = "fixture-turn";
+    let failed = false;
+    const sendRequest = vi.fn(async (method: string) => {
+      if (method === "thread/loaded/list")
+        return { data: [threadId], nextCursor: null };
+      if (method === "thread/list")
+        return { data: [], readStates: {}, nextCursor: null };
+      if (method === "thread/read")
+        return {
+          thread: {
+            id: threadId,
+            source: "appServer",
+            status: failed
+              ? { type: "systemError" }
+              : { type: "active", activeFlags: [] },
+            model: "sol",
+            modelProvider: provider,
+            turns: [],
+          },
+        };
+      if (method === "thread/turns/list")
+        return {
+          data: [
+            {
+              id: turnId,
+              status: failed ? "failed" : "inProgress",
+              items: [],
+              itemsView: "notLoaded",
+              error: failed ? { codexErrorInfo: "usageLimitExceeded" } : null,
+            },
+          ],
+          nextCursor: null,
+        };
+      throw new Error("Unexpected app-server request");
+    });
+    const requestClient = {
+      hostId: "local",
+      sendRequest,
+      getCompatibleThreadSortKey() {},
+      supportsPaginatedThreadHistory() {},
+    };
+    const reactContainer = document.createElement("div");
+    const harness = createHarness(
+      {},
+      {
+        reactContainer,
+        scripts: [{ src: url, type: "module" }],
+        moduleNamespaces: { [url]: pendingImport },
+        useRealTimeouts: true,
+      },
+    );
+    document.body.appendChild(reactContainer);
+    const startedAt = Date.now();
+    const now = vi.spyOn(Date, "now").mockReturnValue(startedAt);
+    let completed = false;
+    const installation = harness.execute().then(() => {
+      completed = true;
+    });
+    try {
+      for (let index = 0; index < 512; index += 1) await Promise.resolve();
+      expect(harness.importModule.mock.calls).toEqual([[url]]);
+      expect(completed).toBe(true);
+      expect(harness.setInterval).toHaveBeenCalledTimes(1);
+      expect(harness.state.appServerPatchInstalled).toBe(false);
+
+      reactContainer.appendChild(
+        Object.assign(document.createElement("div"), {
+          __reactContainer$fixture: { requestClient },
+        }),
+      );
+      await Promise.resolve();
+      now.mockReturnValue(startedAt + 6_000);
+      await harness.tick();
+      expect(harness.state.appServerPatchInstalled).toBe(true);
+      expect(requestClient.sendRequest).not.toBe(sendRequest);
+      expect(
+        await harness.state.collectCodexNativeUsageLimitCandidates?.(),
+      ).toEqual({ candidates: [], complete: true });
+
+      failed = true;
+      expect(
+        await harness.state.collectCodexNativeUsageLimitCandidates?.(),
+      ).toEqual({
+        candidates: [expect.objectContaining({ threadId, turnId })],
+        complete: true,
+      });
+
+      const installedHook = requestClient.sendRequest;
+      now.mockReturnValue(startedAt + 31_000);
+      await harness.tick();
+      expect(harness.importModule.mock.calls).toEqual([[url]]);
+      expect(requestClient.sendRequest).toBe(installedHook);
+    } finally {
+      resolveImport({});
+      await installation;
+      now.mockRestore();
+      harness.dispose();
+      reactContainer.remove();
     }
   });
 
@@ -2677,6 +2820,63 @@ describe("Codex Desktop current numeric-bundle runtime integration", () => {
       }
     },
   );
+  it("backs off capped discovery on idle heartbeats without treating a partial inventory as complete", async () => {
+    const url =
+      "https://codex.test/assets/app-server-manager-signals-fixture.js";
+    const requestClient = {
+      hostId: "local",
+      sendRequest: vi.fn(async () => ({})),
+      getCompatibleThreadSortKey() {},
+      supportsPaginatedThreadHistory() {},
+    };
+    // Exceed the real per-Fiber value budget with a single wide provider.
+    const large = Array.from({ length: 2050 }, () => ({}));
+    const harness = createHarness(
+      {},
+      {
+        reactScope: large,
+        scripts: [{ src: url, type: "module" }],
+        moduleNamespaces: { [url]: { requestClient } },
+      },
+    );
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      await harness.execute();
+      const { state } = harness;
+      expect(state.appServerPatchInstalled).toBe(true);
+      expect(state.scopedAppServerScopeScan).toMatchObject({
+        status: "capped",
+        reason: "value_limit",
+      });
+      const original = state.scopedAppServerScopeLastSettledScan;
+      for (let tick = 1; tick < 20; tick++) {
+        clock.mockReturnValue(now + tick * 1500);
+        await harness.tick();
+        expect(state.scopedAppServerScopeLastSettledScan).toBe(original);
+        expect(state.scopedAppServerScopeScan?.status).not.toBe("scanning");
+        expect(state.scopedAppServerScopeScanComplete).toBe(false);
+        expect(state.appServerPatchInstalled).toBe(true);
+      }
+      clock.mockReturnValue(now + 30000);
+      await harness.tick();
+      expect(state.scopedAppServerScopesScannedAt).toBe(now + 30000);
+      expect(state.scopedAppServerScopeScanComplete).toBe(false);
+      state.reactMutationGeneration = Number(state.reactMutationGeneration) + 1;
+      clock.mockReturnValue(now + 31500);
+      await harness.tick();
+      expect(state.scopedAppServerScopesScannedAt).toBe(now + 31500);
+      harness.replaceReactRoot({});
+      clock.mockReturnValue(now + 33000);
+      await harness.tick();
+      expect(state.scopedAppServerScopesScannedAt).toBe(now + 33000);
+      expect(state.scopedAppServerScopeScanComplete).toBe(true);
+    } finally {
+      clock.mockRestore();
+      harness.dispose();
+    }
+  });
+
   it("reports app-server readiness across idle heartbeats only while the hooked client is owned", async () => {
     const url =
       "https://codex.test/assets/app-server-manager-signals-fixture.js";
@@ -2719,6 +2919,15 @@ describe("Codex Desktop current numeric-bundle runtime integration", () => {
       await harness.tick();
       expect(requestClient.sendRequest).toBe(installed);
       expect(harness.state.appServerPatchInstalled).toBe(false);
+
+      const replacement = { ...requestClient, sendRequest };
+      namespace.requestClient = replacement;
+      harness.state.appServerModuleRetryAt = 0;
+      await harness.tick();
+      expect(replacement.sendRequest).not.toBe(sendRequest);
+      expect(harness.state.appServerPatchInstalled).toBe(true);
+      expect(harness.state.appServerModuleRetryAt).toBe(0);
+      expect(harness.importModule.mock.calls).toEqual([[url]]);
     } finally {
       harness.dispose();
     }

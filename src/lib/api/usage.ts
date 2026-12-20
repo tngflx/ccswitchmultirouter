@@ -23,6 +23,7 @@ import type { UsageResult } from "@/types";
 import type { CockpitEffortReport, CockpitEffortWindow } from "@/types/proxy";
 import type { AppId } from "./types";
 import type { TemplateType } from "@/config/constants";
+import type { AutomaticModelPricing } from "@/lib/modelsDevPricing";
 
 export const usageApi = {
   // Provider usage script methods
@@ -184,6 +185,10 @@ export const usageApi = {
     return invoke("clear_usage_logs");
   },
 
+  getActivePricingModelIds: async (): Promise<string[]> => {
+    return invoke("get_active_pricing_model_ids");
+  },
+
   getModelPricing: async (): Promise<ModelPricing[]> => {
     return invoke("get_model_pricing");
   },
@@ -210,7 +215,9 @@ export const usageApi = {
     });
   },
 
-  updateModelPricingBatch: async (entries: ModelPricing[]): Promise<number> => {
+  updateModelPricingBatch: async (
+    entries: AutomaticModelPricing[],
+  ): Promise<number> => {
     return invoke("update_model_pricing_batch", { entries });
   },
 

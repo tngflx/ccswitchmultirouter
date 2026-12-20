@@ -17,13 +17,15 @@ beforeEach(() => {
     z: {
       name: "Zulu",
       models: {
-        "chat-one": { name: "One", cost: { input: 1 } },
-        "chat-two": { name: "Two", cost: { input: 2 } },
+        "chat-one": { name: "One", cost: { input: 1, output: 1 } },
+        "chat-two": { name: "Two", cost: { input: 2, output: 2 } },
       },
     },
     a: {
       name: "Alpha",
-      models: { "chat-three": { name: "Three", cost: { input: 3 } } },
+      models: {
+        "chat-three": { name: "Three", cost: { input: 3, output: 3 } },
+      },
     },
   });
 });

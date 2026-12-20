@@ -224,7 +224,8 @@ impl Database {
             cost_multiplier TEXT NOT NULL DEFAULT '1.0', created_at INTEGER NOT NULL,
             data_source TEXT NOT NULL DEFAULT 'proxy',
             codex_effort_telemetry TEXT,
-            usage_unavailable INTEGER NOT NULL DEFAULT 0
+            usage_unavailable INTEGER NOT NULL DEFAULT 0,
+            failure_source TEXT, failure_code TEXT, upstream_status INTEGER, request_health_trace TEXT
         )", []).map_err(|e| AppError::Database(e.to_string()))?;
 
         conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_provider ON proxy_request_logs(provider_id, app_type)", [])
@@ -254,7 +255,11 @@ impl Database {
             model_id TEXT PRIMARY KEY, display_name TEXT NOT NULL,
             input_cost_per_million TEXT NOT NULL, output_cost_per_million TEXT NOT NULL,
             cache_read_cost_per_million TEXT NOT NULL DEFAULT '0',
-            cache_creation_cost_per_million TEXT NOT NULL DEFAULT '0'
+            cache_creation_cost_per_million TEXT NOT NULL DEFAULT '0',
+            source TEXT NOT NULL DEFAULT 'built_in',
+            source_model_key TEXT,
+            fetched_at INTEGER,
+            confidence TEXT NOT NULL DEFAULT 'reference'
         )",
             [],
         )
@@ -478,18 +483,10 @@ impl Database {
 
     /// 在指定连接上应用 Schema 迁移
     pub(crate) fn apply_schema_migrations_on_conn(conn: &Connection) -> Result<(), AppError> {
+        let mut version = Self::get_user_version(conn)?;
+        Self::ensure_supported_schema_version(version)?;
         conn.execute("SAVEPOINT schema_migration;", [])
             .map_err(|e| AppError::Database(format!("开启迁移 savepoint 失败: {e}")))?;
-
-        let mut version = Self::get_user_version(conn)?;
-
-        if version > SCHEMA_VERSION {
-            conn.execute("ROLLBACK TO schema_migration;", []).ok();
-            conn.execute("RELEASE schema_migration;", []).ok();
-            return Err(AppError::Database(format!(
-                "数据库版本过新（{version}），当前应用仅支持 {SCHEMA_VERSION}，请升级应用后再尝试。"
-            )));
-        }
 
         let result = (|| {
             while version < SCHEMA_VERSION {
@@ -637,6 +634,14 @@ impl Database {
                     28 => {
                         Self::migrate_v28_to_v29(conn)?;
                         Self::set_user_version(conn, 29)?;
+                    }
+                    29 => {
+                        Self::migrate_v29_to_v30(conn)?;
+                        Self::set_user_version(conn, 30)?;
+                    }
+                    30 => {
+                        Self::migrate_v30_to_v31(conn)?;
+                        Self::set_user_version(conn, 31)?;
                     }
                     _ => {
                         return Err(AppError::Database(format!(
@@ -842,7 +847,11 @@ impl Database {
             model_id TEXT PRIMARY KEY, display_name TEXT NOT NULL,
             input_cost_per_million TEXT NOT NULL, output_cost_per_million TEXT NOT NULL,
             cache_read_cost_per_million TEXT NOT NULL DEFAULT '0',
-            cache_creation_cost_per_million TEXT NOT NULL DEFAULT '0'
+            cache_creation_cost_per_million TEXT NOT NULL DEFAULT '0',
+            source TEXT NOT NULL DEFAULT 'built_in',
+            source_model_key TEXT,
+            fetched_at INTEGER,
+            confidence TEXT NOT NULL DEFAULT 'reference'
         )",
             [],
         )?;
@@ -1419,6 +1428,40 @@ impl Database {
         Ok(())
     }
 
+    fn migrate_v29_to_v30(conn: &Connection) -> Result<(), AppError> {
+        if Self::table_exists(conn, "proxy_request_logs")? {
+            for (column, column_type) in [
+                ("failure_source", "TEXT"),
+                ("failure_code", "TEXT"),
+                ("upstream_status", "INTEGER"),
+                ("request_health_trace", "TEXT"),
+            ] {
+                Self::add_column_if_missing(conn, "proxy_request_logs", column, column_type)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn migrate_v30_to_v31(conn: &Connection) -> Result<(), AppError> {
+        if Self::table_exists(conn, "model_pricing")? {
+            Self::add_column_if_missing(
+                conn,
+                "model_pricing",
+                "source",
+                "TEXT NOT NULL DEFAULT 'built_in'",
+            )?;
+            Self::add_column_if_missing(conn, "model_pricing", "source_model_key", "TEXT")?;
+            Self::add_column_if_missing(conn, "model_pricing", "fetched_at", "INTEGER")?;
+            Self::add_column_if_missing(
+                conn,
+                "model_pricing",
+                "confidence",
+                "TEXT NOT NULL DEFAULT 'reference'",
+            )?;
+        }
+        Ok(())
+    }
+
     /// v20 -> v21: 为 Claude 会话日志增加可验证的字节游标。
     ///
     /// 存量行保持 NULL，首次扫描会按旧行号游标转换，避免已被 rollup/prune
@@ -1616,7 +1659,11 @@ impl Database {
                 model_id TEXT PRIMARY KEY, display_name TEXT NOT NULL,
                 input_cost_per_million TEXT NOT NULL, output_cost_per_million TEXT NOT NULL,
                 cache_read_cost_per_million TEXT NOT NULL DEFAULT '0',
-                cache_creation_cost_per_million TEXT NOT NULL DEFAULT '0'
+                cache_creation_cost_per_million TEXT NOT NULL DEFAULT '0',
+                source TEXT NOT NULL DEFAULT 'built_in',
+                source_model_key TEXT,
+                fetched_at INTEGER,
+                confidence TEXT NOT NULL DEFAULT 'reference'
             )",
             [],
         )
@@ -2221,6 +2268,10 @@ impl Database {
             // not the actual amount billed by a third-party provider.
             ("gpt-6.2-sol", "GPT-6.2 Sol", "2", "10", "0.10", "2.50"),
             ("gpt-6.2-astra", "GPT-6.2 Astra", "8", "40", "0.40", "10"),
+            // GPT-6.3 Astra (2026-12-11) keeps the same standard short-context
+            // rate as GPT-6.2 Astra. Keep an explicit row so existing Sublyx
+            // logs can be backfilled without guessing by family.
+            ("gpt-6.3-astra", "GPT-6.3 Astra", "8", "40", "0.40", "10"),
             // `gpt-6-luna` and `gpt-6-terra` intentionally have no seed: no
             // vendor-published reference rate exists for them in this repo.
             // A sibling model's rate would mis-bill every log row; missing-price
@@ -4017,6 +4068,15 @@ impl Database {
             .map_err(|e| AppError::Database(format!("读取 user_version 失败: {e}")))
     }
 
+    pub(super) fn ensure_supported_schema_version(version: i32) -> Result<(), AppError> {
+        if version > SCHEMA_VERSION {
+            return Err(AppError::Database(format!(
+                "数据库版本过新（{version}），当前应用仅支持 {SCHEMA_VERSION}，请升级应用后再尝试。"
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_user_version(conn: &Connection, version: i32) -> Result<(), AppError> {
         if version < 0 {
             return Err(AppError::Database("user_version 不能为负数".to_string()));
@@ -4581,6 +4641,28 @@ mod tests {
         )?;
         assert_eq!(legacy, (15, "0.12".to_string(), false));
         assert!(!imported_unavailable);
+        Ok(())
+    }
+
+    #[test]
+    fn v29_upgrade_leaves_historical_failure_provenance_unknown() -> Result<(), AppError> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE proxy_request_logs (request_id TEXT PRIMARY KEY, status_code INTEGER);
+             INSERT INTO proxy_request_logs VALUES ('legacy', 502);",
+        )?;
+        Database::set_user_version(&conn, 29)?;
+        Database::apply_schema_migrations_on_conn(&conn)?;
+
+        assert_eq!(Database::get_user_version(&conn)?, SCHEMA_VERSION);
+        let status: i64 = conn.query_row(
+            "SELECT status_code FROM proxy_request_logs WHERE request_id = 'legacy'
+             AND failure_source IS NULL AND failure_code IS NULL AND upstream_status IS NULL
+             AND request_health_trace IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(status, 502);
         Ok(())
     }
 

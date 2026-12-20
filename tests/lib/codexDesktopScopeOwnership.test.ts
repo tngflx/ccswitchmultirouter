@@ -36,6 +36,9 @@ const requestPatch = renderer.slice(requestPatchStart, requestPatchEnd);
 const initialScanDeclaration = renderer.match(
   /^  let initialUsageLimitScanPending\s*=[\s\S]*?;\r?$/m,
 )?.[0];
+const initialScanPromiseDeclaration = renderer.match(
+  /^  let initialUsageLimitScanPromise\s*=\s*null;\r?$/m,
+)?.[0];
 const initialScanFunctionStart = renderer.indexOf(
   "  const scanInitialUsageLimitIfReady = () => {",
 );
@@ -45,13 +48,14 @@ const initialScanFunctionEnd = renderer.indexOf(
 );
 if (
   !initialScanDeclaration ||
+  !initialScanPromiseDeclaration ||
   initialScanFunctionStart < 0 ||
   initialScanFunctionEnd < 0
 )
   throw new Error(
     "The production initial usage-limit scan could not be located",
   );
-const initialUsageLimitScan = `${initialScanDeclaration}\n${renderer.slice(
+const initialUsageLimitScan = `${initialScanDeclaration}\n${initialScanPromiseDeclaration}\n${renderer.slice(
   initialScanFunctionStart,
   initialScanFunctionEnd + "\n  };".length,
 )}`;
@@ -258,7 +262,7 @@ describe("Codex Desktop scope ownership and production heartbeat", () => {
   afterEach(() => vi.useRealTimers());
 
   it("retains the production initial scan until a verified local client is ready and collects only once", async () => {
-    const collect = vi.fn(async () => null);
+    const collect = vi.fn(async () => ({ complete: true, candidates: [] }));
     let localClients: unknown[] = [];
     const discoverLocalClients = vi.fn(() => localClients);
     const harness = createHarness(undefined, {
@@ -277,6 +281,39 @@ describe("Codex Desktop scope ownership and production heartbeat", () => {
       harness.api.scanInitialUsageLimitIfReady();
       expect(discoverLocalClients).toHaveBeenCalledTimes(2);
       expect(collect).toHaveBeenCalledTimes(1);
+      expect(harness.recordFailure).not.toHaveBeenCalled();
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  it("retries the initial scan after the renderer loses its native source", async () => {
+    let failFirstScan = true;
+    const collect = vi.fn(async () => {
+      if (failFirstScan) {
+        failFirstScan = false;
+        return null;
+      }
+      return { complete: true, candidates: [] };
+    });
+    const localClients = vi.fn(() => [new RequestClient("verified-local")]);
+    const harness = createHarness(undefined, {
+      observeRecovery: true,
+      localClients,
+      state: { collectCodexNativeUsageLimitCandidates: collect },
+    });
+    try {
+      harness.api.scanInitialUsageLimitIfReady();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(collect).toHaveBeenCalledTimes(1);
+
+      harness.api.scanInitialUsageLimitIfReady();
+      expect(collect).toHaveBeenCalledTimes(2);
+      await Promise.resolve();
+      await Promise.resolve();
+      harness.api.scanInitialUsageLimitIfReady();
+      expect(collect).toHaveBeenCalledTimes(2);
       expect(harness.recordFailure).not.toHaveBeenCalled();
     } finally {
       harness.dispose();

@@ -31,6 +31,22 @@ export type CodexProtocolSettingState = Omit<
   "apiFormat"
 >;
 
+export function isDeepSeekResponsesEndpoint(
+  apiFormat: CodexApiFormat,
+  baseUrl?: string,
+): boolean {
+  if (apiFormat !== "openai_responses" || !baseUrl) return false;
+  try {
+    const url = new URL(baseUrl);
+    return (
+      (url.protocol === "https:" || url.protocol === "http:") &&
+      url.hostname === "api.deepseek.com"
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function readCodexProtocolSettings(
   meta: ProviderMeta | undefined,
   apiFormat: CodexApiFormat,
@@ -66,6 +82,7 @@ export function readCodexProtocolSettings(
 export function buildCodexProtocolMeta(
   current: ProviderMeta | undefined,
   settings: CodexManualProtocolSettings,
+  baseUrl?: string,
 ): ProviderMeta {
   const {
     codexProtocolMode: _mode,
@@ -103,7 +120,9 @@ export function buildCodexProtocolMeta(
     codexHistoryReplay:
       settings.apiFormat === "openai_chat"
         ? "chat_reasoning_content"
-        : settings.historyReplay,
+        : isDeepSeekResponsesEndpoint(settings.apiFormat, baseUrl)
+          ? "responses_reasoning_text_content"
+          : settings.historyReplay,
     ...(settings.apiFormat === "openai_chat"
       ? {
           codexReasoningProjection:
@@ -185,6 +204,7 @@ export function buildCodexProtocolProbeProviderDraft(
         : {}),
     },
     input,
+    input.baseUrl,
   );
 
   return {

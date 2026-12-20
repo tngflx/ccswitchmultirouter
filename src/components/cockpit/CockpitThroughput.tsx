@@ -1,4 +1,5 @@
 import { useId, useState, type Ref } from "react";
+import type { ReactNode } from "react";
 import {
   CircleAlert,
   CircleHelp,
@@ -25,6 +26,7 @@ import type {
   RequestHealthThroughputMetrics,
   RequestHealthThroughputWindow,
   ThroughputMinutes,
+  RequestHealthAgentScope,
 } from "@/types/proxy";
 
 const MINUTE_MS = 60 * 1000;
@@ -33,6 +35,17 @@ const THROUGHPUT_WINDOWS = [1, 60] as const;
 // Every cause has a translated title, an icon, and a distinct surface. The
 // text always carries the meaning; color is only a secondary cue.
 const CAUSE_VISUALS = {
+  local_queue: {
+    icon: Clock,
+    surface:
+      "border-orange-500/30 bg-orange-500/10 text-orange-800 dark:text-orange-300",
+    title: "requestHealthThroughput.localQueueCause",
+  },
+  protocol_mismatch: {
+    icon: CircleX,
+    surface: "border-red-500/25 bg-red-500/10 text-red-800 dark:text-red-300",
+    title: "requestHealthThroughput.protocolMismatchCause",
+  },
   rate_limit: {
     icon: CircleAlert,
     surface:
@@ -78,6 +91,9 @@ interface CockpitThroughputProps {
   metrics?: RequestHealthThroughputMetrics | null;
   throughputMinutes?: ThroughputMinutes;
   onThroughputMinutesChange?: (minutes: ThroughputMinutes) => void;
+  agentScope?: RequestHealthAgentScope;
+  onAgentScopeChange?: (scope: RequestHealthAgentScope) => void;
+  children?: ReactNode;
   refreshing?: boolean;
   capturedAt: string;
   overviewFresh: boolean;
@@ -154,13 +170,23 @@ function SlowdownCause({
     rate: number.format(current?.rateLimited ?? 0),
     gateway: number.format(current?.upstreamUnavailable ?? 0),
     interrupted: number.format(current?.streamInterrupted ?? 0),
+    localQueue: number.format(current?.localQueue ?? 0),
+    protocolMismatch: number.format(current?.protocolMismatch ?? 0),
   };
   const baselineCounts = {
     rate: number.format(baseline?.rateLimited ?? 0),
     gateway: number.format(baseline?.upstreamUnavailable ?? 0),
     interrupted: number.format(baseline?.streamInterrupted ?? 0),
+    localQueue: number.format(baseline?.localQueue ?? 0),
+    protocolMismatch: number.format(baseline?.protocolMismatch ?? 0),
   };
   const hints: Record<ThroughputCause, string> = {
+    local_queue: t("requestHealthThroughput.localQueueHint", {
+      count: currentCounts.localQueue,
+    }),
+    protocol_mismatch: t("requestHealthThroughput.protocolMismatchHint", {
+      count: currentCounts.protocolMismatch,
+    }),
     rate_limit: t("requestHealthThroughput.rateLimitHint", {
       count: currentCounts.rate,
     }),
@@ -188,13 +214,21 @@ function SlowdownCause({
           <p className="font-semibold">{t(title)}</p>
           <p>{hints[cause]}</p>
           {throughputSignalTotal(current) > 0 && (
-            <p>{t("requestHealthThroughput.signalCounts", currentCounts)}</p>
+            <p>
+              {t("requestHealthThroughput.signalCounts", {
+                rate: currentCounts.rate,
+                gateway: currentCounts.gateway,
+                interrupted: currentCounts.interrupted,
+              })}
+            </p>
           )}
           {throughputSignalTotal(baseline) > 0 && (
             <p>
               {t("requestHealthThroughput.signalBaseline", {
                 hours: metrics.baselineHours,
-                ...baselineCounts,
+                rate: baselineCounts.rate,
+                gateway: baselineCounts.gateway,
+                interrupted: baselineCounts.interrupted,
               })}
             </p>
           )}
@@ -334,7 +368,12 @@ function OutputRateChart({
   const unavailable = t("cockpitDashboard.metricUnavailable");
   const maximumRate =
     Math.max(
-      ...windows.map(({ readings }) => readings.outputTokensPerSecondP50 ?? 0),
+      ...windows.map(
+        ({ readings }) =>
+          readings.outputTokensPerSecondMax ??
+          readings.outputTokensPerSecondP50 ??
+          0,
+      ),
     ) || 1;
 
   return (
@@ -344,20 +383,24 @@ function OutputRateChart({
       tabIndex={0}
       className="overflow-x-auto overscroll-x-contain rounded-md border border-border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
     >
-      <table className="w-full min-w-[18rem] table-fixed break-words text-left text-xs">
+      <table className="w-full min-w-[28rem] table-fixed break-words text-left text-xs">
         <caption className="sr-only">
           {t("requestHealthThroughput.title")}
         </caption>
         <colgroup>
-          <col className="w-1/4" />
-          <col />
           <col className="w-1/5" />
+          <col />
+          <col />
+          <col className="w-1/6" />
         </colgroup>
         <thead className="bg-muted/40 text-muted-foreground">
           <tr>
             <td />
             <th scope="col" className="px-3 py-2 font-medium">
               {t("requestHealthThroughput.medianRate")}
+            </th>
+            <th scope="col" className="px-3 py-2 font-medium">
+              {t("requestHealthThroughput.highestRate")}
             </th>
             <th scope="col" className="px-3 py-2 text-right font-medium">
               {t("requestHealthThroughput.samples")}
@@ -367,6 +410,8 @@ function OutputRateChart({
         <tbody className="divide-y divide-border/60">
           {windows.map(({ id, title, readings, relativeRate }) => {
             const rate = readings.outputTokensPerSecondP50;
+            const highestRate =
+              readings.outputTokensPerSecondMax ?? rate ?? null;
             return (
               <tr key={id} className={cn(id === "current" && "bg-primary/5")}>
                 <th scope="row" className="px-3 py-2.5 text-left font-medium">
@@ -407,6 +452,28 @@ function OutputRateChart({
                             : "bg-muted-foreground/50",
                         )}
                         style={{ width: `${(100 * rate) / maximumRate}%` }}
+                      />
+                    </div>
+                  )}
+                </td>
+                <td className="space-y-1.5 px-3 py-2.5 tabular-nums">
+                  <span className="font-medium">
+                    {highestRate === null
+                      ? unavailable
+                      : t("requestHealthThroughput.tokensPerSecond", {
+                          value: number.format(highestRate),
+                        })}
+                  </span>
+                  {highestRate !== null && (
+                    <div
+                      className="h-2.5 overflow-hidden rounded-sm bg-muted"
+                      aria-hidden
+                    >
+                      <div
+                        className="h-full rounded-sm bg-emerald-500/70"
+                        style={{
+                          width: `${(100 * highestRate) / maximumRate}%`,
+                        }}
                       />
                     </div>
                   )}
@@ -523,6 +590,9 @@ export function CockpitThroughput(props: CockpitThroughputProps) {
     metrics,
     throughputMinutes = metrics?.currentMinutes ?? 1,
     onThroughputMinutesChange,
+    agentScope = "all",
+    onAgentScopeChange,
+    children,
     refreshing,
     sectionId,
     headingRef,
@@ -640,6 +710,32 @@ export function CockpitThroughput(props: CockpitThroughputProps) {
           ))}
         </div>
       )}
+      {onAgentScopeChange && (
+        <div
+          role="group"
+          aria-label={t("cockpitDashboard.agentActivity.scope")}
+          className="flex flex-wrap gap-1.5"
+        >
+          {(
+            [
+              ["all", "cockpitDashboard.agentActivity.scopeAll"],
+              ["main", "cockpitDashboard.agentActivity.scopeMain"],
+              ["subagent", "cockpitDashboard.agentActivity.scopeSubAgent"],
+            ] as const
+          ).map(([scope, label]) => (
+            <Button
+              key={scope}
+              type="button"
+              size="sm"
+              variant={scope === agentScope ? "secondary" : "outline"}
+              aria-pressed={scope === agentScope}
+              onClick={() => onAgentScopeChange(scope)}
+            >
+              {t(label)}
+            </Button>
+          ))}
+        </div>
+      )}
       {metrics && selected && cohort ? (
         <>
           <label
@@ -750,6 +846,7 @@ export function CockpitThroughput(props: CockpitThroughputProps) {
           })}
         </p>
       )}
+      {children}
       {metrics && (
         <MeasurementDetails windows={measurements} metrics={metrics} />
       )}

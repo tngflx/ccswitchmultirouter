@@ -1,8 +1,8 @@
 import { useEffect, useId, useRef, useState } from "react";
 import {
   CheckCircle2,
+  ChevronDown,
   CircleAlert,
-  Info,
   Loader2,
   RadioTower,
   RefreshCw,
@@ -20,6 +20,7 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { Button } from "@/components/ui/button";
 import { useSettingsQuery } from "@/lib/query";
+import type { CodexBulkRecoveryCounts } from "@/types/proxy";
 import { cn } from "@/lib/utils";
 import {
   clampStreamRetryMaxAttempts,
@@ -47,11 +48,14 @@ interface CodexInterruptedHead extends CodexInterruptedChat {
 }
 
 interface CodexSessionRecoveryCount {
+  bulkRecovery?: CodexBulkRecoveryCounts;
   count: number;
   interruptedCount?: number;
   interruptedHeads?: CodexInterruptedHead[];
   openInterruptedHeads?: CodexInterruptedChat[];
   savedInterruptedHeads?: CodexInterruptedChat[];
+  savedInterruptedUnconfirmedCount?: number;
+  savedInterruptedScanInProgress?: boolean;
   savedInterruptedUnavailable?: boolean;
   unloadedFailureCount?: number;
   proxyFailureCount?: number;
@@ -61,6 +65,7 @@ interface CodexSessionRecoveryCount {
    * that finished with gaps. `unverified` indicates no current scan receipt.
    */
   scanState?: "complete" | "partial" | "incomplete" | "unverified";
+  scanError?: RecoveryScanError;
   scanVerifiedAtMs?: number;
 }
 
@@ -71,12 +76,34 @@ interface CodexSessionRecoveryResult {
   skipped: number;
   uncertain: number;
   desktopUnavailable?: number;
+  blockers?: Record<string, number>;
 }
 
-type RecoveryBatch = "usageLimit" | "interrupted";
+function getEligibleCount(recovery?: CodexBulkRecoveryCounts): number | null {
+  return recovery ? recovery.readyCount + recovery.loadableCount : null;
+}
+
+const blockerGroupByCode = new Map([
+  ["thread_active", "active"],
+  ["thread_not_loaded", "notLoaded"],
+  ["thread_load_unconfirmed", "loadUnconfirmed"],
+  ["thread_pending_work", "pendingWork"],
+  ["observation_expired", "observation"],
+  ["observation_unavailable", "observation"],
+  ["turn_changed", "changed"],
+  ["binding_changed", "changed"],
+  ["already_submitted", "alreadyHandled"],
+  ["already_settled", "alreadyHandled"],
+  ["storage_unavailable", "storage"],
+  ["owner_busy", "busy"],
+  ["scan_in_progress", "scan"],
+  ["renderer_unavailable", "desktop"],
+  ["desktop_readiness_unknown", "desktop"],
+  ["submission_uncertain", "uncertain"],
+]);
 
 const canonicalUuidPattern =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  /^(?!00000000-0000-0000-0000-000000000000$)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 function isOpenableInterruptedChat(chat: CodexInterruptedChat): boolean {
   return (
@@ -98,25 +125,37 @@ const codexSessionRecoveryCountFilter = {
 const refreshCodexRecoveryCommand = "refresh_codex_usage_limit_resume_count";
 const recoveryEvidenceStorageError =
   "Codex continuation evidence storage is unavailable";
-const interruptedResumeCommand = "resume_codex_interrupted_turns";
-const interruptedResumeVersionMismatchErrors = new Set([
-  `Command ${interruptedResumeCommand} not found`,
-  `Command "${interruptedResumeCommand}" not found`,
-  `Command '${interruptedResumeCommand}' not found`,
-  `unknown command ${interruptedResumeCommand}`,
-  `unknown command "${interruptedResumeCommand}"`,
-  `unknown command '${interruptedResumeCommand}'`,
+const bulkResumeCommand = "resume_codex_recoverable_turns";
+const bulkResumeVersionMismatchErrors = new Set([
+  `Command ${bulkResumeCommand} not found`,
+  `Command "${bulkResumeCommand}" not found`,
+  `Command '${bulkResumeCommand}' not found`,
+  `unknown command ${bulkResumeCommand}`,
+  `unknown command "${bulkResumeCommand}"`,
+  `unknown command '${bulkResumeCommand}'`,
 ]);
 
-type RecoveryRefreshFailure =
-  | "scanTimedOut"
-  | "observerStopped"
+type RecoveryScanError =
   | "observerUnavailable"
   | "desktopConnecting"
   | "desktopNotLinked"
-  | "desktopNotRunning"
+  | "desktopNotRunning";
+
+type RecoveryRefreshFailure =
+  | RecoveryScanError
+  | "scanTimedOut"
+  | "observerStopped"
   | "refreshUnsupported"
   | "failed";
+
+function isRecoveryScanError(value: unknown): value is RecoveryScanError {
+  return (
+    value === "observerUnavailable" ||
+    value === "desktopConnecting" ||
+    value === "desktopNotLinked" ||
+    value === "desktopNotRunning"
+  );
+}
 
 function recoveryErrorMessage(error: unknown): string | undefined {
   return typeof error === "string"
@@ -126,11 +165,9 @@ function recoveryErrorMessage(error: unknown): string | undefined {
       : undefined;
 }
 
-function isInterruptedResumeVersionMismatch(error: unknown): boolean {
+function isBulkResumeVersionMismatch(error: unknown): boolean {
   const message = recoveryErrorMessage(error);
-  return (
-    message !== undefined && interruptedResumeVersionMismatchErrors.has(message)
-  );
+  return message !== undefined && bulkResumeVersionMismatchErrors.has(message);
 }
 
 function getRecoveryRefreshFailure(error: unknown): RecoveryRefreshFailure {
@@ -164,6 +201,7 @@ export function CodexSessionRecoveryButton({
   const { t } = useTranslation();
   const manualGuidanceId = useId();
   const proxyFailureHelpId = useId();
+  const detailsTitleId = useId();
   const queryClient = useQueryClient();
   const activeAction = useRef<
     "resume" | "refresh" | "openProxyFailure" | "openInterruptedChat" | null
@@ -177,7 +215,7 @@ export function CodexSessionRecoveryButton({
   // redundant reads in the meantime, and retain the submitted count.
   const [pendingCount, setPendingCount] =
     useState<CodexSessionRecoveryCount | null>(null);
-  const [sendingBatch, setSendingBatch] = useState<RecoveryBatch | null>(null);
+  const [isSending, setIsSending] = useState(false);
   const [isOpeningProxyFailure, setIsOpeningProxyFailure] = useState(false);
   const [openingInterruptedChat, setOpeningInterruptedChat] =
     useState<CodexInterruptedChat | null>(null);
@@ -193,35 +231,50 @@ export function CodexSessionRecoveryButton({
     // Local IPC is available offline. The next poll can retry a failed read.
     networkMode: "always",
     retry: false,
-    refetchInterval: canPoll ? 5_000 : false,
+    refetchInterval: ({ state }) => {
+      if (!canPoll) return false;
+      return state.status === "success" &&
+        state.data?.savedInterruptedScanInProgress
+        ? 1_000
+        : 5_000;
+    },
     refetchIntervalInBackground: true,
     refetchOnMount: "always",
     refetchOnWindowFocus: canPoll,
     refetchOnReconnect: canPoll,
   });
-  const [lastSubmission, setLastSubmission] = useState<{
-    batch: RecoveryBatch;
-    result: CodexSessionRecoveryResult | "failed" | "versionMismatch";
-  } | null>(null);
+  const [lastSubmission, setLastSubmission] = useState<
+    CodexSessionRecoveryResult | "failed" | "versionMismatch" | null
+  >(null);
   const refreshFailure =
     typeof manualRefresh === "object" ? manualRefresh : null;
   const scanVerifiedAtMs = countQuery.data?.scanVerifiedAtMs;
-  const recoveredFromRefreshFailure =
+  const scanError = countQuery.data?.scanError;
+  const polledScanError =
+    countQuery.isSuccess &&
+    countQuery.data.scanState === "unverified" &&
+    isRecoveryScanError(scanError)
+      ? scanError
+      : null;
+  const supersededRefreshFailure =
     refreshFailure !== null &&
     countQuery.isSuccess &&
-    typeof scanVerifiedAtMs === "number" &&
-    scanVerifiedAtMs > refreshFailure.failedAtMs;
+    ((typeof scanVerifiedAtMs === "number" &&
+      scanVerifiedAtMs > refreshFailure.failedAtMs) ||
+      (polledScanError !== null &&
+        isRecoveryScanError(refreshFailure.reason) &&
+        countQuery.dataUpdatedAt > refreshFailure.failedAtMs));
   useEffect(() => {
-    if (recoveredFromRefreshFailure) {
+    if (supersededRefreshFailure) {
       setManualRefresh((current) =>
         current === refreshFailure ? "idle" : current,
       );
     }
-  }, [recoveredFromRefreshFailure, refreshFailure]);
+  }, [supersededRefreshFailure, refreshFailure]);
 
   if (!visible) return null;
 
-  const manualFailure = recoveredFromRefreshFailure
+  const manualFailure = supersededRefreshFailure
     ? null
     : (refreshFailure?.reason ?? null);
   const countFailure = countQuery.isError
@@ -229,22 +282,23 @@ export function CodexSessionRecoveryButton({
       ? "evidenceStorageUnavailable"
       : "countReadFailed"
     : null;
-  const recoveryFailure = countFailure ?? manualFailure;
+  const recoveryFailure = countFailure ?? manualFailure ?? polledScanError;
   const isChecking =
     isManuallyRefreshing ||
     (countQuery.isFetching && !countQuery.data && !manualFailure);
   // A failed scan does not revoke tickets verified independently by the
   // backend. Ask the current projection, not the cache from before the error.
-  // Only a new scan receipt clears the scan warning itself.
   const hasFreshChatsAfterRefreshFailure =
     refreshFailure !== null &&
     countQuery.isSuccess &&
     countQuery.dataUpdatedAt > refreshFailure.failedAtMs &&
-    (countQuery.data.count > 0 ||
+    ((countQuery.data.bulkRecovery?.detectedCount ?? 0) > 0 ||
+      countQuery.data.count > 0 ||
       (countQuery.data.interruptedCount ?? 0) > 0 ||
       (countQuery.data.interruptedHeads?.length ?? 0) > 0 ||
       (countQuery.data.openInterruptedHeads?.length ?? 0) > 0 ||
       (countQuery.data.savedInterruptedHeads?.length ?? 0) > 0 ||
+      (countQuery.data.savedInterruptedUnconfirmedCount ?? 0) > 0 ||
       countQuery.data.savedInterruptedUnavailable === true ||
       (countQuery.data.unloadedFailureCount ?? 0) > 0);
   const availableCount =
@@ -254,8 +308,14 @@ export function CodexSessionRecoveryButton({
       ? null
       : countQuery.data;
   const hasReadyChats = availableCount !== null && availableCount.count > 0;
-  const canResume = hasReadyChats && !countQuery.isFetching;
   const displayedCount = pendingCount ?? availableCount;
+  const bulkRecovery = displayedCount?.bulkRecovery;
+  const availableEligibleCount = getEligibleCount(availableCount?.bulkRecovery);
+  const eligibleCount = pendingCount
+    ? getEligibleCount(pendingCount.bulkRecovery)
+    : availableEligibleCount;
+  const hasRecoverableChats = (availableEligibleCount ?? 0) > 0;
+  const canResume = hasRecoverableChats && !countQuery.isFetching;
   const interruptedHeads = displayedCount?.interruptedHeads ?? [];
   const openInterruptedHeads = displayedCount?.openInterruptedHeads ?? [];
   const savedInterruptedHeads = displayedCount?.savedInterruptedHeads ?? [];
@@ -268,31 +328,51 @@ export function CodexSessionRecoveryButton({
       .values(),
   );
   const hasInterruptedRows = interruptedChats.length > 0;
-  const canResumeInterrupted =
-    (availableCount?.interruptedHeads?.length ?? 0) > 0 &&
-    !countQuery.isFetching;
+  const savedInterruptedUnconfirmedCount =
+    displayedCount?.savedInterruptedUnconfirmedCount ?? 0;
+  // Current backends include unconfirmed saved records in the interruption
+  // total. They are counted separately and have no verified chat to open.
   const reportedInterruptedCount = Math.max(
-    displayedCount?.interruptedCount ?? 0,
+    (displayedCount?.interruptedCount ?? 0) - savedInterruptedUnconfirmedCount,
     interruptedChats.length,
   );
+  const savedInterruptedUnavailable =
+    displayedCount?.savedInterruptedUnavailable === true;
+  const savedScanInProgress =
+    displayedCount?.savedInterruptedScanInProgress === true;
+  const allScansComplete =
+    displayedCount?.complete && !savedInterruptedUnavailable;
   const interruptedCount =
     reportedInterruptedCount > 0 ||
-    (displayedCount?.complete && displayedCount.interruptedCount !== undefined)
+    (allScansComplete &&
+      !savedScanInProgress &&
+      displayedCount.interruptedCount !== undefined)
       ? reportedInterruptedCount
       : null;
   const hasInterruptedChats = interruptedCount !== null && interruptedCount > 0;
-  const savedInterruptedUnavailable =
-    displayedCount?.savedInterruptedUnavailable === true;
   const unloadedFailureCount = displayedCount?.unloadedFailureCount ?? 0;
   const hasUnloadedFailures = unloadedFailureCount > 0;
+  const readyInterruptedHeadKeys = new Set(
+    interruptedHeads.map((head) => `${head.threadId}:${head.turnId}`),
+  );
+  const hasUnreadyOpenInterruptedHeads = openInterruptedHeads.some(
+    (head) => !readyInterruptedHeadKeys.has(`${head.threadId}:${head.turnId}`),
+  );
+  const hasUnlistedInterruptions =
+    openInterruptedHeads.length === 0 &&
+    savedInterruptedHeads.length === 0 &&
+    reportedInterruptedCount > interruptedHeads.length;
+  const hasDetectedChatsOutsideBatch =
+    !bulkRecovery || bulkRecovery.detectedCount > (eligibleCount ?? 0);
   const nativePlayHelp =
-    openInterruptedHeads.length > 0 ||
-    (reportedInterruptedCount > interruptedHeads.length &&
-      savedInterruptedHeads.length === 0)
+    hasDetectedChatsOutsideBatch &&
+    (hasUnreadyOpenInterruptedHeads || hasUnlistedInterruptions)
       ? t("streamRetry.usageLimitResume.nativePlayHelp")
       : undefined;
   const savedOnlyInterruptions =
-    interruptedHeads.length === 0 && savedInterruptedHeads.length > 0;
+    interruptedHeads.length === 0 &&
+    openInterruptedHeads.length === 0 &&
+    savedInterruptedHeads.length > 0;
   const interruptedStatusText = t(
     savedOnlyInterruptions
       ? "streamRetry.usageLimitResume.savedInterruptedStatus"
@@ -304,9 +384,10 @@ export function CodexSessionRecoveryButton({
       ? "streamRetry.usageLimitResume.savedInterruptedLabel"
       : "streamRetry.usageLimitResume.interruptedLabel",
   );
-  const openChatHelp = hasUnloadedFailures
-    ? t("streamRetry.usageLimitResume.openChatHelp")
-    : undefined;
+  const openChatHelp =
+    hasUnloadedFailures && hasDetectedChatsOutsideBatch
+      ? t("streamRetry.usageLimitResume.openChatHelp")
+      : undefined;
   const hasManualGuidance = nativePlayHelp !== undefined || hasUnloadedFailures;
   const proxyFailureCount =
     (pendingCount ?? (countQuery.isSuccess ? countQuery.data : null))
@@ -314,6 +395,7 @@ export function CodexSessionRecoveryButton({
   const hasProxyFailures = proxyFailureCount > 0;
   const proxyFailureIsPrimary =
     hasProxyFailures &&
+    !hasRecoverableChats &&
     !hasReadyChats &&
     !hasInterruptedChats &&
     !hasManualGuidance &&
@@ -321,30 +403,57 @@ export function CodexSessionRecoveryButton({
   const proxyFailureHelp = hasProxyFailures
     ? t("streamRetry.usageLimitResume.proxyFailureHelp")
     : undefined;
-  const isIncompleteEmpty =
-    displayedCount?.complete === false && displayedCount.count === 0;
+  const detectedCount = bulkRecovery?.detectedCount ?? displayedCount?.count;
   const observerUnverified =
     displayedCount?.complete === false &&
     displayedCount.scanState === "unverified";
   const scanInProgress = displayedCount?.scanState === "partial";
   const scanIncomplete = displayedCount?.scanState === "incomplete";
+  // Saved-history pagination is passive discovery. A complete native scan
+  // already has the authoritative eligible count, so it must not make the
+  // primary action look as if recovery is still waiting for detection.
+  const scanIsRunning = scanInProgress;
+  const hasBulkScanState =
+    bulkRecovery !== undefined && displayedCount?.scanState !== undefined;
+  const scanHasGaps =
+    (scanIncomplete || (hasBulkScanState && savedInterruptedUnavailable)) &&
+    !(hasBulkScanState && scanIsRunning);
+  const isIncompleteEmpty =
+    detectedCount === 0 &&
+    (hasBulkScanState
+      ? observerUnverified || scanIsRunning
+      : displayedCount?.complete === false);
+  const scanNeedsRecheck =
+    hasBulkScanState &&
+    !scanIsRunning &&
+    (observerUnverified || scanIncomplete || savedInterruptedUnavailable);
   const busy = pendingCount !== null || isChecking;
-  const lastResult =
-    lastSubmission?.result === "failed" ||
-    lastSubmission?.result === "versionMismatch"
-      ? null
-      : lastSubmission?.result;
+  const lastResult = typeof lastSubmission === "object" ? lastSubmission : null;
   const desktopUnavailable = lastResult?.desktopUnavailable ?? 0;
-  const submissionSummary = (
-    batch: RecoveryBatch,
-    result: CodexSessionRecoveryResult,
-  ) =>
-    t(
-      batch === "interrupted"
-        ? "streamRetry.usageLimitResume.interruptedResult"
-        : "streamRetry.usageLimitResume.result",
-      { ...result },
-    );
+  const blockerSummary = (blockers?: Record<string, number>) => {
+    const counts = new Map<string, number>();
+    for (const [code, value] of Object.entries(blockers ?? {})) {
+      if (!Number.isSafeInteger(value) || value <= 0) continue;
+      const group = blockerGroupByCode.get(code) ?? "unknown";
+      counts.set(group, (counts.get(group) ?? 0) + value);
+    }
+    const details = Array.from(counts, ([group, count]) =>
+      t(`streamRetry.usageLimitResume.blockers.${group}`, { count }),
+    ).join(" · ");
+    return details
+      ? t("streamRetry.usageLimitResume.blockerSummary", { details })
+      : undefined;
+  };
+  const blockerDetails = blockerSummary(lastResult?.blockers);
+  const submissionSummary = (result: CodexSessionRecoveryResult) =>
+    t("streamRetry.usageLimitResume.result", {
+      candidateCount: result.candidateCount,
+      submitted: result.submitted,
+      deferred: result.deferred,
+      skipped: result.skipped,
+      uncertain: result.uncertain,
+      desktopUnavailable: result.desktopUnavailable,
+    });
   const desktopUnavailableDetails = (count: number) =>
     t("streamRetry.usageLimitResume.desktopUnavailableDetails", { count });
 
@@ -360,7 +469,7 @@ export function CodexSessionRecoveryButton({
         : "streamRetry.usageLimitResume.checkingStatus",
     );
   } else if (recoveryFailure) {
-    label = hasReadyChats
+    label = hasRecoverableChats
       ? t("streamRetry.usageLimitResume.action")
       : t("streamRetry.usageLimitResume.unavailable");
     if (recoveryFailure === "failed") {
@@ -374,7 +483,44 @@ export function CodexSessionRecoveryButton({
         `streamRetry.usageLimitResume.errors.${recoveryFailure}.status`,
       );
     }
-  } else if (displayedCount && displayedCount.count > 0) {
+  } else if (!hasRecoverableChats && scanNeedsRecheck) {
+    label = t("streamRetry.usageLimitResume.unavailable");
+    description = t(
+      observerUnverified
+        ? "streamRetry.usageLimitResume.observerWaitingDetails"
+        : scanIncomplete
+          ? "streamRetry.usageLimitResume.incompleteZeroDetails"
+          : "streamRetry.usageLimitResume.savedInterruptedUnavailable",
+    );
+    status = t(
+      observerUnverified
+        ? "streamRetry.usageLimitResume.observerWaitingStatus"
+        : "streamRetry.usageLimitResume.scanIncomplete",
+    );
+  } else if (
+    bulkRecovery &&
+    bulkRecovery.detectedCount > 0 &&
+    bulkRecovery.readyCount === 0
+  ) {
+    label = t(
+      hasRecoverableChats
+        ? "streamRetry.usageLimitResume.action"
+        : "streamRetry.usageLimitResume.emptyAction",
+    );
+    description = t("streamRetry.usageLimitResume.description");
+    status = t(
+      allScansComplete
+        ? "streamRetry.usageLimitResume.scanComplete"
+        : observerUnverified
+          ? "streamRetry.usageLimitResume.observerWaitingStatus"
+          : scanIncomplete
+            ? "streamRetry.usageLimitResume.scanIncomplete"
+            : "streamRetry.usageLimitResume.scanPartial",
+    );
+  } else if (
+    displayedCount &&
+    (bulkRecovery?.readyCount ?? displayedCount.count) > 0
+  ) {
     label = t("streamRetry.usageLimitResume.action");
     description = t(
       displayedCount.complete || observerUnverified || scanInProgress
@@ -389,9 +535,9 @@ export function CodexSessionRecoveryButton({
           ? "scanningReadyStatus"
           : "partialStatus";
     status = t(`streamRetry.usageLimitResume.${statusKey}`, {
-      count: displayedCount.count,
+      count: bulkRecovery?.readyCount ?? displayedCount.count,
     });
-  } else if (displayedCount?.complete) {
+  } else if (displayedCount?.complete && !(hasBulkScanState && scanIsRunning)) {
     label = t("streamRetry.usageLimitResume.emptyAction");
     description = t("streamRetry.usageLimitResume.emptyDescription");
     status = t("streamRetry.usageLimitResume.emptyStatus");
@@ -408,58 +554,47 @@ export function CodexSessionRecoveryButton({
   } else {
     label = t("streamRetry.usageLimitResume.partialEmptyAction");
     description = t(
-      scanInProgress
+      scanIsRunning
         ? "streamRetry.usageLimitResume.partialZeroDetails"
         : "streamRetry.usageLimitResume.partialDescription",
     );
     status = t("streamRetry.usageLimitResume.partialEmptyStatus");
   }
 
-  const resume = async (batch: RecoveryBatch) => {
-    if (
-      activeAction.current ||
-      busy ||
-      !(batch === "interrupted" ? canResumeInterrupted : canResume)
-    )
-      return;
+  const resume = async () => {
+    if (activeAction.current || busy || !canResume) return;
 
     activeAction.current = "resume";
     setPendingCount(availableCount);
-    setSendingBatch(batch);
+    setIsSending(true);
     try {
       const result =
-        batch === "interrupted"
-          ? await invoke<CodexSessionRecoveryResult>(interruptedResumeCommand, {
-              heads: interruptedHeads,
-            })
-          : await invoke<CodexSessionRecoveryResult>(
-              "resume_codex_usage_limited_turns",
-            );
-      setLastSubmission({ batch, result });
-      const summary = submissionSummary(batch, result);
+        await invoke<CodexSessionRecoveryResult>(bulkResumeCommand);
+      setLastSubmission(result);
+      const summary = submissionSummary(result);
       const unavailableCount = result.desktopUnavailable ?? 0;
-      if (unavailableCount > 0) {
+      const details = [
+        unavailableCount > 0 && desktopUnavailableDetails(unavailableCount),
+        blockerSummary(result.blockers),
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      if (details) {
         toast.info(summary, {
-          description: desktopUnavailableDetails(unavailableCount),
+          description: details,
         });
       } else {
         toast.info(summary);
       }
     } catch (error) {
-      const versionMismatch =
-        batch === "interrupted" && isInterruptedResumeVersionMismatch(error);
-      setLastSubmission({
-        batch,
-        result: versionMismatch ? "versionMismatch" : "failed",
-      });
+      const versionMismatch = isBulkResumeVersionMismatch(error);
+      setLastSubmission(versionMismatch ? "versionMismatch" : "failed");
       if (versionMismatch) {
         toast.error(
-          t(
-            "streamRetry.usageLimitResume.errors.interruptedResumeUnsupported.status",
-          ),
+          t("streamRetry.usageLimitResume.errors.bulkResumeUnsupported.status"),
           {
             description: t(
-              "streamRetry.usageLimitResume.errors.interruptedResumeUnsupported.description",
+              "streamRetry.usageLimitResume.errors.bulkResumeUnsupported.description",
             ),
           },
         );
@@ -467,7 +602,7 @@ export function CodexSessionRecoveryButton({
         toast.error(t("streamRetry.usageLimitResume.failed"));
       }
     } finally {
-      setSendingBatch(null);
+      setIsSending(false);
       try {
         await countQuery.refetch();
       } finally {
@@ -563,25 +698,42 @@ export function CodexSessionRecoveryButton({
     }
   };
 
-  const shouldRecheck = recoveryFailure !== null && !hasReadyChats;
+  const shouldRecheck =
+    !hasRecoverableChats && (recoveryFailure !== null || scanNeedsRecheck);
   const unavailable = busy || isOpeningChat || (!shouldRecheck && !canResume);
   const showBatchAction =
     !proxyFailureIsPrimary &&
-    (hasReadyChats ||
+    (bulkRecovery !== undefined ||
+      hasReadyChats ||
       (!hasManualGuidance && !hasInterruptedRows) ||
       isChecking ||
-      sendingBatch === "usageLimit" ||
+      isSending ||
       shouldRecheck);
   const showInterruptedListButton =
-    openInterruptedHeads.length > 0 || savedInterruptedHeads.length > 0;
+    !bulkRecovery &&
+    (openInterruptedHeads.length > 0 || savedInterruptedHeads.length > 0);
+  const detailsLabel = t(
+    showInterruptedListButton
+      ? "streamRetry.usageLimitResume.interruptedListAction"
+      : "streamRetry.usageLimitResume.details",
+  );
+  const showProxyFailureInDetails =
+    bulkRecovery !== undefined && !proxyFailureIsPrimary;
   const actionDescription =
-    recoveryFailure && hasReadyChats
+    recoveryFailure && hasRecoverableChats
       ? t("streamRetry.usageLimitResume.description")
       : description;
-  const countValue = isIncompleteEmpty ? null : (displayedCount?.count ?? null);
+  const countValue = isIncompleteEmpty ? null : (detectedCount ?? null);
+  const showEligibleCount =
+    countValue !== null || (hasBulkScanState && !scanIsRunning);
   const countLabel =
     countValue !== null
-      ? t("streamRetry.usageLimitResume.countLabel", { count: countValue })
+      ? t(
+          bulkRecovery
+            ? "streamRetry.usageLimitResume.bulkCounts.detected"
+            : "streamRetry.usageLimitResume.countLabel",
+          { count: countValue },
+        )
       : isIncompleteEmpty
         ? t("streamRetry.usageLimitResume.countIncomplete")
         : recoveryFailure && !isChecking
@@ -590,11 +742,11 @@ export function CodexSessionRecoveryButton({
   const scanState =
     isChecking || recoveryFailure
       ? status
-      : displayedCount?.complete
+      : allScansComplete
         ? t("streamRetry.usageLimitResume.scanComplete")
         : observerUnverified
           ? t("streamRetry.usageLimitResume.observerWaitingScan")
-          : scanIncomplete
+          : scanHasGaps
             ? t("streamRetry.usageLimitResume.scanIncomplete")
             : t("streamRetry.usageLimitResume.scanPartial");
   const details =
@@ -602,20 +754,25 @@ export function CodexSessionRecoveryButton({
       ? description
       : observerUnverified
         ? t("streamRetry.usageLimitResume.observerWaitingDetails")
-        : isIncompleteEmpty && !scanIncomplete
-          ? t("streamRetry.usageLimitResume.partialZeroDetails")
-          : countValue === 0
-            ? t("streamRetry.usageLimitResume.zeroDetails")
-            : description;
+        : hasBulkScanState &&
+            scanIncomplete &&
+            !scanIsRunning &&
+            countValue === 0
+          ? t("streamRetry.usageLimitResume.incompleteZeroDetails")
+          : isIncompleteEmpty && (!scanIncomplete || scanIsRunning)
+            ? t("streamRetry.usageLimitResume.partialZeroDetails")
+            : countValue === 0
+              ? t("streamRetry.usageLimitResume.zeroDetails")
+              : description;
   const statusIcon =
-    sendingBatch ||
+    isSending ||
     isChecking ||
     isOpeningChat ||
     recoveryFailure === "desktopConnecting" ? (
       <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
     ) : recoveryFailure ? (
       <CircleAlert className="h-3.5 w-3.5 text-amber-500" aria-hidden="true" />
-    ) : hasReadyChats || interruptedHeads.length > 0 ? (
+    ) : bulkRecovery ? null : hasReadyChats || interruptedHeads.length > 0 ? (
       <CheckCircle2
         className="h-3.5 w-3.5 text-emerald-500"
         aria-hidden="true"
@@ -631,19 +788,46 @@ export function CodexSessionRecoveryButton({
       className="truncate"
       data-testid="codex-usage-limit-resume-status-text"
     >
-      {sendingBatch
+      {isSending
         ? t("streamRetry.usageLimitResume.sendingStatus")
         : proxyFailureIsPrimary && !recoveryFailure
           ? proxyFailureHelp
-          : interruptedHeads.length > 0 && !hasReadyChats && !recoveryFailure
-            ? t(
-                interruptedHeads.length === 1
-                  ? "streamRetry.usageLimitResume.interruptedReadyStatusOne"
-                  : "streamRetry.usageLimitResume.interruptedReadyStatus",
-                { count: interruptedHeads.length },
-              )
-            : status}
+          : bulkRecovery && (hasBulkScanState || !isIncompleteEmpty)
+            ? scanState
+            : !bulkRecovery &&
+                interruptedHeads.length > 0 &&
+                !hasReadyChats &&
+                !recoveryFailure
+              ? t(
+                  interruptedHeads.length === 1
+                    ? "streamRetry.usageLimitResume.interruptedReadyStatusOne"
+                    : "streamRetry.usageLimitResume.interruptedReadyStatus",
+                  { count: interruptedHeads.length },
+                )
+              : status}
     </span>
+  );
+  const proxyFailureAction = hasProxyFailures && (
+    <>
+      <span id={proxyFailureHelpId} hidden>
+        {proxyFailureHelp}
+      </span>
+      <Button
+        type="button"
+        size="sm"
+        variant={proxyFailureIsPrimary ? "default" : "outline"}
+        className="h-7 shrink-0 gap-1 px-2 text-xs"
+        aria-describedby={proxyFailureHelpId}
+        aria-busy={isOpeningProxyFailure}
+        disabled={busy || isOpeningChat}
+        onClick={() => void openLatestProxyFailure()}
+      >
+        {isOpeningProxyFailure && (
+          <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+        )}
+        {t("streamRetry.usageLimitResume.proxyFailureOpenAction")}
+      </Button>
+    </>
   );
   const interruptedStatus = interruptedCount !== null && (
     <span
@@ -657,57 +841,122 @@ export function CodexSessionRecoveryButton({
   return (
     <div
       data-testid="codex-usage-limit-resume-control"
-      className={cn("flex min-h-16 min-w-0 items-center gap-3 py-4", className)}
+      className={cn("flex h-full min-w-0 items-center gap-3 py-2", className)}
     >
       <div
         data-testid="codex-usage-limit-resume-status"
-        className="flex min-h-10 min-w-0 items-center gap-2 text-sm text-muted-foreground"
+        className="flex min-h-10 min-w-0 flex-1 items-center gap-2.5 text-sm text-muted-foreground"
         role="status"
         aria-live="polite"
         title={recoveryFailure && !isChecking ? description : undefined}
       >
         {statusIcon}
-        {(hasInterruptedChats || hasManualGuidance || hasProxyFailures) && (
-          <div className="shrink-0 whitespace-nowrap leading-tight">
-            {hasInterruptedChats && (
-              <div>
-                {interruptedStatus}
-                {nativePlayHelp && (
-                  <>
-                    <span aria-hidden="true"> · </span>
-                    {t("streamRetry.usageLimitResume.nativePlayAction")}
-                  </>
+        {(bulkRecovery || hasReadyChats || !hasInterruptedRows) && (
+          <div
+            className={cn(
+              "flex shrink-0 items-center gap-1.5",
+              !bulkRecovery && "flex-col gap-0.5",
+            )}
+          >
+            {bulkRecovery && (
+              <span className="text-xs text-muted-foreground">
+                {t("streamRetry.usageLimitResume.bulkCounts.detected")}
+              </span>
+            )}
+            <span
+              data-testid="codex-usage-limit-resume-count"
+              aria-label={countLabel}
+              className={cn(
+                "inline-flex h-6 min-w-6 items-center justify-center rounded-full px-1.5 text-xs font-semibold tabular-nums",
+                (bulkRecovery?.detectedCount ?? displayedCount?.count ?? 0) > 0
+                  ? "bg-primary/15 text-primary"
+                  : "bg-muted text-muted-foreground",
+              )}
+            >
+              {countValue ?? "…"}
+            </span>
+          </div>
+        )}
+        {!bulkRecovery &&
+          (hasInterruptedChats || hasManualGuidance || hasProxyFailures) && (
+            <div className="shrink-0 whitespace-nowrap leading-tight">
+              {hasInterruptedChats && (
+                <div>
+                  {interruptedStatus}
+                  {nativePlayHelp && (
+                    <>
+                      <span aria-hidden="true"> · </span>
+                      {t("streamRetry.usageLimitResume.nativePlayAction")}
+                    </>
+                  )}
+                </div>
+              )}
+              {hasUnloadedFailures && (
+                <div>
+                  <span
+                    className="tabular-nums"
+                    data-testid="codex-usage-limit-unloaded-failure-count"
+                  >
+                    {t("streamRetry.usageLimitResume.unloadedFailureStatus", {
+                      count: unloadedFailureCount,
+                    })}
+                  </span>
+                  <span aria-hidden="true"> · </span>
+                  {t("streamRetry.usageLimitResume.openChatAction")}
+                </div>
+              )}
+              {hasProxyFailures && (
+                <div className="tabular-nums">
+                  {t("streamRetry.usageLimitResume.proxyFailureStatus", {
+                    count: proxyFailureCount,
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+        <div
+          className={cn(
+            "flex min-w-0 items-center gap-2.5",
+            !bulkRecovery && "flex-col items-start gap-1",
+          )}
+          data-testid={bulkRecovery ? "codex-bulk-recovery-counts" : undefined}
+        >
+          {eligibleCount !== null &&
+            (showEligibleCount || savedInterruptedUnconfirmedCount > 0) && (
+              <div className="flex shrink-0 flex-col whitespace-nowrap text-xs tabular-nums">
+                {showEligibleCount && (
+                  <span className="font-medium text-foreground">
+                    {t("streamRetry.usageLimitResume.bulkCounts.eligible", {
+                      count: eligibleCount,
+                    })}
+                  </span>
+                )}
+                {savedInterruptedUnconfirmedCount > 0 && (
+                  <span>
+                    {t("streamRetry.usageLimitResume.bulkCounts.unconfirmed", {
+                      count: savedInterruptedUnconfirmedCount,
+                    })}
+                  </span>
                 )}
               </div>
             )}
-            {hasUnloadedFailures && (
-              <div>
-                <span
-                  className="tabular-nums"
-                  data-testid="codex-usage-limit-unloaded-failure-count"
-                >
-                  {t("streamRetry.usageLimitResume.unloadedFailureStatus", {
-                    count: unloadedFailureCount,
-                  })}
-                </span>
-                <span aria-hidden="true"> · </span>
-                {t("streamRetry.usageLimitResume.openChatAction")}
-              </div>
+          <div className="flex min-w-0 items-center gap-2 text-xs">
+            {bulkRecovery && countValue !== null && (
+              <span className="text-border" aria-hidden="true">
+                ·
+              </span>
             )}
-            {hasProxyFailures && (
-              <div className="tabular-nums">
+            {statusText}
+            {bulkRecovery && hasProxyFailures && !showProxyFailureInDetails && (
+              <span className="truncate tabular-nums">
                 {t("streamRetry.usageLimitResume.proxyFailureStatus", {
                   count: proxyFailureCount,
                 })}
-              </div>
+              </span>
             )}
           </div>
-        )}
-        {(hasInterruptedChats || hasManualGuidance || hasProxyFailures) && (
-          <span aria-hidden="true">·</span>
-        )}
-        {statusText}
-        {!hasInterruptedChats && interruptedCount !== null && (
+        </div>
+        {!bulkRecovery && !hasInterruptedChats && interruptedCount !== null && (
           <>
             <span aria-hidden="true">·</span>
             {interruptedStatus}
@@ -715,20 +964,6 @@ export function CodexSessionRecoveryButton({
         )}
       </div>
       <div className="ml-auto flex shrink-0 items-center gap-1.5">
-        {(hasReadyChats || !hasInterruptedRows) && (
-          <span
-            data-testid="codex-usage-limit-resume-count"
-            aria-label={countLabel}
-            className={cn(
-              "inline-flex h-6 min-w-6 items-center justify-center rounded-full px-1.5 text-xs font-semibold tabular-nums",
-              hasReadyChats
-                ? "bg-primary/15 text-primary"
-                : "bg-muted text-muted-foreground",
-            )}
-          >
-            {countValue ?? "…"}
-          </span>
-        )}
         {showBatchAction && (
           <span
             className="inline-flex"
@@ -741,62 +976,21 @@ export function CodexSessionRecoveryButton({
               size="sm"
               data-testid="codex-usage-limit-resume-button"
               className={cn(
-                "h-7 shrink-0 gap-1 px-2 text-xs",
-                hasReadyChats && "bg-primary text-primary-foreground shadow-sm",
+                "h-8 shrink-0 gap-1 px-2 text-xs",
+                hasRecoverableChats &&
+                  "bg-primary text-primary-foreground shadow-sm",
               )}
               title={actionDescription}
               aria-busy={busy}
               disabled={unavailable}
-              onClick={() =>
-                void (shouldRecheck ? refresh() : resume("usageLimit"))
-              }
+              onClick={() => void (shouldRecheck ? refresh() : resume())}
             >
               {busy && <Loader2 className="h-3 w-3 animate-spin" />}
               {label}
             </Button>
           </span>
         )}
-        {interruptedHeads.length > 0 && (
-          <Button
-            type="button"
-            size="sm"
-            variant={hasReadyChats ? "outline" : "default"}
-            className="h-7 shrink-0 gap-1 px-2 text-xs"
-            title={t("streamRetry.usageLimitResume.interruptedDescription", {
-              count: interruptedHeads.length,
-            })}
-            aria-busy={sendingBatch === "interrupted"}
-            disabled={busy || isOpeningChat || !canResumeInterrupted}
-            onClick={() => void resume("interrupted")}
-          >
-            {sendingBatch === "interrupted" && (
-              <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-            )}
-            {t("streamRetry.usageLimitResume.interruptedAction")}
-          </Button>
-        )}
-        {hasProxyFailures && (
-          <>
-            <span id={proxyFailureHelpId} hidden>
-              {proxyFailureHelp}
-            </span>
-            <Button
-              type="button"
-              size="sm"
-              variant={proxyFailureIsPrimary ? "default" : "outline"}
-              className="h-7 shrink-0 gap-1 px-2 text-xs"
-              aria-describedby={proxyFailureHelpId}
-              aria-busy={isOpeningProxyFailure}
-              disabled={busy || isOpeningChat}
-              onClick={() => void openLatestProxyFailure()}
-            >
-              {isOpeningProxyFailure && (
-                <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-              )}
-              {t("streamRetry.usageLimitResume.proxyFailureOpenAction")}
-            </Button>
-          </>
-        )}
+        {!showProxyFailureInDetails && proxyFailureAction}
         {hasManualGuidance && (
           <span id={manualGuidanceId} hidden>
             {nativePlayHelp} {openChatHelp}
@@ -806,59 +1000,65 @@ export function CodexSessionRecoveryButton({
           <PopoverTrigger asChild>
             <Button
               type="button"
-              variant={showInterruptedListButton ? "outline" : "ghost"}
-              size={showInterruptedListButton ? "sm" : "icon"}
-              className={
-                showInterruptedListButton ? "h-7 px-2 text-xs" : "h-7 w-7"
-              }
+              variant="ghost"
+              size="sm"
+              className="h-8 gap-1 px-2 text-xs"
               data-testid="codex-usage-limit-details-button"
-              aria-label={t(
-                showInterruptedListButton
-                  ? "streamRetry.usageLimitResume.interruptedListAction"
-                  : "streamRetry.usageLimitResume.details",
-              )}
               aria-describedby={
                 hasManualGuidance ? manualGuidanceId : undefined
               }
-              title={t(
-                showInterruptedListButton
-                  ? "streamRetry.usageLimitResume.interruptedListAction"
-                  : "streamRetry.usageLimitResume.details",
-              )}
             >
-              {showInterruptedListButton ? (
-                t("streamRetry.usageLimitResume.interruptedListAction")
-              ) : (
-                <Info className="h-3.5 w-3.5" aria-hidden="true" />
-              )}
+              {detailsLabel}
+              <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
             </Button>
           </PopoverTrigger>
-          <PopoverContent align="end" sideOffset={6} className="w-80 p-3">
+          <PopoverContent
+            align="end"
+            sideOffset={6}
+            aria-labelledby={detailsTitleId}
+            className="w-80 p-3"
+          >
             <div className="space-y-3">
               <div>
-                <div className="text-sm font-medium">
+                <h2 id={detailsTitleId} className="text-sm font-medium">
                   {t("streamRetry.usageLimitResume.detailsTitle")}
-                </div>
-                <p className="mt-1 text-xs leading-4 text-muted-foreground">
-                  {t("streamRetry.usageLimitResume.detailsDescription")}
-                </p>
-              </div>
-              <div
-                className={cn(
-                  "grid gap-2 rounded-md bg-muted/50 p-2 text-xs",
-                  (interruptedCount !== null) !== hasUnloadedFailures
-                    ? "grid-cols-3"
-                    : "grid-cols-2",
+                </h2>
+                {!bulkRecovery && (
+                  <p className="mt-1 text-xs leading-4 text-muted-foreground">
+                    {t("streamRetry.usageLimitResume.detailsDescription")}
+                  </p>
                 )}
-              >
-                <div>
-                  <div className="text-muted-foreground">
-                    {t("streamRetry.usageLimitResume.readyLabel")}
+              </div>
+              <div className="grid grid-cols-2 gap-2 rounded-md bg-muted/50 p-2.5 text-xs">
+                {bulkRecovery ? (
+                  <>
+                    <div>
+                      <div className="text-muted-foreground">
+                        {t("streamRetry.usageLimitResume.bulkCounts.ready")}
+                      </div>
+                      <div className="font-semibold tabular-nums">
+                        {bulkRecovery.readyCount}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-muted-foreground">
+                        {t("streamRetry.usageLimitResume.bulkCounts.loadable")}
+                      </div>
+                      <div className="font-semibold tabular-nums">
+                        {bulkRecovery.loadableCount}
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <div>
+                    <div className="text-muted-foreground">
+                      {t("streamRetry.usageLimitResume.readyLabel")}
+                    </div>
+                    <div className="font-semibold tabular-nums">
+                      {countValue ?? "—"}
+                    </div>
                   </div>
-                  <div className="font-semibold tabular-nums">
-                    {countValue ?? "—"}
-                  </div>
-                </div>
+                )}
                 {interruptedCount !== null && (
                   <div>
                     <div className="text-muted-foreground">
@@ -886,9 +1086,19 @@ export function CodexSessionRecoveryButton({
                   <div className="font-medium">{scanState}</div>
                 </div>
               </div>
-              <p className="text-[11px] leading-4 text-muted-foreground">
-                {details}
-              </p>
+              {(!bulkRecovery ||
+                recoveryFailure ||
+                !allScansComplete ||
+                countValue === 0) && (
+                <p className="text-[11px] leading-4 text-muted-foreground">
+                  {details}
+                </p>
+              )}
+              {bulkRecovery && (
+                <p className="text-xs leading-4">
+                  {t("streamRetry.usageLimitResume.bulkCounts.help")}
+                </p>
+              )}
               {nativePlayHelp && (
                 <p className="text-xs leading-4">{nativePlayHelp}</p>
               )}
@@ -946,8 +1156,26 @@ export function CodexSessionRecoveryButton({
                   )}
                 </p>
               )}
+              {savedInterruptedUnconfirmedCount > 0 && (
+                <p className="text-xs leading-4">
+                  {t(
+                    "streamRetry.usageLimitResume.savedInterruptedUnconfirmed",
+                    { count: savedInterruptedUnconfirmedCount },
+                  )}
+                </p>
+              )}
               {proxyFailureHelp && (
-                <p className="text-xs leading-4">{proxyFailureHelp}</p>
+                <div className="space-y-2 text-xs leading-4">
+                  {showProxyFailureInDetails && (
+                    <p className="font-medium">
+                      {t("streamRetry.usageLimitResume.proxyFailureStatus", {
+                        count: proxyFailureCount,
+                      })}
+                    </p>
+                  )}
+                  <p>{proxyFailureHelp}</p>
+                  {showProxyFailureInDetails && proxyFailureAction}
+                </div>
               )}
               {!manualScanSupported && (
                 <p className="text-[11px] leading-4 text-muted-foreground">
@@ -959,29 +1187,23 @@ export function CodexSessionRecoveryButton({
               {lastSubmission !== null && (
                 <div className="space-y-1 border-t pt-2 text-xs leading-4">
                   <p className="font-medium">
-                    {lastSubmission.result === "failed"
+                    {lastSubmission === "failed"
                       ? t("streamRetry.usageLimitResume.failed")
-                      : lastSubmission.result === "versionMismatch"
+                      : lastSubmission === "versionMismatch"
                         ? t(
-                            "streamRetry.usageLimitResume.errors.interruptedResumeUnsupported.description",
+                            "streamRetry.usageLimitResume.errors.bulkResumeUnsupported.description",
                           )
-                        : submissionSummary(
-                            lastSubmission.batch,
-                            lastSubmission.result,
-                          )}
+                        : submissionSummary(lastSubmission)}
                   </p>
                   {desktopUnavailable > 0 && (
                     <>
                       <p>{desktopUnavailableDetails(desktopUnavailable)}</p>
-                      {lastSubmission.batch === "usageLimit" && (
-                        <p className="text-muted-foreground">
-                          {t(
-                            "streamRetry.usageLimitResume.desktopReconnectHelp",
-                          )}
-                        </p>
-                      )}
+                      <p className="text-muted-foreground">
+                        {t("streamRetry.usageLimitResume.desktopReconnectHelp")}
+                      </p>
                     </>
                   )}
+                  {blockerDetails && <p>{blockerDetails}</p>}
                 </div>
               )}
             </div>

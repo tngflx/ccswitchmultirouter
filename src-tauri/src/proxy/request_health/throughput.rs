@@ -1,8 +1,8 @@
 //! Output-rate estimates from the durable proxy request log.
 
+use super::{logged_codex_agent_role, provider_display_name, safe_label, RequestHealthAgentScope};
 use crate::app_config::AppType;
 use crate::provider::{Provider, ProviderMeta};
-use crate::proxy::codex_error_capture::redact;
 use crate::services::sql_helpers::fresh_input_sql;
 use rusqlite::{params, Connection, OptionalExtension, Statement};
 use serde::Serialize;
@@ -24,12 +24,11 @@ const MINIMUM_OUTPUT_DURATION_MS: i64 = 100;
 
 /// Decode window used by token/sec estimates.
 ///
-/// `measured_ms` is first-upstream-byte to stream end; it still includes
-/// queueing and retry silence before real content. `first_event_ms` now marks
-/// the first content-bearing frame, so subtracting it yields the actual
-/// generation window. `duration_ms` remains persisted as the separate total
-/// stream window. Rows predating `duration_ms` fall back to the old
-/// `latency - first_event` approximation.
+/// `first_event_ms` and `latency_ms` share the request-start origin. When the
+/// first content timing is available, subtracting it from latency gives the
+/// content-to-end generation window. `measured_ms` is the first-upstream-byte
+/// to stream-end window and is only a fallback for rows without first-content
+/// timing, since it has a different clock origin.
 pub(super) fn decode_window_ms(
     latency_ms: i64,
     first_event_ms: Option<i64>,
@@ -37,22 +36,25 @@ pub(super) fn decode_window_ms(
 ) -> Option<i64> {
     if let Some(measured) = measured_ms {
         // An explicitly recorded but invalid window is evidence of a bad row,
-        // not a reason to fall back to the older approximation.
-        if measured <= 0 {
+        // even when request-relative first-content timing is also present.
+        if measured < MINIMUM_OUTPUT_DURATION_MS {
             return None;
         }
-        if let Some(first) = first_event_ms.filter(|value| *value >= 0) {
-            if measured > first {
-                return Some(measured - first);
-            }
+    }
+    if let Some(first) = first_event_ms {
+        if first < 0 {
+            return None;
         }
-        return Some(measured);
+        let generation = latency_ms.saturating_sub(first);
+        if generation <= 0 {
+            return None;
+        }
+        return Some(generation);
     }
-    let first = first_event_ms?;
-    if first < 0 {
-        return None;
-    }
-    Some(latency_ms.saturating_sub(first))
+
+    // Rows recorded before request-relative first-content timing was added can
+    // still use the first-byte-to-end measurement.
+    measured_ms.filter(|value| *value > 0)
 }
 
 // Filter eligibility after taking the newest indexed rows in each window. A
@@ -67,7 +69,9 @@ fn window_sql() -> String {
                 AND l.usage_unavailable = 0
                 AND l.error_message IS NULL,
             l.app_type, l.provider_id, l.model, {}, l.output_tokens, l.latency_ms, l.first_token_ms,
-            l.duration_ms, l.status_code, l.error_message
+            l.duration_ms, l.status_code, l.error_message,
+            l.failure_source, l.failure_code, l.codex_effort_telemetry,
+            COALESCE(l.data_source, 'proxy') = 'proxy'
         FROM proxy_request_logs l
         WHERE l.created_at >= ?1 AND l.created_at < ?2
         ORDER BY l.created_at DESC, l.rowid DESC
@@ -130,6 +134,7 @@ struct Scope {
 struct ThroughputWindow {
     sample_count: usize,
     output_tokens_per_second_p50: Option<f64>,
+    output_tokens_per_second_max: Option<f64>,
     ttft_p50_ms: Option<f64>,
     ttft_p95_ms: Option<i64>,
     input_tokens_p50: Option<f64>,
@@ -143,6 +148,8 @@ struct ThroughputSignals {
     rate_limited: usize,
     upstream_unavailable: usize,
     stream_interrupted: usize,
+    local_queue: usize,
+    protocol_mismatch: usize,
 }
 
 impl ThroughputSignals {
@@ -156,6 +163,8 @@ impl AddAssign for ThroughputSignals {
         self.rate_limited += other.rate_limited;
         self.upstream_unavailable += other.upstream_unavailable;
         self.stream_interrupted += other.stream_interrupted;
+        self.local_queue += other.local_queue;
+        self.protocol_mismatch += other.protocol_mismatch;
     }
 }
 
@@ -197,10 +206,20 @@ struct Sample {
     input_tokens: Option<i64>,
 }
 
-pub(super) fn snapshot(
+#[cfg(test)]
+fn snapshot(
     conn: &Connection,
     now: i64,
     current_minutes: u16,
+) -> rusqlite::Result<ThroughputSnapshot> {
+    snapshot_for_scope(conn, now, current_minutes, RequestHealthAgentScope::All)
+}
+
+pub(super) fn snapshot_for_scope(
+    conn: &Connection,
+    now: i64,
+    current_minutes: u16,
+    agent_scope: RequestHealthAgentScope,
 ) -> rusqlite::Result<ThroughputSnapshot> {
     let sql = window_sql();
     let mut statement = conn.prepare_cached(&sql)?;
@@ -213,6 +232,7 @@ pub(super) fn snapshot(
         now.saturating_add(1),
         SCAN_LIMIT,
         &mut current_signals,
+        agent_scope,
         |key, sample, row_index| {
             current_samples
                 .entry(key)
@@ -236,6 +256,7 @@ pub(super) fn snapshot(
         1,
         &selected_cohorts,
         &mut baseline_signals,
+        agent_scope,
     )?;
     // The weekly baseline shares the same row budget; its signals are not shown
     // but must stay in the same bounded pass so no extra history scan is added.
@@ -246,6 +267,7 @@ pub(super) fn snapshot(
         WEEK_DAYS,
         &selected_cohorts,
         &mut week_signals,
+        agent_scope,
     )?;
     let mut cohorts = Vec::with_capacity(selected_cohorts.len());
     for (key, (_, samples)) in selected_cohorts {
@@ -290,6 +312,7 @@ fn scan_baseline(
     days: usize,
     cohorts: &[(CohortKey, (usize, Vec<Sample>))],
     signals: &mut HashMap<CohortKey, ThroughputSignals>,
+    agent_scope: RequestHealthAgentScope,
 ) -> rusqlite::Result<(WindowCoverage, HashMap<CohortKey, Vec<Sample>>)> {
     let mut samples: HashMap<_, Vec<Sample>> = cohorts
         .iter()
@@ -303,12 +326,19 @@ fn scan_baseline(
     for day in 0..days {
         let start = end.saturating_sub(BASELINE_HOURS * SECONDS_PER_HOUR);
         let limit = SCAN_LIMIT / days + usize::from(day < SCAN_LIMIT % days);
-        let daily_coverage =
-            scan_window(statement, start, end, limit, signals, |key, sample, _| {
+        let daily_coverage = scan_window(
+            statement,
+            start,
+            end,
+            limit,
+            signals,
+            agent_scope,
+            |key, sample, _| {
                 if let Some(cohort_samples) = samples.get_mut(&key) {
                     cohort_samples.push(sample);
                 }
-            })?;
+            },
+        )?;
         coverage.scanned_rows += daily_coverage.scanned_rows;
         coverage.sample_capped |= daily_coverage.sample_capped;
         end = start;
@@ -322,6 +352,7 @@ fn scan_window(
     end: i64,
     limit: usize,
     signals: &mut HashMap<CohortKey, ThroughputSignals>,
+    agent_scope: RequestHealthAgentScope,
     mut record_sample: impl FnMut(CohortKey, Sample, usize),
 ) -> rusqlite::Result<WindowCoverage> {
     let mut rows = statement.query(params![start, end, limit + 1])?;
@@ -332,6 +363,9 @@ fn scan_window(
             break;
         }
         coverage.scanned_rows += 1;
+        if !row.get::<_, bool>(14)? || !matches_agent_scope(row, agent_scope)? {
+            continue;
+        }
         // Count rejections from the same bounded rows as the speed samples.
         // No second query and no raw error text leaves this function.
         accumulate_signals(row, signals)?;
@@ -342,26 +376,46 @@ fn scan_window(
     Ok(coverage)
 }
 
+fn matches_agent_scope(
+    row: &rusqlite::Row<'_>,
+    agent_scope: RequestHealthAgentScope,
+) -> rusqlite::Result<bool> {
+    let expected = match agent_scope {
+        RequestHealthAgentScope::All => return Ok(true),
+        RequestHealthAgentScope::Main => false,
+        RequestHealthAgentScope::Subagent => true,
+    };
+    if row.get_ref(1)?.as_str().ok() != Some("codex") {
+        return Ok(false);
+    }
+    Ok(logged_codex_agent_role(row.get_ref(13)?.as_str().ok()) == Some(expected))
+}
+
 fn accumulate_signals(
     row: &rusqlite::Row<'_>,
     signals: &mut HashMap<CohortKey, ThroughputSignals>,
 ) -> rusqlite::Result<()> {
     let status_code: i64 = row.get(9)?;
     let mut observed = ThroughputSignals::default();
-    match status_code {
-        429 => observed.rate_limited += 1,
-        403 => {
-            // A bare 403 can be an auth failure. Only usage/quota wording is
-            // evidence of a limit; the message itself is never serialized.
-            let message: Option<String> = row.get(10)?;
-            let lower = message.unwrap_or_default().to_ascii_lowercase();
-            if lower.contains("limit") || lower.contains("quota") {
-                observed.rate_limited += 1;
+    let failure_code: Option<String> = row.get(12)?;
+    match failure_code.as_deref() {
+        Some("cc_switch_admission_queue_timeout") => observed.local_queue += 1,
+        Some("account_protocol_mismatch") => observed.protocol_mismatch += 1,
+        _ => match status_code {
+            429 => observed.rate_limited += 1,
+            403 => {
+                // A bare 403 can be an auth failure. Only usage/quota wording is
+                // evidence of a limit; the message itself is never serialized.
+                let message: Option<String> = row.get(10)?;
+                let lower = message.unwrap_or_default().to_ascii_lowercase();
+                if lower.contains("limit") || lower.contains("quota") {
+                    observed.rate_limited += 1;
+                }
             }
-        }
-        502..=504 => observed.upstream_unavailable += 1,
-        424 => observed.stream_interrupted += 1,
-        _ => {}
+            502..=504 => observed.upstream_unavailable += 1,
+            424 => observed.stream_interrupted += 1,
+            _ => {}
+        },
     }
     if observed.is_empty() {
         return Ok(());
@@ -385,7 +439,7 @@ fn sample_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<(CohortKe
     if !row.get::<_, bool>(0)? {
         return Ok(None);
     }
-    let ttft_ms = row.get::<_, Option<i64>>(7)?.filter(|value| *value >= 0);
+    let ttft_ms = row.get::<_, Option<i64>>(7)?;
     let output_tokens: i64 = row.get(5)?;
     let Some(duration_ms) = decode_window_ms(row.get(6)?, ttft_ms, row.get::<_, Option<i64>>(8)?)
     else {
@@ -444,6 +498,7 @@ fn summarize(samples: &[Sample]) -> ThroughputWindow {
     ThroughputWindow {
         sample_count: samples.len(),
         output_tokens_per_second_p50: median(&output_rates, |value| value),
+        output_tokens_per_second_max: output_rates.last().copied(),
         ttft_p50_ms: median(&ttft_values, |value| value as f64),
         ttft_p95_ms: (ttft_values.len() * 95)
             .div_ceil(100)
@@ -491,17 +546,7 @@ fn compare(
 }
 
 fn scope(conn: &Connection, key: CohortKey) -> rusqlite::Result<Scope> {
-    let provider_name = conn
-        .query_row(
-            "SELECT name FROM providers WHERE id = ?1 AND app_type = ?2",
-            params![&key.provider_id, key.app_type.as_str()],
-            |row| {
-                let value = row.get_ref(0)?.as_str().ok().unwrap_or_default().trim();
-                Ok(safe_label(value, false))
-            },
-        )
-        .optional()?
-        .flatten();
+    let provider_name = provider_display_name(conn, &key.provider_id, &key.app_type)?;
     let open_ai_official = if key.app_type == AppType::Codex {
         conn.query_row(
             "SELECT name, settings_config, category, meta
@@ -541,22 +586,6 @@ fn scope(conn: &Connection, key: CohortKey) -> rusqlite::Result<Scope> {
         provider_name,
         model: safe_label(&key.model, true),
     })
-}
-
-fn safe_label(value: &str, identifier: bool) -> Option<String> {
-    const MAX_LABEL_BYTES: usize = 128;
-    if value.is_empty()
-        || value.len() > MAX_LABEL_BYTES
-        || value.chars().any(char::is_control)
-        || (identifier
-            && !value.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'/' | b':')
-            }))
-    {
-        return None;
-    }
-    let redacted = redact(value, MAX_LABEL_BYTES);
-    (redacted == value).then_some(redacted)
 }
 
 #[cfg(test)]
@@ -646,28 +675,6 @@ mod tests {
     }
 
     #[test]
-    fn throughput_uses_content_to_end_from_the_measured_stream_window() {
-        let db = Database::memory().unwrap();
-        let conn = db.conn.lock().unwrap();
-        insert(
-            &conn,
-            NOW,
-            Log {
-                // First byte at 0ms, first content at 250ms, stream ends at
-                // 500ms: only the 250ms content window is generation time.
-                duration_ms: Some(500),
-                ..Log::default()
-            },
-        );
-        insert(&conn, NOW, Log::default());
-        let snapshot = snapshot(&conn, NOW, 60).unwrap();
-        let cohort = &snapshot.cohorts[0];
-        assert_eq!(cohort.current.sample_count, 2);
-        // 60 tokens / 0.25s = 240 tok/s and 60 tokens / 1.0s = 60 tok/s.
-        assert_eq!(cohort.current.output_tokens_per_second_p50, Some(150.0));
-    }
-
-    #[test]
     fn throughput_does_not_charge_pre_content_stall_to_generation_speed() {
         let db = Database::memory().unwrap();
         let conn = db.conn.lock().unwrap();
@@ -676,6 +683,9 @@ mod tests {
             NOW,
             Log {
                 output_tokens: 270,
+                // Request-relative first content at 228s and request end at
+                // 260s gives a 32s generation window. duration_ms starts at
+                // the first upstream byte, so it has a different origin.
                 latency_ms: 260_000,
                 first_event_ms: Some(228_000),
                 duration_ms: Some(237_000),
@@ -684,9 +694,9 @@ mod tests {
         );
         let snapshot = snapshot(&conn, NOW, 60).unwrap();
         let cohort = &snapshot.cohorts[0];
-        // 237s total stream, 228s of it before first content. Only the
-        // remaining 9s is generation: 270/9 = 30 tok/s, not 270/237 = 1.14.
-        assert_eq!(cohort.current.output_tokens_per_second_p50, Some(30.0));
+        // 270 tokens / 32s = 8.4375 tok/s.
+        assert_eq!(cohort.current.output_tokens_per_second_p50, Some(8.4375));
+        assert_eq!(cohort.current.output_tokens_per_second_max, Some(8.4375));
     }
 
     #[test]
@@ -766,10 +776,13 @@ mod tests {
         let cohort = &snapshot.cohorts[0];
         assert_eq!(cohort.current.sample_count, 2);
         assert_eq!(cohort.current.output_tokens_per_second_p50, Some(50.0));
+        assert_eq!(cohort.current.output_tokens_per_second_max, Some(60.0));
         assert_eq!(cohort.baseline.sample_count, 2);
         assert_eq!(cohort.baseline.output_tokens_per_second_p50, Some(90.0));
+        assert_eq!(cohort.baseline.output_tokens_per_second_max, Some(100.0));
         assert_eq!(cohort.week.sample_count, 4);
         assert_eq!(cohort.week.output_tokens_per_second_p50, Some(60.0));
+        assert_eq!(cohort.week.output_tokens_per_second_max, Some(100.0));
         assert_eq!(cohort.comparison.status, ComparisonStatus::InsufficientData);
         assert_eq!(cohort.comparison.baseline_ratio, None);
         assert_eq!(cohort.comparison.week_ratio, None);
@@ -854,11 +867,42 @@ mod tests {
         let cohort = &snapshot.cohorts[0];
         assert_eq!(cohort.current.sample_count, 1);
         assert_eq!(cohort.current.output_tokens_per_second_p50, Some(80.0));
+        assert_eq!(cohort.current.output_tokens_per_second_max, Some(80.0));
         assert_eq!(cohort.current.ttft_p50_ms, Some(0.0));
         assert_eq!(cohort.current.input_tokens_p50, None);
         assert_eq!(cohort.week.sample_count, 0);
         assert_eq!(cohort.baseline.sample_count, 0);
+        assert_eq!(cohort.week.output_tokens_per_second_max, None);
+        assert_eq!(cohort.baseline.output_tokens_per_second_max, None);
         assert_eq!(snapshot.cohorts.len(), 1);
+    }
+
+    #[test]
+    fn throughput_separates_local_queue_and_account_mismatch_from_upstream_limits() {
+        let db = Database::memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+        insert(&conn, NOW, Log::default());
+        for (status, source, code) in [
+            (429, "proxy", "cc_switch_admission_queue_timeout"),
+            (502, "upstream_sse", "account_protocol_mismatch"),
+        ] {
+            insert(
+                &conn,
+                NOW,
+                Log {
+                    status,
+                    ..Log::default()
+                },
+            );
+            conn.execute(
+                "UPDATE proxy_request_logs SET failure_source = ?1, failure_code = ?2 WHERE status_code = ?3",
+                params![source, code, status],
+            ).unwrap();
+        }
+        let snapshot = snapshot(&conn, NOW, 60).unwrap();
+        let signals = snapshot.cohorts[0].signals.current;
+        assert_eq!((signals.rate_limited, signals.upstream_unavailable), (0, 0));
+        assert_eq!((signals.local_queue, signals.protocol_mismatch), (1, 1));
     }
 
     #[test]
@@ -940,6 +984,8 @@ mod tests {
                 rate_limited: 2,
                 upstream_unavailable: 2,
                 stream_interrupted: 1,
+                local_queue: 0,
+                protocol_mismatch: 0,
             }
         );
         assert_eq!(
@@ -948,11 +994,14 @@ mod tests {
                 rate_limited: 1,
                 upstream_unavailable: 1,
                 stream_interrupted: 0,
+                local_queue: 0,
+                protocol_mismatch: 0,
             }
         );
         let serialized = serde_json::to_string(&snapshot).unwrap();
         assert!(!serialized.contains("daily usage limit"));
         assert!(!serialized.contains("invalid api key"));
+        assert!(serialized.contains("outputTokensPerSecondMax"));
     }
 
     #[test]
@@ -1005,6 +1054,7 @@ mod tests {
                 &conn,
                 NOW,
                 Log {
+                    first_event_ms: Some(250),
                     duration_ms: Some(duration_ms),
                     ..Log::default()
                 },
@@ -1023,11 +1073,13 @@ mod tests {
         let current = &measured.cohorts[0].current;
         assert_eq!(current.sample_count, 1);
         assert_eq!(current.output_tokens_per_second_p50, Some(120.0));
+        assert_eq!(current.output_tokens_per_second_max, Some(120.0));
         assert_eq!(current.ttft_p50_ms, None);
         assert_eq!(current.ttft_p95_ms, None);
 
         for log in [
             Log {
+                latency_ms: 500,
                 duration_ms: Some(100),
                 first_event_ms: Some(0),
                 ..Log::default()
@@ -1044,6 +1096,7 @@ mod tests {
         let current = &mixed.cohorts[0].current;
         assert_eq!(current.sample_count, 3);
         assert_eq!(current.output_tokens_per_second_p50, Some(120.0));
+        assert_eq!(current.output_tokens_per_second_max, Some(120.0));
         assert_eq!(current.ttft_p50_ms, Some(125.0));
         assert_eq!(current.ttft_p95_ms, Some(250));
     }

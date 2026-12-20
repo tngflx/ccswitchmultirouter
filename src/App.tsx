@@ -29,6 +29,7 @@ import {
   Cpu,
   LayoutDashboard,
   Network,
+  Power,
   Route as RouteIcon,
   Loader2,
   RefreshCw,
@@ -170,6 +171,7 @@ import {
   CockpitDashboardPage,
   type CockpitDashboardSection,
 } from "@/components/cockpit/CockpitDashboardPage";
+import { CodexShutdownPage } from "@/components/codex/CodexShutdownPage";
 import { CodexUsagePage } from "@/components/codex/CodexUsagePage";
 import { CodexMultiRouterWizard } from "@/components/codex/CodexMultiRouterWizard";
 import { CodexConfigConsistencyDialog } from "@/components/codex/CodexConfigConsistencyDialog";
@@ -192,6 +194,7 @@ type View =
   | "hermesMemory"
   | "codexRouter"
   | "cockpitDashboard"
+  | "codexShutdown"
   | "codexUsage"
   | "openaiApi";
 
@@ -203,7 +206,7 @@ interface SyncStatusUpdatedPayload {
 
 const DEFAULT_DRAG_BAR_HEIGHT = isWindows() || isLinux() ? 0 : 28; // px
 const HEADER_HEIGHT = 64; // px
-const CODEX_RECOVERY_ROW_HEIGHT = 56; // px
+const CODEX_RECOVERY_ROW_HEIGHT = 72; // px
 const WIZARD_CHILD_PANEL_Z_INDEX_CLASS = "z-[140]";
 
 const STORAGE_KEY = "cc-switch-last-app";
@@ -233,6 +236,7 @@ const VALID_VIEWS: View[] = [
   "hermesMemory",
   "codexRouter",
   "cockpitDashboard",
+  "codexShutdown",
   "codexUsage",
   "openaiApi",
 ];
@@ -400,7 +404,9 @@ function App() {
   const [initialCockpitSection, setInitialCockpitSection] =
     useState<CockpitDashboardSection>();
   const isMainPage =
-    currentView === "cockpitDashboard" || currentView === "providers";
+    currentView === "cockpitDashboard" ||
+    currentView === "providers" ||
+    currentView === "codexShutdown";
   const [skillsDiscoverySource, setSkillsDiscoverySource] =
     useState<SkillsPageSource>("repos");
   const [settingsDefaultTab, setSettingsDefaultTab] =
@@ -1618,6 +1624,8 @@ function App() {
         }
         case "codexUsage":
           return <CodexUsagePage />;
+        case "codexShutdown":
+          return <CodexShutdownPage />;
         case "skills":
           return (
             <UnifiedSkillsPanel
@@ -1683,8 +1691,8 @@ function App() {
           return <AgentsDefaultsPanel />;
         default:
           return (
-            <div className="px-6 flex flex-col flex-1 min-h-0 overflow-hidden">
-              <div className="flex-1 overflow-y-auto overflow-x-hidden pb-12 px-1">
+            <div className="flex min-h-0 flex-1 flex-col px-6">
+              <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-1 pb-4">
                 <AnimatePresence mode="wait">
                   <motion.div
                     key={activeApp}
@@ -1788,7 +1796,10 @@ function App() {
       <AnimatePresence mode="wait">
         <motion.div
           key={currentView}
-          className="flex-1 min-h-0"
+          className={cn(
+            "flex-1 min-h-0",
+            currentView === "providers" && "flex flex-col",
+          )}
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
@@ -1910,7 +1921,7 @@ function App() {
           >
             {currentView !== "providers" ? (
               <div className="flex items-center gap-2">
-                {currentView !== "cockpitDashboard" && (
+                {!isMainPage && (
                   <Button
                     variant="outline"
                     size="icon"
@@ -1954,6 +1965,7 @@ function App() {
                   {currentView === "codexRouter" && "Codex multi-model routing"}
                   {currentView === "cockpitDashboard" &&
                     t("cockpitDashboard.title")}
+                  {currentView === "codexShutdown" && t("codexShutdown.title")}
                   {currentView === "codexUsage" &&
                     "Codex usage and reset credits"}
                   {currentView === "openaiApi" && "Third-party Agent API"}
@@ -2471,7 +2483,7 @@ function App() {
           data-testid="codex-usage-limit-resume-row"
           hidden={!showCodexRecoveryRibbon}
           className={cn(
-            "shrink-0 items-center gap-3 border-t border-border/60 bg-muted/20 px-6 shadow-[inset_0_1px_0_hsl(var(--primary)/0.06)]",
+            "shrink-0 items-center gap-4 border-t border-border/60 bg-muted/20 px-6",
             showCodexRecoveryRibbon && "flex",
           )}
           role="region"
@@ -2485,29 +2497,27 @@ function App() {
           }
         >
           <div
-            className="flex min-w-0 flex-1 items-center gap-2"
+            className="hidden min-w-0 shrink-0 items-center gap-2 sm:flex"
             style={{ WebkitAppRegion: "no-drag" } as any}
           >
             <div
-              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary"
               aria-hidden="true"
             >
-              <ShieldCheck className="h-3.5 w-3.5" />
+              <ShieldCheck className="h-4 w-4" />
             </div>
-            <div className="hidden min-w-0 flex-col leading-tight sm:flex">
-              <span className="truncate text-xs font-medium text-foreground">
-                {t("streamRetry.usageLimitResume.title")}
-              </span>
-              <span className="truncate text-[10px] text-muted-foreground">
-                {t("streamRetry.usageLimitResume.subtitle")}
-              </span>
-            </div>
+            <span className="text-sm font-medium text-foreground">
+              {t("streamRetry.usageLimitResume.title")}
+            </span>
           </div>
           <div
-            className="flex shrink-0 items-center"
+            className="flex h-full min-w-0 flex-1 items-center"
             style={{ WebkitAppRegion: "no-drag" } as any}
           >
-            <CodexSessionRecoveryButton visible={showCodexRecoveryRibbon} />
+            <CodexSessionRecoveryButton
+              className="w-full"
+              visible={showCodexRecoveryRibbon}
+            />
           </div>
         </div>
       </header>
@@ -2544,6 +2554,17 @@ function App() {
             onClick={() => setCurrentView("providers")}
           >
             {t("cockpitDashboard.providers")}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant={currentView === "codexShutdown" ? "secondary" : "ghost"}
+            aria-current={currentView === "codexShutdown" ? "page" : undefined}
+            onClick={() => setCurrentView("codexShutdown")}
+            className="gap-2"
+          >
+            <Power className="size-4" aria-hidden="true" />
+            {t("codexShutdown.title")}
           </Button>
         </nav>
       )}

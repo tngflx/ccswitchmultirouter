@@ -45,6 +45,7 @@ const officialCohort: RequestHealthThroughputCohort = {
   current: {
     sampleCount: 12,
     outputTokensPerSecondP50: 20,
+    outputTokensPerSecondMax: 28,
     ttftP50Ms: 1500,
     ttftP95Ms: 1800,
     inputTokensP50: 1600,
@@ -52,6 +53,7 @@ const officialCohort: RequestHealthThroughputCohort = {
   baseline: {
     sampleCount: 30,
     outputTokensPerSecondP50: 40,
+    outputTokensPerSecondMax: 55,
     ttftP50Ms: 800,
     ttftP95Ms: 950,
     inputTokensP50: 1000,
@@ -59,6 +61,7 @@ const officialCohort: RequestHealthThroughputCohort = {
   week: {
     sampleCount: 150,
     outputTokensPerSecondP50: 32,
+    outputTokensPerSecondMax: 60,
     ttftP50Ms: 950,
     ttftP95Ms: 1200,
     inputTokensP50: 1000,
@@ -291,6 +294,32 @@ function withSignals(
 }
 
 describe("CockpitThroughput", () => {
+  it("exposes the agent scope filter and reports the selected scope", async () => {
+    const onAgentScopeChange = vi.fn();
+    renderThroughput({ agentScope: "main", onAgentScopeChange });
+    const scope = screen.getByRole("group", {
+      name: "cockpitDashboard.agentActivity.scope",
+    });
+
+    expect(
+      within(scope).getByRole("button", {
+        name: "cockpitDashboard.agentActivity.scopeAll",
+      }),
+    ).toHaveAttribute("aria-pressed", "false");
+    expect(
+      within(scope).getByRole("button", {
+        name: "cockpitDashboard.agentActivity.scopeMain",
+      }),
+    ).toHaveAttribute("aria-pressed", "true");
+
+    await userEvent.setup().click(
+      within(scope).getByRole("button", {
+        name: "cockpitDashboard.agentActivity.scopeSubAgent",
+      }),
+    );
+    expect(onAgentScopeChange).toHaveBeenCalledWith("subagent");
+  });
+
   it("shows measured output rates and sample counts next to both baselines", () => {
     renderThroughput({ metrics: metrics(thirdPartyCohort) });
     const chart = within(
@@ -312,6 +341,18 @@ describe("CockpitThroughput", () => {
     ).toBeVisible();
     expect(
       chart.getByText("requestHealthThroughput.tokensPerSecond 32"),
+    ).toBeVisible();
+    expect(
+      chart.getByText("requestHealthThroughput.highestRate"),
+    ).toBeVisible();
+    expect(
+      chart.getByText("requestHealthThroughput.tokensPerSecond 28"),
+    ).toBeVisible();
+    expect(
+      chart.getByText("requestHealthThroughput.tokensPerSecond 55"),
+    ).toBeVisible();
+    expect(
+      chart.getByText("requestHealthThroughput.tokensPerSecond 60"),
     ).toBeVisible();
     expect(chart.getByText("12")).toBeVisible();
     expect(chart.getByText("30")).toBeVisible();
@@ -610,6 +651,19 @@ describe("CockpitThroughput", () => {
     ).toBeVisible();
   });
 
+  it.each(["localQueue", "protocolMismatch"] as const)(
+    "identifies %s separately from provider rate limits",
+    (signal) => {
+      renderThroughput({
+        metrics: metrics(withSignals(officialCohort, { [signal]: 5 })),
+      });
+      const status = screen.getByRole("status");
+      expect(status).toHaveTextContent(`requestHealthThroughput.${signal}Cause`);
+      expect(status).toHaveTextContent(`requestHealthThroughput.${signal}Hint 5`);
+      expect(status).not.toHaveTextContent("requestHealthThroughput.rateLimitCause");
+    },
+  );
+
   it("shows a rate-limit cause with current and baseline response counts", () => {
     renderThroughput({
       metrics: metrics(
@@ -753,15 +807,19 @@ describe("CockpitThroughput", () => {
 });
 
 describe("CockpitDashboard OpenAI status", () => {
-  it("automatically loads its first full-width card without a local overview", async () => {
+  it("automatically loads public status in its full-width compatibility card without a local overview", async () => {
     renderDashboard({ overviewFailed: true });
 
     const cards = within(
       screen.getByRole("region", { name: "cockpitDashboard.cards" }),
     );
-    const [firstCard] = cards.getAllByRole("listitem");
-    expect(firstCard).toHaveClass("col-span-full");
-    const status = within(firstCard);
+    const compatibilityCard = cards
+      .getByRole("button", {
+        name: "cockpitDashboard.moveCard cockpitDashboard.sections.compatibility",
+      })
+      .closest<HTMLElement>('[role="listitem"]')!;
+    expect(compatibilityCard).toHaveClass("col-span-full");
+    const status = within(compatibilityCard);
     expect(
       status.getByRole("heading", {
         name: "requestHealthThroughput.publicTitle",
@@ -769,7 +827,7 @@ describe("CockpitDashboard OpenAI status", () => {
     ).toBeVisible();
     expect(
       status.getByRole("button", {
-        name: "cockpitDashboard.moveCard requestHealthThroughput.publicTitle",
+        name: "cockpitDashboard.moveCard cockpitDashboard.sections.compatibility",
       }),
     ).toBeVisible();
     await waitFor(() =>

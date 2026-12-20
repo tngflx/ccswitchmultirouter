@@ -9213,6 +9213,7 @@ function SpawnAgentCandidatesPanel({
           </div>
           <CodexSubagentProfileEditor
             provider={selectedPlan}
+            planEffort={activeReasoningEffort}
             modelCatalog={selectedCatalog}
             mutationCoordinator={profileMutationCoordinator}
             mutationDisabled={isBusy}

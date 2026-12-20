@@ -4,6 +4,7 @@
 
 use crate::app_config::AppType;
 use crate::database::FailoverQueueItem;
+use crate::error::AppError;
 use crate::provider::Provider;
 use crate::store::AppState;
 use tauri::Emitter;
@@ -65,6 +66,16 @@ pub async fn add_to_failover_queue(
     .await
 }
 
+fn queue_removal_error(error: AppError) -> String {
+    match error {
+        AppError::Localized {
+            key: key @ "failover.last_provider",
+            ..
+        } => key.to_string(),
+        other => other.to_string(),
+    }
+}
+
 /// 从故障转移队列移除供应商
 #[tauri::command]
 pub async fn remove_from_failover_queue(
@@ -81,7 +92,7 @@ pub async fn remove_from_failover_queue(
         state
             .db
             .remove_from_failover_queue(app_type.as_str(), &provider_id)
-            .map_err(|e| e.to_string())
+            .map_err(queue_removal_error)
     })
     .await
 }
@@ -259,6 +270,41 @@ mod tests {
             ensure_failover_supported("codex").expect("Codex supports failover"),
             crate::app_config::AppType::Codex
         );
+    }
+
+    #[tokio::test]
+    async fn failover_last_provider_removal_preserves_queue_and_health() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        for (app, id) in [("claude", "a"), ("claude", "b"), ("codex", "b")] {
+            db.save_provider(
+                app,
+                &Provider::with_id(id.into(), id.into(), serde_json::json!({}), None),
+            )?;
+        }
+        db.add_to_failover_queue("codex", "b")?;
+        db.add_to_failover_queue("claude", "a")?;
+        db.update_provider_health("a", "claude", true, None).await?;
+        db.set_proxy_takeover_enabled("claude", true)?;
+        assert!(db.set_auto_failover_enabled("claude", true)?);
+
+        let error = db.remove_from_failover_queue("claude", "a").unwrap_err();
+        assert_eq!(queue_removal_error(error), "failover.last_provider");
+        let other = AppError::localized("other", "other", "other");
+        let message = other.to_string();
+        assert_eq!(queue_removal_error(other), message);
+        assert!(db.clear_failover_queue("claude").is_err());
+        assert!(db.is_in_failover_queue("claude", "a")?);
+        assert_eq!(db.get_provider_health("claude")?.len(), 1);
+        assert_eq!(db.try_get_proxy_flags_sync("claude")?, (true, true));
+
+        db.add_to_failover_queue("claude", "b")?;
+        db.remove_from_failover_queue("claude", "a")?;
+        assert!(db.get_provider_health("claude")?.is_empty());
+        assert_eq!(db.get_failover_queue("claude")?[0].provider_id, "b");
+        assert!(db.set_auto_failover_enabled("claude", false)?);
+        db.remove_from_failover_queue("claude", "b")?;
+        assert!(db.get_failover_queue("claude")?.is_empty());
+        Ok(())
     }
 
     #[tokio::test]

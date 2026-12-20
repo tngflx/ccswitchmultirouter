@@ -20,6 +20,7 @@ import { I18nextProvider } from "react-i18next";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { providersApi } from "@/lib/api";
+import { codexSubagentConcurrencyApi } from "@/lib/api/codexSubagentConcurrency";
 import {
   codexSubagentV2Api,
   type CodexSubagentV2MutationProvider,
@@ -304,6 +305,19 @@ vi.mock("@/lib/api/codexSubagentV2", async (importOriginal) => ({
     updateProviderConfig: vi.fn(),
     initializeProviderConfig: vi.fn(),
     reconcileProviderProfiles: vi.fn(),
+  },
+}));
+
+vi.mock("@/lib/api/codexSubagentConcurrency", () => ({
+  CODEX_SUBAGENT_CONCURRENCY_LIMIT: 6,
+  CODEX_SUBAGENT_CONCURRENCY_RECOMMENDED: 2,
+  codexSubagentConcurrencyApi: {
+    get: vi.fn().mockResolvedValue({
+      effective: 2,
+      configured: null,
+      defaulted: true,
+    }),
+    set: vi.fn(),
   },
 }));
 
@@ -8673,24 +8687,32 @@ describe("Codex MultiRouter workspace route persistence helpers", () => {
     ).toBeEnabled();
   });
 
-  it("disables protocol actions while switching and keeps the previous protocol after failure", async () => {
+  it("keeps the previous protocol after a failed switch when the concurrency card also has an error", async () => {
     const { source, plan } = createSubagentWorkspaceFixture();
     const switching = createDeferred<Provider>();
+    vi.mocked(codexSubagentConcurrencyApi.get).mockRejectedValueOnce(
+      new Error("Concurrency setting unavailable"),
+    );
     vi.mocked(providersApi.updateCodexSubagentPolicy).mockReturnValueOnce(
       switching.promise,
     );
     renderSubagentWorkspace(source, plan);
     const user = userEvent.setup();
     await user.click(screen.getByRole("tab", { name: "Sub-Agent" }));
+    expect(
+      await screen.findByText("Error: Concurrency setting unavailable"),
+    ).toHaveAttribute("role", "alert");
 
     await user.click(screen.getByRole("button", { name: "Enable V1" }));
     expect(screen.getByRole("button", { name: "Switching…" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "V2 enabled" })).toBeDisabled();
 
     switching.reject(new Error("persist failed"));
-    expect(await screen.findByRole("alert")).toHaveTextContent(
-      "Switch failed:Operation failed. Check the current configuration or see the logs for details.",
-    );
+    expect(
+      await screen.findByText(
+        "Switch failed:Operation failed. Check the current configuration or see the logs for details.",
+      ),
+    ).toHaveAttribute("role", "alert");
     expect(screen.getByRole("button", { name: "V2 enabled" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Enable V1" })).toBeEnabled();
     expect(

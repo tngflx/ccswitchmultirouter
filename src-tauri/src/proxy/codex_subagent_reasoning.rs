@@ -50,9 +50,10 @@ impl<'a> TurnMetadata<'a> {
             client_metadata,
             client_turn,
         };
-        if metadata
-            .identifier("request_kind", None)?
-            .is_some_and(|kind| !allowed_request_kinds.contains(&kind))
+        if !allowed_request_kinds.is_empty()
+            && metadata
+                .identifier("request_kind", None)?
+                .is_some_and(|kind| !allowed_request_kinds.contains(&kind))
         {
             return Err(());
         }
@@ -97,6 +98,17 @@ impl<'a> TurnMetadata<'a> {
         uuid::Uuid::parse_str(turn).ok()?;
         Some((thread, turn))
     }
+}
+
+/// Resolves a thread identity from the same validated metadata used by desktop
+/// recovery and reasoning policy. The parent-thread marker is intentionally
+/// not part of this identity.
+pub(super) fn validated_thread_id(headers: &HeaderMap, body: &Value) -> Option<String> {
+    let metadata = TurnMetadata::read(headers, body, &[]).ok()?;
+    metadata
+        .identifier("thread_id", Some("thread-id"))
+        .ok()?
+        .map(str::to_owned)
 }
 
 fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, ()> {

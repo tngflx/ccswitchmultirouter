@@ -20,6 +20,7 @@ pub mod codex_history_migration;
 pub mod codex_multirouter;
 pub mod codex_runtime_refresh;
 mod codex_session_coordination;
+mod codex_shutdown;
 mod codex_startup;
 mod codex_state_db;
 mod codex_storage_hygiene;
@@ -1279,7 +1280,8 @@ pub fn run() {
                 }
             });
             // 将同一个实例注入到全局状态，避免重复创建导致的不一致
-            app.manage(app_state);
+            app.manage(app_state.clone());
+            app.manage(codex_shutdown::ShutdownCoordinator::start(app_state));
 
             // 初始化 SkillService
             let skill_service = SkillService::new();
@@ -1653,8 +1655,7 @@ pub fn run() {
             commands::get_codex_usage_limit_resume_count,
             commands::open_latest_codex_proxy_failure,
             commands::open_codex_interrupted_chat,
-            commands::resume_codex_usage_limited_turns,
-            commands::resume_codex_interrupted_turns,
+            commands::resume_codex_recoverable_turns,
             commands::get_migration_result,
             commands::get_skills_migration_result,
             commands::get_app_config_path,
@@ -1903,6 +1904,9 @@ pub fn run() {
             commands::diagnose_codex_multirouter,
             commands::unlock_codex_model_picker,
             commands::get_codex_guardian_status,
+            codex_shutdown::get_codex_shutdown_status,
+            codex_shutdown::arm_codex_shutdown,
+            codex_shutdown::cancel_codex_shutdown,
             commands::refresh_codex_usage_limit_resume_count,
             commands::sync_codex_history_to_multirouter,
             commands::repair_codex_history_visibility,
@@ -1953,6 +1957,7 @@ pub fn run() {
             commands::get_model_stats,
             commands::get_request_logs,
             commands::get_request_detail,
+            commands::get_active_pricing_model_ids,
             commands::get_codex_subagent_usage_stats,
             commands::get_session_collection_status,
             commands::clear_usage_logs,
@@ -2167,7 +2172,7 @@ pub fn run() {
         // loop now terminates through its normal LoopDestroyed -> RunEvent::Exit
         // path, so mark that terminal path clean before Windows ends the session.
         if let RunEvent::Exit = &event {
-            app_exit_monitor::record_clean_exit("event_loop_exit", 0);
+            app_exit_monitor::record_event_loop_exit(codex_shutdown::session_is_ending());
             log::info!("事件循环已正常结束，退出标记已清理");
         }
 
@@ -2274,6 +2279,9 @@ pub fn run() {
 /// 确保 Claude Code/Codex/Gemini 的配置不会处于损坏状态。
 /// 使用 stop_with_restore_keep_state 保留 settings 表中的代理状态，下次启动时自动恢复。
 pub async fn cleanup_before_exit(app_handle: &tauri::AppHandle) {
+    if let Some(coordinator) = app_handle.try_state::<codex_shutdown::ShutdownCoordinator>() {
+        coordinator.close();
+    }
     if let Some(state) = app_handle.try_state::<store::AppState>() {
         // Stop accepting remote reads/mutations before changing local providers.
         // Preserve opt-in preferences and unresolved native mutation evidence.

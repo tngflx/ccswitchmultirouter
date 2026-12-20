@@ -5,6 +5,13 @@ import {
 } from "./codexTrafficPolicy";
 
 describe("codex traffic policy", () => {
+  it("allows long streams to finish but retains an explicit queue limit", () => {
+    expect(normalizeCodexTrafficPolicy({}).maxQueueWaitMs).toBe(240_000);
+    expect(
+      normalizeCodexTrafficPolicy({ maxQueueWaitMs: 3000 }).maxQueueWaitMs,
+    ).toBe(3000);
+  });
+
   it("uses the maintained Zen recommendation", () => {
     const policy = resolveCodexTrafficPolicy("https://opencode.ai/zen/go/v1");
     expect(policy.source).toBe("recommended");

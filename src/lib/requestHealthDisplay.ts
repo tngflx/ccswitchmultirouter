@@ -73,6 +73,8 @@ export function diagnosticSeverity(
 }
 
 export type ThroughputCause =
+  | "local_queue"
+  | "protocol_mismatch"
   | "rate_limit"
   | "upstream_unavailable"
   | "stream_interrupted"
@@ -91,6 +93,8 @@ export function throughputCause(
 ): ThroughputCause {
   if (cohort.comparison.status !== "slower") return "unknown";
   const current = cohort.signals?.current;
+  if ((current?.localQueue ?? 0) > 0) return "local_queue";
+  if ((current?.protocolMismatch ?? 0) > 0) return "protocol_mismatch";
   if ((current?.rateLimited ?? 0) > 0) return "rate_limit";
   if ((current?.upstreamUnavailable ?? 0) > 0) return "upstream_unavailable";
   if ((current?.streamInterrupted ?? 0) > 0) return "stream_interrupted";
@@ -116,7 +120,9 @@ export function throughputSignalTotal(
   return (
     signals.rateLimited +
     signals.upstreamUnavailable +
-    signals.streamInterrupted
+    signals.streamInterrupted +
+    (signals.localQueue ?? 0) +
+    (signals.protocolMismatch ?? 0)
   );
 }
 

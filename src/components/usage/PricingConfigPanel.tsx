@@ -384,6 +384,7 @@ export function PricingConfigPanel() {
                     <TableHead className="text-right">
                       {t("usage.cacheWriteCost")}
                     </TableHead>
+                    <TableHead>{t("usage.pricingSource", "Source")}</TableHead>
                     <TableHead className="text-right">
                       {t("common.actions")}
                     </TableHead>
@@ -407,6 +408,20 @@ export function PricingConfigPanel() {
                       </TableCell>
                       <TableCell className="text-right font-mono text-sm">
                         ${model.cacheCreationCostPerMillion}
+                      </TableCell>
+                      <TableCell className="text-xs text-muted-foreground">
+                        <div>
+                          {model.source === "models_dev"
+                            ? t("usage.pricingSourceModelsDev", "models.dev")
+                            : model.source === "manual"
+                              ? t("usage.pricingSourceManual", "Manual")
+                              : t("usage.pricingSourceBuiltIn", "Built-in")}
+                        </div>
+                        {model.fetchedAt && (
+                          <div className="font-mono text-[10px]">
+                            {new Date(model.fetchedAt).toLocaleDateString()}
+                          </div>
+                        )}
                       </TableCell>
                       <TableCell className="text-right">
                         <div className="flex justify-end gap-1">

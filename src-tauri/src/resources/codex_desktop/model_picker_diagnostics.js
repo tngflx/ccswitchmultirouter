@@ -52,7 +52,7 @@ const codexPickerModelSnapshot = (model) => {
   }
   return snapshot;
 };
-const codexPickerCatalogHasOnlyNonGradedControls = (catalog) => {
+const codexPickerCatalogHasOnlyNonGradedControls = (catalog, getNames) => {
   if (
     state.catalogReleased === true ||
     catalog.catalogReleased === true ||
@@ -62,7 +62,7 @@ const codexPickerCatalogHasOnlyNonGradedControls = (catalog) => {
   )
     return false;
   try {
-    const names = modelNames();
+    const names = getNames();
     return (
       names.length > 0 &&
       names.every((name) => {
@@ -157,6 +157,12 @@ const codexModelPickerDiagnostics = (options) => {
   }
   const authoritativeEmptyCatalog =
     Array.isArray(catalog.modelNames) && catalog.modelNames.length === 0;
+  // Resolving enabled names scans the catalog for each name. Share that work
+  // across observers for this sample only, even when the payload changes in place.
+  let names;
+  let nameSet;
+  const getNames = () => (names ??= modelNames());
+  const hasName = (name) => (nameSet ??= new Set(getNames())).has(name);
   const seen = new Set();
   const mismatches = new Set();
   const missingMax = new Set();
@@ -203,7 +209,7 @@ const codexModelPickerDiagnostics = (options) => {
     state.nativeReasoningVisibilityRequired === true &&
     !authoritativeEmptyCatalog &&
     (currentNativeCaches === null ||
-      !codexPickerCatalogHasOnlyNonGradedControls(catalog));
+      !codexPickerCatalogHasOnlyNonGradedControls(catalog, getNames));
   if (modelObservations && !currentNativeCaches)
     observationUnavailable("native_owner_unverified");
   for (const cache of state.reasoningQueryCaches?.keys() || []) {
@@ -250,7 +256,7 @@ const codexModelPickerDiagnostics = (options) => {
             ? [...CODEX_NATIVE_REASONING_EFFORTS, "ultra"]
             : Array.from(
                 new Set(
-                  modelNames().flatMap((model) =>
+                  getNames().flatMap((model) =>
                     (descriptorFor(model).supportedReasoningEfforts || []).map(
                       (level) => level.reasoningEffort,
                     ),
@@ -317,7 +323,7 @@ const codexModelPickerDiagnostics = (options) => {
             observationUnavailable("unsupported_picker_selection");
             continue;
           }
-          if (!models.length && modelNames().length) {
+          if (!models.length && getNames().length) {
             diagnostics.pendingObserverCount += 1;
             observationUnavailable("picker_query_pending");
             continue;
@@ -331,11 +337,7 @@ const codexModelPickerDiagnostics = (options) => {
           let unsupported = false;
           for (const model of models) {
             const row = catalogRowForModel(codexPickerModelSnapshot(model));
-            if (
-              !row ||
-              row.enabled === false ||
-              !modelNames().includes(row.model)
-            ) {
+            if (!row || row.enabled === false || !hasName(row.model)) {
               unsupported = true;
               observationUnavailable("unsupported_picker_selection");
               continue;

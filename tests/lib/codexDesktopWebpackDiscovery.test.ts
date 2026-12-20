@@ -606,10 +606,9 @@ describe("Codex Desktop initialized numeric Webpack discovery", () => {
     Object.defineProperty(namespaces, "1", { get: getter });
     expect(api.candidates(namespaces).runtimeCount).toBe(1);
     expect(getter).not.toHaveBeenCalled();
-    const manyNamespaces = Array.from({ length: 20 }, () => namespace({}));
+    const manyNamespaces = Array.from({ length: 65 }, () => namespace({}));
     const limitedNamespaces = api.candidates(manyNamespaces);
-    expect(limitedNamespaces.runtimeCount).toBeGreaterThan(0);
-    expect(limitedNamespaces.runtimeCount).toBeLessThan(20);
+    expect(limitedNamespaces.runtimeCount).toBe(64);
     expect(limitedNamespaces.truncated).toBe(true);
     const cache = Object.fromEntries(
       Array.from({ length: 1_200 }, (_, index) => [
@@ -679,6 +678,50 @@ describe("Codex Desktop already-loaded numeric entry selection", () => {
     ]);
   });
 
+  it("discovers the sole initialized runtime in the 24th numeric entry", () => {
+    const entryPaths = Array.from(
+      { length: 24 },
+      (_, index) => `/assets/${100000 + index}.abcdef0123.js`,
+    );
+    const entryUrls = api.entryUrls(
+      [
+        script("https://outside.example/assets/100024.abcdef0123.js"),
+        script("/assets/app-shared-hash.js"),
+        script(entryPaths[0]),
+        ...entryPaths.map((entryPath) => script(entryPath)),
+      ],
+      baseUrl,
+    );
+    const expectedUrls = entryPaths.map(
+      (entryPath) => new URL(entryPath, baseUrl).href,
+    );
+    expect(entryUrls).toEqual(expectedUrls);
+
+    const client = new QueryClient();
+    const currentScope = scope(client);
+    const runtimeNamespace = namespace({
+      client: { exports: client },
+      observer: { exports: QueryObserver },
+      dependency: { exports: { currentScope } },
+    });
+    const namespaces = entryUrls.map((url) =>
+      url === expectedUrls[23] ? runtimeNamespace : {},
+    );
+    try {
+      expect(api.candidates(namespaces)).toMatchObject({
+        queryClients: [client],
+        queryObserverPrototypes: [QueryObserver.prototype],
+        scopes: [currentScope],
+        runtimeCount: 1,
+        moduleCount: 3,
+        truncated: false,
+      });
+      expect(runtimeNamespace.__webpack_require__).not.toHaveBeenCalled();
+    } finally {
+      client.clear();
+    }
+  });
+
   it("does not import arbitrary resources, async chunks, old semantic bundles, or non-module scripts", () => {
     expect(
       api.entryUrls(
@@ -741,13 +784,18 @@ describe("Codex Desktop already-loaded numeric entry selection", () => {
   });
 
   it("caps entry URL selection", () => {
+    const entryPaths = Array.from(
+      { length: 65 },
+      (_, index) => `/assets/${100000 + index}.abcdef0123.js`,
+    );
     const result = api.entryUrls(
-      Array.from({ length: 30 }, (_, index) =>
-        script(`/assets/${100000 + index}.abcdef0123.js`),
-      ),
+      entryPaths.map((entryPath) => script(entryPath)),
       baseUrl,
     );
-    expect(result.length).toBeGreaterThan(0);
-    expect(result.length).toBeLessThan(30);
+    expect(result).toEqual(
+      entryPaths
+        .slice(0, 64)
+        .map((entryPath) => new URL(entryPath, baseUrl).href),
+    );
   });
 });

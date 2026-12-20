@@ -1,6 +1,9 @@
-// Current Desktop builds expose the Rspack ESM runtime from an already-loaded
-// numeric entry. Only its initialized cache is an inspection boundary: requiring
-// an arbitrary module would execute application code during discovery.
+// Keep the script and namespace bounds together. Current Desktop builds expose
+// the Rspack ESM runtime from an already-loaded numeric entry, and newer builds
+// can place that entry well after the first few bootstrap scripts.
+const CODEX_WEBPACK_DISCOVERY_LIMIT = 64;
+// Only its initialized cache is an inspection boundary: requiring an arbitrary
+// module would execute application code during discovery.
 const codexWebpackOwnData = (value, key) => {
   if (!value || !["object", "function"].includes(typeof value))
     return undefined;
@@ -159,7 +162,7 @@ const codexInitializedWebpackPickerCandidates = (namespaces) => {
   // Bounds are shared across every entry/cache in one scan, including invalid
   // entries. The generic walk accepts only data fields on bounded records.
   const limits = {
-    namespaces: 8,
+    namespaces: CODEX_WEBPACK_DISCOVERY_LIMIT,
     // The generic candidate queue remains capped at 32,768 values. Keep the
     // initialized-module pass at that same bound so a capability exported by
     // a later numeric module cannot be hidden solely by the former 16,384
@@ -467,8 +470,15 @@ const codexLoadedWebpackEntryUrls = (scripts, baseUrl) => {
     return [];
   }
   const urls = new Set();
-  const count = Math.min(codexWebpackOwnData(scripts, "length") || 0, 64);
-  for (let index = 0; index < count && urls.size < 8; index += 1) {
+  const count = Math.min(
+    codexWebpackOwnData(scripts, "length") || 0,
+    CODEX_WEBPACK_DISCOVERY_LIMIT,
+  );
+  for (
+    let index = 0;
+    index < count && urls.size < CODEX_WEBPACK_DISCOVERY_LIMIT;
+    index += 1
+  ) {
     const script = codexWebpackOwnData(scripts, String(index));
     const src = codexWebpackOwnData(script, "src");
     if (

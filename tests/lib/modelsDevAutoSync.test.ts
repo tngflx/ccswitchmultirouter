@@ -20,6 +20,8 @@ vi.mock("@/lib/api/usage", () => ({
 
 import {
   MODELS_DEV_STARTUP_SYNC_INTERVAL_MS,
+  MODELS_DEV_SYNC_RETRY_INTERVAL_MS,
+  startModelsDevPricingAutoSync,
   syncModelsDevPricing,
   syncModelsDevPricingOnStartup,
 } from "@/lib/modelsDevAutoSync";
@@ -38,6 +40,7 @@ const state = {
 
 describe("syncModelsDevPricing", () => {
   beforeEach(() => {
+    vi.useRealTimers();
     vi.clearAllMocks();
     updateModelPricingBatch.mockResolvedValue(2);
     recordModelsDevSyncResult.mockResolvedValue(undefined);
@@ -67,6 +70,51 @@ describe("syncModelsDevPricing", () => {
         }),
       }),
     );
+  });
+
+  it("coalesces focus catchup and retries a failed periodic refresh", async () => {
+    vi.useFakeTimers();
+    getModelsDevSyncConfig.mockResolvedValue(state);
+    const response = {
+      ok: true,
+      json: async () => ({
+        relay: {
+          models: {
+            "custom-model": {
+              name: "Custom Model",
+              cost: { input: 0.5, output: 1 },
+            },
+          },
+        },
+      }),
+    } as Response;
+    let release!: (response: Response) => void;
+    vi.mocked(fetch).mockImplementationOnce(
+      () => new Promise<Response>((resolve) => (release = resolve)),
+    );
+    const stop = startModelsDevPricingAutoSync();
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+    window.dispatchEvent(new Event("focus"));
+    window.dispatchEvent(new Event("focus"));
+    expect(fetch).toHaveBeenCalledTimes(1);
+    release(response);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    stop();
+
+    getModelsDevSyncConfig.mockResolvedValue({
+      ...state,
+      config: { ...state.config, lastSyncAt: null },
+    });
+    vi.mocked(fetch).mockRejectedValueOnce(new Error("offline"));
+    const retryStop = startModelsDevPricingAutoSync();
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(MODELS_DEV_SYNC_RETRY_INTERVAL_MS);
+    retryStop();
+    expect(fetch).toHaveBeenCalledTimes(3);
+    vi.useRealTimers();
+    expect(MODELS_DEV_SYNC_RETRY_INTERVAL_MS).toBe(15 * 60 * 1000);
+    expect(MODELS_DEV_STARTUP_SYNC_INTERVAL_MS).toBe(6 * 60 * 60 * 1000);
   });
 
   it("skips network access when automatic sync is disabled", async () => {

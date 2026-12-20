@@ -87,6 +87,44 @@ pub(crate) fn namespace_restore_map(request_body: &Value) -> HashMap<String, Nam
     map
 }
 
+/// Remove the private search declarations and history rejected by strict
+/// native Responses endpoints. Replay of ordinary tools keeps its original
+/// declarations, calls, and results.
+pub(crate) fn strip_tool_search_extensions(body: &mut Value) -> bool {
+    let Some(body) = body.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
+        let before = tools.len();
+        tools.retain(|tool| tool.get("type").and_then(Value::as_str) != Some("tool_search"));
+        changed = tools.len() != before;
+        if changed && tools.is_empty() {
+            body.remove("tool_choice");
+        }
+    }
+    if body
+        .get("tool_choice")
+        .and_then(|choice| choice.get("type"))
+        .and_then(Value::as_str)
+        == Some("tool_search")
+    {
+        body.remove("tool_choice");
+        changed = true;
+    }
+    if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
+        let before = input.len();
+        input.retain(|item| {
+            !matches!(
+                item.get("type").and_then(Value::as_str),
+                Some("tool_search_call" | "tool_search_output")
+            )
+        });
+        changed |= input.len() != before;
+    }
+    changed
+}
+
 /// Flatten Codex `namespace` tool declarations in a native Responses request
 /// body into top-level `function` tools, rewrite namespace-qualified calls in
 /// the `input` history, and neutralize a `namespace` `tool_choice`.

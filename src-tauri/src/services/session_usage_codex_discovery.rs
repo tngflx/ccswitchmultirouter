@@ -60,15 +60,13 @@ impl CodexDiscoveryState {
     /// and periodic repair passes walk all roots; normal passes inspect known
     /// files and only the current/previous active date directories.
     pub fn discover_at(&mut self, now: i64) -> Result<CodexDiscoveryBatch, AppError> {
-        self.discover_with_known_path_probe(now, |path| {
-            fs::canonicalize(path).ok().filter(|path| path.is_file())
-        })
+        self.discover_with_known_path_probe(now, |path| fs::canonicalize(path))
     }
 
     fn discover_with_known_path_probe(
         &mut self,
         now: i64,
-        mut probe_known_path: impl FnMut(&Path) -> Option<PathBuf>,
+        mut probe_known_path: impl FnMut(&Path) -> std::io::Result<PathBuf>,
     ) -> Result<CodexDiscoveryBatch, AppError> {
         let full_scan = self
             .next_full_scan_at
@@ -116,15 +114,28 @@ impl CodexDiscoveryState {
         kind: CodexDiscoveryRootKind,
         root: &Path,
         now: i64,
-        probe_known_path: &mut impl FnMut(&Path) -> Option<PathBuf>,
+        probe_known_path: &mut impl FnMut(&Path) -> std::io::Result<PathBuf>,
     ) -> Result<BTreeSet<PathBuf>, AppError> {
         let mut paths: BTreeSet<PathBuf> = self
             .known_paths
             .get(&kind)
             .into_iter()
             .flatten()
-            .filter_map(|path| probe_known_path(path))
-            .filter(|path| is_path_within_root(path, root))
+            .filter_map(|path| match probe_known_path(path) {
+                Ok(canonical) => Some(canonical),
+                // Compression can replace a known file outside the recent-date walk.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound && is_jsonl(path) => {
+                    let name = path.file_name()?.to_str()?;
+                    let sibling = if name.ends_with(".zst") {
+                        logical_rollout_path(path)
+                    } else {
+                        path.with_file_name(format!("{name}.zst"))
+                    };
+                    probe_known_path(&sibling).ok()
+                }
+                Err(_) => None,
+            })
+            .filter(|path| is_path_within_root(path, root) && path.is_file())
             .collect();
 
         // Active rollouts are date partitioned; a shallow recent-date walk
@@ -369,17 +380,53 @@ mod tests {
         let tick = state
             .discover_with_known_path_probe(1_700_000_060, |path| {
                 probes.push(path.to_owned());
-                fs::canonicalize(path).ok().filter(|path| path.is_file())
+                fs::canonicalize(path)
             })
             .expect("bounded tick");
 
         assert!(!tick.full_scan);
         assert_eq!(tick.paths, [kept.clone()]);
-        assert_eq!(probes, [kept.clone(), removed]);
+        let sibling = removed.with_extension("jsonl.zst");
+        assert_eq!(probes, [kept.clone(), removed, sibling]);
         assert_eq!(
             state.discover_at(1_700_000_120).expect("next tick").paths,
             [kept]
         );
+    }
+
+    #[test]
+    fn bounded_discovery_tracks_rollout_compression_and_restoration() {
+        for kind in [
+            CodexDiscoveryRootKind::Sessions,
+            CodexDiscoveryRootKind::ArchivedSessions,
+        ] {
+            let root = tempfile::tempdir().expect("fixture root");
+            let plain = root.path().join("2020/01/01/parent.jsonl");
+            write_fixture(&plain);
+            let plain = fs::canonicalize(plain).expect("canonical parent");
+            let compressed = plain.with_extension("jsonl.zst");
+            let mut state = CodexDiscoveryState::new(vec![CodexDiscoveryRoot {
+                kind,
+                path: root.path().to_owned(),
+            }]);
+            let now = 1_700_000_000;
+            state.discover_at(now).expect("bootstrap");
+            for (offset, from, to) in [(60, &plain, &compressed), (180, &compressed, &plain)] {
+                fs::rename(from, to).expect("switch rollout format");
+                for (time, expected_probes) in [(now + offset, 2), (now + offset + 60, 1)] {
+                    let mut probes = 0;
+                    let tick = state
+                        .discover_with_known_path_probe(time, |path| {
+                            probes += 1;
+                            fs::canonicalize(path)
+                        })
+                        .expect("bounded tick");
+                    assert!(!tick.full_scan);
+                    assert_eq!(tick.paths.as_slice(), std::slice::from_ref(to));
+                    assert_eq!(probes, expected_probes);
+                }
+            }
+        }
     }
 
     #[test]

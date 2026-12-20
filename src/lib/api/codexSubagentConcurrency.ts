@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 
 export const CODEX_SUBAGENT_CONCURRENCY_LIMIT = 6;
+export const CODEX_SUBAGENT_CONCURRENCY_RECOMMENDED = 2;
 
 export interface CodexSubagentConcurrency {
   effective: number;

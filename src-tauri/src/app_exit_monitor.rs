@@ -150,6 +150,30 @@ pub fn record_startup() -> Option<PreviousRunReport> {
 /// 退出原因由调用方传入，便于区分托盘退出、窗口关闭、设置重启和更新安装等不同路径。
 pub fn record_clean_exit(reason: &str, exit_code: i32) {
     crate::proxy::codex_turn_recovery::clear_persisted_recovery();
+    record_clean_exit_marker(reason, exit_code);
+}
+
+pub(crate) fn record_event_loop_exit(session_is_ending: bool) {
+    finish_event_loop_exit(
+        session_is_ending,
+        crate::proxy::codex_turn_recovery::clear_persisted_recovery,
+        || record_clean_exit_marker("event_loop_exit", 0),
+    );
+}
+
+fn finish_event_loop_exit(
+    session_is_ending: bool,
+    retire_recovery: impl FnOnce(),
+    record_exit_marker: impl FnOnce(),
+) {
+    // On Windows session end, the next clean startup retires the ledger.
+    if !session_is_ending {
+        retire_recovery();
+    }
+    record_exit_marker();
+}
+
+fn record_clean_exit_marker(reason: &str, exit_code: i32) {
     let marker = read_run_marker();
     let identity = crate::process_identity::current_process_identity();
     let scope = crate::process_identity::config_scope_fingerprint_for(&get_app_config_dir());
@@ -580,6 +604,24 @@ fn file_modified_at(path: PathBuf) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_session_end_records_clean_exit_without_retiring_recovery() {
+        use std::cell::RefCell;
+
+        for (session_is_ending, expected) in [
+            (true, &["clean_exit"][..]),
+            (false, &["retire_recovery", "clean_exit"][..]),
+        ] {
+            let calls = RefCell::new(Vec::new());
+            finish_event_loop_exit(
+                session_is_ending,
+                || calls.borrow_mut().push("retire_recovery"),
+                || calls.borrow_mut().push("clean_exit"),
+            );
+            assert_eq!(calls.into_inner(), expected);
+        }
+    }
 
     #[test]
     fn exit_events_path_uses_logs_directory() {

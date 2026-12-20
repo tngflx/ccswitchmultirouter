@@ -127,14 +127,13 @@ export function useAvailableProvidersForFailover(appType: string) {
   });
 }
 
-/**
- * 添加供应商到故障转移队列
- */
-export function useAddToFailoverQueue() {
+function useFailoverQueueMutation(action: "add" | "remove") {
   const queryClient = useQueryClient();
+  const { t } = useTranslation();
+  const adding = action === "add";
 
   return useMutation({
-    mutationKey: ["addToFailoverQueue"],
+    mutationKey: [adding ? "addToFailoverQueue" : "removeFromFailoverQueue"],
     scope: { id: "failoverQueue" },
     mutationFn: ({
       appType,
@@ -142,41 +141,26 @@ export function useAddToFailoverQueue() {
     }: {
       appType: string;
       providerId: string;
-    }) => failoverApi.addToFailoverQueue(appType, providerId),
-    onSuccess: async (_, variables) => {
-      queryClient.invalidateQueries({
-        queryKey: ["failoverQueue", variables.appType],
-      });
-      queryClient.invalidateQueries({
-        queryKey: ["availableProvidersForFailover", variables.appType],
-      });
-      if (variables.appType === "codex") {
-        await refreshCodexProviderWriteViews(queryClient);
-      } else {
-        await queryClient.invalidateQueries({
-          queryKey: ["providers", variables.appType],
-        });
+    }) =>
+      adding
+        ? failoverApi.addToFailoverQueue(appType, providerId)
+        : failoverApi.removeFromFailoverQueue(appType, providerId),
+    onError: (error) => {
+      if (extractErrorMessage(error) === "failover.last_provider") {
+        toast.error(
+          t("proxy.failoverQueue.lastProvider", {
+            defaultValue:
+              "请先添加其他供应商到队列或关闭自动故障转移，再移除最后一个供应商。",
+          }),
+        );
+        return;
       }
+      toast.error(
+        adding
+          ? t("proxy.failoverQueue.addFailed", "添加失败")
+          : t("proxy.failoverQueue.removeFailed", "移除失败"),
+      );
     },
-  });
-}
-
-/**
- * 从故障转移队列移除供应商
- */
-export function useRemoveFromFailoverQueue() {
-  const queryClient = useQueryClient();
-
-  return useMutation({
-    mutationKey: ["removeFromFailoverQueue"],
-    scope: { id: "failoverQueue" },
-    mutationFn: ({
-      appType,
-      providerId,
-    }: {
-      appType: string;
-      providerId: string;
-    }) => failoverApi.removeFromFailoverQueue(appType, providerId),
     onSuccess: async (_, variables) => {
       queryClient.invalidateQueries({
         queryKey: ["failoverQueue", variables.appType],
@@ -191,6 +175,7 @@ export function useRemoveFromFailoverQueue() {
           queryKey: ["providers", variables.appType],
         });
       }
+      if (adding) return;
       // 清除该供应商的健康状态缓存（退出队列后不再需要健康监控）
       queryClient.invalidateQueries({
         queryKey: providerHealthKey(variables.appType),
@@ -205,6 +190,14 @@ export function useRemoveFromFailoverQueue() {
       });
     },
   });
+}
+
+export function useAddToFailoverQueue() {
+  return useFailoverQueueMutation("add");
+}
+
+export function useRemoveFromFailoverQueue() {
+  return useFailoverQueueMutation("remove");
 }
 
 // ========== 自动故障转移开关 Hooks ==========
@@ -294,9 +287,14 @@ export function useSetAutoFailoverEnabled() {
     },
 
     onSettled: async (_, error, { appType, enabled }) => {
-      queryClient.invalidateQueries({
-        queryKey: ["autoFailoverEnabled", appType],
-      });
+      await Promise.all([
+        queryClient.invalidateQueries({
+          queryKey: ["autoFailoverEnabled", appType],
+        }),
+        queryClient.invalidateQueries({
+          queryKey: proxyKeys.appConfig(appType),
+        }),
+      ]);
       if (!enabled) return;
 
       // Enabling can seed the queue and switch to its first provider.

@@ -5,15 +5,19 @@
 //! Diagnostics contain only byte counts, item kinds, structural findings, and
 //! redacted routing identifiers.
 
+pub(super) mod failure;
 pub(crate) mod openai_status;
 pub(crate) mod overview;
 pub(super) mod retries;
+pub(crate) mod runtime;
 mod throughput;
 
 use super::forwarder::FinalizedRequestPayload;
+use crate::app_config::AppType;
 use crate::settings::{RequestHealthConfig, RequestHealthReviewMode, RequestOptimizationMode};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::ser::{SerializeMap, SerializeSeq};
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
@@ -32,8 +36,63 @@ const LARGE_ITEM_BYTES: usize = 64 * 1024;
 const ESTIMATED_BYTES_PER_TOKEN: usize = 4;
 #[cfg(target_os = "windows")]
 const MIN_REVIEW_TIMEOUT_SECONDS: u64 = 15;
+
 #[cfg(target_os = "windows")]
 const MAX_REVIEW_TIMEOUT_SECONDS: u64 = 300;
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum RequestHealthAgentScope {
+    #[default]
+    All,
+    Main,
+    Subagent,
+}
+
+/// A child can reuse a parent session ID. Only request-bound telemetry is
+/// evidence of the role of an individual logged request.
+fn logged_codex_agent_role(telemetry: Option<&str>) -> Option<bool> {
+    #[derive(Deserialize)]
+    struct Role {
+        #[serde(rename = "isSubagent", alias = "is_subagent")]
+        is_subagent: Option<bool>,
+    }
+
+    let telemetry = telemetry.filter(|value| value.len() <= 4096)?;
+    serde_json::from_str::<Role>(telemetry).ok()?.is_subagent
+}
+
+fn safe_label(value: &str, identifier: bool) -> Option<String> {
+    const MAX_LABEL_BYTES: usize = 128;
+    if value.is_empty()
+        || value.len() > MAX_LABEL_BYTES
+        || value.chars().any(char::is_control)
+        || (identifier
+            && !value.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'/' | b':')
+            }))
+    {
+        return None;
+    }
+    let redacted = super::codex_error_capture::redact(value, MAX_LABEL_BYTES);
+    (redacted == value).then_some(redacted)
+}
+
+fn provider_display_name(
+    conn: &Connection,
+    provider_id: &str,
+    app: &AppType,
+) -> rusqlite::Result<Option<String>> {
+    let mut statement =
+        conn.prepare_cached("SELECT name FROM providers WHERE id = ?1 AND app_type = ?2")?;
+    statement
+        .query_row(params![provider_id, app.as_str()], |row| {
+            let name = row.get_ref(0)?.as_str().unwrap_or_default().trim();
+            Ok(safe_label(name, false))
+        })
+        .optional()
+        .map(Option::flatten)
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct RequestHealthContext<'a> {

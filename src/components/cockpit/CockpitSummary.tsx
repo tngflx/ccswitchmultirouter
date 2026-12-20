@@ -127,6 +127,7 @@ export function CockpitSummary({
   const throughput = overview?.throughput;
   const cohort = headlineThroughputCohort(throughput);
   const outputRate = cohort?.current.outputTokensPerSecondP50;
+  const highestOutputRate = cohort?.current.outputTokensPerSecondMax ?? null;
   const slowedCohorts =
     throughput?.cohorts.filter(
       ({ comparison }) => comparison.status === "slower",
@@ -153,7 +154,16 @@ export function CockpitSummary({
             t("cockpitDashboard.measuredStreams", {
               count: number.format(cohort.current.sampleCount),
             }),
-          ].join(" · ")
+            highestOutputRate != null
+              ? t("requestHealthThroughput.highestObservedShort", {
+                  value: t("requestHealthThroughput.tokensPerSecond", {
+                    value: number.format(highestOutputRate),
+                  }),
+                })
+              : "",
+          ]
+            .filter(Boolean)
+            .join(" · ")
         : t("requestHealthThroughput.noSamples");
   }
 

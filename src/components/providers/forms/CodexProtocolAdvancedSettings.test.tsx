@@ -116,6 +116,43 @@ describe("CodexProtocolAdvancedSettings", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("shows the required DeepSeek history replay and retains the user's choice for other endpoints", () => {
+    const settings: ProtocolSettingsProps = {
+      mode: "manual",
+      apiFormat: "openai_responses",
+      reasoningProjection: "none",
+      toolSchemaDialect: "openai",
+      historyReplay: "native_only",
+      onModeChange: vi.fn(),
+      onApiFormatChange: vi.fn(),
+      onReasoningProjectionChange: vi.fn(),
+      onToolSchemaDialectChange: vi.fn(),
+      onHistoryReplayChange: vi.fn(),
+    };
+    const { rerender } = render(
+      <CodexProtocolAdvancedSettings
+        {...settings}
+        baseUrl="https://api.deepseek.com/v1"
+      />,
+    );
+    const historyReplay = screen.getByRole("combobox", {
+      name: "Responses history continuation",
+    });
+    expect(historyReplay).toBeDisabled();
+    expect(historyReplay).toHaveTextContent(
+      "reasoning_text content compatibility",
+    );
+
+    rerender(
+      <CodexProtocolAdvancedSettings
+        {...settings}
+        baseUrl="https://relay.example/v1"
+      />,
+    );
+    expect(historyReplay).toBeEnabled();
+    expect(historyReplay).toHaveTextContent("Native Responses");
+  });
+
   it.each([
     {
       control: "protocol mode",

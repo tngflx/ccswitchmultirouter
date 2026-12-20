@@ -28,11 +28,11 @@ test("normal build, legacy cleanup, and release commands launch JavaScript direc
   }
 });
 
-test("the default development entrypoint does not schedule backend rebuilds", () => {
+test("the default development entrypoint keeps delayed backend rebuilds enabled", () => {
   const { scripts } = JSON.parse(
     readFileSync(path.join(repoRoot, "package.json"), "utf8"),
   );
-  assert.equal(scripts.dev, "node scripts/dev-tauri-delayed.mjs --no-rebuild");
+  assert.equal(scripts.dev, "node scripts/dev-tauri-delayed.mjs");
   assert.equal(scripts["dev:delayed"], "node scripts/dev-tauri-delayed.mjs");
   assert.equal(
     scripts["dev:immediate"],

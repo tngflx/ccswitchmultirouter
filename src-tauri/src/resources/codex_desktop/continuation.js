@@ -7,6 +7,18 @@ const codexContinuationIntents = Object.freeze({
   InterruptedResume: "InterruptedResume",
   OwnerContinue: "OwnerContinue",
 });
+const codexContinuationHeadChanged =
+  "The latest Codex turn does not match the recovery candidate";
+const codexContinuationExactTurnActive =
+  "The exact interrupted Codex turn is still active";
+const codexContinuationReadFailure = (error) => {
+  const message = String(error?.message || error);
+  // Native recovery only acts on these reasons from the exact-turn checks.
+  return message === codexContinuationHeadChanged ||
+    message === codexContinuationExactTurnActive
+    ? "The Codex thread could not be confirmed"
+    : message;
+};
 // One accessor-safe field reader for every renderer runtime fragment.
 // `strictMessage` preserves the stricter owner-remote contract without a
 // second implementation; an accessor descriptor is never invoked.
@@ -390,14 +402,25 @@ const codexUsageLimitExactCodeError = (error) =>
 // Codex may preserve the provider's error body only inside its HTTP error
 // message. Remove the exact status and URL envelope before classifying it.
 const codexRetryLimitTransportPattern =
-  /^exceeded retry limit, last status: (?:403 Forbidden|429 Too Many Requests)\s*$/i;
+  /^exceeded retry limit, last status: (?:403 Forbidden|429 Too Many Requests)(?:\. Try again at (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) UTC\.)?$/i;
+const isCodexRetryLimitTransportError = (message) => {
+  if (typeof message !== "string") return false;
+  const match = codexRetryLimitTransportPattern.exec(message.trim());
+  if (!match) return false;
+  if (!match[1]) return true;
+  const timestamp = `${match[1].replace(" ", "T")}Z`;
+  const parsed = Date.parse(timestamp);
+  return (
+    Number.isFinite(parsed) &&
+    new Date(parsed).toISOString() === timestamp.replace("Z", ".000Z")
+  );
+};
 const readCodexUsageLimitHttpError = (message, wrappedHttpError) => {
   if (typeof message !== "string") return null;
-  const retryLimit = codexRetryLimitTransportPattern.exec(message.trim());
-  if (retryLimit)
+  if (isCodexRetryLimitTransportError(message))
     return {
       error: {
-        message: `usage limit reached; ${retryLimit[0]}`,
+        message: `usage limit reached; ${message.trim()}`,
       },
     };
   return /^unexpected status (?:403 Forbidden|429 Too Many Requests):/i.test(
@@ -478,9 +501,7 @@ const classifyCodexContinuationUsageLimitError = (
   const info = codexContinuationOwnData(error, "codexErrorInfo");
   const message = codexContinuationOwnData(error, "message");
   const wrapped = readCodexUsageLimitHttpError(message, wrappedHttpError);
-  const retryLimitTransport =
-    typeof message === "string" &&
-    codexRetryLimitTransportPattern.test(message.trim());
+  const retryLimitTransport = isCodexRetryLimitTransportError(message);
   const errors = [
     error,
     ...(wrapped ? [wrapped, wrapped.error, wrapped.response?.error] : []),
@@ -923,6 +944,102 @@ const initializeCodexContinuationActionDocument = () => {
 // Deliberate installation boundary, before owner view/continuation entrypoints
 // are installed. Reinjection already invalidates old runtime-generation refs.
 initializeCodexContinuationActionDocument();
+const codexShutdownHandoffDurationMs = 15000;
+const codexShutdownMutationMethods = new Set([
+  ...codexContinuationUserActionMethods,
+  "turn/steer",
+  "thread/start",
+  "thread/resume",
+  "thread/fork",
+]);
+const codexShutdownAdmission = (state.codexShutdownAdmission ??= {
+  mutationRevision: 0,
+  mutationsInFlight: 0,
+  lease: null,
+  released: new Map(),
+});
+const codexShutdownHandoffIsActive = () => {
+  if (
+    codexShutdownAdmission.lease &&
+    (codexShutdownAdmission.lease.generation !== state.runtimeGeneration ||
+      (!codexShutdownAdmission.lease.finalizing &&
+        performance.now() >= codexShutdownAdmission.lease.deadline))
+  )
+    codexShutdownAdmission.lease = null;
+  return codexShutdownAdmission.lease !== null;
+};
+const reserveCodexShutdownHandoff = (token) => {
+  const now = performance.now();
+  for (const [released, deadline] of codexShutdownAdmission.released) {
+    if (now >= deadline) codexShutdownAdmission.released.delete(released);
+  }
+  if (
+    !codexContinuationActionIdIsValid(token) ||
+    !continuationInstallationIsCurrent() ||
+    codexShutdownAdmission.mutationsInFlight !== 0 ||
+    codexShutdownHandoffIsActive() ||
+    codexShutdownAdmission.released.has(token) ||
+    codexShutdownAdmission.released.size >= 64
+  )
+    return false;
+  codexShutdownAdmission.lease = {
+    token,
+    generation: state.runtimeGeneration,
+    deadline: now + codexShutdownHandoffDurationMs,
+    finalizing: false,
+  };
+  return true;
+};
+state.releaseCodexShutdownHandoff = (token) => {
+  if (!codexContinuationActionIdIsValid(token)) return false;
+  // A canceled CDP evaluation can arrive after its release on another socket.
+  // Remember the release through the maximum lifetime of that late lease.
+  codexShutdownAdmission.released.set(
+    token,
+    performance.now() + codexShutdownHandoffDurationMs,
+  );
+  if (codexShutdownAdmission.lease?.token === token)
+    codexShutdownAdmission.lease = null;
+  return true;
+};
+state.confirmCodexShutdownHandoff = (token) => {
+  if (
+    !codexContinuationActionIdIsValid(token) ||
+    !continuationInstallationIsCurrent() ||
+    !codexShutdownHandoffIsActive() ||
+    codexShutdownAdmission.lease?.token !== token ||
+    codexShutdownAdmission.lease?.generation !== state.runtimeGeneration ||
+    codexShutdownAdmission.mutationsInFlight !== 0
+  )
+    return { confirmed: false, handoffToken: token };
+  codexShutdownAdmission.lease.finalizing = true;
+  return {
+    confirmed: true,
+    handoffToken: token,
+    generation: state.runtimeGeneration,
+  };
+};
+const beginCodexShutdownMutation = (method, params) => {
+  const actualMethod =
+    method === "send-cli-request-for-host"
+      ? codexContinuationOwnData(params, "method")
+      : method;
+  if (!codexShutdownMutationMethods.has(actualMethod)) return undefined;
+  if (codexShutdownHandoffIsActive()) {
+    const error = new Error("Windows shutdown is being requested.");
+    error.code = "CCSWITCH_SHUTDOWN_IN_PROGRESS";
+    throw error;
+  }
+  codexShutdownAdmission.mutationRevision += 1;
+  codexShutdownAdmission.mutationsInFlight += 1;
+  let finished = false;
+  return () => {
+    if (finished) return;
+    finished = true;
+    codexShutdownAdmission.mutationsInFlight -= 1;
+    codexShutdownAdmission.mutationRevision += 1;
+  };
+};
 const rememberCodexUserTurnAction = (method, params) => {
   const wrapped = method === "send-cli-request-for-host";
   const actualMethod = wrapped
@@ -1070,8 +1187,19 @@ const codexOwnerUserActionEvidenceIsCurrent = (threadId, evidence) => {
     )
   );
 };
+// Normalize the alternate paused representation used by some Desktop builds.
+// Pending-work and exact-turn checks still run after this mapping.
+const codexContinuationThreadStatusType = (value) => {
+  const raw =
+    value && typeof value === "object"
+      ? codexContinuationOwnData(value, "type")
+      : value;
+  return raw === "paused" ? "idle" : raw;
+};
+const codexContinuationTurnStatus = (value) =>
+  value === "paused" ? "interrupted" : value;
 const continuationStatus = (value) =>
-  String(value?.type || value || "").toLowerCase();
+  String(codexContinuationThreadStatusType(value) || "").toLowerCase();
 const classifyCodexContinuationThread = (thread, threadId, expectedModel) => {
   const requestedModel = String(expectedModel || "").trim();
   if (!requestedModel || requestedModel.toLowerCase() === "unknown") {
@@ -1101,7 +1229,9 @@ const classifyCodexContinuationThread = (thread, threadId, expectedModel) => {
       ready: false,
       reason: "Codex did not identify the interrupted turn",
     };
-  const status = continuationStatus(codexContinuationOwnData(turn, "status"));
+  const status = continuationStatus(
+    codexContinuationTurnStatus(codexContinuationOwnData(turn, "status")),
+  );
   if (status !== "failed" && status !== "interrupted") {
     return {
       ready: false,
@@ -1213,7 +1343,7 @@ const codexOwnerContinuationPendingStateIsClear = (thread) =>
   codexOwnerContinuationPendingState(thread) === "clear";
 const codexContinuationThreadIsQuiescent = (thread) => {
   const status = codexContinuationOwnData(thread, "status");
-  const type = codexContinuationOwnData(status, "type");
+  const type = codexContinuationThreadStatusType(status);
   return (
     (type === "idle" || type === "systemError") &&
     codexOwnerContinuationPendingStateIsClear(thread)
@@ -1264,7 +1394,9 @@ const codexContinuationReportsCancellation = (value) => {
 // A failed status may lack error enrichment. An interrupted status alone is
 // not evidence of failure (it is also the ordinary user-stop state).
 const classifyCodexBlockingTurn = (turn, hasProxyObservation = false) => {
-  const status = codexContinuationOwnData(turn, "status");
+  const status = codexContinuationTurnStatus(
+    codexContinuationOwnData(turn, "status"),
+  );
   if (status !== "failed" && status !== "interrupted") return null;
   const descriptor = Object.getOwnPropertyDescriptor(turn, "error");
   if (descriptor && !Object.hasOwn(descriptor, "value")) return null;
@@ -1344,6 +1476,7 @@ const classifyCodexUsageLimitContinuationThread = (
   nativeObservation,
   isMainChat,
   allowMissingProxyModel = false,
+  allowUnloaded = false,
 ) => {
   if (codexContinuationOwnData(thread, "archived") === true)
     return { ready: false, reason: "The Codex thread was archived" };
@@ -1358,8 +1491,10 @@ const classifyCodexUsageLimitContinuationThread = (
       reason: "The latest Codex turn does not match the recovery candidate",
     };
   const status = codexContinuationOwnData(thread, "status");
-  const statusType = codexContinuationOwnData(status, "type");
-  const turnStatus = codexContinuationOwnData(turn, "status");
+  const statusType = codexContinuationThreadStatusType(status);
+  const turnStatus = codexContinuationTurnStatus(
+    codexContinuationOwnData(turn, "status"),
+  );
   if (turnStatus === "completed")
     return { ready: false, reason: "The Codex turn already completed" };
   if (statusType === "active" && turnStatus === "inProgress")
@@ -1369,22 +1504,23 @@ const classifyCodexUsageLimitContinuationThread = (
       reason: "The Codex turn is still active",
     };
   const failureKind = classifyCodexBlockingTurn(turn, !nativeObservation);
-  if (!failureKind)
+  if (!failureKind || (allowUnloaded && failureKind !== "usageLimit"))
     return {
       ready: false,
       reason: "The latest Codex turn is no longer a verified blocking failure",
     };
   const quiescent = codexContinuationThreadIsQuiescent(thread);
-  const unloadedProxyPeer =
-    !nativeObservation &&
+  const unloaded =
     statusType === "notLoaded" &&
     codexOwnerContinuationPendingStateIsClear(thread);
+  const unloadedProxyPeer = !nativeObservation && unloaded;
   const unready = {
     ready: false,
     usageLimitDeferred: true,
     reason: "The Codex thread is not ready for continuation",
   };
-  if (!quiescent && !unloadedProxyPeer) return unready;
+  if (!quiescent && !unloadedProxyPeer && !(allowUnloaded && unloaded))
+    return unready;
   if (nativeObservation) {
     const threadModel = Object.getOwnPropertyDescriptor(thread, "model");
     const turnModel = codexContinuationOwnData(turn, "model");
@@ -1402,7 +1538,7 @@ const classifyCodexUsageLimitContinuationThread = (
       };
     // Native thread and turn reads can omit the model. The exact observed
     // turn, verified local client, and current provider bind this continuation.
-    return { ready: true, turnId: expectedTurnId, failureKind };
+    return { ready: true, turnId: expectedTurnId, failureKind, unloaded };
   }
   const providerField = codexContinuationOwnData(thread, "modelProvider");
   const provider = codexContinuationActionThreadIdIsValid(providerField)
@@ -1460,6 +1596,7 @@ const classifyCodexInterruptedContinuationThread = (
   expectedTurnId,
   nativeObservation,
   isMainChat,
+  allowUnloaded = false,
 ) => {
   if (!isMainChat)
     return { ready: false, reason: "The Codex thread is not a main chat" };
@@ -1468,21 +1605,33 @@ const classifyCodexInterruptedContinuationThread = (
     codexContinuationOwnData(turn, "id") !== expectedTurnId
   )
     return { ready: false, reason: "The interrupted Codex turn changed" };
-  const statusType = codexContinuationOwnData(
+  const statusType = codexContinuationThreadStatusType(
     codexContinuationOwnData(thread, "status"),
-    "type",
   );
-  if (statusType !== "idle" && statusType !== "systemError")
+  const unloaded = statusType === "notLoaded";
+  if (
+    statusType !== "idle" &&
+    statusType !== "systemError" &&
+    !(allowUnloaded && unloaded)
+  )
     return {
       ready: false,
-      reason: "The interrupted Codex thread is still active",
+      reason:
+        statusType === "active"
+          ? "The interrupted Codex thread is still active"
+          : statusType === "notLoaded"
+            ? "The interrupted Codex thread is not loaded"
+            : "The interrupted Codex thread status is unavailable",
     };
   if (!codexOwnerContinuationPendingStateIsClear(thread))
     return {
       ready: false,
       reason: "The interrupted Codex thread has pending work",
     };
-  if (codexContinuationOwnData(turn, "status") !== "interrupted")
+  if (
+    codexContinuationTurnStatus(codexContinuationOwnData(turn, "status")) !==
+    "interrupted"
+  )
     return {
       ready: false,
       reason: "The latest Codex turn is no longer interrupted",
@@ -1504,7 +1653,7 @@ const classifyCodexInterruptedContinuationThread = (
     )
   )
     return { ready: false, reason: "The interrupted Codex model changed" };
-  return { ready: true, turnId: expectedTurnId, provider };
+  return { ready: true, turnId: expectedTurnId, provider, unloaded };
 };
 const classifyCodexOwnerContinuationThread = (thread, binding) => {
   const unavailable = (reason, blocker = "thread_binding_unavailable") => ({
@@ -1515,7 +1664,7 @@ const classifyCodexOwnerContinuationThread = (thread, binding) => {
   if (codexContinuationOwnData(thread, "id") !== binding.threadId)
     return unavailable("The owner view returned a different Codex thread");
   const status = codexContinuationOwnData(thread, "status");
-  const statusType = codexContinuationOwnData(status, "type");
+  const statusType = codexContinuationThreadStatusType(status);
   if (statusType !== "idle" && statusType !== "systemError")
     return unavailable(
       "The owner Codex thread is not positively quiescent",
@@ -1535,7 +1684,9 @@ const classifyCodexOwnerContinuationThread = (thread, binding) => {
     return unavailable(
       "The owner Codex view is stale; its latest turn changed",
     );
-  const turnStatus = codexContinuationOwnData(turn, "status");
+  const turnStatus = codexContinuationTurnStatus(
+    codexContinuationOwnData(turn, "status"),
+  );
   if (!["completed", "failed", "interrupted"].includes(turnStatus))
     return unavailable("The owner Codex latest turn is not terminal");
   if (
@@ -1983,7 +2134,14 @@ const pendingCodexNativeInterruptedObservation = (
     return undefined;
   }
   if (!pending || typeof pending.then !== "function") return undefined;
-  return Promise.resolve(pending).then(current, () => false);
+  const isPeer =
+    typeof codexNativeInterruptedPeerCheck === "function"
+      ? codexNativeInterruptedPeerCheck(threadId, turnId, readAtMs)
+      : null;
+  return Promise.resolve(pending).then(
+    (snapshot) => current() || (isPeer?.(snapshot) ? "peer" : false),
+    () => false,
+  );
 };
 const pendingCodexNativeUsageLimitObservation = (
   threadId,
@@ -2001,6 +2159,54 @@ const pendingCodexNativeUsageLimitObservation = (
         client,
       )
     : undefined;
+
+const pendingCodexNativeLoadableObservation = (
+  threadId,
+  turnId,
+  readAtMs,
+  kind,
+  client,
+) =>
+  typeof codexNativeLoadableRecoveryPendingVerification === "function"
+    ? codexNativeLoadableRecoveryPendingVerification(
+        threadId,
+        turnId,
+        readAtMs,
+        kind,
+        client,
+      )
+    : undefined;
+
+const loadCodexRecoveryThread = async (request, observation) => {
+  let timer;
+  try {
+    const response = await Promise.race([
+      request("thread/resume", {
+        threadId: observation.threadId,
+        excludeTurns: true,
+        modelProvider: observation.modelProvider,
+        ...(observation.model ? { model: observation.model } : {}),
+      }),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(null), 5000);
+      }),
+    ]);
+    const thread = codexContinuationOwnData(response, "thread");
+    const model = codexContinuationOwnData(thread, "model");
+    const provider = codexContinuationOwnData(thread, "modelProvider");
+    return (
+      codexContinuationOwnData(thread, "id") === observation.threadId &&
+      (provider == null || provider === observation.modelProvider) &&
+      (model == null ||
+        observation.model == null ||
+        model === observation.model)
+    );
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+};
 
 const deferUnverifiedCodexNativeUsageLimit = () => ({
   submitted: false,
@@ -2027,6 +2233,9 @@ const prepareCodexContinuation = async (
   allowMissingProxyModel = false,
   pendingNativeObservation,
   automaticHead,
+  coldKind,
+  waitForLoadAuthorization,
+  actionCutoffMs,
 ) => {
   if (!Object.values(codexContinuationIntents).includes(intent))
     return {
@@ -2035,31 +2244,52 @@ const prepareCodexContinuation = async (
     };
   const isOwner = intent === codexContinuationIntents.OwnerContinue;
   const isUsageLimitResume =
-    intent === codexContinuationIntents.UsageLimitResume;
+    intent === codexContinuationIntents.UsageLimitResume ||
+    coldKind === "usageLimit";
   const isInterruptedResume =
-    intent === codexContinuationIntents.InterruptedResume;
+    intent === codexContinuationIntents.InterruptedResume ||
+    coldKind === "interrupted";
+  const deferUnverifiedNativeObservation = isInterruptedResume
+    ? deferUnverifiedCodexInterrupted
+    : deferUnverifiedCodexNativeUsageLimit;
   const readNativeObservation = (client) =>
-    isInterruptedResume
-      ? readCodexNativeInterruptedObservation(
+    coldKind
+      ? state.getCodexNativeLoadableRecoveryReceipt?.(
           threadId,
           expectedTurnId,
           observedAtMs,
+          coldKind,
           client,
         )
-      : readCodexNativeUsageLimitObservation(
-          threadId,
-          expectedTurnId,
-          expectedModel,
-          observedAtMs,
-          client,
-        );
-  if (pendingNativeObservation && !(await pendingNativeObservation))
-    return isInterruptedResume
-      ? deferUnverifiedCodexInterrupted()
-      : deferUnverifiedCodexNativeUsageLimit();
+      : isInterruptedResume
+        ? readCodexNativeInterruptedObservation(
+            threadId,
+            expectedTurnId,
+            observedAtMs,
+            client,
+          )
+        : readCodexNativeUsageLimitObservation(
+            threadId,
+            expectedTurnId,
+            expectedModel,
+            observedAtMs,
+            client,
+          );
+  if (pendingNativeObservation) {
+    const verified = await pendingNativeObservation;
+    if (isInterruptedResume && verified === "peer")
+      return {
+        submitted: false,
+        mutationAttempted: false,
+        interruptedRendererMiss: true,
+        reason: "This Codex renderer does not own the interrupted turn",
+      };
+    if (!verified) return deferUnverifiedNativeObservation();
+  }
   const nativeObservation = requireNativeObservation
     ? readNativeObservation()
     : null;
+  if (coldKind) expectedModel = nativeObservation?.model ?? null;
   const nativeReadStateFallback =
     isUsageLimitResume &&
     nativeObservation?.unreadRevision &&
@@ -2075,13 +2305,22 @@ const prepareCodexContinuation = async (
       !!current &&
       current.model === nativeObservation.model &&
       current.modelProvider === nativeObservation.modelProvider &&
-      current.unreadRevision === nativeObservation.unreadRevision
+      current.unreadRevision === nativeObservation.unreadRevision &&
+      (!coldKind || current.source === nativeObservation.source)
     );
   };
+  const waitForColdObservation = (client) =>
+    coldKind
+      ? pendingCodexNativeLoadableObservation(
+          threadId,
+          expectedTurnId,
+          observedAtMs,
+          coldKind,
+          client,
+        )
+      : undefined;
   if (requireNativeObservation && !nativeObservation)
-    return isInterruptedResume
-      ? deferUnverifiedCodexInterrupted()
-      : deferUnverifiedCodexNativeUsageLimit();
+    return deferUnverifiedNativeObservation();
   const ownerReferenceIsCurrent = () =>
     !isOwner ||
     (typeof codexOwnerRemoteViewReferenceIsCurrent === "function" &&
@@ -2093,7 +2332,11 @@ const prepareCodexContinuation = async (
         threadId,
         ownerTarget?.userActionEvidence,
       ));
-  const classifyThread = ({ thread, unreadTurn, isMainChat }, client) => {
+  const classifyThread = (
+    { thread, unreadTurn, isMainChat },
+    client,
+    allowUnloaded = false,
+  ) => {
     if (
       nativeObservation?.unreadRevision &&
       (unreadTurn?.turnId !== expectedTurnId ||
@@ -2120,6 +2363,7 @@ const prepareCodexContinuation = async (
         nativeObservation,
         isMainChat,
         allowMissingProxyModel,
+        allowUnloaded,
       );
     if (isInterruptedResume)
       return classifyCodexInterruptedContinuationThread(
@@ -2132,6 +2376,7 @@ const prepareCodexContinuation = async (
         expectedTurnId,
         nativeObservation,
         isMainChat,
+        allowUnloaded,
       );
     if (!isMainChat)
       return { ready: false, reason: "The Codex thread is not a main chat" };
@@ -2145,27 +2390,34 @@ const prepareCodexContinuation = async (
     // Four-argument clients pin the first verified head. An old recovery id
     // cannot acquire a different head, even if retried after a refusal.
     automaticHead.turnId ??= turnId;
+    if (automaticHead.turnId !== turnId)
+      return {
+        ready: false,
+        reason: codexContinuationHeadChanged,
+      };
     if (!codexContinuationThreadIsQuiescent(thread)) {
       const status = codexContinuationOwnData(thread, "status");
+      if (codexContinuationThreadStatusType(status) === "active") {
+        const turnStatus = codexContinuationTurnStatus(
+          codexContinuationOwnData(turn, "status"),
+        );
+        const exactTurnMaySettle =
+          expectedTurnId !== null &&
+          ["inProgress", "failed", "interrupted"].includes(turnStatus) &&
+          codexOwnerContinuationPendingStateIsClear(thread);
+        return {
+          ready: false,
+          reason: exactTurnMaySettle
+            ? codexContinuationExactTurnActive
+            : "The interrupted Codex thread is still active",
+        };
+      }
       return {
         ready: false,
-        reason:
-          codexContinuationOwnData(status, "type") === "active"
-            ? "The interrupted Codex thread is still active"
-            : "The Codex thread is not ready for continuation",
+        reason: "The Codex thread is not ready for continuation",
       };
     }
-    const result = classifyCodexContinuationThread(
-      thread,
-      threadId,
-      expectedModel,
-    );
-    if (result.ready && automaticHead.turnId !== turnId)
-      return {
-        ready: false,
-        reason: "The latest Codex turn does not match the recovery candidate",
-      };
-    return result;
+    return classifyCodexContinuationThread(thread, threadId, expectedModel);
   };
   const readThread = (client) =>
     isOwner
@@ -2185,7 +2437,7 @@ const prepareCodexContinuation = async (
   const unavailableRead = (reason, tryAnotherRenderer = false) => {
     if (
       isUsageLimitResume &&
-      codexContinuationHasNewerUserAction(threadId, observedAtMs)
+      codexContinuationHasNewerUserAction(threadId, actionCutoffMs)
     )
       return {
         submitted: false,
@@ -2246,22 +2498,25 @@ const prepareCodexContinuation = async (
         }),
       ]);
     } catch (error) {
-      reason = String(error?.message || error);
+      reason = codexContinuationReadFailure(error);
       recordFailure(error);
     } finally {
       if (timer) clearTimeout(timer);
     }
     clients = codexContinuationLocalClients();
   }
-  if (!isOwner && codexContinuationHasNewerUserAction(threadId, observedAtMs))
+  if (!isOwner && codexContinuationHasNewerUserAction(threadId, actionCutoffMs))
     return {
       submitted: false,
       reason:
         "The user changed or stopped the Codex thread after this request started",
     };
   // Native observations are bound to the client that verified the exact turn.
-  if (requireNativeObservation)
+  if (requireNativeObservation) {
+    const pending = waitForColdObservation(nativeObservation.source?.client);
+    if (pending && !(await pending)) return deferUnverifiedNativeObservation();
     clients = clients.filter(nativeObservationIsCurrent);
+  }
   let allInitialReadsUnavailable = clients.length > 0;
   let unloadedProvider;
   for (const client of clients) {
@@ -2273,7 +2528,7 @@ const prepareCodexContinuation = async (
         error instanceof CodexContinuationReadUnavailable;
       reason = isOwner
         ? "The owner Codex thread could not be read"
-        : String(error?.message || error);
+        : codexContinuationReadFailure(error);
       continue;
     }
     if (
@@ -2284,7 +2539,7 @@ const prepareCodexContinuation = async (
         submitted: false,
         reason: "The owner Codex view is no longer current",
       };
-    const before = classifyThread(binding, client);
+    const before = classifyThread(binding, client, !!coldKind);
     if (
       unloadedProvider !== undefined &&
       before.provider !== undefined &&
@@ -2313,7 +2568,7 @@ const prepareCodexContinuation = async (
     } catch (error) {
       if (!isUsageLimitResume) throw error;
       return unavailableRead(
-        String(error?.message || error),
+        codexContinuationReadFailure(error),
         !requireNativeObservation &&
           error instanceof CodexContinuationReadUnavailable,
       );
@@ -2326,9 +2581,10 @@ const prepareCodexContinuation = async (
         submitted: false,
         reason: "The owner Codex view is no longer current",
       };
-    const ready = classifyThread(current, client);
+    const ready = classifyThread(current, client, !!coldKind);
     if (
-      (allowMissingProxyModel && current.request !== binding.request) ||
+      ((allowMissingProxyModel || coldKind) &&
+        current.request !== binding.request) ||
       !ready.ready ||
       ready.turnId !== before.turnId ||
       ready.failureKind !== before.failureKind ||
@@ -2341,12 +2597,83 @@ const prepareCodexContinuation = async (
           ready.reason || "The latest Codex turn changed before continuation",
       };
     }
-    if (!isOwner && codexContinuationHasNewerUserAction(threadId, observedAtMs))
+    const pendingPreparation = waitForColdObservation(client);
+    if (
+      (pendingPreparation && !(await pendingPreparation)) ||
+      (coldKind && !nativeObservationIsCurrent(client))
+    )
+      return deferUnverifiedNativeObservation();
+    if (
+      !isOwner &&
+      codexContinuationHasNewerUserAction(threadId, actionCutoffMs)
+    )
       return {
         submitted: false,
         reason:
           "The user changed or stopped the Codex thread before continuation",
       };
+    if (ready.unloaded) {
+      const loadRevoked = {
+        submitted: false,
+        usageLimitDeferred: true,
+        reason: "Continuation authorization was revoked",
+      };
+      const loadUnconfirmed = {
+        submitted: false,
+        usageLimitDeferred: true,
+        reason: "Codex did not confirm loading the recoverable chat",
+      };
+      const request = current.request;
+      const canLoad = () =>
+        continuationInstallationIsCurrent() &&
+        codexContinuationClientIsCurrent(client) &&
+        codexVerifiedAppServerOriginalRequest(
+          client,
+          codexContinuationRequestPatchVersion,
+        ) === request &&
+        nativeObservationIsCurrent(client) &&
+        !codexContinuationHasNewerUserAction(threadId, actionCutoffMs);
+      // The native reservation must still hold after the point reads. A
+      // failed or ambiguous load cannot move the operation to another client.
+      if (!canLoad() || !(await waitForLoadAuthorization())) return loadRevoked;
+      const pendingAuthorization = waitForColdObservation(client);
+      if ((pendingAuthorization && !(await pendingAuthorization)) || !canLoad())
+        return loadRevoked;
+      if (!(await loadCodexRecoveryThread(request, nativeObservation)))
+        return loadUnconfirmed;
+      // A successful resume can become visible on the next metadata read.
+      // Recheck only while the exact head still verifies as unloaded.
+      for (let attempt = 0; ; attempt++) {
+        const pendingLoadRead = waitForColdObservation(client);
+        if ((pendingLoadRead && !(await pendingLoadRead)) || !canLoad())
+          return loadRevoked;
+        try {
+          current = await readThread(client);
+        } catch {
+          return loadUnconfirmed;
+        }
+        const pendingLoaded = waitForColdObservation(client);
+        if (pendingLoaded && !(await pendingLoaded)) return loadRevoked;
+        const loaded = classifyThread(current, client, true);
+        // A different head can also invalidate the observation receipt.
+        if (
+          !loaded.ready ||
+          loaded.turnId !== ready.turnId ||
+          loaded.provider !== ready.provider ||
+          loaded.failureKind !== ready.failureKind
+        )
+          return {
+            ...loadUnconfirmed,
+            reason:
+              loaded.reason ||
+              "The latest Codex turn changed before continuation",
+          };
+        if (!canLoad() || current.request !== request) return loadRevoked;
+        if (!loaded.unloaded) break;
+        if (attempt === 2) return loadUnconfirmed;
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+    }
     // Thread reads may have waited for seconds. Return a prepared operation to
     // the backend so it can recheck canonical policy/provider/budget before
     // authorizing a mutation. Preparation itself never writes a send marker.
@@ -2368,7 +2695,7 @@ const prepareCodexContinuation = async (
         };
       if (
         !isOwner &&
-        codexContinuationHasNewerUserAction(threadId, observedAtMs)
+        codexContinuationHasNewerUserAction(threadId, actionCutoffMs)
       )
         return {
           submitted: false,
@@ -2377,9 +2704,7 @@ const prepareCodexContinuation = async (
             "The user changed or stopped the Codex thread before continuation",
         };
       if (requireNativeObservation && !nativeObservationIsCurrent(client))
-        return isInterruptedResume
-          ? deferUnverifiedCodexInterrupted()
-          : deferUnverifiedCodexNativeUsageLimit();
+        return deferUnverifiedNativeObservation();
       if (
         !codexContinuationClientIsCurrent(client) ||
         codexVerifiedAppServerOriginalRequest(
@@ -2397,7 +2722,11 @@ const prepareCodexContinuation = async (
       return null;
     };
     const confirm = async () => {
-      if (requireNativeObservation && !isInterruptedResume) {
+      if (coldKind) {
+        const pending = waitForColdObservation(client);
+        if (pending && !(await pending))
+          return deferUnverifiedNativeObservation();
+      } else if (requireNativeObservation && !isInterruptedResume) {
         const pending = pendingCodexNativeUsageLimitObservation(
           threadId,
           expectedTurnId,
@@ -2417,18 +2746,24 @@ const prepareCodexContinuation = async (
       let latest;
       try {
         latest = await readThread(client);
+        const pending = waitForColdObservation(client);
+        if (pending) {
+          if (!(await pending)) return deferUnverifiedNativeObservation();
+          latest = await readThread(client);
+        }
       } catch (error) {
         return unavailableRead(
           isOwner
             ? "The owner Codex thread could not be read"
-            : String(error?.message || error),
+            : codexContinuationReadFailure(error),
           isUsageLimitResume &&
             !requireNativeObservation &&
             error instanceof CodexContinuationReadUnavailable,
         );
       }
       const newerUserAction =
-        !isOwner && codexContinuationHasNewerUserAction(threadId, observedAtMs);
+        !isOwner &&
+        codexContinuationHasNewerUserAction(threadId, actionCutoffMs);
       if (
         !continuationInstallationIsCurrent() ||
         !ownerReferenceIsCurrent() ||
@@ -2448,9 +2783,7 @@ const prepareCodexContinuation = async (
             "Codex continuation authorization changed while reading the thread",
         };
       if (requireNativeObservation && !nativeObservationIsCurrent(client))
-        return isInterruptedResume
-          ? deferUnverifiedCodexInterrupted()
-          : deferUnverifiedCodexNativeUsageLimit();
+        return deferUnverifiedNativeObservation();
       const latestReady = classifyThread(latest, client);
       if (
         !latestReady.ready ||
@@ -2517,6 +2850,18 @@ const prepareCodexContinuation = async (
                 : "A continuation was already attempted; its result is uncertain",
             };
           }
+          let finishShutdownMutation;
+          try {
+            finishShutdownMutation = beginCodexShutdownMutation("turn/start", {
+              threadId,
+            });
+          } catch {
+            return {
+              submitted: false,
+              mutationAttempted: false,
+              reason: "Windows shutdown is being requested.",
+            };
+          }
           // Persist before sending: a lost response or renderer restart must not
           // cause another continue to be submitted for the same failed turn.
           try {
@@ -2526,6 +2871,7 @@ const prepareCodexContinuation = async (
               status: "attempted",
             });
           } catch {
+            finishShutdownMutation?.();
             return {
               submitted: false,
               mutationAttempted: false,
@@ -2538,6 +2884,7 @@ const prepareCodexContinuation = async (
             // Capture their exact starts so failures between scans are visible.
             const observeStart =
               (isUsageLimitResume ||
+                isInterruptedResume ||
                 intent === codexContinuationIntents.AutoRecovery) &&
               typeof captureCodexNativeUsageLimitAcknowledgement === "function"
                 ? captureCodexNativeUsageLimitAcknowledgement(
@@ -2596,6 +2943,8 @@ const prepareCodexContinuation = async (
                 ? "The owner continuation result is uncertain"
                 : `Continuation result is uncertain: ${String(error?.message || error)}`,
             };
+          } finally {
+            finishShutdownMutation?.();
           }
         },
       };
@@ -2642,6 +2991,8 @@ const startCodexContinuationJob = (
   expectedTurnId = null,
   requireNativeObservation = false,
   allowMissingProxyModel = false,
+  coldKind,
+  actionCutoffMs = observedAtMs,
 ) => {
   const id = String(threadId || "").trim();
   const token = String(recoveryId || "").trim();
@@ -2702,8 +3053,18 @@ const startCodexContinuationJob = (
       started: false,
       reason: "The interrupted turn observation time is required",
     };
+  if (
+    !Number.isFinite(actionCutoffMs) ||
+    actionCutoffMs <= 0 ||
+    actionCutoffMs > observedAtMs
+  )
+    return {
+      started: false,
+      reason: "The Codex continuation action cutoff is invalid",
+    };
   let pendingNativeObservation;
   if (
+    !coldKind &&
     isInterruptedResume &&
     !readCodexNativeInterruptedObservation(id, expectedTurnId, observedAtMs)
   ) {
@@ -2719,6 +3080,7 @@ const startCodexContinuationJob = (
       };
   }
   if (
+    !coldKind &&
     requireNativeObservation &&
     !isInterruptedResume &&
     !readCodexNativeUsageLimitObservation(
@@ -2741,6 +3103,27 @@ const startCodexContinuationJob = (
           "This Codex renderer does not have the usage-limit interruption",
       };
   }
+  if (
+    coldKind &&
+    !state.getCodexNativeLoadableRecoveryReceipt?.(
+      id,
+      expectedTurnId,
+      observedAtMs,
+      coldKind,
+    )
+  ) {
+    pendingNativeObservation = pendingCodexNativeLoadableObservation(
+      id,
+      expectedTurnId,
+      observedAtMs,
+      coldKind,
+    );
+    if (!pendingNativeObservation)
+      return {
+        started: false,
+        reason: "This Codex renderer does not have a current loadable chat",
+      };
+  }
   const existing = state.codexContinuationJobs[token];
   if (existing && existing.threadId !== id)
     return {
@@ -2751,6 +3134,8 @@ const startCodexContinuationJob = (
     existing &&
     (existing.expectedModel !== model ||
       existing.observedAtMs !== observedAtMs ||
+      (existing.actionCutoffMs ?? existing.observedAtMs) !== actionCutoffMs ||
+      existing.coldKind !== coldKind ||
       (existing.intent || codexContinuationIntents.AutoRecovery) !== intent ||
       ((isAutomatic || isInterruptedResume) &&
         (existing.expectedBaseTurnId ?? null) !== expectedTurnId) ||
@@ -2767,9 +3152,15 @@ const startCodexContinuationJob = (
       reason: "The recovery id belongs to a different interrupted request",
     };
   if (
-    ["pending", "prepared", "confirming", "confirmed", "submitting"].includes(
-      existing?.status,
-    ) ||
+    [
+      "pending",
+      "awaitingLoad",
+      "prepared",
+      "confirming",
+      "confirmed",
+      "submitting",
+    ].includes(existing?.status) ||
+    existing?.loadRequested === true ||
     codexContinuationMutationAttempted(existing)
   ) {
     return { started: true, jobId: token };
@@ -2778,6 +3169,7 @@ const startCodexContinuationJob = (
     threadId: id,
     expectedModel: model,
     observedAtMs,
+    actionCutoffMs,
     intent,
     runtimeGeneration: state.runtimeGeneration,
     ...(intent === codexContinuationIntents.OwnerContinue
@@ -2804,8 +3196,33 @@ const startCodexContinuationJob = (
     status: "pending",
     submitted: false,
     mutationAttempted: false,
+    coldKind,
   };
   state.codexContinuationJobs[token] = job;
+  const waitForLoadAuthorization = () =>
+    new Promise((resolve) => {
+      if (
+        state.codexContinuationJobs[token] !== job ||
+        job.status !== "pending" ||
+        job.runtimeGeneration !== state.runtimeGeneration
+      ) {
+        resolve(false);
+        return;
+      }
+      const timer = setTimeout(() => settle(false), 5000);
+      const settle = (authorized) => {
+        clearTimeout(timer);
+        delete job.load;
+        if (job.status === "awaitingLoad") job.status = "pending";
+        resolve(authorized);
+      };
+      Object.defineProperty(job, "load", {
+        value: settle,
+        configurable: true,
+      });
+      job.baseTurnId = expectedTurnId;
+      job.status = "awaitingLoad";
+    });
   void prepareCodexContinuation(
     id,
     token,
@@ -2819,6 +3236,9 @@ const startCodexContinuationJob = (
     isTrustedProxyModel,
     pendingNativeObservation,
     job.automaticHead,
+    coldKind,
+    waitForLoadAuthorization,
+    actionCutoffMs,
   ).then(
     (result) => {
       if (
@@ -2865,7 +3285,7 @@ const startCodexContinuationJob = (
         reason:
           intent === codexContinuationIntents.OwnerContinue
             ? "The owner Codex thread could not be prepared"
-            : String(error?.message || error),
+            : codexContinuationReadFailure(error),
       });
     },
   );
@@ -2929,6 +3349,55 @@ state.startCodexInterruptedContinuation = (
     true,
     true,
   );
+state.startCodexLoadableContinuation = (
+  threadId,
+  recoveryId,
+  observedAtMs,
+  expectedTurnId,
+  kind,
+  loadRequired = true,
+  actionCutoffMs = observedAtMs,
+) => {
+  if (kind !== "interrupted" && kind !== "usageLimit")
+    return {
+      started: false,
+      reason: "The Codex continuation intent is invalid",
+    };
+  return startCodexContinuationJob(
+    threadId,
+    recoveryId,
+    null,
+    observedAtMs,
+    kind === "usageLimit"
+      ? codexContinuationIntents.UsageLimitResume
+      : codexContinuationIntents.InterruptedResume,
+    null,
+    null,
+    expectedTurnId,
+    true,
+    false,
+    loadRequired ? kind : undefined,
+    actionCutoffMs,
+  );
+};
+state.loadCodexContinuation = (jobId) => {
+  const id = String(jobId || "");
+  const job = state.codexContinuationJobs[id];
+  const load = job && Object.getOwnPropertyDescriptor(job, "load")?.value;
+  if (
+    !job?.coldKind ||
+    job.status !== "awaitingLoad" ||
+    job.runtimeGeneration !== state.runtimeGeneration ||
+    typeof load !== "function"
+  )
+    return {
+      started: false,
+      reason: "The recoverable chat is not awaiting load",
+    };
+  job.loadRequested = true;
+  load(true);
+  return { started: true, jobId: id };
+};
 // This prepares only. A future native owner dispatcher must authenticate and
 // reauthorize its canonical transaction before using the shared commit bridge.
 // Browser-supplied bindings/prompts/RPC are not accepted by this operation.
@@ -3057,6 +3526,7 @@ state.cancelCodexContinuation = (jobId) => {
       submitted: job.submitted === true,
       mutationAttempted: true,
     };
+  Object.getOwnPropertyDescriptor(job, "load")?.value(false);
   delete job.confirm;
   delete job.commit;
   Object.assign(job, {
@@ -3080,11 +3550,10 @@ state.commitCodexContinuation = (jobId) => {
   if (!isReady || typeof commit !== "function")
     return {
       started: false,
+      mutationAttempted: false,
       // A vanished job never reached its sender in this commit. Keep this
       // distinct from a refusal by a job that still has a semantic outcome.
-      ...(job
-        ? {}
-        : { status: "missingPreparation", mutationAttempted: false }),
+      ...(job ? {} : { status: "missingPreparation" }),
       reason: "Continuation is not prepared and confirmed",
     };
   delete job.confirm;
@@ -3143,6 +3612,8 @@ state.readCodexContinuationJob = (jobId) => {
   for (const key of [
     "submitted",
     "mutationAttempted",
+    "loadRequested",
+    "interruptedRendererMiss",
     "usageLimitDeferred",
     "usageLimitReadUnavailable",
   ]) {

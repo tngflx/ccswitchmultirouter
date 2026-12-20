@@ -6496,6 +6496,16 @@ impl ProxyService {
     // ==================== 原有方法 ====================
 
     /// 获取服务器状态
+    pub(crate) async fn codex_admission_snapshot(
+        &self,
+    ) -> Option<crate::proxy::provider_router::CodexAdmissionSnapshot> {
+        let server = self.server.read().await;
+        match server.as_ref() {
+            Some(server) => Some(server.codex_admission_snapshot().await),
+            None => None,
+        }
+    }
+
     pub async fn get_status(&self) -> Result<ProxyStatus, String> {
         if let Some(server) = self.server.read().await.as_ref() {
             Ok(server.get_status().await)
@@ -12590,6 +12600,8 @@ model = "gpt-5.1-codex"
         }
         db.set_current_provider("claude", "a")
             .expect("set current provider");
+        db.add_to_failover_queue("claude", "a")
+            .expect("enqueue primary");
         crate::settings::set_current_provider(&AppType::Claude, Some("a"))
             .expect("set local current provider");
         let original_backup = r#"{ "env": { "ANTHROPIC_MODEL": "a" } }"#;

@@ -295,13 +295,20 @@ pub async fn get_request_health_diagnostics(
 }
 
 #[tauri::command]
-pub async fn get_request_health_overview(
+pub(crate) async fn get_request_health_overview(
     state: tauri::State<'_, AppState>,
     throughput_minutes: Option<u16>,
+    agent_scope: Option<crate::proxy::request_health::RequestHealthAgentScope>,
 ) -> Result<crate::proxy::request_health::overview::RequestHealthOverview, String> {
+    let admission = state.proxy_service.codex_admission_snapshot().await;
     let db = state.db.clone();
     super::run_command_blocking(move || {
-        crate::proxy::request_health::overview::snapshot(&db, throughput_minutes)
+        crate::proxy::request_health::overview::snapshot_with_admission(
+            &db,
+            throughput_minutes,
+            admission,
+            agent_scope.unwrap_or_default(),
+        )
     })
     .await
 }

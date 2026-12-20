@@ -19,6 +19,7 @@ function throughputFixture(): RequestHealthThroughputMetrics {
   const window = (sampleCount: number, rate: number) => ({
     sampleCount,
     outputTokensPerSecondP50: rate,
+    outputTokensPerSecondMax: rate + 6,
     ttftP50Ms: 120,
     ttftP95Ms: 220,
     inputTokensP50: 1000,
@@ -167,6 +168,11 @@ describe("CockpitSummary throughput headline", () => {
     expect(screen.getByText(/Fast provider · fast-model/)).toBeVisible();
     expect(
       screen.getByText("requestHealthThroughput.tokensPerSecond 42"),
+    ).toBeVisible();
+    expect(
+      screen.getByText(
+        /requestHealthThroughput\.highestObservedShort.*requestHealthThroughput\.tokensPerSecond 48/,
+      ),
     ).toBeVisible();
     expect(
       screen.getByText(/cockpitDashboard\.slowerCohorts · 1/),

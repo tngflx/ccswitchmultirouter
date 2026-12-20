@@ -6,6 +6,7 @@ use axum::{
 
 pub(crate) const RESPONSE_PENDING_GRACE_SECS: u64 = 30;
 pub(crate) const CCSM_UPSTREAM_TRANSPORT_ERROR_CODE: &str = "ccsm_upstream_transport_error";
+pub(crate) const SHUTDOWN_IN_PROGRESS_ERROR_CODE: &str = "cc_switch_shutdown_in_progress";
 use serde_json::json;
 use thiserror::Error;
 
@@ -19,6 +20,9 @@ pub enum ProxyError {
 
     #[error("服务器未运行")]
     NotRunning,
+
+    #[error("CC Switch is preparing to shut down")]
+    ShutdownInProgress,
 
     #[error("地址绑定失败: {0}")]
     BindFailed(String),
@@ -43,7 +47,7 @@ pub enum ProxyError {
     #[error("所有供应商已熔断，无可用渠道")]
     AllProvidersCircuitOpen,
 
-    #[error("Codex admission queue timed out for provider {provider_id} after {waited_ms}ms (limit {max_in_flight})")]
+    #[error("CC Switch local queue timed out after {waited_ms}ms (limit {max_in_flight}). Wait for active streams to finish before retrying.")]
     AdmissionQueueTimeout {
         provider_id: String,
         max_in_flight: usize,
@@ -151,7 +155,9 @@ impl IntoResponse for ProxyError {
             _ => {
                 let (http_status, message) = match &self {
                     ProxyError::AlreadyRunning => (StatusCode::CONFLICT, self.to_string()),
-                    ProxyError::NotRunning => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
+                    ProxyError::NotRunning | ProxyError::ShutdownInProgress => {
+                        (StatusCode::SERVICE_UNAVAILABLE, self.to_string())
+                    }
                     ProxyError::BindFailed(_) => {
                         (StatusCode::INTERNAL_SERVER_ERROR, self.to_string())
                     }
@@ -216,7 +222,7 @@ impl IntoResponse for ProxyError {
                     .get_mut("error")
                     .and_then(serde_json::Value::as_object_mut)
                 {
-                    self.apply_local_transport_error_metadata(error_object);
+                    self.apply_local_error_metadata(error_object);
                 }
 
                 (http_status, error_body)
@@ -234,19 +240,21 @@ impl IntoResponse for ProxyError {
 }
 
 impl ProxyError {
-    /// Mark transport failures generated locally while preserving actual upstream errors.
-    pub(crate) fn apply_local_transport_error_metadata(
+    pub(crate) fn apply_local_error_metadata(
         &self,
         error: &mut serde_json::Map<String, serde_json::Value>,
     ) {
-        if matches!(self, ProxyError::ForwardFailed(_)) {
-            error.insert(
-                "code".to_string(),
-                serde_json::Value::String(CCSM_UPSTREAM_TRANSPORT_ERROR_CODE.to_string()),
-            );
-            error.insert("source".to_string(), json!("ccsm"));
-            error.insert("upstream_status".to_string(), serde_json::Value::Null);
-        }
+        let code = match self {
+            ProxyError::ForwardFailed(_) => CCSM_UPSTREAM_TRANSPORT_ERROR_CODE,
+            ProxyError::ShutdownInProgress => {
+                error.insert("retryable".to_string(), json!(false));
+                SHUTDOWN_IN_PROGRESS_ERROR_CODE
+            }
+            _ => return,
+        };
+        error.insert("code".to_string(), json!(code));
+        error.insert("source".to_string(), json!("ccsm"));
+        error.insert("upstream_status".to_string(), serde_json::Value::Null);
     }
 
     /// 建议客户端等待多久后重试。
@@ -254,7 +262,9 @@ impl ProxyError {
     /// `ResponsePending` 的结果未知，不能用 `Retry-After` 暗示客户端自动重放。
     pub fn retry_after_secs(&self) -> Option<u64> {
         match self {
-            ProxyError::AdmissionQueueTimeout { .. } => Some(1),
+            ProxyError::AdmissionQueueTimeout { waited_ms, .. } => {
+                Some(waited_ms.div_ceil(2_000).clamp(5, 30))
+            }
             _ => None,
         }
     }
@@ -277,6 +287,24 @@ pub fn error_chain_message(err: &(dyn std::error::Error + 'static)) -> String {
         source = cause.source();
     }
     message
+}
+
+/// Return true only for errors that identify name resolution as the failing
+/// phase. Transport and TLS failures can happen after a request is dispatched
+/// and must not be treated as DNS pressure evidence.
+pub(crate) fn is_dns_resolution_detail(detail: &str) -> bool {
+    let detail = detail.to_ascii_lowercase();
+    [
+        "dns error",
+        "dns lookup",
+        "name or service not known",
+        "no such host",
+        "getaddrinfo",
+        "os error 11001",
+        "nodename nor servname",
+    ]
+    .iter()
+    .any(|needle| detail.contains(needle))
 }
 
 /// 错误分类
@@ -313,6 +341,24 @@ pub fn categorize_error(error: &reqwest::Error) -> ErrorCategory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shutdown_in_progress_is_a_local_503_without_retry_after() {
+        let response = ProxyError::ShutdownInProgress.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!response.headers().contains_key(header::RETRY_AFTER));
+        let bytes = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], SHUTDOWN_IN_PROGRESS_ERROR_CODE);
+        assert_eq!(body["error"]["source"], "ccsm");
+        assert_eq!(body["error"]["retryable"], false);
+        assert_eq!(
+            body["error"].get("upstream_status"),
+            Some(&serde_json::Value::Null)
+        );
+    }
 
     #[tokio::test]
     async fn local_transport_502_is_distinct_from_upstream_http_502() {
@@ -387,5 +433,23 @@ mod tests {
         let message = error_chain_message(&outer);
 
         assert_eq!(message.matches("error decoding response body").count(), 1);
+    }
+
+    #[test]
+    fn dns_classifier_requires_name_resolution_evidence() {
+        for detail in [
+            "上游连接失败: dns error: failed to lookup host",
+            "上游连接失败: getaddrinfo: Name or service not known",
+            "上游连接失败: os error 11001",
+        ] {
+            assert!(is_dns_resolution_detail(detail), "{detail}");
+        }
+        for detail in [
+            "上游连接失败: connection refused",
+            "上游连接失败: TLS handshake failed: unexpected eof",
+            "上游请求发送或响应读取中断: connection reset by peer",
+        ] {
+            assert!(!is_dns_resolution_detail(detail), "{detail}");
+        }
     }
 }

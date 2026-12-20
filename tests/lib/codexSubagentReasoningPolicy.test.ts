@@ -103,6 +103,32 @@ describe("normalizeUnavailableFixedReasoningPolicy", () => {
 });
 
 describe("normalizeUnavailableFixedReasoningPolicies", () => {
+  it.each([
+    { policy: "fixed" },
+    { policy: "fixed", effort: "none" },
+    { policy: "fixed", effort: "invalid" },
+    { policy: "fixed", effort: 1 },
+    { policy: "delegated", effort: "high" },
+    { policy: "invalid" },
+  ])("preserves malformed reasoning for diagnostics (%j)", (reasoning) => {
+    const invalid = baseProfile(reasoning as never);
+    const config = {
+      schemaVersion: 2 as const,
+      selectionPolicy: "balanced" as const,
+      profiles: { invalid },
+    };
+    const resolve = vi.fn(() => capability());
+
+    expect(normalizeUnavailableFixedReasoningPolicies(config, resolve)).toBe(
+      config,
+    );
+    expect(resolve).not.toHaveBeenCalled();
+    expect(
+      normalizeUnavailableFixedReasoningPolicy(invalid, capability()),
+    ).toBe(invalid);
+    expect(invalid.reasoning).toBe(reasoning);
+  });
+
   it("normalizes only profiles whose current model has a resolved empty capability", () => {
     const stale = baseProfile({ policy: "fixed", effort: "medium" });
     const valid = {

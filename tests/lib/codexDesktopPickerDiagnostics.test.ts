@@ -62,6 +62,48 @@ const harness = <T>(
 };
 
 describe("Codex Desktop picker observer diagnostics", () => {
+  it.each([2, 64])(
+    "resolves enabled names once per sample across observers with %i rows",
+    (size) => {
+      const names = Array.from({ length: size }, (_, i) => `relay-${i}`);
+      const models = names.map((model) => ({ ...row(), model }));
+      const first = harness(() => ({ models }));
+      const second = harness(() => ({ models }));
+      try {
+        let passes = 0;
+        const catalog = first.state.payload;
+        catalog.modelNames = new Proxy(names, {
+          get(target, key, receiver) {
+            if (key === "0") passes += 1;
+            return Reflect.get(target, key, receiver);
+          },
+        });
+        catalog.models = names.map((model) => ({
+          model,
+          supported_reasoning_levels: [...efforts],
+        }));
+        first.state.reasoningQueryCaches.set(second.client.getQueryCache(), {});
+        expect(first.read()).toMatchObject({
+          status: "ready",
+          successObserverCount: 2,
+          selectedMaxModelCount: size,
+        });
+        expect(passes).toBe(1);
+
+        names.pop();
+        expect(first.read()).toMatchObject({
+          status: "unverified",
+          unsupportedObserverCount: 2,
+          selectedMaxModelCount: size - 1,
+        });
+        expect(passes).toBe(2);
+      } finally {
+        first.dispose();
+        second.dispose();
+      }
+    },
+  );
+
   it("drops unknown descriptor tokens without losing Max, Ultra or native GPT efforts", () => {
     const normalize = new Function(
       "state",

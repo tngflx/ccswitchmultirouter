@@ -2384,15 +2384,19 @@ function ProviderFormFull({
     };
 
     if (appId === "codex") {
-      nextMeta = buildCodexProtocolMeta(nextMeta, {
-        protocolMode: category === "official" ? "auto" : codexProtocolMode,
-        protocolOverrides:
-          category === "official" ? {} : codexProtocolOverridesForSave,
-        apiFormat: localCodexApiFormat,
-        reasoningProjection: codexReasoningProjection,
-        toolSchemaDialect: codexToolSchemaDialect,
-        historyReplay: codexHistoryReplay,
-      });
+      nextMeta = buildCodexProtocolMeta(
+        nextMeta,
+        {
+          protocolMode: category === "official" ? "auto" : codexProtocolMode,
+          protocolOverrides:
+            category === "official" ? {} : codexProtocolOverridesForSave,
+          apiFormat: localCodexApiFormat,
+          reasoningProjection: codexReasoningProjection,
+          toolSchemaDialect: codexToolSchemaDialect,
+          historyReplay: codexHistoryReplay,
+        },
+        codexBaseUrl,
+      );
     }
 
     if (!isCodexOauthProvider && "codexFastMode" in nextMeta) {

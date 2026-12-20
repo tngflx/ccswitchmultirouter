@@ -4,7 +4,7 @@
 //! replay a request only before semantic output. Aggressive recovery instead
 //! asks Codex Desktop to start a new turn containing the literal `continue`.
 
-use std::collections::{hash_map::Entry, HashMap};
+use std::collections::{hash_map::Entry, BTreeMap, HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
@@ -15,7 +15,12 @@ use futures::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::codex_desktop::{CodexRibbonEvidence, NativeUsageLimitSnapshot};
+use crate::codex_desktop::{
+    CodexContinuationDispatch, CodexContinuationStage, CodexRibbonEvidence,
+    NativeUsageLimitSnapshot,
+};
+use crate::codex_guardian::NativeUsageRefreshError;
+use crate::codex_state_db::SavedThreadHead;
 use crate::database::{Database, ProviderRevision};
 
 use super::providers::codex_terminal::{
@@ -35,6 +40,10 @@ const RECOVERY_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const NATIVE_USAGE_LIMIT_CONFIRMATION_TTL: Duration = Duration::from_secs(30);
 const DESKTOP_READY_TIMEOUT: Duration = Duration::from_secs(60);
 const DESKTOP_READY_DELAY: Duration = Duration::from_millis(500);
+const DESKTOP_LATE_IDLE_DELAY: Duration = Duration::from_secs(10);
+const DESKTOP_LATE_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+const DESKTOP_EXACT_TURN_ACTIVE: &str = "The exact interrupted Codex turn is still active";
+const DESKTOP_HEAD_CHANGED: &str = "The latest Codex turn does not match the recovery candidate";
 #[cfg(not(test))]
 const RECOVERY_FILE: &str = "codex-turn-recovery.json";
 const RECOVERY_LEDGER_VERSION: u32 = 2;
@@ -257,6 +266,8 @@ pub(crate) struct ObservedUsageLimitTurn {
     thread_id: String,
     turn_id: String,
     model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_provider: Option<String>,
     observed_at_ms: i64,
 }
 
@@ -298,6 +309,8 @@ pub(crate) struct ProxyRecoveryScanTurn {
 pub(crate) struct UnreadyUsageLimitTurn {
     pub(crate) thread_id: String,
     pub(crate) turn_id: String,
+    #[serde(default, skip_serializing)]
+    pub(crate) model: Option<String>,
     pub(crate) read_at_ms: i64,
 }
 
@@ -305,6 +318,10 @@ impl UnreadyUsageLimitTurn {
     pub(crate) fn is_valid(&self) -> bool {
         valid_continuation_identifier(&self.thread_id)
             && valid_continuation_identifier(&self.turn_id)
+            && self
+                .model
+                .as_deref()
+                .is_none_or(|model| exact_recovery_model(model).is_some())
             && self.read_at_ms > 0
     }
 }
@@ -362,6 +379,7 @@ impl UsageLimitCandidate {
             // A rejected request may never identify a model. Keep passive exact
             // evidence, but require Desktop to bind its current native model.
             model: exact_recovery_model(&context.desktop_model).map(str::to_owned),
+            model_provider: None,
             observed_at_ms: context.observed_at_ms,
         };
         turn.is_valid().then_some(Self {
@@ -470,14 +488,15 @@ fn usage_limit_candidate_is_current_at(
     candidate: &UsageLimitCandidate,
     now: Instant,
 ) -> bool {
+    let Some(RibbonRecoverySource::UsageLimit(current)) = RibbonRecoverySource::current(state, now)
+    else {
+        return false;
+    };
     !ribbon_continuation_is_blocked(state.phase)
-        && state.usage_limit.as_ref().is_some_and(|current| {
-            current.turn == candidate.turn
-                && current.proxy_observed_at == candidate.proxy_observed_at
-                && current.continuation_observation() == candidate.continuation_observation()
-                && current.expected_model() == candidate.expected_model()
-                && current.has_current_evidence(now)
-        })
+        && current.turn == candidate.turn
+        && current.proxy_observed_at == candidate.proxy_observed_at
+        && current.continuation_observation() == candidate.continuation_observation()
+        && current.expected_model() == candidate.expected_model()
 }
 
 #[derive(Debug)]
@@ -492,6 +511,7 @@ struct RecoveryState {
     reservation_epoch: Option<String>,
     reservation_intent: Option<ContinuationIntent>,
     commit_charged: bool,
+    shutdown_evidence: TurnShutdownEvidence,
     // Only passive terminal proxy evidence is restored across a restart.
     // Eligibility still requires live native confirmation in this process.
     usage_limit: Option<UsageLimitCandidate>,
@@ -502,45 +522,94 @@ struct RecoveryState {
     continuations: HashMap<String, ContinuationTransaction>,
 }
 
+#[derive(Debug, Default)]
+struct TurnShutdownEvidence {
+    automatic_attempts: Vec<(String, AutomaticAttemptOutcome)>,
+    budget_stop: Option<u32>,
+    uninspectable: bool,
+}
+
+impl TurnShutdownEvidence {
+    fn reset_budget(&mut self) {
+        // A new request can reset its budget while a prior CDP commit still
+        // awaits an outcome. Retain that unresolved dispatch across the reset.
+        self.automatic_attempts
+            .retain(|(_, outcome)| matches!(outcome, AutomaticAttemptOutcome::Committing));
+        self.budget_stop = None;
+        self.uninspectable = false;
+    }
+}
+
+#[derive(Debug)]
+enum AutomaticAttemptOutcome {
+    Committing,
+    Acknowledged { turn_id: String, observed: bool },
+    Uncertain,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ShutdownRecoveryEvidence {
+    pub(crate) pending: bool,
+    pub(crate) uncertain: bool,
+    pub(crate) not_exhausted: bool,
+    pub(crate) exhausted_turns: Vec<(String, String, u32)>,
+}
+
 #[derive(Clone, Debug)]
 struct ManualRecoveryObservation {
     turn: UnreadyUsageLimitTurn,
+    verified_at_ms: i64,
     expires_at: Instant,
     kind: ManualRecoveryKind,
-    ready: bool,
+    readiness: ManualRecoveryReadiness,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ManualRecoveryKind {
     Interrupted,
+    UsageLimit,
     UnloadedFailure,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ManualRecoveryReadiness {
+    Conflicting,
+    Detected,
+    Loadable,
+    Ready,
 }
 
 impl ManualRecoveryObservation {
     fn from_receipt(
         turn: UnreadyUsageLimitTurn,
+        verified_at_ms: i64,
         kind: ManualRecoveryKind,
-        ready: bool,
+        readiness: ManualRecoveryReadiness,
         now: Instant,
         now_ms: i64,
     ) -> Option<Self> {
-        if !turn.is_valid() {
+        if !turn.is_valid() || verified_at_ms < turn.read_at_ms {
             return None;
         }
-        let age_ms = u64::try_from(now_ms.checked_sub(turn.read_at_ms)?).ok()?;
-        let remaining =
-            NATIVE_USAGE_LIMIT_CONFIRMATION_TTL.checked_sub(Duration::from_millis(age_ms))?;
         Some(Self {
             turn,
-            expires_at: now + remaining,
+            verified_at_ms,
+            expires_at: native_recovery_expiry(now, now_ms, verified_at_ms)?,
             kind,
-            ready,
+            readiness,
         })
     }
 
     fn is_current(&self, now: Instant) -> bool {
         now <= self.expires_at
     }
+}
+
+fn native_recovery_expiry(now: Instant, now_ms: i64, read_at_ms: i64) -> Option<Instant> {
+    let age_ms = u64::try_from(now_ms.checked_sub(read_at_ms)?).ok()?;
+    let remaining =
+        NATIVE_USAGE_LIMIT_CONFIRMATION_TTL.checked_sub(Duration::from_millis(age_ms))?;
+    Some(now + remaining)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -564,13 +633,17 @@ enum RecoveryPhase {
 
 impl RecoveryState {
     fn can_observe_manual_recovery(&self, turn: &UnreadyUsageLimitTurn) -> bool {
+        self.manual_head_matches_current_action(turn)
+            && !has_owner_transaction_for_current_epoch(self)
+    }
+
+    fn manual_head_matches_current_action(&self, turn: &UnreadyUsageLimitTurn) -> bool {
         !ribbon_continuation_is_blocked(self.phase)
             && turn.read_at_ms > self.last_action_at_ms
             && self
                 .tracked
                 .as_ref()
                 .is_none_or(|tracked| turn.read_at_ms > tracked.observed_at_ms)
-            && !has_owner_transaction_for_current_epoch(self)
     }
 
     fn has_other_recovery_evidence(&self) -> bool {
@@ -677,6 +750,7 @@ impl Default for RecoveryState {
             reservation_epoch: None,
             reservation_intent: None,
             commit_charged: false,
+            shutdown_evidence: TurnShutdownEvidence::default(),
             usage_limit: None,
             manual_recovery: None,
             last_action_at_ms: 0,
@@ -689,15 +763,34 @@ impl Default for RecoveryState {
 struct RecoveryStates {
     threads: HashMap<String, RecoveryState>,
     native_usage_limit_scan: Option<NativeUsageLimitScanReceipt>,
-    last_logged_usage_limit_count: Option<(usize, usize, &'static str, usize)>,
+    displaced_saved_interruptions: HashMap<SavedThreadHead, SavedInterruptionDisplacement>,
+    last_logged_usage_limit_count: Option<RibbonInventorySummary>,
     last_persisted_at: Option<Instant>,
 }
 
+struct SavedInterruptionDisplacement {
+    read_at_ms: i64,
+    expires_at: Instant,
+}
+
 struct NativeUsageLimitScanReceipt {
-    verified_at: Instant,
+    observed_at: Instant,
+    outcome: Result<VerifiedNativeUsageLimitScan, NativeUsageRefreshError>,
+}
+
+struct VerifiedNativeUsageLimitScan {
     verified_at_ms: i64,
     complete: bool,
     scan_in_progress: bool,
+    tool_exclusions: ToolStepExclusions,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ToolStepExclusions {
+    passive: usize,
+    stale: usize,
+    binding: usize,
+    owner_busy: usize,
 }
 
 impl Deref for RecoveryStates {
@@ -722,6 +815,118 @@ thread_local! {
 
 fn recovery_states() -> &'static Mutex<RecoveryStates> {
     RECOVERY_STATES.get_or_init(|| Mutex::new(RecoveryStates::default()))
+}
+
+pub(crate) fn shutdown_recovery_evidence() -> ShutdownRecoveryEvidence {
+    ensure_owner_ledger_loaded();
+    let Ok(states) = recovery_states().lock() else {
+        return ShutdownRecoveryEvidence {
+            uncertain: true,
+            ..Default::default()
+        };
+    };
+    let evidence = shutdown_recovery_evidence_at(
+        states.iter(),
+        Instant::now(),
+        RECOVERY_STORAGE_HEALTHY.load(Ordering::SeqCst),
+    );
+    evidence
+}
+
+fn shutdown_recovery_evidence_at<'a>(
+    states: impl IntoIterator<Item = (&'a String, &'a RecoveryState)>,
+    now: Instant,
+    storage_healthy: bool,
+) -> ShutdownRecoveryEvidence {
+    let mut evidence = ShutdownRecoveryEvidence {
+        uncertain: !storage_healthy,
+        ..Default::default()
+    };
+    for (thread_id, state) in states {
+        evidence.pending |= matches!(
+            state.phase,
+            RecoveryPhase::ActiveRequest
+                | RecoveryPhase::ToolStepComplete
+                | RecoveryPhase::ReservedRecovery
+                | RecoveryPhase::CommittingRecovery
+        ) || state.continuations.values().any(|operation| {
+            operation.status == OwnerContinuationStatus::Committing
+                || (operation.action_epoch == state.action_epoch
+                    && matches!(
+                        operation.status,
+                        OwnerContinuationStatus::Reserved | OwnerContinuationStatus::Submitted
+                    ))
+        });
+        evidence.uncertain |= state.shutdown_evidence.uninspectable
+            || state
+                .continuations
+                .values()
+                .any(|operation| operation.status == OwnerContinuationStatus::Uncertain)
+            || state.submitted as usize > state.shutdown_evidence.automatic_attempts.len();
+        for (_, outcome) in &state.shutdown_evidence.automatic_attempts {
+            match outcome {
+                AutomaticAttemptOutcome::Committing => {
+                    evidence.pending = true;
+                    evidence.uncertain = true;
+                }
+                AutomaticAttemptOutcome::Acknowledged {
+                    observed: false, ..
+                } => evidence.pending = true,
+                AutomaticAttemptOutcome::Uncertain => evidence.uncertain = true,
+                AutomaticAttemptOutcome::Acknowledged { observed: true, .. } => {}
+            }
+        }
+        let failure = state.usage_limit.as_ref().filter(|candidate| {
+            candidate.has_current_observation(now)
+                && candidate.native_evidence != NativeUsageLimitEvidence::Displaced
+        });
+        if let Some(candidate) = failure.filter(|candidate| {
+            state.phase == RecoveryPhase::TerminalFailure
+                && candidate.native_evidence != NativeUsageLimitEvidence::Conflicting
+                && state.shutdown_evidence.budget_stop == Some(state.submitted)
+                && state.submitted > 0
+                && state.shutdown_evidence.automatic_attempts.len() == state.submitted as usize
+                && state.tracked_epoch.as_deref() == Some(state.action_epoch.as_str())
+                && state.tracked.as_ref().is_some_and(|tracked| {
+                    tracked.desktop_turn_id.as_deref() == Some(candidate.turn.turn_id.as_str())
+                        && tracked.observed_at_ms == candidate.turn.observed_at_ms
+                })
+                && state
+                    .shutdown_evidence
+                    .automatic_attempts
+                    .iter()
+                    .all(|(_, outcome)| {
+                        matches!(
+                            outcome,
+                            AutomaticAttemptOutcome::Acknowledged { observed: true, .. }
+                        )
+                    })
+                && state
+                    .shutdown_evidence
+                    .automatic_attempts
+                    .last()
+                    .is_some_and(|(_, outcome)| {
+                        matches!(
+                            outcome,
+                            AutomaticAttemptOutcome::Acknowledged { turn_id, .. }
+                                if turn_id == &candidate.turn.turn_id
+                        )
+                    })
+        }) {
+            evidence.exhausted_turns.push((
+                thread_id.clone(),
+                candidate.turn.turn_id.clone(),
+                state.submitted,
+            ));
+        } else {
+            evidence.not_exhausted |= failure.is_some()
+                || state
+                    .manual_recovery
+                    .as_ref()
+                    .is_some_and(|candidate| candidate.is_current(now));
+        }
+    }
+    evidence
 }
 
 fn prune_stale_recovery_states(states: &mut HashMap<String, RecoveryState>, now: Instant) {
@@ -750,6 +955,7 @@ fn prune_stale_recovery_states(states: &mut HashMap<String, RecoveryState>, now:
 fn reset_automatic_state(state: &mut RecoveryState, reset_budget: bool) {
     if reset_budget {
         state.submitted = 0;
+        state.shutdown_evidence.reset_budget();
     }
     state.phase = RecoveryPhase::Idle;
     state.tracked = None;
@@ -785,6 +991,7 @@ fn advance_action_epoch(state: &mut RecoveryState) {
     state.action_epoch = uuid::Uuid::new_v4().to_string();
     state.usage_limit = None;
     state.manual_recovery = None;
+    state.shutdown_evidence.budget_stop = None;
     state.last_action_at_ms = chrono::Utc::now().timestamp_millis();
     // A later user action invalidates uncommitted owner preparation. A commit
     // intent/outcome is retained; observing input does not establish provenance.
@@ -863,6 +1070,36 @@ pub(crate) fn reserve_owner_continuation(
     reserve_continuation(epoch, base_turn_id, operation_id, None)
 }
 
+// A previously accepted or uncertain send for this exact base is sticky even
+// across epochs. Use the same decision for display and the locked reservation.
+fn continuation_availability<'a>(
+    state: &'a RecoveryState,
+    base_turn_id: &str,
+    usage_limit: Option<&UsageLimitCandidate>,
+    now: Instant,
+) -> Result<Option<&'a ContinuationTransaction>, OwnerContinuationError> {
+    if let Some(existing) = state.continuations.values().find(|operation| {
+        operation.base_turn_id == base_turn_id
+            && operation.status != OwnerContinuationStatus::Refused
+    }) {
+        return Ok(Some(existing));
+    }
+    if matches!(
+        state.phase,
+        RecoveryPhase::ActiveRequest
+            | RecoveryPhase::ToolStepComplete
+            | RecoveryPhase::CommittingRecovery
+    ) || state.continuations.values().any(|operation| {
+        operation.blocks_new_continuation_at(&state.action_epoch, usage_limit, now)
+    }) {
+        return Err(OwnerContinuationError::Busy);
+    }
+    if state.continuations.len() >= MAX_OWNER_OPERATIONS_PER_THREAD {
+        return Err(OwnerContinuationError::JournalFull);
+    }
+    Ok(None)
+}
+
 fn reserve_continuation(
     epoch: &OwnerContinuationEpoch,
     base_turn_id: &str,
@@ -902,33 +1139,9 @@ fn reserve_continuation(
     if usage_limit.is_some_and(|candidate| !usage_limit_candidate_is_current(state, candidate)) {
         return Err(OwnerContinuationError::StaleEpoch);
     }
-    // Old-base mutation evidence is not erased by a new action, TTL, or policy
-    // change. Repeated clicks for the same exact base attach rather than send.
-    if let Some(existing) = state.continuations.values().find(|operation| {
-        operation.base_turn_id == base_turn_id
-            && matches!(
-                operation.status,
-                OwnerContinuationStatus::Reserved
-                    | OwnerContinuationStatus::Committing
-                    | OwnerContinuationStatus::Submitted
-                    | OwnerContinuationStatus::Uncertain
-            )
-    }) {
-        return Ok(OwnerContinuationReservation::AttachOnly(existing.receipt()));
-    }
     let now = Instant::now();
-    if matches!(
-        state.phase,
-        RecoveryPhase::ActiveRequest
-            | RecoveryPhase::ToolStepComplete
-            | RecoveryPhase::CommittingRecovery
-    ) || state.continuations.values().any(|operation| {
-        operation.blocks_new_continuation_at(&state.action_epoch, usage_limit, now)
-    }) {
-        return Err(OwnerContinuationError::Busy);
-    }
-    if state.continuations.len() >= MAX_OWNER_OPERATIONS_PER_THREAD {
-        return Err(OwnerContinuationError::JournalFull);
+    if let Some(existing) = continuation_availability(state, base_turn_id, usage_limit, now)? {
+        return Ok(OwnerContinuationReservation::AttachOnly(existing.receipt()));
     }
     // The owner may replace only a queued, uncommitted automatic reservation.
     // Its old task fails the epoch/CAS checks at every later await/authorize.
@@ -1031,6 +1244,20 @@ fn authorize_continuation_commit(
     usage_limit: Option<&UsageLimitCandidate>,
     persist: impl FnOnce(&mut RecoveryStates) -> bool,
 ) -> bool {
+    authorize_continuation_commit_if(
+        operation,
+        |state| {
+            usage_limit.is_none_or(|candidate| usage_limit_candidate_is_current(state, candidate))
+        },
+        persist,
+    )
+}
+
+fn authorize_continuation_commit_if(
+    operation: &OwnerContinuationOperation,
+    observation_is_current: impl FnOnce(&RecoveryState) -> bool,
+    persist: impl FnOnce(&mut RecoveryStates) -> bool,
+) -> bool {
     if !RECOVERY_STORAGE_HEALTHY.load(Ordering::SeqCst) {
         return false;
     }
@@ -1043,7 +1270,7 @@ fn authorize_continuation_commit(
     if !owner_operation_matches(state, operation)
         || state.action_epoch != operation.epoch.action_epoch
         || state.continuations[&operation.operation_id].status != OwnerContinuationStatus::Reserved
-        || usage_limit.is_some_and(|candidate| !usage_limit_candidate_is_current(state, candidate))
+        || !observation_is_current(state)
         || matches!(
             state.phase,
             RecoveryPhase::ActiveRequest | RecoveryPhase::CommittingRecovery
@@ -1104,6 +1331,7 @@ pub(crate) fn finish_owner_continuation(
             // input it was. A later exact acknowledged-turn read reconciles it.
             if state.action_epoch == operation.epoch.action_epoch {
                 state.submitted = 0;
+                state.shutdown_evidence.reset_budget();
                 record.budget_reconciled = true;
             }
         }
@@ -1158,6 +1386,7 @@ pub(crate) fn reconcile_owner_accepted_turn(
     };
     record.budget_reconciled = true;
     state.submitted = 0;
+    state.shutdown_evidence.reset_budget();
     state.updated_at = Instant::now();
     persist_states(&mut states)
 }
@@ -1219,8 +1448,13 @@ fn reserve_recovery_state(
     if matches!(
         state.phase,
         RecoveryPhase::ReservedRecovery | RecoveryPhase::CommittingRecovery
-    ) || state.submitted >= context.max_recoveries
-    {
+    ) {
+        return None;
+    }
+    if state.submitted >= context.max_recoveries {
+        if context.max_recoveries > 0 && owns_active_proxy_turn(state, context) {
+            state.shutdown_evidence.budget_stop = Some(context.max_recoveries);
+        }
         return None;
     }
     // Once a later automatic chain reserves, a delayed owner-acceptance read
@@ -1258,10 +1492,10 @@ pub(crate) fn mark_turn_completed(session_id: &str) {
 }
 
 pub(crate) fn mark_observed_turn_completed(context: &TurnRecoveryContext) {
-    settle_observed_turn(context, true);
+    settle_observed_turn(context, true, false);
 }
 
-fn settle_observed_turn(context: &TurnRecoveryContext, reset_budget: bool) {
+fn settle_observed_turn(context: &TurnRecoveryContext, reset_budget: bool, uninspectable: bool) {
     let Ok(mut states) = recovery_states().lock() else {
         return;
     };
@@ -1274,14 +1508,19 @@ fn settle_observed_turn(context: &TurnRecoveryContext, reset_budget: bool) {
     state.usage_limit = None;
     if reset_budget {
         state.submitted = 0;
+        state.shutdown_evidence.reset_budget();
     }
+    state.shutdown_evidence.uninspectable |= uninspectable;
     if context.desktop_turn_id.is_some() || state.submitted > 0 {
         // Do not let an old native failed snapshot override a known success,
         // cancellation, or unknown result for this very turn.
         make_automatic_budget_dormant(state);
     } else {
         reset_automatic_state(state, false);
-        if state.continuations.is_empty() {
+        if state.continuations.is_empty()
+            && state.shutdown_evidence.automatic_attempts.is_empty()
+            && !state.shutdown_evidence.uninspectable
+        {
             states.remove(&context.desktop_thread_id);
         }
     }
@@ -1304,7 +1543,7 @@ fn mark_observed_tool_step_completed(context: &TurnRecoveryContext) {
 pub(super) fn retire_uninspectable_response(context: &TurnRecoveryContext) {
     // Unreadable bytes might contain a success, a cancellation, or a pending
     // result. Retire replay eligibility without refunding automatic attempts.
-    settle_observed_turn(context, false);
+    settle_observed_turn(context, false, true);
 }
 
 /// Every unproven user input is a new native action epoch. A literal continue
@@ -1379,6 +1618,10 @@ fn authorize_reserved_recovery_with(
     // proxy body is never treated as proof of origin/acceptance.
     state.submitted = state.submitted.saturating_add(1);
     state.commit_charged = true;
+    state.shutdown_evidence.automatic_attempts.push((
+        context.recovery_id.clone(),
+        AutomaticAttemptOutcome::Committing,
+    ));
     state.updated_at = Instant::now();
     persist(&mut states)
 }
@@ -1391,8 +1634,14 @@ pub(crate) fn authorize_recovery_commit_for_test(context: &TurnRecoveryContext) 
 fn recovery_commit_started(context: &TurnRecoveryContext) -> bool {
     recovery_states().lock().ok().is_some_and(|states| {
         states.get(&context.desktop_thread_id).is_some_and(|state| {
-            state.phase == RecoveryPhase::CommittingRecovery
-                && state.owns_automatic_reservation(context)
+            state
+                .shutdown_evidence
+                .automatic_attempts
+                .iter()
+                .any(|(id, outcome)| {
+                    id == &context.recovery_id
+                        && matches!(outcome, AutomaticAttemptOutcome::Committing)
+                })
         })
     })
 }
@@ -1407,6 +1656,7 @@ fn release_refused_recovery_commit(context: &TurnRecoveryContext) {
     let Some(state) = states.get_mut(&context.desktop_thread_id) else {
         return;
     };
+    record_automatic_dispatch_outcome(state, context, false, None);
     if state.phase == RecoveryPhase::CommittingRecovery && state.owns_automatic_reservation(context)
     {
         state.phase = RecoveryPhase::ReservedRecovery;
@@ -1419,19 +1669,66 @@ fn release_refused_recovery_commit(context: &TurnRecoveryContext) {
     }
 }
 
+#[cfg(test)]
 fn finish_reserved_recovery(context: &TurnRecoveryContext, submitted: bool) -> u32 {
+    finish_automatic_dispatch(context, submitted, None)
+}
+
+fn finish_automatic_dispatch(
+    context: &TurnRecoveryContext,
+    submitted: bool,
+    acknowledged_turn_id: Option<&str>,
+) -> u32 {
     let Ok(mut states) = recovery_states().lock() else {
         return 0;
     };
     let Some(state) = states.get_mut(&context.desktop_thread_id) else {
         return 0;
     };
+    record_automatic_dispatch_outcome(state, context, submitted, acknowledged_turn_id);
     if !state.owns_automatic_reservation(context) {
         return state.submitted;
     }
     let submitted = finish_owned_automatic_reservation(state, submitted, Instant::now());
     persist_states(&mut states);
     submitted
+}
+
+fn record_automatic_dispatch_outcome(
+    state: &mut RecoveryState,
+    context: &TurnRecoveryContext,
+    submitted: bool,
+    acknowledged_turn_id: Option<&str>,
+) {
+    // The continuation's proxy request may take ownership before CDP returns
+    // its receipt. Match the original precommit generation across that gap.
+    let attempts = &mut state.shutdown_evidence.automatic_attempts;
+    let Some(index) = attempts.iter().position(|(id, outcome)| {
+        id == &context.recovery_id && matches!(outcome, AutomaticAttemptOutcome::Committing)
+    }) else {
+        if submitted && state.owns_automatic_reservation(context) {
+            state.shutdown_evidence.uninspectable = true;
+        }
+        return;
+    };
+    if !submitted {
+        attempts.remove(index);
+        return;
+    }
+    attempts[index].1 = acknowledged_turn_id
+        .filter(|turn_id| {
+            valid_continuation_identifier(turn_id)
+                && context.desktop_turn_id.as_deref() != Some(*turn_id)
+        })
+        .map_or(AutomaticAttemptOutcome::Uncertain, |turn_id| {
+            AutomaticAttemptOutcome::Acknowledged {
+                turn_id: turn_id.to_owned(),
+                observed: state
+                    .tracked
+                    .as_ref()
+                    .is_some_and(|tracked| tracked.desktop_turn_id.as_deref() == Some(turn_id)),
+            }
+        });
 }
 
 fn finish_owned_automatic_reservation(
@@ -1574,7 +1871,9 @@ impl Drop for TrackedTurn {
             if owned_active {
                 let state = states.get_mut(&self.context.desktop_thread_id).unwrap();
                 reset_automatic_state(state, true);
-                if state.continuations.is_empty() {
+                if state.continuations.is_empty()
+                    && state.shutdown_evidence.automatic_attempts.is_empty()
+                {
                     states.remove(&self.context.desktop_thread_id);
                 }
                 persist_states(&mut states);
@@ -1605,6 +1904,11 @@ pub(crate) fn track_turn(context: &TurnRecoveryContext) -> TrackedTurn {
                 // A tool-only followup is not a new user action, but its exact
                 // request still invalidates an idle owner view.
                 advance_action_epoch(state);
+                for (_, outcome) in &mut state.shutdown_evidence.automatic_attempts {
+                    if let AutomaticAttemptOutcome::Acknowledged { turn_id, observed } = outcome {
+                        *observed |= context.desktop_turn_id.as_deref() == Some(turn_id.as_str());
+                    }
+                }
                 state.tracked = Some(context.clone());
                 state.tracked_epoch = Some(state.action_epoch.clone());
                 state.reservation_epoch = None;
@@ -2402,7 +2706,6 @@ fn forward_recovery_decision(
         | ProxyError::StreamIdleTimeout(_)
         | ProxyError::AllProvidersCircuitOpen
         | ProxyError::NoAvailableProvider
-        | ProxyError::AdmissionQueueTimeout { .. }
         | ProxyError::MaxRetriesExceeded
         | ProxyError::ProviderUnhealthy(_) => RecoveryDecision::Recover(reason),
         ProxyError::UpstreamError {
@@ -2412,7 +2715,8 @@ fn forward_recovery_decision(
         // The forwarder represents an inspected, empty body as Some("").
         // None means the error entity was not readable; it may hide a veto.
         ProxyError::UpstreamError { body: None, .. } => RecoveryDecision::Ignore,
-        ProxyError::NoProvidersConfigured
+        ProxyError::AdmissionQueueTimeout { .. }
+        | ProxyError::NoProvidersConfigured
         | ProxyError::DatabaseError(_)
         | ProxyError::ConfigError(_)
         | ProxyError::TransformError(_)
@@ -2424,6 +2728,7 @@ fn forward_recovery_decision(
         ProxyError::ResponsePending(_)
         | ProxyError::AlreadyRunning
         | ProxyError::NotRunning
+        | ProxyError::ShutdownInProgress
         | ProxyError::BindFailed(_)
         | ProxyError::StopTimeout
         | ProxyError::StopFailed(_) => RecoveryDecision::Ignore,
@@ -2661,6 +2966,7 @@ pub(super) fn observe_final_request_admission_failure(
         thread_id: thread_id.to_owned(),
         turn_id: turn_id.to_owned(),
         model: None,
+        model_provider: None,
         observed_at_ms,
     };
     if !turn.is_valid() {
@@ -2709,6 +3015,10 @@ impl ObservedUsageLimitTurn {
         &self.thread_id
     }
 
+    pub(crate) fn binding(&self) -> (&str, &str, i64) {
+        (&self.thread_id, &self.turn_id, self.observed_at_ms)
+    }
+
     pub(crate) fn is_valid(&self) -> bool {
         valid_continuation_identifier(&self.thread_id)
             && valid_continuation_identifier(&self.turn_id)
@@ -2716,6 +3026,10 @@ impl ObservedUsageLimitTurn {
                 .model
                 .as_deref()
                 .is_none_or(|model| exact_recovery_model(model).is_some())
+            && self
+                .model_provider
+                .as_deref()
+                .is_none_or(valid_continuation_identifier)
             && self.observed_at_ms > 0
     }
 
@@ -2742,14 +3056,31 @@ pub(crate) fn proxy_usage_limit_turns() -> Vec<ProxyUsageLimitTurn> {
         .collect()
 }
 
-pub(crate) fn replace_native_usage_limit_candidates(snapshot: Option<NativeUsageLimitSnapshot>) {
+pub(crate) fn record_native_usage_limit_scan_result(
+    result: Result<NativeUsageLimitSnapshot, NativeUsageRefreshError>,
+) {
     ensure_owner_ledger_loaded();
     let Ok(mut states) = recovery_states().lock() else {
         return;
     };
-    if states.apply_native_usage_limit_snapshot(snapshot) {
+    let now = Instant::now();
+    let durable_change = match result {
+        Ok(snapshot) => states.apply_native_usage_limit_snapshot_at(Some(snapshot), now),
+        Err(error) => {
+            states.apply_native_usage_limit_scan_failure(error, now);
+            false
+        }
+    };
+    if durable_change {
         persist_states(&mut states);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn replace_native_usage_limit_candidates(snapshot: Option<NativeUsageLimitSnapshot>) {
+    record_native_usage_limit_scan_result(
+        snapshot.ok_or(NativeUsageRefreshError::ObserverUnavailable),
+    );
 }
 
 pub(crate) fn clear_native_usage_limit_candidates() {
@@ -2814,6 +3145,7 @@ impl RecoveryStates {
         );
     }
 
+    #[cfg(test)]
     fn apply_native_usage_limit_snapshot(
         &mut self,
         snapshot: Option<NativeUsageLimitSnapshot>,
@@ -2826,10 +3158,11 @@ impl RecoveryStates {
         snapshot: Option<NativeUsageLimitSnapshot>,
         now: Instant,
     ) -> bool {
-        let Some(snapshot) = snapshot else {
+        let Some(mut snapshot) = snapshot else {
             // Runnable bindings expire normally. The manual count requires
             // a verified renderer, so withdraw it when the scan is unavailable.
             self.native_usage_limit_scan = None;
+            self.displaced_saved_interruptions.clear();
             self.threads.retain(|_, state| {
                 state.manual_recovery.take().is_none() || state.has_other_recovery_evidence()
             });
@@ -2838,19 +3171,79 @@ impl RecoveryStates {
         let complete = snapshot.complete;
         let scan_in_progress = snapshot.scan_in_progress;
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let durable_change =
+        // Keep a fresh contradiction across the rotating saved discovery pages.
+        // These observations only suppress the exact saved head in the ribbon.
+        self.displaced_saved_interruptions
+            .retain(|_, receipt| receipt.expires_at >= now);
+        for receipt in std::mem::take(&mut snapshot.displaced_saved_interruptions) {
+            let read_at_ms = receipt.read_at_ms;
+            let Some(expires_at) = native_recovery_expiry(now, now_ms, read_at_ms) else {
+                continue;
+            };
+            let entry = self.displaced_saved_interruptions.entry(receipt.head);
+            if matches!(&entry, Entry::Occupied(previous) if previous.get().read_at_ms >= read_at_ms)
+            {
+                continue;
+            }
+            entry.insert_entry(SavedInterruptionDisplacement {
+                read_at_ms,
+                expires_at,
+            });
+        }
+        let (durable_change, tool_exclusions) =
             merge_native_usage_limit_candidates_at(&mut self.threads, snapshot, now, now_ms);
         self.native_usage_limit_scan = Some(NativeUsageLimitScanReceipt {
-            verified_at: now,
-            verified_at_ms: now_ms,
-            complete,
-            scan_in_progress,
+            observed_at: now,
+            outcome: Ok(VerifiedNativeUsageLimitScan {
+                verified_at_ms: now_ms,
+                complete,
+                scan_in_progress,
+                tool_exclusions,
+            }),
         });
         durable_change
     }
 
+    fn apply_native_usage_limit_scan_failure(
+        &mut self,
+        error: NativeUsageRefreshError,
+        now: Instant,
+    ) {
+        use NativeUsageRefreshError::*;
+
+        let previous_failure = self
+            .native_usage_limit_scan
+            .as_ref()
+            .and_then(|receipt| receipt.outcome.as_ref().err());
+        match error {
+            DesktopNotRunning | DesktopNotLinked => {
+                if !matches!(previous_failure, Some(DesktopNotRunning | DesktopNotLinked)) {
+                    self.clear_native_usage_limit_snapshot();
+                }
+            }
+            ObserverUnavailable | DesktopConnecting => {
+                // Keep the original expiry and action cutoff for detection.
+                // Only a fresh positive scan can restore dispatch authority.
+                if previous_failure.is_none() {
+                    for state in self.threads.values_mut() {
+                        if let Some(manual) = state.manual_recovery.as_mut() {
+                            manual.readiness =
+                                manual.readiness.min(ManualRecoveryReadiness::Detected);
+                        }
+                    }
+                }
+            }
+            ScanTimedOut | ObserverStopped => return,
+        }
+        self.native_usage_limit_scan = Some(NativeUsageLimitScanReceipt {
+            observed_at: now,
+            outcome: Err(error),
+        });
+    }
+
     fn clear_native_usage_limit_snapshot(&mut self) {
         self.native_usage_limit_scan = None;
+        self.displaced_saved_interruptions.clear();
         merge_native_usage_limit_candidates(
             &mut self.threads,
             NativeUsageLimitSnapshot {
@@ -2864,13 +3257,23 @@ impl RecoveryStates {
         self.usage_limit_resume_count_at(Instant::now())
     }
 
-    fn current_native_usage_limit_scan(
+    fn current_native_usage_limit_scan_receipt(
         &self,
         now: Instant,
     ) -> Option<&NativeUsageLimitScanReceipt> {
         self.native_usage_limit_scan.as_ref().filter(|scan| {
-            now.saturating_duration_since(scan.verified_at) <= NATIVE_USAGE_LIMIT_CONFIRMATION_TTL
+            now.saturating_duration_since(scan.observed_at) <= NATIVE_USAGE_LIMIT_CONFIRMATION_TTL
         })
+    }
+
+    fn current_native_usage_limit_scan(
+        &self,
+        now: Instant,
+    ) -> Option<&VerifiedNativeUsageLimitScan> {
+        self.current_native_usage_limit_scan_receipt(now)?
+            .outcome
+            .as_ref()
+            .ok()
     }
 
     fn manual_proxy_failures_at(
@@ -2888,7 +3291,7 @@ impl RecoveryStates {
                 if candidate.turn.thread_id != *thread_id {
                     return None;
                 }
-                canonical_local_thread_id(thread_id).map(|id| (candidate.turn.observed_at_ms, id))
+                canonical_local_uuid(thread_id).map(|id| (candidate.turn.observed_at_ms, id))
             })
     }
 
@@ -2897,18 +3300,60 @@ impl RecoveryStates {
         Some(format!("codex://threads/{thread_id}"))
     }
 
+    fn interrupted_head_is_current(&self, thread_id: &str, turn_id: &str, now: Instant) -> bool {
+        self.threads.get(thread_id).is_some_and(|state| {
+            state.manual_recovery.as_ref().is_some_and(|manual| {
+                manual.kind == ManualRecoveryKind::Interrupted
+                    && manual.readiness != ManualRecoveryReadiness::Conflicting
+                    && manual.is_current(now)
+                    && manual.turn.turn_id == turn_id
+                    && state.can_observe_manual_recovery(&manual.turn)
+            })
+        })
+    }
+
+    fn saved_interruption_displacement_is_current(
+        &self,
+        thread_id: &str,
+        receipt: &SavedInterruptionDisplacement,
+        now: Instant,
+    ) -> bool {
+        now <= receipt.expires_at
+            && self
+                .threads
+                .get(thread_id)
+                .is_none_or(|state| receipt.read_at_ms > state.last_action_at_ms)
+    }
+
     fn usage_limit_resume_count_at(&self, now: Instant) -> UsageLimitResumeCount {
-        let scan = self.current_native_usage_limit_scan(now);
+        let outcome = self
+            .current_native_usage_limit_scan_receipt(now)
+            .map(|receipt| receipt.outcome.as_ref());
+        let scan = outcome.and_then(Result::ok);
         let complete = scan.is_some_and(|scan| scan.complete);
         let mut count = 0;
         let mut interrupted_count = 0;
         let mut unloaded_failure_count = 0;
         let mut interrupted_heads = Vec::new();
         let mut open_interrupted_heads = Vec::new();
-        for state in self.threads.values() {
-            count += usize::from(eligible_usage_limit_candidate_at(state, now).is_some());
+        let mut bulk_recovery = BulkRecoveryCount::default();
+        let mut detected_thread_ids = HashSet::new();
+        for (thread_id, state) in &self.threads {
+            if let Some(source) = RibbonRecoverySource::current(state, now) {
+                detected_thread_ids.insert(thread_id.clone());
+                match source.dispatch_readiness(state, now) {
+                    Ok(ManualRecoveryReadiness::Ready) => {
+                        bulk_recovery.ready_count += 1;
+                        count += usize::from(matches!(source, RibbonRecoverySource::UsageLimit(_)));
+                    }
+                    Ok(ManualRecoveryReadiness::Loadable) => bulk_recovery.loadable_count += 1,
+                    _ => {}
+                }
+            }
             if let Some(manual) = state.manual_recovery.as_ref().filter(|manual| {
-                manual.is_current(now) && state.can_observe_manual_recovery(&manual.turn)
+                manual.is_current(now)
+                    && manual.readiness != ManualRecoveryReadiness::Conflicting
+                    && state.can_observe_manual_recovery(&manual.turn)
             }) {
                 match manual.kind {
                     ManualRecoveryKind::Interrupted => {
@@ -2917,10 +3362,14 @@ impl RecoveryStates {
                             thread_id: manual.turn.thread_id.clone(),
                             turn_id: manual.turn.turn_id.clone(),
                         });
-                        if manual.ready {
+                        if matches!(
+                            RibbonRecoverySource::Manual(manual).dispatch_readiness(state, now),
+                            Ok(ManualRecoveryReadiness::Ready)
+                        ) {
                             interrupted_heads.push(manual.turn.clone());
                         }
                     }
+                    ManualRecoveryKind::UsageLimit => {}
                     ManualRecoveryKind::UnloadedFailure => unloaded_failure_count += 1,
                 }
             }
@@ -2936,15 +3385,33 @@ impl RecoveryStates {
                 .cmp(&right.thread_id)
                 .then_with(|| left.turn_id.cmp(&right.turn_id))
         });
+        bulk_recovery.detected_count = detected_thread_ids.len();
         UsageLimitResumeCount {
             count,
+            bulk_recovery,
+            detected_thread_ids,
+            displaced_saved_interruptions: self
+                .displaced_saved_interruptions
+                .iter()
+                .filter_map(|(head, receipt)| {
+                    let mut buffer = uuid::Uuid::encode_buffer();
+                    self.saved_interruption_displacement_is_current(
+                        head.thread_id.hyphenated().encode_lower(&mut buffer),
+                        receipt,
+                        now,
+                    )
+                    .then_some(*head)
+                })
+                .collect(),
             interrupted_count,
             unloaded_failure_count,
             proxy_failure_count: self.manual_proxy_failures_at(now).count(),
             interrupted_heads,
             open_interrupted_heads,
             saved_interrupted_heads: Vec::new(),
+            saved_interrupted_unconfirmed_count: 0,
             saved_interrupted_unavailable: false,
+            saved_interrupted_scan_in_progress: false,
             complete,
             scan_state: match scan {
                 Some(scan) if scan.complete => "complete",
@@ -2953,6 +3420,8 @@ impl RecoveryStates {
                 None => "unverified",
             },
             scan_verified_at_ms: scan.map(|scan| scan.verified_at_ms),
+            scan_error: outcome.and_then(Result::err).copied(),
+            tool_exclusions: scan.map(|scan| scan.tool_exclusions).unwrap_or_default(),
         }
     }
 }
@@ -2961,6 +3430,7 @@ enum UsageLimitScanObservation {
     Native(ObservedUsageLimitTurn),
     ProxyMainChat {
         model: String,
+        model_provider: Option<String>,
         native: Option<ObservedUsageLimitTurn>,
     },
     Manual(ManualRecoveryObservation),
@@ -2988,6 +3458,16 @@ impl UsageLimitScanObservation {
     }
 }
 
+fn merge_observed_model_provider(
+    model_provider: &mut Option<String>,
+    peer: &Option<String>,
+) -> bool {
+    if model_provider.is_none() {
+        model_provider.clone_from(peer);
+    }
+    peer.is_none() || model_provider.as_deref() == peer.as_deref()
+}
+
 fn merge_native_usage_limit_candidates(
     states: &mut HashMap<String, RecoveryState>,
     snapshot: NativeUsageLimitSnapshot,
@@ -2998,6 +3478,43 @@ fn merge_native_usage_limit_candidates(
         Instant::now(),
         chrono::Utc::now().timestamp_millis(),
     )
+    .0
+}
+
+impl ToolStepExclusions {
+    fn allows_terminal(
+        &mut self,
+        state: &RecoveryState,
+        thread_id: &str,
+        turn_id: &str,
+        model: Option<&str>,
+        read_at_ms: i64,
+    ) -> bool {
+        if state.tracked_epoch.as_deref() != Some(state.action_epoch.as_str())
+            || read_at_ms <= state.last_action_at_ms
+            || state
+                .tool_step_completed_at_ms
+                .is_none_or(|at| read_at_ms < at)
+            || state
+                .tracked
+                .as_ref()
+                .is_some_and(|tracked| read_at_ms <= tracked.observed_at_ms)
+        {
+            self.stale += 1;
+        } else if !state.tracked.as_ref().is_some_and(|tracked| {
+            tracked.desktop_eligible
+                && tracked.desktop_thread_id == thread_id
+                && tracked.desktop_turn_id.as_deref() == Some(turn_id)
+                && model == Some(tracked.desktop_model.as_str())
+        }) {
+            self.binding += 1;
+        } else if has_owner_transaction_for_current_epoch(state) {
+            self.owner_busy += 1;
+        } else {
+            return true;
+        }
+        false
+    }
 }
 
 fn merge_native_usage_limit_candidates_at(
@@ -3005,7 +3522,8 @@ fn merge_native_usage_limit_candidates_at(
     snapshot: NativeUsageLimitSnapshot,
     now: Instant,
     now_ms: i64,
-) -> bool {
+) -> (bool, ToolStepExclusions) {
+    use ManualRecoveryReadiness::{Detected, Loadable, Ready};
     use UsageLimitScanObservation::{Conflicting, Manual, Native, ProxyMainChat};
 
     let NativeUsageLimitSnapshot {
@@ -3016,8 +3534,11 @@ fn merge_native_usage_limit_candidates_at(
         main_chat_proxy_turns,
         interrupted_turns,
         ready_interrupted_turns,
+        loadable_interrupted_turns,
+        loadable_usage_limit_turns,
         unloaded_failure_turns,
         unready_turns,
+        current_thread_heads,
         complete,
         ..
     } = snapshot;
@@ -3026,17 +3547,26 @@ fn merge_native_usage_limit_candidates_at(
         observed
             .entry(turn.thread_id.clone())
             .and_modify(|previous| {
-                // Renderer windows can overlap. Conflicting turn/model
-                // bindings cannot pick an arbitrary winner for this thread.
-                match previous {
-                    Native(old) if old.turn_id == turn.turn_id => match (&old.model, &turn.model) {
-                        (None, Some(_)) => *old = turn.clone(),
-                        (Some(_), None) => {}
-                        (left, right) if left == right => {
-                            old.observed_at_ms = old.observed_at_ms.min(turn.observed_at_ms);
-                        }
-                        _ => *previous = Conflicting,
-                    },
+                // Overlapping renderer windows must agree on the turn and
+                // every model or provider binding they both know.
+                let Native(old) = previous else {
+                    return;
+                };
+                if old.turn_id != turn.turn_id
+                    || !merge_observed_model_provider(&mut old.model_provider, &turn.model_provider)
+                {
+                    *previous = Conflicting;
+                    return;
+                }
+                match (&old.model, &turn.model) {
+                    (None, Some(_)) => {
+                        old.model.clone_from(&turn.model);
+                        old.observed_at_ms = turn.observed_at_ms;
+                    }
+                    (Some(_), None) => {}
+                    (left, right) if left == right => {
+                        old.observed_at_ms = old.observed_at_ms.min(turn.observed_at_ms);
+                    }
                     _ => *previous = Conflicting,
                 }
             })
@@ -3081,63 +3611,130 @@ fn merge_native_usage_limit_candidates_at(
             Entry::Vacant(entry) => {
                 entry.insert(ProxyMainChat {
                     model,
+                    model_provider: confirmation.model_provider,
                     native: None,
                 });
             }
             Entry::Occupied(mut entry) => {
                 let previous = entry.get_mut();
-                *previous = match std::mem::replace(previous, Conflicting) {
-                    Native(turn)
-                        if turn.turn_id == confirmation.turn_id
-                            && turn.model.as_ref().is_none_or(|native| native == &model) =>
-                    {
-                        ProxyMainChat {
-                            model,
-                            native: Some(turn),
+                let (mut model_provider, mut native) =
+                    match std::mem::replace(previous, Conflicting) {
+                        Native(turn)
+                            if turn.turn_id == confirmation.turn_id
+                                && turn.model.as_ref().is_none_or(|native| native == &model) =>
+                        {
+                            (turn.model_provider.clone(), Some(turn))
                         }
-                    }
-                    ProxyMainChat {
-                        model: peer,
-                        native,
-                    } if peer == model => ProxyMainChat {
-                        model: peer,
-                        native,
-                    },
-                    _ => Conflicting,
+                        ProxyMainChat {
+                            model: peer,
+                            model_provider,
+                            native,
+                        } if peer == model => (model_provider, native),
+                        _ => continue,
+                    };
+                if !merge_observed_model_provider(&mut model_provider, &confirmation.model_provider)
+                {
+                    continue;
+                }
+                if let Some(turn) = native.as_mut() {
+                    turn.model_provider.clone_from(&model_provider);
+                }
+                *previous = ProxyMainChat {
+                    model,
+                    model_provider,
+                    native,
                 };
             }
         }
     }
-    for interrupted in interrupted_turns.into_iter().filter_map(|turn| {
-        ManualRecoveryObservation::from_receipt(
-            turn,
-            ManualRecoveryKind::Interrupted,
-            false,
-            now,
-            now_ms,
-        )
-    }) {
-        let receipt = &interrupted.turn;
+    // A loaded owner and an unloaded peer can read the same head in either
+    // order. Keep the owner's own cutoff; a different head remains a conflict.
+    for manual in interrupted_turns
+        .into_iter()
+        .map(|turn| {
+            let verified_at_ms = turn.read_at_ms;
+            (
+                turn,
+                verified_at_ms,
+                ManualRecoveryKind::Interrupted,
+                Detected,
+            )
+        })
+        .chain(ready_interrupted_turns.into_iter().map(|turn| {
+            let verified_at_ms = turn.read_at_ms;
+            (turn, verified_at_ms, ManualRecoveryKind::Interrupted, Ready)
+        }))
+        .chain(loadable_interrupted_turns.into_iter().map(|receipt| {
+            (
+                receipt.turn,
+                receipt.verified_at_ms,
+                ManualRecoveryKind::Interrupted,
+                Loadable,
+            )
+        }))
+        .chain(loadable_usage_limit_turns.into_iter().map(|receipt| {
+            (
+                receipt.turn,
+                receipt.verified_at_ms,
+                ManualRecoveryKind::UsageLimit,
+                Loadable,
+            )
+        }))
+        .filter_map(|(turn, verified_at_ms, kind, readiness)| {
+            ManualRecoveryObservation::from_receipt(
+                turn,
+                verified_at_ms,
+                kind,
+                readiness,
+                now,
+                now_ms,
+            )
+        })
+    {
+        let receipt = &manual.turn;
         match observed.entry(receipt.thread_id.clone()) {
             Entry::Vacant(slot) => {
-                slot.insert(Manual(interrupted));
+                if manual.kind == ManualRecoveryKind::UsageLimit
+                    && !complete
+                    && states.get(&receipt.thread_id).is_some_and(|state| {
+                        state.usage_limit.as_ref().is_some_and(|candidate| {
+                            candidate.turn.turn_id == receipt.turn_id
+                                && candidate.has_current_evidence(now)
+                        })
+                    })
+                {
+                    continue;
+                }
+                slot.insert(Manual(manual));
             }
             Entry::Occupied(mut slot) => match slot.get_mut() {
-                Manual(other) if other.turn.turn_id == receipt.turn_id => {
-                    if other.turn.read_at_ms < receipt.read_at_ms {
-                        *other = interrupted;
+                Manual(other)
+                    if other.turn.turn_id == receipt.turn_id
+                        && other.kind == manual.kind
+                        && (other.turn.model.is_none()
+                            || receipt.model.is_none()
+                            || other.turn.model == receipt.model) =>
+                {
+                    if (manual.readiness, manual.verified_at_ms, receipt.read_at_ms)
+                        > (other.readiness, other.verified_at_ms, other.turn.read_at_ms)
+                    {
+                        *other = manual;
                     }
                 }
                 Native(turn)
                     if turn.turn_id == receipt.turn_id
+                        && manual.kind == ManualRecoveryKind::Interrupted
+                        && manual.readiness != Loadable
                         && turn.observed_at_ms <= receipt.read_at_ms =>
                 {
-                    slot.insert(Manual(interrupted));
+                    slot.insert(Manual(manual));
                 }
                 ProxyMainChat { native, .. }
-                    if native
-                        .as_ref()
-                        .is_none_or(|turn| turn.turn_id == receipt.turn_id)
+                    if manual.kind == ManualRecoveryKind::Interrupted
+                        && manual.readiness != Loadable
+                        && native
+                            .as_ref()
+                            .is_none_or(|turn| turn.turn_id == receipt.turn_id)
                         && states.get(&receipt.thread_id).is_some_and(|state| {
                             state.usage_limit.as_ref().is_some_and(|candidate| {
                                 candidate.turn.turn_id == receipt.turn_id
@@ -3145,53 +3742,15 @@ fn merge_native_usage_limit_candidates_at(
                             })
                         }) =>
                 {
-                    slot.insert(Manual(interrupted));
+                    slot.insert(Manual(manual));
                 }
-                _ => {
-                    slot.insert(Conflicting);
-                }
-            },
-        }
-    }
-    for interrupted in ready_interrupted_turns.into_iter().filter_map(|turn| {
-        ManualRecoveryObservation::from_receipt(
-            turn,
-            ManualRecoveryKind::Interrupted,
-            true,
-            now,
-            now_ms,
-        )
-    }) {
-        let receipt = &interrupted.turn;
-        match observed.entry(receipt.thread_id.clone()) {
-            Entry::Vacant(slot) => {
-                slot.insert(Manual(interrupted));
-            }
-            Entry::Occupied(mut slot) => match slot.get_mut() {
-                Manual(other) if other.turn.turn_id == receipt.turn_id => {
-                    if other.turn.read_at_ms <= receipt.read_at_ms {
-                        *other = interrupted;
-                    }
-                }
-                Native(turn)
-                    if turn.turn_id == receipt.turn_id
-                        && turn.observed_at_ms <= receipt.read_at_ms =>
-                {
-                    slot.insert(Manual(interrupted));
-                }
-                ProxyMainChat { native, .. }
-                    if native
-                        .as_ref()
-                        .is_none_or(|turn| turn.turn_id == receipt.turn_id)
-                        && states.get(&receipt.thread_id).is_some_and(|state| {
-                            state.usage_limit.as_ref().is_some_and(|candidate| {
-                                candidate.turn.turn_id == receipt.turn_id
-                                    && candidate.turn.observed_at_ms <= receipt.read_at_ms
-                            })
-                        }) =>
-                {
-                    slot.insert(Manual(interrupted));
-                }
+                observation
+                    if manual.kind == ManualRecoveryKind::UsageLimit
+                        && observation.runnable_turn(
+                            states
+                                .get(&receipt.thread_id)
+                                .and_then(|state| state.usage_limit.as_ref()),
+                        ) == Some(receipt.turn_id.as_str()) => {}
                 _ => {
                     slot.insert(Conflicting);
                 }
@@ -3199,10 +3758,12 @@ fn merge_native_usage_limit_candidates_at(
         }
     }
     for unloaded in unloaded_failure_turns.into_iter().filter_map(|turn| {
+        let verified_at_ms = turn.read_at_ms;
         ManualRecoveryObservation::from_receipt(
             turn,
+            verified_at_ms,
             ManualRecoveryKind::UnloadedFailure,
-            false,
+            Detected,
             now,
             now_ms,
         )
@@ -3316,10 +3877,10 @@ fn merge_native_usage_limit_candidates_at(
                 .and_then(|state| state.manual_recovery.as_ref()),
         };
         if interrupted.is_some_and(|manual| {
-            unready.read_at_ms > manual.turn.read_at_ms
-                || (unready.read_at_ms == manual.turn.read_at_ms
+            unready.read_at_ms > manual.verified_at_ms
+                || (unready.read_at_ms == manual.verified_at_ms
                     && (unready.turn_id != manual.turn.turn_id
-                        || manual.kind == ManualRecoveryKind::UnloadedFailure))
+                        || manual.kind != ManualRecoveryKind::Interrupted))
         }) {
             observed.insert(unready.thread_id, Conflicting);
             continue;
@@ -3349,6 +3910,43 @@ fn merge_native_usage_limit_candidates_at(
             observed.insert(unready.thread_id, Conflicting);
         }
     }
+    // A partial scan can report a current head without re-emitting a cached
+    // recovery receipt. Only a fresh contradiction can withdraw that receipt.
+    for head in current_thread_heads {
+        let Entry::Vacant(slot) = observed.entry(head.turn.thread_id.clone()) else {
+            continue;
+        };
+        let Some(state) = states.get(slot.key()) else {
+            continue;
+        };
+        let Ok(age_ms) = u64::try_from(now_ms.saturating_sub(head.turn.read_at_ms)) else {
+            continue;
+        };
+        if !head.turn.is_valid()
+            || Duration::from_millis(age_ms) > NATIVE_USAGE_LIMIT_CONFIRMATION_TTL
+            || head.turn.read_at_ms <= state.last_action_at_ms
+        {
+            continue;
+        }
+        let contradicts_usage_limit = state.usage_limit.as_ref().is_some_and(|candidate| {
+            let cutoff = candidate.turn.observed_at_ms.max(
+                candidate
+                    .native_evidence
+                    .confirmed_at_ms(now)
+                    .unwrap_or_default(),
+            );
+            candidate.has_current_evidence(now) && head.contradicts(&candidate.turn.turn_id, cutoff)
+        });
+        let contradicts_manual = state.manual_recovery.as_ref().is_some_and(|manual| {
+            manual.readiness >= Loadable
+                && manual.is_current(now)
+                && state.manual_head_matches_current_action(&manual.turn)
+                && head.contradicts(&manual.turn.turn_id, manual.verified_at_ms)
+        });
+        if contradicts_usage_limit || contradicts_manual {
+            slot.insert(Conflicting);
+        }
+    }
     for (thread_id, observation) in &mut observed {
         let Some(state) = states.get(thread_id) else {
             continue;
@@ -3362,8 +3960,11 @@ fn merge_native_usage_limit_candidates_at(
         };
         match observation {
             Manual(interrupted)
-                if interrupted.turn.read_at_ms == previous.turn.read_at_ms
-                    && interrupted.turn.turn_id != previous.turn.turn_id =>
+                if interrupted.verified_at_ms == previous.verified_at_ms
+                    && (interrupted.turn.turn_id != previous.turn.turn_id
+                        || interrupted.kind != previous.kind)
+                    && previous.kind != ManualRecoveryKind::UnloadedFailure
+                    && interrupted.kind != ManualRecoveryKind::UnloadedFailure =>
             {
                 *observation = Conflicting;
             }
@@ -3382,16 +3983,17 @@ fn merge_native_usage_limit_candidates_at(
                     .native_turn()
                     .or_else(|| state.usage_limit.as_ref().map(|candidate| &candidate.turn));
                 if previous.kind == ManualRecoveryKind::Interrupted
+                    && previous.readiness != ManualRecoveryReadiness::Conflicting
                     && ready.is_some_and(|turn| {
                         turn.turn_id == previous.turn.turn_id
-                            && turn.observed_at_ms <= previous.turn.read_at_ms
+                            && turn.observed_at_ms <= previous.verified_at_ms
                     })
                 {
                     *observation = Manual(previous.clone());
                 } else if previous.kind == ManualRecoveryKind::UnloadedFailure
                     && ready.is_some_and(|turn| {
                         turn.turn_id != previous.turn.turn_id
-                            && turn.observed_at_ms <= previous.turn.read_at_ms
+                            && turn.observed_at_ms <= previous.verified_at_ms
                     })
                 {
                     *observation = Conflicting;
@@ -3431,22 +4033,64 @@ fn merge_native_usage_limit_candidates_at(
     // A renderer snapshot observes native state, not the proxy retry loop.
     // A live request keeps ownership. A settled tool leg can only be retired
     // by fresh native failure evidence for that exact action below.
-    let reconcile_candidate =
+    let mut tool_exclusions = ToolStepExclusions::default();
+    let mut reconcile_candidate =
         |state: &mut RecoveryState, observation: Option<&UsageLimitScanObservation>| {
+            if let (RecoveryPhase::ToolStepComplete, Some(Manual(manual))) =
+                (state.phase, observation)
+            {
+                let head = &manual.turn;
+                if manual.readiness < Loadable || manual.kind == ManualRecoveryKind::UnloadedFailure
+                {
+                    tool_exclusions.passive += 1;
+                } else if tool_exclusions.allows_terminal(
+                    state,
+                    &head.thread_id,
+                    &head.turn_id,
+                    head.model.as_deref(),
+                    head.read_at_ms,
+                ) {
+                    mark_terminal_failure(state, now);
+                    durable_change = true;
+                }
+            }
             let had_interruption = state.manual_recovery.is_some();
             let interrupted = match observation {
                 Some(Manual(interrupted))
-                    if state.can_observe_manual_recovery(&interrupted.turn) =>
+                    if state.manual_head_matches_current_action(&interrupted.turn) =>
                 {
                     match state.manual_recovery.take() {
                         Some(previous)
-                            if previous.turn.read_at_ms >= interrupted.turn.read_at_ms =>
+                            if !complete
+                                && previous.kind == interrupted.kind
+                                && previous.readiness > interrupted.readiness
+                                && previous.turn.turn_id == interrupted.turn.turn_id
+                                && previous.is_current(now) =>
+                        {
+                            // A partial or cold renderer can report the same
+                            // exact stopped turn without being able to prove
+                            // readiness. Keep the stronger live receipt until
+                            // a newer turn, action, conflict, or expiry fences
+                            // it; otherwise a polling race turns Play into a
+                            // false "skipped" result.
+                            Some(previous)
+                        }
+                        Some(previous)
+                            if previous.is_current(now)
+                                && previous.verified_at_ms > interrupted.verified_at_ms
+                                && previous.readiness != ManualRecoveryReadiness::Conflicting =>
                         {
                             Some(previous)
                         }
                         _ => Some(interrupted.clone()),
                     }
                 }
+                Some(Conflicting) => state.manual_recovery.take().and_then(|mut previous| {
+                    (previous.readiness != Detected && previous.is_current(now)).then(|| {
+                        previous.readiness = ManualRecoveryReadiness::Conflicting;
+                        previous
+                    })
+                }),
                 _ => None,
             };
             state.manual_recovery = interrupted;
@@ -3488,7 +4132,7 @@ fn merge_native_usage_limit_candidates_at(
                         model: model.clone(),
                     }
                 }
-                (Some(Manual(manual)), _) if manual.kind == ManualRecoveryKind::UnloadedFailure => {
+                (Some(Manual(manual)), _) if manual.kind != ManualRecoveryKind::Interrupted => {
                     NativeUsageLimitEvidence::Absent
                 }
                 (Some(_), _)
@@ -3565,16 +4209,13 @@ fn merge_native_usage_limit_candidates_at(
             continue;
         }
         if state.phase == RecoveryPhase::ToolStepComplete {
-            if state
-                .tool_step_completed_at_ms
-                .is_none_or(|settled_at| turn.observed_at_ms < settled_at)
-                || state.tracked_epoch.as_deref() != Some(state.action_epoch.as_str())
-                || !state.tracked.as_ref().is_some_and(|tracked| {
-                    tracked.desktop_eligible
-                        && tracked.desktop_turn_id.as_deref() == Some(turn.turn_id.as_str())
-                        && turn.model.as_deref() == Some(tracked.desktop_model.as_str())
-                })
-            {
+            if !tool_exclusions.allows_terminal(
+                state,
+                &turn.thread_id,
+                &turn.turn_id,
+                turn.model.as_deref(),
+                turn.observed_at_ms,
+            ) {
                 continue;
             }
             mark_terminal_failure(state, now);
@@ -3589,7 +4230,7 @@ fn merge_native_usage_limit_candidates_at(
             proxy_observed_at: None,
         });
     }
-    durable_change
+    (durable_change, tool_exclusions)
 }
 
 fn ribbon_continuation_is_blocked(phase: RecoveryPhase) -> bool {
@@ -3602,6 +4243,7 @@ fn ribbon_continuation_is_blocked(phase: RecoveryPhase) -> bool {
     )
 }
 
+#[cfg(test)]
 fn eligible_usage_limit_candidate(state: &RecoveryState) -> Option<&UsageLimitCandidate> {
     eligible_usage_limit_candidate_at(state, Instant::now())
 }
@@ -3610,18 +4252,12 @@ fn eligible_usage_limit_candidate_at(
     state: &RecoveryState,
     now: Instant,
 ) -> Option<&UsageLimitCandidate> {
-    let candidate = state.usage_limit.as_ref()?;
-    if !candidate.has_current_evidence(now)
-        || ribbon_continuation_is_blocked(state.phase)
-        || state.continuations.len() >= MAX_OWNER_OPERATIONS_PER_THREAD
-        || state.continuations.contains_key(&candidate.operation_id())
-        || state.continuations.values().any(|operation| {
-            operation.blocks_new_continuation_at(&state.action_epoch, Some(candidate), now)
-        })
-    {
-        return None;
+    let source = RibbonRecoverySource::current(state, now)?;
+    if let RibbonRecoverySource::UsageLimit(candidate) = source {
+        source.dispatch_readiness(state, now).ok()?;
+        return Some(candidate);
     }
-    Some(candidate)
+    None
 }
 
 #[cfg(test)]
@@ -3647,6 +4283,7 @@ fn usage_limit_resume_states() -> Result<MutexGuard<'static, RecoveryStates>, St
     Ok(states)
 }
 
+#[cfg(test)]
 fn usage_limit_resume_snapshot(
 ) -> Result<Vec<(OwnerContinuationEpoch, UsageLimitCandidate)>, String> {
     Ok(usage_limit_resume_states()?
@@ -3668,6 +4305,12 @@ fn usage_limit_resume_snapshot(
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct UsageLimitResumeCount {
     count: usize,
+    #[serde(rename = "bulkRecovery")]
+    bulk_recovery: BulkRecoveryCount,
+    #[serde(skip)]
+    detected_thread_ids: HashSet<String>,
+    #[serde(skip)]
+    displaced_saved_interruptions: HashSet<SavedThreadHead>,
     #[serde(rename = "interruptedCount")]
     interrupted_count: usize,
     #[serde(rename = "unloadedFailureCount")]
@@ -3684,10 +4327,20 @@ pub struct UsageLimitResumeCount {
     )]
     saved_interrupted_heads: Vec<InterruptedChatReference>,
     #[serde(
+        rename = "savedInterruptedUnconfirmedCount",
+        skip_serializing_if = "is_zero"
+    )]
+    saved_interrupted_unconfirmed_count: usize,
+    #[serde(
         rename = "savedInterruptedUnavailable",
         skip_serializing_if = "is_false"
     )]
     saved_interrupted_unavailable: bool,
+    #[serde(
+        rename = "savedInterruptedScanInProgress",
+        skip_serializing_if = "is_false"
+    )]
+    saved_interrupted_scan_in_progress: bool,
     complete: bool,
     /// `"complete"`, `"partial"` (enumeration is in progress),
     /// `"incomplete"` (the scan ended with gaps), or `"unverified"`
@@ -3696,26 +4349,26 @@ pub struct UsageLimitResumeCount {
     scan_state: &'static str,
     #[serde(rename = "scanVerifiedAtMs", skip_serializing_if = "Option::is_none")]
     scan_verified_at_ms: Option<i64>,
+    #[serde(rename = "scanError", skip_serializing_if = "Option::is_none")]
+    scan_error: Option<NativeUsageRefreshError>,
+    #[serde(skip)]
+    tool_exclusions: ToolStepExclusions,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BulkRecoveryCount {
+    detected_count: usize,
+    loadable_count: usize,
+    ready_count: usize,
 }
 
 fn is_false(value: &bool) -> bool {
     !*value
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct InterruptedResumeHead {
-    pub(crate) thread_id: String,
-    pub(crate) turn_id: String,
-    pub(crate) read_at_ms: i64,
-}
-
-impl InterruptedResumeHead {
-    fn is_valid(&self) -> bool {
-        valid_continuation_identifier(&self.thread_id)
-            && valid_continuation_identifier(&self.turn_id)
-            && self.read_at_ms > 0
-    }
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -3729,16 +4382,23 @@ impl Default for UsageLimitResumeCount {
     fn default() -> Self {
         Self {
             count: 0,
+            bulk_recovery: BulkRecoveryCount::default(),
+            detected_thread_ids: HashSet::new(),
+            displaced_saved_interruptions: HashSet::new(),
             interrupted_count: 0,
             unloaded_failure_count: 0,
             proxy_failure_count: 0,
             interrupted_heads: Vec::new(),
             open_interrupted_heads: Vec::new(),
             saved_interrupted_heads: Vec::new(),
+            saved_interrupted_unconfirmed_count: 0,
             saved_interrupted_unavailable: false,
+            saved_interrupted_scan_in_progress: false,
             complete: false,
             scan_state: "unverified",
             scan_verified_at_ms: None,
+            scan_error: None,
+            tool_exclusions: ToolStepExclusions::default(),
         }
     }
 }
@@ -3746,25 +4406,52 @@ impl Default for UsageLimitResumeCount {
 impl UsageLimitResumeCount {
     pub(crate) fn with_saved_interrupted_heads(
         mut self,
-        saved: impl IntoIterator<Item = (String, String)>,
+        saved: impl IntoIterator<Item = SavedThreadHead>,
+        in_progress: bool,
+        unconfirmed: impl IntoIterator<Item = SavedThreadHead>,
     ) -> Self {
+        // A verified live thread owns its head, even if the saved projection
+        // still references an older turn of that same chat.
         let mut seen: std::collections::HashSet<_> = self
             .interrupted_heads
             .iter()
-            .map(|head| (head.thread_id.clone(), head.turn_id.clone()))
+            .map(|head| head.thread_id.clone())
             .chain(
                 self.open_interrupted_heads
                     .iter()
-                    .map(|head| (head.thread_id.clone(), head.turn_id.clone())),
+                    .map(|head| head.thread_id.clone()),
             )
             .collect();
+        self.detected_thread_ids.extend(seen.iter().cloned());
         self.saved_interrupted_heads = saved
             .into_iter()
-            .filter_map(|(thread_id, turn_id)| {
-                seen.insert((thread_id.clone(), turn_id.clone()))
-                    .then_some(InterruptedChatReference { thread_id, turn_id })
+            .filter(|head| !self.displaced_saved_interruptions.contains(head))
+            .filter_map(|head| {
+                let thread_id = head.thread_id.to_string();
+                self.detected_thread_ids.insert(thread_id.clone()).then(|| {
+                    seen.insert(thread_id.clone());
+                    InterruptedChatReference {
+                        thread_id,
+                        turn_id: head.turn_id.to_string(),
+                    }
+                })
             })
             .collect();
+        self.bulk_recovery.detected_count = self.detected_thread_ids.len();
+        let unconfirmed_count = unconfirmed
+            .into_iter()
+            .filter(|head| !self.displaced_saved_interruptions.contains(head))
+            .map(|head| head.thread_id)
+            .filter(|thread_id| {
+                let mut buffer = uuid::Uuid::encode_buffer();
+                let thread: &str = thread_id.hyphenated().encode_lower(&mut buffer);
+                !self.detected_thread_ids.contains(thread)
+            })
+            .collect::<HashSet<_>>()
+            .len();
+        self.interrupted_count = seen.len().saturating_add(unconfirmed_count);
+        self.saved_interrupted_scan_in_progress = in_progress;
+        self.saved_interrupted_unconfirmed_count = unconfirmed_count;
         self
     }
 
@@ -3774,38 +4461,94 @@ impl UsageLimitResumeCount {
     }
 }
 
-pub(crate) fn codex_usage_limit_resume_count() -> Result<UsageLimitResumeCount, String> {
-    let (count, scan, changed) = {
-        let mut states = usage_limit_resume_states()?;
-        let count = states.usage_limit_resume_count();
-        let scan = count.scan_state;
-        // Report the same projection that the ribbon reads. New timestamps
-        // from unchanged polling results don't create additional log entries.
-        let current = (
-            count.count,
-            count.interrupted_count,
-            scan,
-            count.proxy_failure_count,
-        );
-        let changed = states.last_logged_usage_limit_count.replace(current) != Some(current);
-        (count, scan, changed)
-    };
-    if changed {
-        log::info!(
-            "[Codex/Recovery] session count eligible={} interrupted={} scan={scan} proxy_failures={}",
-            count.count,
-            count.interrupted_count,
-            count.proxy_failure_count,
-        );
-    }
-    Ok(count)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RibbonInventorySummary {
+    detected: usize,
+    ready: usize,
+    loadable: usize,
+    interrupted: usize,
+    interrupted_live: usize,
+    interrupted_ready: usize,
+    saved: usize,
+    saved_unconfirmed: usize,
+    scan_error: Option<NativeUsageRefreshError>,
+    tool_exclusions: ToolStepExclusions,
+    proxy_failures: usize,
+    unloaded_failures: usize,
+    native_scan: &'static str,
+    saved_scan: &'static str,
 }
 
-fn canonical_local_thread_id(thread_id: &str) -> Option<uuid::Uuid> {
-    let id = uuid::Uuid::try_parse(thread_id).ok()?;
+impl UsageLimitResumeCount {
+    fn inventory_summary(&self) -> RibbonInventorySummary {
+        RibbonInventorySummary {
+            detected: self.bulk_recovery.detected_count,
+            ready: self.bulk_recovery.ready_count,
+            loadable: self.bulk_recovery.loadable_count,
+            interrupted: self.interrupted_count,
+            interrupted_live: self
+                .interrupted_count
+                .saturating_sub(self.saved_interrupted_heads.len())
+                .saturating_sub(self.saved_interrupted_unconfirmed_count),
+            interrupted_ready: self.interrupted_heads.len(),
+            saved: self.saved_interrupted_heads.len(),
+            saved_unconfirmed: self.saved_interrupted_unconfirmed_count,
+            scan_error: self.scan_error,
+            tool_exclusions: self.tool_exclusions,
+            proxy_failures: self.proxy_failure_count,
+            unloaded_failures: self.unloaded_failure_count,
+            native_scan: self.scan_state,
+            saved_scan: if self.saved_interrupted_unavailable {
+                "unavailable"
+            } else if self.saved_interrupted_scan_in_progress {
+                "partial"
+            } else {
+                "complete"
+            },
+        }
+    }
+
+    pub(crate) fn log_inventory_changes(&self) {
+        let current = self.inventory_summary();
+        let changed = recovery_states().lock().is_ok_and(|mut states| {
+            states.last_logged_usage_limit_count.replace(current) != Some(current)
+        });
+        if !changed {
+            return;
+        }
+        log::info!(
+            "[Codex/Recovery] session count detected={} eligible={} ready={} loadable={} interrupted={} scan={} proxy_failures={} interrupted_ready={} unloaded_failures={} interrupted_live={} saved_only={} saved_scan={} saved_unconfirmed={} scan_error={:?} tool_passive={} tool_stale={} tool_binding_mismatch={} tool_owner_busy={}",
+            current.detected,
+            current.ready + current.loadable,
+            current.ready,
+            current.loadable,
+            current.interrupted,
+            current.native_scan,
+            current.proxy_failures,
+            current.interrupted_ready,
+            current.unloaded_failures,
+            current.interrupted_live,
+            current.saved,
+            current.saved_scan,
+            current.saved_unconfirmed,
+            current.scan_error,
+            current.tool_exclusions.passive,
+            current.tool_exclusions.stale,
+            current.tool_exclusions.binding,
+            current.tool_exclusions.owner_busy,
+        );
+    }
+}
+
+pub(crate) fn codex_usage_limit_resume_count() -> Result<UsageLimitResumeCount, String> {
+    Ok(usage_limit_resume_states()?.usage_limit_resume_count())
+}
+
+pub(crate) fn canonical_local_uuid(value: &str) -> Option<uuid::Uuid> {
+    let id = uuid::Uuid::try_parse(value).ok()?;
     let mut buffer = uuid::Uuid::encode_buffer();
     let canonical: &str = id.hyphenated().encode_lower(&mut buffer);
-    (!id.is_nil() && canonical == thread_id).then_some(id)
+    (!id.is_nil() && canonical == value).then_some(id)
 }
 
 pub(crate) fn latest_codex_proxy_failure_url() -> Result<Option<String>, String> {
@@ -3831,9 +4574,52 @@ pub struct UsageLimitResumeReport {
     desktop_unavailable: usize,
     skipped: usize,
     uncertain: usize,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    blockers: BTreeMap<&'static str, usize>,
+    #[serde(skip)]
+    blockers_by_stage: BTreeMap<&'static str, BTreeMap<&'static str, usize>>,
 }
 
 impl UsageLimitResumeReport {
+    fn record_attempt(
+        &mut self,
+        position: usize,
+        outcome: UsageLimitResumeOutcome,
+        blocker: &'static str,
+        stage: CodexContinuationStage,
+    ) {
+        self.record(outcome);
+        let reason = match outcome {
+            UsageLimitResumeOutcome::Submitted => return,
+            UsageLimitResumeOutcome::DesktopUnavailable(reason) => reason,
+            UsageLimitResumeOutcome::Uncertain => "submission_uncertain",
+            _ => blocker,
+        };
+        // The batch position identifies this attempt without logging chat IDs.
+        log::info!(
+            "[Codex/Recovery] bulk attempt={position}/{} stage={} outcome={outcome:?} blocker={reason}",
+            self.candidate_count,
+            stage.log_label()
+        );
+        if !matches!(outcome, UsageLimitResumeOutcome::DesktopUnavailable(_)) {
+            *self.blockers.entry(reason).or_default() += 1;
+        }
+        *self
+            .blockers_by_stage
+            .entry(stage.log_label())
+            .or_default()
+            .entry(reason)
+            .or_default() += 1;
+    }
+
+    fn log_batch(&self, batch: &str) {
+        log::info!(
+            "[Codex/Recovery] {batch} batch candidates={} submitted={} skipped={} deferred={} uncertain={} desktop_unavailable={} blockers={:?} blockers_by_stage={:?}",
+            self.candidate_count, self.submitted, self.skipped, self.deferred, self.uncertain,
+            self.desktop_unavailable, self.blockers, self.blockers_by_stage,
+        );
+    }
+
     fn record(&mut self, outcome: UsageLimitResumeOutcome) {
         match outcome {
             UsageLimitResumeOutcome::Submitted => self.submitted += 1,
@@ -3841,7 +4627,7 @@ impl UsageLimitResumeReport {
             UsageLimitResumeOutcome::DesktopUnavailable(blocker) => {
                 self.deferred += 1;
                 self.desktop_unavailable += 1;
-                log::warn!("[Codex/Recovery] usage-limit submission deferred: {blocker}");
+                log::warn!("[Codex/Recovery] ribbon submission deferred: {blocker}");
             }
             UsageLimitResumeOutcome::Skipped => self.skipped += 1,
             UsageLimitResumeOutcome::Uncertain => self.uncertain += 1,
@@ -3849,61 +4635,385 @@ impl UsageLimitResumeReport {
     }
 }
 
-pub(crate) async fn resume_usage_limited_turns() -> Result<UsageLimitResumeReport, String> {
+type RibbonRefresh = Result<(), crate::codex_guardian::NativeUsageRefreshError>;
+
+// One successful guardian refresh can publish only a page. Ask the existing
+// observer to advance that same inventory within one deadline for the click.
+async fn refresh_ribbon_inventory<F: std::future::Future<Output = RibbonRefresh>>(
+    mut refresh: impl FnMut() -> F,
+    in_progress: impl Fn() -> Option<bool>,
+) -> RibbonRefresh {
+    use crate::codex_guardian::NativeUsageRefreshError::{ObserverUnavailable, ScanTimedOut};
+    tokio::time::timeout(NATIVE_USAGE_LIMIT_CONFIRMATION_TTL, async {
+        loop {
+            refresh().await?;
+            if !in_progress().ok_or(ObserverUnavailable)? {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .unwrap_or(Err(ScanTimedOut))
+}
+
+fn ribbon_inventory_in_progress() -> Option<bool> {
+    let states = recovery_states().lock().ok()?;
+    let scan = states.current_native_usage_limit_scan(Instant::now())?;
+    Some(scan.scan_in_progress)
+}
+
+pub(crate) async fn resume_codex_recoverable_turns<
+    F: std::future::Future<Output = RibbonRefresh>,
+>(
+    refresh: impl FnMut() -> F,
+) -> Result<UsageLimitResumeReport, String> {
     static BATCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _batch = BATCH
         .try_lock()
-        .map_err(|_| "CC Switch is already sending continue to usage-limited Codex sessions")?;
-    let candidates = usage_limit_resume_snapshot()?;
+        .map_err(|_| "CC Switch is already sending continue to recoverable Codex sessions")?;
+    let mut candidates = ribbon_recovery_snapshot()?;
+    if let Err(error) = refresh_ribbon_inventory(refresh, ribbon_inventory_in_progress).await {
+        let eligible = candidates.values().filter(|ticket| ticket.eligible).count();
+        return Ok(deferred_refresh("bulk recovery", eligible, error));
+    }
+    {
+        let states = usage_limit_resume_states()?;
+        refresh_ribbon_tickets(&mut candidates, &states, Instant::now());
+    }
     let mut report = UsageLimitResumeReport {
         candidate_count: candidates.len(),
         ..Default::default()
     };
-    let mut outcomes = futures::stream::iter(candidates)
-        .map(|(epoch, candidate)| resume_usage_limited_turn(epoch, candidate))
+    let mut outcomes = futures::stream::iter(candidates.into_values())
+        .enumerate()
+        .map(|(index, ticket)| async move {
+            let mut stage = CodexContinuationStage::Ticket;
+            let (outcome, blocker) = resume_ribbon_ticket(ticket, &mut stage).await;
+            (index + 1, outcome, blocker, stage)
+        })
         .buffer_unordered(4);
-    while let Some(outcome) = outcomes.next().await {
-        report.record(outcome);
+    while let Some((position, outcome, blocker, stage)) = outcomes.next().await {
+        report.record_attempt(position, outcome, blocker, stage);
     }
-    log::info!(
-        "[Codex/Recovery] usage-limit batch candidates={} submitted={} skipped={} deferred={} uncertain={}",
-        report.candidate_count,
-        report.submitted,
-        report.skipped,
-        report.deferred,
-        report.uncertain,
-    );
+    report.log_batch("bulk recovery");
     Ok(report)
 }
 
-fn ready_interrupted_head_is_current(head: &InterruptedResumeHead) -> bool {
-    let Ok(states) = usage_limit_resume_states() else {
-        return false;
-    };
-    states.get(&head.thread_id).is_some_and(|state| {
-        state.manual_recovery.as_ref().is_some_and(|manual| {
+type RibbonAttempt = (UsageLimitResumeOutcome, &'static str);
+
+fn reservation_failure(error: OwnerContinuationError) -> RibbonAttempt {
+    use UsageLimitResumeOutcome::{Deferred, Skipped};
+    match error {
+        OwnerContinuationError::Busy => (Deferred, "owner_busy"),
+        OwnerContinuationError::JournalFull | OwnerContinuationError::StorageUnavailable => {
+            (Deferred, "storage_unavailable")
+        }
+        OwnerContinuationError::StaleEpoch => (Skipped, "turn_changed"),
+        _ => (Skipped, "binding_changed"),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RibbonRecoverySource<'a> {
+    UsageLimit(&'a UsageLimitCandidate),
+    Manual(&'a ManualRecoveryObservation),
+}
+
+impl<'a> RibbonRecoverySource<'a> {
+    fn current(state: &'a RecoveryState, now: Instant) -> Option<Self> {
+        let manual = state.manual_recovery.as_ref().filter(|manual| {
+            manual.kind != ManualRecoveryKind::UnloadedFailure
+                && manual.is_current(now)
+                && state.manual_head_matches_current_action(&manual.turn)
+        });
+        if let Some(interrupted) = manual.filter(|manual| {
             manual.kind == ManualRecoveryKind::Interrupted
-                && manual.ready
-                && manual.is_current(Instant::now())
-                && manual.turn.turn_id == head.turn_id
-                && manual.turn.read_at_ms >= head.read_at_ms
-                && state.can_observe_manual_recovery(&manual.turn)
+                && manual.readiness == ManualRecoveryReadiness::Ready
+        }) {
+            return Some(Self::Manual(interrupted));
+        }
+        if let Some(candidate) = state
+            .usage_limit
+            .as_ref()
+            .filter(|candidate| candidate.has_current_evidence(now))
+        {
+            return Some(Self::UsageLimit(candidate));
+        }
+        manual.map(Self::Manual)
+    }
+
+    fn dispatch_readiness(
+        self,
+        state: &RecoveryState,
+        now: Instant,
+    ) -> Result<ManualRecoveryReadiness, RibbonAttempt> {
+        use ManualRecoveryReadiness::{Conflicting, Detected, Ready};
+        use UsageLimitResumeOutcome::{Deferred, Skipped};
+        if state.phase == RecoveryPhase::ActiveRequest {
+            return Err((Deferred, "thread_active"));
+        }
+        if ribbon_continuation_is_blocked(state.phase)
+            || (matches!(self, Self::Manual(_)) && has_owner_transaction_for_current_epoch(state))
+        {
+            return Err((Deferred, "owner_busy"));
+        }
+        let (turn_id, readiness, usage_limit) = match self {
+            Self::UsageLimit(candidate) => {
+                (candidate.turn.turn_id.as_str(), Ready, Some(candidate))
+            }
+            Self::Manual(manual) => (manual.turn.turn_id.as_str(), manual.readiness, None),
+        };
+        match readiness {
+            Conflicting => return Err((Skipped, "binding_changed")),
+            Detected => return Err((Deferred, "thread_not_loaded")),
+            _ => {}
+        }
+        if let Some(existing) = continuation_availability(state, turn_id, usage_limit, now)
+            .map_err(reservation_failure)?
+        {
+            return Err(attached_attempt(existing.status));
+        }
+        if usage_limit
+            .is_some_and(|candidate| state.continuations.contains_key(&candidate.operation_id()))
+        {
+            return Err((Skipped, "turn_changed"));
+        }
+        Ok(readiness)
+    }
+}
+
+#[derive(Clone, Debug)]
+enum RibbonRecoveryBinding {
+    UsageLimit(UsageLimitCandidate),
+    Manual {
+        kind: ManualRecoveryKind,
+        head: UnreadyUsageLimitTurn,
+        readiness: ManualRecoveryReadiness,
+    },
+}
+
+struct RibbonRecoveryTicket {
+    epoch: OwnerContinuationEpoch,
+    binding: RibbonRecoveryBinding,
+    eligible: bool,
+}
+
+impl RibbonRecoveryTicket {
+    fn dispatch_binding(
+        &self,
+        states: &RecoveryStates,
+        now: Instant,
+    ) -> Result<RibbonRecoveryBinding, RibbonAttempt> {
+        let source = self.resolve(states, now)?;
+        if let (
+            RibbonRecoveryBinding::Manual {
+                readiness: ManualRecoveryReadiness::Detected,
+                ..
+            },
+            RibbonRecoverySource::Manual(manual),
+        ) = (&self.binding, source)
+        {
+            // A passive receipt does not grant loading. Use the verified
+            // receipt and retain the earlier click's action cutoff.
+            return Ok(RibbonRecoveryBinding::Manual {
+                kind: manual.kind,
+                head: manual.turn.clone(),
+                readiness: manual.readiness,
+            });
+        }
+        // A cold ticket stays bound to its original renderer receipt even
+        // when another scan reports that the chat has already loaded.
+        Ok(self.binding.clone())
+    }
+
+    fn resolve<'a>(
+        &'a self,
+        states: &'a RecoveryStates,
+        now: Instant,
+    ) -> Result<RibbonRecoverySource<'a>, RibbonAttempt> {
+        use UsageLimitResumeOutcome::{Deferred, Skipped};
+        let state = states
+            .get(&self.epoch.thread_id)
+            .ok_or((Deferred, "observation_unavailable"))?;
+        if state.action_epoch != self.epoch.action_epoch {
+            return Err((Skipped, "turn_changed"));
+        }
+        if state.phase == RecoveryPhase::ActiveRequest {
+            return Err((Deferred, "thread_active"));
+        }
+        if ribbon_continuation_is_blocked(state.phase)
+            || (matches!(&self.binding, RibbonRecoveryBinding::Manual { .. })
+                && has_owner_transaction_for_current_epoch(state))
+        {
+            return Err((Deferred, "owner_busy"));
+        }
+        match &self.binding {
+            RibbonRecoveryBinding::UsageLimit(candidate) => {
+                if !usage_limit_candidate_is_current_at(state, candidate, now) {
+                    return Err((Skipped, "binding_changed"));
+                }
+                let source = RibbonRecoverySource::UsageLimit(candidate);
+                source.dispatch_readiness(state, now)?;
+                Ok(source)
+            }
+            RibbonRecoveryBinding::Manual {
+                kind,
+                head,
+                readiness,
+            } => {
+                let source = manual_ribbon_source_at(state, *kind, head, now)?;
+                source.dispatch_readiness(state, now)?;
+                if *readiness == ManualRecoveryReadiness::Ready
+                    && matches!(source, RibbonRecoverySource::Manual(manual)
+                        if manual.readiness == ManualRecoveryReadiness::Loadable)
+                {
+                    return Err((Deferred, "thread_not_loaded"));
+                }
+                if *readiness == ManualRecoveryReadiness::Loadable
+                    && matches!(source, RibbonRecoverySource::Manual(manual)
+                        if manual.readiness == ManualRecoveryReadiness::Loadable
+                            && manual.turn.read_at_ms != head.read_at_ms)
+                {
+                    return Err((Deferred, "binding_changed"));
+                }
+                Ok(source)
+            }
+        }
+    }
+}
+
+fn manual_ribbon_source_at<'a>(
+    state: &'a RecoveryState,
+    kind: ManualRecoveryKind,
+    head: &UnreadyUsageLimitTurn,
+    now: Instant,
+) -> Result<RibbonRecoverySource<'a>, RibbonAttempt> {
+    use UsageLimitResumeOutcome::{Deferred, Skipped};
+    if !state.manual_head_matches_current_action(head) {
+        return Err((Skipped, "turn_changed"));
+    }
+    match RibbonRecoverySource::current(state, now) {
+        Some(source @ RibbonRecoverySource::UsageLimit(candidate))
+            if candidate.turn.thread_id == head.thread_id
+                && candidate.turn.turn_id == head.turn_id =>
+        {
+            (kind == ManualRecoveryKind::UsageLimit)
+                .then_some(source)
+                .ok_or((Skipped, "binding_changed"))
+        }
+        Some(source @ RibbonRecoverySource::Manual(manual))
+            if manual.kind == kind
+                && manual.turn.thread_id == head.thread_id
+                && manual.turn.turn_id == head.turn_id =>
+        {
+            (manual.turn.read_at_ms >= head.read_at_ms)
+                .then_some(source)
+                .ok_or((Deferred, "observation_unavailable"))
+        }
+        Some(_) => Err((Skipped, "turn_changed")),
+        None if state.manual_recovery.as_ref().is_some_and(|manual| {
+            manual.kind == kind && manual.turn.turn_id == head.turn_id && !manual.is_current(now)
+        }) =>
+        {
+            Err((Deferred, "observation_expired"))
+        }
+        None => Err((Deferred, "observation_unavailable")),
+    }
+}
+
+type RibbonRecoveryBatch = HashMap<String, RibbonRecoveryTicket>;
+
+fn ribbon_recovery_tickets(states: &RecoveryStates, now: Instant) -> RibbonRecoveryBatch {
+    states
+        .iter()
+        .filter_map(|(thread_id, state)| {
+            let source = RibbonRecoverySource::current(state, now)?;
+            let eligible = source.dispatch_readiness(state, now).is_ok();
+            let binding = match source {
+                RibbonRecoverySource::UsageLimit(candidate) => {
+                    RibbonRecoveryBinding::UsageLimit(candidate.clone())
+                }
+                RibbonRecoverySource::Manual(manual) => RibbonRecoveryBinding::Manual {
+                    kind: manual.kind,
+                    head: manual.turn.clone(),
+                    readiness: manual.readiness,
+                },
+            };
+            Some((
+                thread_id.clone(),
+                RibbonRecoveryTicket {
+                    epoch: OwnerContinuationEpoch {
+                        thread_id: thread_id.clone(),
+                        process_epoch: native_continuation_process_epoch().to_owned(),
+                        action_epoch: state.action_epoch.clone(),
+                    },
+                    binding,
+                    eligible,
+                },
+            ))
         })
+        .collect()
+}
+
+fn ribbon_recovery_snapshot() -> Result<RibbonRecoveryBatch, String> {
+    let states = usage_limit_resume_states()?;
+    Ok(ribbon_recovery_tickets(&states, Instant::now()))
+}
+
+fn refresh_ribbon_tickets(click: &mut RibbonRecoveryBatch, states: &RecoveryStates, now: Instant) {
+    // Discovery can add threads to this click. A thread already known to the
+    // click keeps its original turn, action epoch and observation cutoff.
+    for (thread_id, ticket) in ribbon_recovery_tickets(states, now) {
+        click.entry(thread_id).or_insert(ticket);
+    }
+    click.retain(|_, ticket| ticket.eligible || ticket.resolve(states, now).is_ok());
+}
+
+#[cfg(test)]
+fn interrupted_epoch(
+    states: &RecoveryStates,
+    head: &UnreadyUsageLimitTurn,
+    now: Instant,
+) -> Result<OwnerContinuationEpoch, RibbonAttempt> {
+    use UsageLimitResumeOutcome::Deferred;
+    let missing = (Deferred, "observation_unavailable");
+    let state = states.get(&head.thread_id).ok_or(missing)?;
+    if state.phase == RecoveryPhase::ActiveRequest {
+        return Err((Deferred, "thread_active"));
+    }
+    if ribbon_continuation_is_blocked(state.phase) || has_owner_transaction_for_current_epoch(state)
+    {
+        return Err((Deferred, "owner_busy"));
+    }
+    manual_ribbon_source_at(state, ManualRecoveryKind::Interrupted, head, now)?
+        .dispatch_readiness(state, now)?;
+    Ok(OwnerContinuationEpoch {
+        thread_id: head.thread_id.clone(),
+        process_epoch: native_continuation_process_epoch().to_owned(),
+        action_epoch: state.action_epoch.clone(),
     })
 }
 
-pub(crate) fn interrupted_head_is_current(thread_id: &str, turn_id: &str) -> bool {
+pub(crate) fn interrupted_chat_can_open(head: SavedThreadHead, saved: bool) -> bool {
     let Ok(states) = usage_limit_resume_states() else {
-        return false;
+        // The saved projection may still support opening when the native
+        // continuation ledger is unavailable.
+        return saved;
     };
-    states.get(thread_id).is_some_and(|state| {
-        state.manual_recovery.as_ref().is_some_and(|manual| {
-            manual.kind == ManualRecoveryKind::Interrupted
-                && manual.is_current(Instant::now())
-                && manual.turn.turn_id == turn_id
-                && state.can_observe_manual_recovery(&manual.turn)
-        })
-    })
+    let now = Instant::now();
+    let mut thread_buffer = uuid::Uuid::encode_buffer();
+    let mut turn_buffer = uuid::Uuid::encode_buffer();
+    let thread_id = head.thread_id.hyphenated().encode_lower(&mut thread_buffer);
+    let turn_id = head.turn_id.hyphenated().encode_lower(&mut turn_buffer);
+    states.interrupted_head_is_current(thread_id, turn_id, now)
+        || (saved
+            && states
+                .displaced_saved_interruptions
+                .get(&head)
+                .is_none_or(|receipt| {
+                    !states.saved_interruption_displacement_is_current(thread_id, receipt, now)
+                }))
 }
 
 /// Return the currently verified interrupted heads from the backend ledger.
@@ -3912,136 +5022,178 @@ pub(crate) fn interrupted_head_is_current(thread_id: &str, turn_id: &str) -> boo
 /// the authority for a bulk dispatch. Re-read the ledger at the command
 /// boundary so a stale or partially populated frontend projection cannot omit
 /// another eligible interrupted session.
+#[cfg(test)]
 fn ready_interrupted_resume_heads(
     states: &RecoveryStates,
     now: Instant,
-) -> Vec<InterruptedResumeHead> {
+) -> Vec<UnreadyUsageLimitTurn> {
     states
         .values()
         .filter_map(|state| {
             let manual = state.manual_recovery.as_ref().filter(|manual| {
                 manual.kind == ManualRecoveryKind::Interrupted
-                    && manual.ready
                     && manual.is_current(now)
                     && state.can_observe_manual_recovery(&manual.turn)
+                    && matches!(
+                        RibbonRecoverySource::Manual(manual).dispatch_readiness(state, now),
+                        Ok(ManualRecoveryReadiness::Ready)
+                    )
             })?;
-            Some(InterruptedResumeHead {
-                thread_id: manual.turn.thread_id.clone(),
-                turn_id: manual.turn.turn_id.clone(),
-                read_at_ms: manual.turn.read_at_ms,
-            })
+            Some(manual.turn.clone())
         })
         .collect()
 }
 
-fn ready_interrupted_resume_snapshot() -> Result<Vec<InterruptedResumeHead>, String> {
-    let states = usage_limit_resume_states()?;
-    Ok(ready_interrupted_resume_heads(&states, Instant::now()))
-}
-
-pub(crate) async fn resume_codex_interrupted_turns(
-    heads: Vec<InterruptedResumeHead>,
-) -> Result<UsageLimitResumeReport, String> {
-    static BATCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _batch = BATCH
-        .try_lock()
-        .map_err(|_| "CC Switch is already sending continue to interrupted Codex sessions")?;
-    let mut unique = std::collections::HashMap::new();
-    // Merge the caller's projection with a fresh backend snapshot. The
-    // renderer can legitimately be behind the observer, but must never be
-    // able to narrow a bulk action to only the rows it happened to render.
-    let mut requested = ready_interrupted_resume_snapshot()?;
-    requested.extend(heads);
-    for head in requested {
-        if head.is_valid() {
-            unique.insert((head.thread_id.clone(), head.turn_id.clone()), head);
-        }
-    }
-    let mut heads: Vec<_> = unique.into_values().collect();
-    heads.sort_by(|left, right| {
-        right
-            .read_at_ms
-            .cmp(&left.read_at_ms)
-            .then_with(|| left.thread_id.cmp(&right.thread_id))
-            .then_with(|| left.turn_id.cmp(&right.turn_id))
-    });
+fn deferred_refresh(
+    batch: &str,
+    count: usize,
+    error: crate::codex_guardian::NativeUsageRefreshError,
+) -> UsageLimitResumeReport {
+    log::warn!("[Codex/Recovery] {batch} batch refresh unavailable: {error:?}");
+    let timed_out = matches!(
+        error,
+        crate::codex_guardian::NativeUsageRefreshError::ScanTimedOut
+    );
     let mut report = UsageLimitResumeReport {
-        candidate_count: heads.len(),
+        candidate_count: count,
+        deferred: count,
+        desktop_unavailable: if timed_out { 0 } else { count },
         ..Default::default()
     };
-    let mut outcomes = futures::stream::iter(heads)
-        .map(resume_interrupted_turn)
-        .buffer_unordered(4);
-    while let Some(outcome) = outcomes.next().await {
-        report.record(outcome);
+    if timed_out && count > 0 {
+        report.blockers.insert("scan_in_progress", count);
     }
-    Ok(report)
+    report.log_batch(batch);
+    report
 }
 
-async fn resume_interrupted_turn(head: InterruptedResumeHead) -> UsageLimitResumeOutcome {
-    if !ready_interrupted_head_is_current(&head) {
-        return UsageLimitResumeOutcome::Skipped;
-    }
-    let epoch = match capture_owner_continuation_epoch(&head.thread_id) {
-        Ok(epoch) => epoch,
-        Err(OwnerContinuationError::Busy) => return UsageLimitResumeOutcome::Deferred,
-        Err(_) => return UsageLimitResumeOutcome::Skipped,
+async fn resume_ribbon_ticket(
+    ticket: RibbonRecoveryTicket,
+    stage: &mut CodexContinuationStage,
+) -> RibbonAttempt {
+    let binding = {
+        let Ok(states) = usage_limit_resume_states() else {
+            return (UsageLimitResumeOutcome::Deferred, "storage_unavailable");
+        };
+        match ticket.dispatch_binding(&states, Instant::now()) {
+            Ok(binding) => binding,
+            Err(attempt) => return attempt,
+        }
     };
+    match binding {
+        RibbonRecoveryBinding::UsageLimit(candidate) => {
+            resume_usage_limited_turn(ticket.epoch, candidate, stage).await
+        }
+        RibbonRecoveryBinding::Manual {
+            kind,
+            head,
+            readiness,
+        } => {
+            let RibbonRecoveryBinding::Manual { head: clicked, .. } = ticket.binding else {
+                return (UsageLimitResumeOutcome::Skipped, "binding_changed");
+            };
+            resume_manual_ribbon_turn(
+                ticket.epoch,
+                kind,
+                head,
+                clicked.read_at_ms,
+                readiness == ManualRecoveryReadiness::Loadable,
+                stage,
+            )
+            .await
+        }
+    }
+}
+
+async fn resume_manual_ribbon_turn(
+    epoch: OwnerContinuationEpoch,
+    kind: ManualRecoveryKind,
+    head: UnreadyUsageLimitTurn,
+    action_cutoff_ms: i64,
+    load_required: bool,
+    stage: &mut CodexContinuationStage,
+) -> RibbonAttempt {
+    *stage = CodexContinuationStage::Reservation;
     let operation_id = uuid::Uuid::new_v4().to_string();
     let operation = match reserve_owner_continuation(&epoch, &head.turn_id, &operation_id) {
         Ok(OwnerContinuationReservation::Reserved(operation)) => operation,
         Ok(OwnerContinuationReservation::AttachOnly(receipt)) => {
-            return match receipt.status {
-                OwnerContinuationStatus::Submitted => UsageLimitResumeOutcome::Submitted,
-                OwnerContinuationStatus::Committing | OwnerContinuationStatus::Uncertain => {
-                    UsageLimitResumeOutcome::Uncertain
-                }
-                _ => UsageLimitResumeOutcome::Skipped,
-            };
+            return attached_attempt(receipt.status);
         }
-        Err(OwnerContinuationError::Busy) => return UsageLimitResumeOutcome::Deferred,
-        Err(_) => return UsageLimitResumeOutcome::Skipped,
+        Err(error) => return reservation_failure(error),
     };
     let commit_started = AtomicBool::new(false);
+    let authorize = |final_commit: bool| {
+        if !final_commit {
+            return owner_continuation_is_reserved(&operation);
+        }
+        let cutoff = UnreadyUsageLimitTurn {
+            read_at_ms: action_cutoff_ms,
+            ..head.clone()
+        };
+        let authorized = authorize_continuation_commit_if(
+            &operation,
+            |state| match manual_ribbon_source_at(state, kind, &cutoff, Instant::now()) {
+                Ok(RibbonRecoverySource::Manual(manual)) => match manual.readiness {
+                    ManualRecoveryReadiness::Ready => manual.turn.read_at_ms >= head.read_at_ms,
+                    ManualRecoveryReadiness::Loadable => {
+                        load_required && manual.turn.read_at_ms == head.read_at_ms
+                    }
+                    _ => false,
+                },
+                Ok(RibbonRecoverySource::UsageLimit(_)) => load_required,
+                Err(_) => false,
+            },
+            persist_states,
+        );
+        if authorized {
+            commit_started.store(true, Ordering::Relaxed);
+        }
+        authorized
+    };
     let result = await_desktop_continuation(
-        crate::codex_desktop::submit_codex_interrupted_continuation(
-            &head.thread_id,
+        crate::codex_desktop::submit_codex_loadable_continuation(
+            &head,
             &operation_id,
-            head.read_at_ms,
-            &head.turn_id,
-            |final_commit| {
-                if !final_commit {
-                    return owner_continuation_is_reserved(&operation);
-                }
-                let authorized = authorize_owner_continuation_commit(&operation);
-                if authorized {
-                    commit_started.store(true, Ordering::Relaxed);
-                }
-                authorized
+            action_cutoff_ms,
+            kind == ManualRecoveryKind::UsageLimit,
+            load_required,
+            CodexContinuationDispatch {
+                authorize: &authorize,
+                stage,
             },
         ),
         tokio::time::Instant::now() + DESKTOP_READY_TIMEOUT,
         || commit_started.load(Ordering::Relaxed),
     )
     .await;
-    let outcome = match result {
-        Some(Ok(result)) if result.submitted => result
-            .turn_id
-            .map_or(OwnerContinuationOutcome::Uncertain, |turn_id| {
-                OwnerContinuationOutcome::Submitted { turn_id }
-            }),
-        Some(Ok(result)) if result.mutation_attempted => OwnerContinuationOutcome::Uncertain,
-        Some(Ok(_)) => OwnerContinuationOutcome::Refused,
-        Some(Err(_)) | None => OwnerContinuationOutcome::Uncertain,
-    };
-    let receipt = finish_owner_continuation(&operation, outcome);
-    match receipt.status {
-        OwnerContinuationStatus::Submitted => UsageLimitResumeOutcome::Submitted,
+    finish_ribbon_attempt(&operation, None, result)
+}
+
+fn attached_attempt(status: OwnerContinuationStatus) -> RibbonAttempt {
+    use UsageLimitResumeOutcome::{Deferred, Skipped, Uncertain};
+    match status {
+        OwnerContinuationStatus::Reserved => (Deferred, "owner_busy"),
         OwnerContinuationStatus::Committing | OwnerContinuationStatus::Uncertain => {
-            UsageLimitResumeOutcome::Uncertain
+            (Uncertain, "submission_uncertain")
         }
-        OwnerContinuationStatus::Refused => UsageLimitResumeOutcome::Skipped,
-        OwnerContinuationStatus::Reserved => UsageLimitResumeOutcome::Uncertain,
+        // Attaching to an earlier submission did not send a new Continue.
+        OwnerContinuationStatus::Submitted => (Skipped, "already_submitted"),
+        OwnerContinuationStatus::Refused => (Skipped, "already_settled"),
+    }
+}
+
+fn ribbon_blocker(blocker: &'static str) -> &'static str {
+    match blocker {
+        "latest_turn_active" => "thread_active",
+        "thread_identity_changed"
+        | "thread_changed_or_cancelled"
+        | "latest_turn_not_recoverable" => "turn_changed",
+        "thread_model_changed" => "binding_changed",
+        "desktop_protocol_error"
+        | "desktop_evaluation_failed"
+        | "desktop_preparation_unresponsive" => "renderer_unavailable",
+        _ => blocker,
     }
 }
 
@@ -4070,7 +5222,9 @@ async fn await_desktop_continuation<F: std::future::Future>(
 async fn resume_usage_limited_turn(
     epoch: OwnerContinuationEpoch,
     candidate: UsageLimitCandidate,
-) -> UsageLimitResumeOutcome {
+    stage: &mut CodexContinuationStage,
+) -> RibbonAttempt {
+    *stage = CodexContinuationStage::Reservation;
     let turn = &candidate.turn;
     let operation = match reserve_continuation(
         &epoch,
@@ -4079,12 +5233,25 @@ async fn resume_usage_limited_turn(
         Some(&candidate),
     ) {
         Ok(OwnerContinuationReservation::Reserved(operation)) => operation,
-        Err(OwnerContinuationError::Busy) => return UsageLimitResumeOutcome::Deferred,
-        _ => return UsageLimitResumeOutcome::Skipped,
+        Ok(OwnerContinuationReservation::AttachOnly(receipt)) => {
+            return attached_attempt(receipt.status)
+        }
+        Err(error) => return reservation_failure(error),
     };
     let renderer_operation_id = uuid::Uuid::new_v4().to_string();
     let (observed_at_ms, evidence) = candidate.continuation_observation();
     let commit_started = AtomicBool::new(false);
+    let authorize = |final_commit: bool| {
+        if !final_commit {
+            return owner_continuation_is_reserved(&operation);
+        }
+        let authorized =
+            authorize_continuation_commit(&operation, Some(&candidate), persist_states);
+        if authorized {
+            commit_started.store(true, Ordering::Relaxed);
+        }
+        authorized
+    };
     let result = await_desktop_continuation(
         crate::codex_desktop::submit_codex_usage_limit_continuation(
             &turn.thread_id,
@@ -4093,35 +5260,36 @@ async fn resume_usage_limited_turn(
             observed_at_ms,
             &turn.turn_id,
             evidence,
-            |final_commit| {
-                if !final_commit {
-                    return owner_continuation_is_reserved(&operation);
-                }
-                let authorized =
-                    authorize_continuation_commit(&operation, Some(&candidate), persist_states);
-                if authorized {
-                    commit_started.store(true, Ordering::Relaxed);
-                }
-                authorized
+            CodexContinuationDispatch {
+                authorize: &authorize,
+                stage,
             },
         ),
         tokio::time::Instant::now() + DESKTOP_READY_TIMEOUT,
         || commit_started.load(Ordering::Relaxed),
     )
     .await;
-    finish_usage_limit_resume(&operation, &candidate, result)
+    finish_ribbon_attempt(&operation, Some(&candidate), result)
 }
 
-fn finish_usage_limit_resume(
+fn finish_ribbon_attempt(
     operation: &OwnerContinuationOperation,
-    candidate: &UsageLimitCandidate,
+    candidate: Option<&UsageLimitCandidate>,
     result: Option<Result<crate::codex_desktop::CodexContinuationResult, String>>,
-) -> UsageLimitResumeOutcome {
+) -> RibbonAttempt {
+    let already_submitted_marker = matches!(
+        result.as_ref(),
+        Some(Ok(result))
+            if result.submitted
+                && result.message == "Continuation was already submitted for this interrupted turn"
+    );
     let blocker = match result.as_ref() {
         Some(Ok(result)) if !result.submitted => Some(desktop_readiness_blocker(&result.message)),
         Some(Err(error)) => Some(desktop_readiness_blocker(error)),
+        None => Some("desktop_preparation_unresponsive"),
         _ => None,
     };
+    let reason = ribbon_blocker(blocker.unwrap_or("desktop_readiness_unknown"));
     let desktop_unavailable = blocker.filter(|blocker| {
         matches!(
             *blocker,
@@ -4146,31 +5314,45 @@ fn finish_usage_limit_resume(
         }
         Some(Ok(result)) => (
             OwnerContinuationOutcome::Refused,
-            result.usage_limit_deferred || desktop_unavailable.is_some(),
+            result.usage_limit_deferred
+                || desktop_unavailable.is_some()
+                || matches!(
+                    reason,
+                    "thread_active"
+                        | "thread_not_loaded"
+                        | "thread_load_unconfirmed"
+                        | "thread_pending_work"
+                        | "observation_unavailable"
+                        | "renderer_unavailable"
+                ),
         ),
         // The journal distinguishes read-only preparation from an authorized
         // send when the transport stops yielding a result.
         Some(Err(_)) | None => (OwnerContinuationOutcome::Uncertain, true),
     };
     let receipt = finish_owner_continuation(operation, outcome);
-    match receipt.status {
+    let status = match receipt.status {
+        // Keep the accepted turn in the journal so later clicks can attach.
+        OwnerContinuationStatus::Submitted if already_submitted_marker => {
+            return attached_attempt(receipt.status);
+        }
         OwnerContinuationStatus::Submitted => UsageLimitResumeOutcome::Submitted,
         OwnerContinuationStatus::Committing | OwnerContinuationStatus::Uncertain => {
-            if let Some(blocker) = blocker {
-                log::warn!("[Codex/Recovery] usage-limit submission unconfirmed: {blocker}");
-            }
             UsageLimitResumeOutcome::Uncertain
         }
         OwnerContinuationStatus::Refused => {
             let Ok(mut states) = recovery_states().lock() else {
-                return UsageLimitResumeOutcome::Skipped;
+                return (UsageLimitResumeOutcome::Skipped, "storage_unavailable");
             };
             let Some(state) = states.get_mut(&operation.epoch.thread_id) else {
-                return UsageLimitResumeOutcome::Skipped;
+                return (UsageLimitResumeOutcome::Skipped, "observation_unavailable");
             };
             let current = state.action_epoch == operation.epoch.action_epoch
-                && usage_limit_candidate_is_current(state, candidate);
-            if deferred {
+                && candidate
+                    .is_none_or(|candidate| usage_limit_candidate_is_current(state, candidate));
+            // Interrupted clicks have random IDs. A definitive no-send must
+            // not fill the per-thread journal with a new tombstone per click.
+            if deferred || candidate.is_none() {
                 if owner_operation_matches(state, operation)
                     && state.continuations[&operation.operation_id].status
                         == OwnerContinuationStatus::Refused
@@ -4178,11 +5360,18 @@ fn finish_usage_limit_resume(
                     state.continuations.remove(&operation.operation_id);
                     persist_states(&mut states);
                 }
-                return match (current, desktop_unavailable) {
-                    (true, Some(blocker)) => UsageLimitResumeOutcome::DesktopUnavailable(blocker),
-                    (true, None) => UsageLimitResumeOutcome::Deferred,
-                    (false, _) => UsageLimitResumeOutcome::Skipped,
+                if !current {
+                    return (UsageLimitResumeOutcome::Skipped, "turn_changed");
+                }
+                let outcome = if deferred {
+                    desktop_unavailable.map_or(
+                        UsageLimitResumeOutcome::Deferred,
+                        UsageLimitResumeOutcome::DesktopUnavailable,
+                    )
+                } else {
+                    UsageLimitResumeOutcome::Skipped
                 };
+                return (outcome, reason);
             }
             if current {
                 state.usage_limit = None;
@@ -4190,7 +5379,8 @@ fn finish_usage_limit_resume(
             UsageLimitResumeOutcome::Skipped
         }
         OwnerContinuationStatus::Reserved => UsageLimitResumeOutcome::Uncertain,
-    }
+    };
+    (status, reason)
 }
 
 pub(crate) fn schedule_turn_recovery(context: TurnRecoveryContext, reason: &'static str) {
@@ -4376,6 +5566,9 @@ async fn run_turn_recovery<Submit, SubmitFuture, Binding>(
 // Classify only known bridge diagnostics. Arbitrary renderer/transport errors
 // may contain request data or credentials and must never enter recovery logs.
 fn desktop_readiness_blocker(message: &str) -> &'static str {
+    if message == DESKTOP_EXACT_TURN_ACTIVE {
+        return "thread_active";
+    }
     let message = message.to_ascii_lowercase();
     if message.contains("compatibility layer is not ready")
         || message.contains("continuation commit is not ready")
@@ -4386,6 +5579,45 @@ fn desktop_readiness_blocker(message: &str) -> &'static str {
         "desktop_request_client_unavailable"
     } else if message == "the interrupted codex thread is still active" {
         "thread_active"
+    } else if message == "the interrupted codex thread is not loaded" {
+        "thread_not_loaded"
+    } else if message == "thread_load_unconfirmed"
+        || message == "the codex thread load could not be confirmed"
+        || message.contains("codex did not confirm loading the recoverable chat")
+    {
+        "thread_load_unconfirmed"
+    } else if message == "the interrupted codex thread has pending work" {
+        "thread_pending_work"
+    } else if message.contains("codex turn is no longer current")
+        || message.contains("usage-limit interruption is no longer current")
+        || message.contains("does not own the interrupted turn")
+        || message.contains("does not have the usage-limit interruption")
+        || message.contains("does not have a current loadable chat")
+        || message.contains("continuation authorization was revoked")
+        || message == "the interrupted codex thread status is unavailable"
+        || message == "the codex thread is not ready for continuation"
+        || message == "the codex thread could not be confirmed"
+        || message == "codex returned an unavailable thread binding"
+        || message == "codex returned an unavailable read state"
+        || message == "the codex bounded turn metadata is unavailable"
+    {
+        "observation_unavailable"
+    } else if message.contains("codex turn changed")
+        || message.contains("turn does not match the recovery candidate")
+        || message.contains("turn already completed")
+        || message.contains("unread codex usage-limit result changed")
+    {
+        "thread_identity_changed"
+    } else if message.contains("codex provider changed")
+        || message.contains("codex model changed")
+        || message.contains("changed provider or model")
+        || message.contains("not a main chat")
+        || message.contains("thread was archived")
+    {
+        "binding_changed"
+    } else if message.contains("submission evidence") || message.contains("user-action persistence")
+    {
+        "storage_unavailable"
     } else if matches!(
         message.as_str(),
         "the codex turn is still active" | "the usage-limited codex turn is still active"
@@ -4454,7 +5686,8 @@ async fn run_turn_recovery_with_deadline_reporter<Submit, SubmitFuture, Binding,
     Report: FnMut(&TurnRecoveryContext, u32, bool, &'static str),
 {
     let mut last_blocker = "desktop_preparation_unresponsive";
-    let deadline = tokio::time::Instant::now() + DESKTOP_READY_TIMEOUT;
+    let mut deadline = tokio::time::Instant::now() + DESKTOP_READY_TIMEOUT;
+    let mut checking_late_idle = false;
     while tokio::time::Instant::now() < deadline {
         if !recovery_is_active(&context) {
             // Readiness preparation is still read-only. A manual turn that
@@ -4485,13 +5718,13 @@ async fn run_turn_recovery_with_deadline_reporter<Submit, SubmitFuture, Binding,
                 recovery_commit_started(&context)
             })
             .await;
-        match result {
+        let exact_turn_active = match result {
             None => {
                 // CDP can lose the acknowledgement after the renderer has
                 // started its mutation. Consume only a potentially committed
                 // attempt; read-only preparation has not spent the budget.
                 let commit_started = recovery_commit_started(&context);
-                finish_reserved_recovery(&context, commit_started);
+                finish_automatic_dispatch(&context, commit_started, None);
                 report_deadline(
                     &context,
                     next_attempt,
@@ -4506,7 +5739,13 @@ async fn run_turn_recovery_with_deadline_reporter<Submit, SubmitFuture, Binding,
             }
             Some(result) => match result {
                 Ok(result) if result.submitted => {
-                    let submitted = finish_reserved_recovery(&context, true);
+                    // The renderer also reports pre-existing mutation markers
+                    // as submitted. Only its receipt for this dispatched
+                    // request attributes the acknowledgement to this attempt.
+                    let acknowledgement = result.turn_id.as_deref().filter(|_| {
+                        result.message == "Continuation submitted to the interrupted Codex thread"
+                    });
+                    let submitted = finish_automatic_dispatch(&context, true, acknowledgement);
                     log_recovery_event(&context, "submitted", reason, Some(submitted));
                     log::warn!(
                         "[Codex/Recovery] submitted continue for session {} ({submitted}/{}) through CDP port {:?}, target {:?}",
@@ -4521,7 +5760,7 @@ async fn run_turn_recovery_with_deadline_reporter<Submit, SubmitFuture, Binding,
                     // The app-server may have accepted the turn while its
                     // acknowledgement was lost. Consume the reservation and
                     // let its persisted renderer marker prevent duplicates.
-                    finish_reserved_recovery(&context, true);
+                    finish_automatic_dispatch(&context, true, None);
                     log_recovery_event(&context, "outcome_unknown", reason, Some(next_attempt));
                     log::warn!(
                         "[Codex/Recovery] continuation outcome unknown for session {}: {}",
@@ -4535,12 +5774,23 @@ async fn run_turn_recovery_with_deadline_reporter<Submit, SubmitFuture, Binding,
                     // safe. Do not leave a phantom commit for an arriving
                     // manual continuation to charge against this budget.
                     release_refused_recovery_commit(&context);
+                    if result.message == DESKTOP_HEAD_CHANGED {
+                        finish_automatic_dispatch(&context, false, None);
+                        log_recovery_event(
+                            &context,
+                            "cancelled",
+                            "thread_identity_changed",
+                            Some(next_attempt),
+                        );
+                        return;
+                    }
                     last_blocker = desktop_readiness_blocker(&result.message);
+                    context.desktop_turn_id.is_some() && result.message == DESKTOP_EXACT_TURN_ACTIVE
                 }
                 Err(_) if recovery_commit_started(&context) => {
                     // A transport or polling error after final authorization
                     // cannot prove that the renderer mutation did not run.
-                    finish_reserved_recovery(&context, true);
+                    finish_automatic_dispatch(&context, true, None);
                     log_recovery_event(
                         &context,
                         "outcome_unknown",
@@ -4549,17 +5799,31 @@ async fn run_turn_recovery_with_deadline_reporter<Submit, SubmitFuture, Binding,
                     );
                     return;
                 }
-                Err(error) => last_blocker = desktop_readiness_blocker(&error),
+                Err(error) => {
+                    last_blocker = desktop_readiness_blocker(&error);
+                    false
+                }
             },
+        };
+        if checking_late_idle {
+            break;
         }
         tokio::time::sleep_until(std::cmp::min(
             deadline,
             tokio::time::Instant::now() + DESKTOP_READY_DELAY,
         ))
         .await;
+        if exact_turn_active && tokio::time::Instant::now() >= deadline {
+            // Keep the same reservation and job for a single later check.
+            // Only a definite refusal for the exact turn can extend readiness.
+            checking_late_idle = true;
+            let recheck_at = deadline + DESKTOP_LATE_IDLE_DELAY;
+            tokio::time::sleep_until(recheck_at).await;
+            deadline = recheck_at + DESKTOP_LATE_IDLE_TIMEOUT;
+        }
     }
 
-    finish_reserved_recovery(&context, false);
+    finish_automatic_dispatch(&context, false, None);
     report_deadline(&context, next_attempt, false, last_blocker);
     log::error!(
         "[Codex/Recovery] failed to submit continue for session {}: {}",
@@ -4761,7 +6025,7 @@ pub(crate) fn observe_responses_turn_json(value: &Value, context: &TurnRecoveryC
 pub(super) fn apply_recovery_decision(context: &TurnRecoveryContext, decision: RecoveryDecision) {
     match decision {
         RecoveryDecision::Complete => mark_observed_turn_completed(context),
-        RecoveryDecision::Ignore => settle_observed_turn(context, false),
+        RecoveryDecision::Ignore => settle_observed_turn(context, false, false),
         RecoveryDecision::ToolStepComplete => mark_observed_tool_step_completed(context),
         RecoveryDecision::Recover(reason) => observe_final_blocking_failure(context, Some(reason)),
         RecoveryDecision::Manual | RecoveryDecision::DeferredUsageLimit => {
@@ -4845,12 +6109,39 @@ fn terminal_is_recoverable(event_name: &str, payload: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codex_desktop::NativeLoadableRecoveryTurn;
 
     #[test]
-    fn interrupted_resume_head_uses_camel_case_wire_fields_and_rejects_invalid_values() {
-        let head = InterruptedResumeHead {
+    fn queue_timeout_and_incompatible_accounts_do_not_submit_another_turn() {
+        use crate::proxy::error::ProxyError;
+        let error = ProxyError::AdmissionQueueTimeout {
+            provider_id: "fixture".into(),
+            max_in_flight: 2,
+            waited_ms: 30_000,
+        };
+        assert_eq!(
+            forward_recovery_decision(&error, "failed"),
+            RecoveryDecision::Manual
+        );
+        let protocol_error = ProxyError::UpstreamError {
+            status: 400,
+            body: Some(
+                r#"{"error":{"message":"gpt-6.2-sol requires Responses for tool calls; this account only supports Chat Completions","retryable":true}}"#
+                    .into(),
+            ),
+        };
+        assert_eq!(
+            forward_recovery_decision(&protocol_error, "failed"),
+            RecoveryDecision::Manual
+        );
+    }
+
+    #[test]
+    fn manual_recovery_head_uses_camel_case_wire_fields_and_rejects_invalid_values() {
+        let head = UnreadyUsageLimitTurn {
             thread_id: "019c0000-0000-7000-8000-000000000001".to_string(),
             turn_id: "019c0000-0001-7000-8000-000000000001".to_string(),
+            model: None,
             read_at_ms: 123,
         };
         assert!(head.is_valid());
@@ -4865,15 +6156,15 @@ mod tests {
         );
 
         for invalid in [
-            InterruptedResumeHead {
+            UnreadyUsageLimitTurn {
                 thread_id: String::new(),
                 ..head.clone()
             },
-            InterruptedResumeHead {
+            UnreadyUsageLimitTurn {
                 turn_id: " turn".to_string(),
                 ..head.clone()
             },
-            InterruptedResumeHead {
+            UnreadyUsageLimitTurn {
                 read_at_ms: 0,
                 ..head.clone()
             },
@@ -4905,6 +6196,89 @@ mod tests {
         turn
     }
 
+    fn shutdown_evidence_for(context: &TurnRecoveryContext) -> ShutdownRecoveryEvidence {
+        let states = recovery_states().lock().unwrap();
+        shutdown_recovery_evidence_at(
+            states.get_key_value(&context.desktop_thread_id),
+            Instant::now(),
+            true,
+        )
+    }
+
+    #[test]
+    fn shutdown_exhaustion_requires_a_budget_stop_and_acknowledges_a_racing_proxy_failure() {
+        let base = exact_usage_limit_context("shutdown-exhaustion", 1);
+        let base_tracking = track_turn(&base);
+        assert!(shutdown_evidence_for(&base).pending);
+        observe_final_turn_interruption(&base, "response_failed");
+        assert!(shutdown_evidence_for(&base).pending);
+        assert!(authorize_reserved_recovery(&base));
+
+        let mut failed = base.clone();
+        failed.recovery_id.push_str("-continued");
+        failed.observed_at_ms += 1;
+        failed.desktop_turn_id = Some("shutdown-exhaustion-continued".into());
+        begin_turn(&base.desktop_thread_id, true);
+        let failed_tracking = track_turn(&failed);
+        observe_final_turn_interruption(&failed, "response_failed");
+        let committing = shutdown_evidence_for(&failed);
+        assert!(committing.pending);
+        assert!(committing.uncertain);
+        assert!(committing.exhausted_turns.is_empty());
+
+        let accepted_turn_id = failed.desktop_turn_id.as_deref().unwrap();
+        finish_automatic_dispatch(&base, true, Some(accepted_turn_id));
+        let settled = shutdown_evidence_for(&failed);
+        assert!(!settled.pending);
+        assert!(!settled.uncertain);
+        assert!(!settled.not_exhausted);
+        assert_eq!(
+            settled.exhausted_turns,
+            vec![(
+                failed.desktop_thread_id.clone(),
+                accepted_turn_id.to_owned(),
+                1
+            )]
+        );
+
+        begin_turn(&failed.desktop_thread_id, false);
+        assert!(shutdown_evidence_for(&failed).exhausted_turns.is_empty());
+        drop((base_tracking, failed_tracking));
+        mark_turn_completed(&base.desktop_thread_id);
+    }
+
+    #[test]
+    fn shutdown_exhaustion_rejects_uncertain_acknowledgement_and_deferred_failures() {
+        for (thread_id, acknowledge, reason) in [
+            ("shutdown-unknown", false, Some("response_failed")),
+            ("shutdown-deferred", true, None),
+        ] {
+            let base = exact_usage_limit_context(thread_id, 1);
+            let base_tracking = track_turn(&base);
+            observe_final_turn_interruption(&base, "response_failed");
+            assert!(authorize_reserved_recovery(&base));
+
+            let mut failed = base.clone();
+            failed.recovery_id.push_str("-continued");
+            failed.observed_at_ms += 1;
+            failed.desktop_turn_id = Some(format!("{thread_id}-continued"));
+            let acknowledged_turn = acknowledge.then(|| failed.desktop_turn_id.as_deref().unwrap());
+            finish_automatic_dispatch(&base, true, acknowledged_turn);
+            assert_eq!(shutdown_evidence_for(&base).pending, acknowledge);
+
+            begin_turn(&base.desktop_thread_id, true);
+            let failed_tracking = track_turn(&failed);
+            observe_final_blocking_failure(&failed, reason);
+            let evidence = shutdown_evidence_for(&failed);
+            assert!(evidence.exhausted_turns.is_empty());
+            assert!(evidence.not_exhausted);
+            assert!(!evidence.pending);
+            assert_eq!(evidence.uncertain, !acknowledge);
+            drop((base_tracking, failed_tracking));
+            mark_turn_completed(&base.desktop_thread_id);
+        }
+    }
+
     fn confirm_proxy_main_chats(contexts: &[&TurnRecoveryContext]) {
         recovery_states()
             .lock()
@@ -4916,6 +6290,7 @@ mod tests {
                         thread_id: context.desktop_thread_id.clone(),
                         turn_id: context.desktop_turn_id.clone().unwrap(),
                         model: Some(context.desktop_model.clone()),
+                        model_provider: None,
                         observed_at_ms: context.observed_at_ms,
                     })
                     .collect(),
@@ -5206,7 +6581,7 @@ mod tests {
             persist_states,
         ));
         assert_eq!(
-            finish_usage_limit_resume(&operation, &candidate, None),
+            finish_ribbon_attempt(&operation, Some(&candidate), None).0,
             UsageLimitResumeOutcome::Skipped,
         );
         cleanup_owner_test(&epoch);
@@ -5471,9 +6846,9 @@ mod tests {
             persist_states,
         ));
         assert_eq!(
-            finish_usage_limit_resume(
+            finish_ribbon_attempt(
                 &operation,
-                &candidate,
+                Some(&candidate),
                 Some(Ok(crate::codex_desktop::CodexContinuationResult {
                     submitted: false,
                     mutation_attempted: false,
@@ -5483,7 +6858,8 @@ mod tests {
                     target_id: None,
                     message: String::new(),
                 })),
-            ),
+            )
+            .0,
             UsageLimitResumeOutcome::Skipped,
         );
         recovery_states()
@@ -5536,7 +6912,7 @@ mod tests {
             OwnerContinuationReservation::AttachOnly(_)
         ));
         assert_eq!(
-            finish_usage_limit_resume(&operation, &candidate, None),
+            finish_ribbon_attempt(&operation, Some(&candidate), None).0,
             UsageLimitResumeOutcome::Deferred,
         );
         let OwnerContinuationReservation::Reserved(retry) = reserve() else {
@@ -5548,7 +6924,7 @@ mod tests {
             persist_states
         ));
         assert_eq!(
-            finish_usage_limit_resume(&retry, &candidate, None),
+            finish_ribbon_attempt(&retry, Some(&candidate), None).0,
             UsageLimitResumeOutcome::Uncertain,
         );
         let OwnerContinuationReservation::AttachOnly(receipt) = reserve() else {
@@ -5560,6 +6936,61 @@ mod tests {
             .iter()
             .all(|(observed, _)| observed.thread_id != epoch.thread_id));
         cleanup_owner_test(&epoch);
+    }
+
+    #[test]
+    fn bulk_resume_counts_only_new_sends_and_keeps_accepted_turn_evidence() {
+        for (thread_id, message, expected) in [
+            (
+                "bulk-ribbon-prior-send",
+                "Continuation was already submitted for this interrupted turn",
+                (UsageLimitResumeOutcome::Skipped, "already_submitted"),
+            ),
+            (
+                "bulk-ribbon-new-send",
+                "Continuation submitted to the interrupted Codex thread",
+                (
+                    UsageLimitResumeOutcome::Submitted,
+                    "desktop_readiness_unknown",
+                ),
+            ),
+        ] {
+            let epoch = capture_owner_continuation_epoch(thread_id).unwrap();
+            let operation_id = uuid::Uuid::new_v4().to_string();
+            let OwnerContinuationReservation::Reserved(operation) =
+                reserve_owner_continuation(&epoch, "base-turn", &operation_id).unwrap()
+            else {
+                panic!("the click should reserve");
+            };
+            assert!(authorize_owner_continuation_commit(&operation));
+
+            let result = finish_ribbon_attempt(
+                &operation,
+                None,
+                Some(Ok(crate::codex_desktop::CodexContinuationResult {
+                    submitted: true,
+                    mutation_attempted: true,
+                    usage_limit_deferred: false,
+                    turn_id: Some("accepted-turn".into()),
+                    debug_port: None,
+                    target_id: None,
+                    message: message.into(),
+                })),
+            );
+            assert_eq!(result, expected);
+            let retry_id = uuid::Uuid::new_v4().to_string();
+            let OwnerContinuationReservation::AttachOnly(receipt) =
+                reserve_owner_continuation(&epoch, "base-turn", &retry_id).unwrap()
+            else {
+                panic!("the next click should attach to the accepted turn");
+            };
+            assert_eq!(receipt.status, OwnerContinuationStatus::Submitted);
+            assert_eq!(
+                receipt.acknowledged_turn_id.as_deref(),
+                Some("accepted-turn")
+            );
+            cleanup_owner_test(&epoch);
+        }
     }
 
     #[test]
@@ -5587,7 +7018,7 @@ mod tests {
         let OwnerContinuationReservation::Reserved(operation) = reserve() else {
             panic!("the first click should reserve");
         };
-        let deferred = finish_usage_limit_resume(&operation, &candidate, unavailable());
+        let (deferred, reason) = finish_ribbon_attempt(&operation, Some(&candidate), unavailable());
         assert_eq!(
             deferred,
             UsageLimitResumeOutcome::DesktopUnavailable("desktop_target_unavailable"),
@@ -5601,7 +7032,8 @@ mod tests {
             Some(&candidate),
             persist_states,
         ));
-        let uncertain = finish_usage_limit_resume(&retry, &candidate, unavailable());
+        let (uncertain, unconfirmed) =
+            finish_ribbon_attempt(&retry, Some(&candidate), unavailable());
         assert_eq!(uncertain, UsageLimitResumeOutcome::Uncertain);
         assert!(matches!(
             reserve(),
@@ -5613,8 +7045,26 @@ mod tests {
             candidate_count: 2,
             ..Default::default()
         };
-        report.record(deferred);
-        report.record(uncertain);
+        report.record_attempt(1, deferred, reason, CodexContinuationStage::Preparation);
+        report.record_attempt(
+            2,
+            uncertain,
+            unconfirmed,
+            CodexContinuationStage::CommitAcknowledgement,
+        );
+        assert_eq!(
+            report.blockers_by_stage,
+            BTreeMap::from([
+                (
+                    "preparation",
+                    BTreeMap::from([("desktop_target_unavailable", 1)]),
+                ),
+                (
+                    "commit_acknowledgement",
+                    BTreeMap::from([("submission_uncertain", 1)]),
+                ),
+            ])
+        );
         assert_eq!(
             serde_json::to_value(report).unwrap(),
             serde_json::json!({
@@ -5624,6 +7074,7 @@ mod tests {
                 "desktopUnavailable": 1,
                 "skipped": 0,
                 "uncertain": 1,
+                "blockers": {"submission_uncertain": 1},
             }),
         );
         cleanup_owner_test(&epoch);
@@ -5635,6 +7086,7 @@ mod tests {
             thread_id: "bulk-resume-overlapping-views".into(),
             turn_id: "matching-turn".into(),
             model: Some("gpt-test".into()),
+            model_provider: None,
             observed_at_ms: 100,
         };
         let mut duplicate = turn.clone();
@@ -5708,6 +7160,7 @@ mod tests {
                 thread_id: tracked.desktop_thread_id.clone(),
                 turn_id: tracked.desktop_turn_id.clone().unwrap(),
                 model: Some(tracked.desktop_model.clone()),
+                model_provider: None,
                 observed_at_ms: tracked.observed_at_ms + 1,
             }],
             ..Default::default()
@@ -5732,6 +7185,138 @@ mod tests {
     }
 
     #[test]
+    fn verified_manual_terminals_retire_only_the_exact_settled_tool_step() {
+        let now = Instant::now();
+        let at = chrono::Utc::now().timestamp_millis() - 100;
+        let mut tracked = exact_usage_limit_context("manual-tool-step", 3);
+        tracked.observed_at_ms = at - 10;
+        let head = UnreadyUsageLimitTurn {
+            thread_id: tracked.desktop_thread_id.clone(),
+            turn_id: tracked.desktop_turn_id.clone().unwrap(),
+            model: Some(tracked.desktop_model.clone()),
+            read_at_ms: at,
+        };
+        let settled = || {
+            let mut states = RecoveryStates::default();
+            let mut state = RecoveryState {
+                phase: RecoveryPhase::ToolStepComplete,
+                submitted: 2,
+                tracked: Some(tracked.clone()),
+                tool_step_completed_at_ms: Some(at),
+                ..Default::default()
+            };
+            state.tracked_epoch = Some(state.action_epoch.clone());
+            states.insert(head.thread_id.clone(), state);
+            states
+        };
+        let ready = |turn| NativeUsageLimitSnapshot {
+            ready_interrupted_turns: vec![turn],
+            ..Default::default()
+        };
+        let mut states = settled();
+        for rejected in [
+            UnreadyUsageLimitTurn {
+                model: None,
+                ..head.clone()
+            },
+            UnreadyUsageLimitTurn {
+                model: Some("other".into()),
+                ..head.clone()
+            },
+            UnreadyUsageLimitTurn {
+                turn_id: "other".into(),
+                ..head.clone()
+            },
+        ] {
+            assert!(!states.apply_native_usage_limit_snapshot_at(Some(ready(rejected)), now));
+            assert_eq!(
+                states
+                    .usage_limit_resume_count_at(now)
+                    .inventory_summary()
+                    .tool_exclusions
+                    .binding,
+                1
+            );
+        }
+        let passive = NativeUsageLimitSnapshot {
+            interrupted_turns: vec![head.clone()],
+            ..Default::default()
+        };
+        assert!(!states.apply_native_usage_limit_snapshot_at(Some(passive), now));
+        assert_eq!(
+            states
+                .usage_limit_resume_count_at(now)
+                .inventory_summary()
+                .tool_exclusions
+                .passive,
+            1
+        );
+        let earlier = NativeUsageLimitSnapshot {
+            loadable_usage_limit_turns: vec![NativeLoadableRecoveryTurn {
+                turn: UnreadyUsageLimitTurn {
+                    read_at_ms: at - 1,
+                    ..head.clone()
+                },
+                verified_at_ms: at + 10,
+            }],
+            ..Default::default()
+        };
+        assert!(!states.apply_native_usage_limit_snapshot_at(Some(earlier), now));
+        assert_eq!(
+            states
+                .usage_limit_resume_count_at(now)
+                .inventory_summary()
+                .tool_exclusions
+                .stale,
+            1
+        );
+        states.get_mut(&head.thread_id).unwrap().last_action_at_ms = at;
+        assert!(!states.apply_native_usage_limit_snapshot_at(Some(ready(head.clone())), now));
+        let state = states.get_mut(&head.thread_id).unwrap();
+        state.last_action_at_ms = at - 1;
+        state.tracked_epoch = Some("superseded".into());
+        assert!(!states.apply_native_usage_limit_snapshot_at(Some(ready(head.clone())), now));
+        assert_eq!(
+            states[&head.thread_id].phase,
+            RecoveryPhase::ToolStepComplete
+        );
+        assert!(ribbon_recovery_tickets(&states, now).is_empty());
+
+        let loadable = NativeLoadableRecoveryTurn::from_turn_for_test(head.clone());
+        for (snapshot, ready_count) in [
+            (ready(head.clone()), 1),
+            (
+                NativeUsageLimitSnapshot {
+                    loadable_interrupted_turns: vec![loadable.clone()],
+                    ..Default::default()
+                },
+                0,
+            ),
+            (
+                NativeUsageLimitSnapshot {
+                    loadable_usage_limit_turns: vec![loadable],
+                    ..Default::default()
+                },
+                0,
+            ),
+        ] {
+            let mut states = settled();
+            assert!(states.apply_native_usage_limit_snapshot_at(Some(snapshot), now));
+            assert_eq!(
+                states[&head.thread_id].phase,
+                RecoveryPhase::TerminalFailure
+            );
+            assert_eq!(states[&head.thread_id].submitted, 2);
+            let summary = states.usage_limit_resume_count_at(now).inventory_summary();
+            assert_eq!(
+                (summary.detected, summary.ready, summary.loadable),
+                (1, ready_count, 1 - ready_count)
+            );
+            assert!(ribbon_recovery_tickets(&states, now)[&head.thread_id].eligible);
+        }
+    }
+
+    #[test]
     fn only_a_current_exact_native_failure_can_retire_a_settled_tool_step() {
         let mut tracked = exact_usage_limit_context("settled-tool-step", 3);
         tracked.observed_at_ms = 100;
@@ -5742,6 +7327,7 @@ mod tests {
             thread_id: thread.clone(),
             turn_id: tracked.desktop_turn_id.clone().unwrap(),
             model: Some(tracked.desktop_model.clone()),
+            model_provider: None,
             observed_at_ms: 200,
         };
         states.insert(
@@ -5793,6 +7379,7 @@ mod tests {
                 unready_turns: vec![UnreadyUsageLimitTurn {
                     thread_id: thread.clone(),
                     turn_id: ready.turn_id.clone(),
+                    model: None,
                     read_at_ms: 201,
                 }],
                 ..Default::default()
@@ -5841,6 +7428,7 @@ mod tests {
                     thread_id: tracked.desktop_thread_id.clone(),
                     turn_id: tracked.desktop_turn_id.clone().unwrap(),
                     model: Some(tracked.desktop_model.clone()),
+                    model_provider: None,
                     observed_at_ms: tracked.observed_at_ms + 1,
                 }],
                 ..Default::default()
@@ -5877,6 +7465,7 @@ mod tests {
                     thread_id: tracked.desktop_thread_id.clone(),
                     turn_id: "different-turn".into(),
                     model: Some(tracked.desktop_model.clone()),
+                    model_provider: None,
                     observed_at_ms: tracked.observed_at_ms + 1,
                 }],
                 complete: true,
@@ -5896,6 +7485,7 @@ mod tests {
             thread_id: "native-superseded-thread".into(),
             turn_id: "first-turn".into(),
             model: Some("gpt-test".into()),
+            model_provider: None,
             observed_at_ms: 100,
         };
         let newer = ObservedUsageLimitTurn {
@@ -5926,6 +7516,7 @@ mod tests {
             thread_id: "native-ambiguous-thread".into(),
             turn_id: "native-turn".into(),
             model: Some("gpt-test".into()),
+            model_provider: None,
             observed_at_ms: 100,
         };
         let proxy = ObservedUsageLimitTurn {
@@ -5977,6 +7568,7 @@ mod tests {
             thread_id: "native-explicit-conflict".into(),
             turn_id: "failed-turn".into(),
             model: Some("gpt-test".into()),
+            model_provider: None,
             observed_at_ms: 100,
         };
         let proxy = ObservedUsageLimitTurn {
@@ -6046,11 +7638,13 @@ mod tests {
             thread_id: "stopped-thread".into(),
             turn_id: "stopped-turn".into(),
             model: None,
+            model_provider: None,
             observed_at_ms: 100,
         };
         let receipt = UnreadyUsageLimitTurn {
             thread_id: ready.thread_id.clone(),
             turn_id: ready.turn_id.clone(),
+            model: None,
             read_at_ms,
         };
         states.replace_native_usage_limit_snapshot_at(vec![ready.clone()], vec![], true, now);
@@ -6090,11 +7684,86 @@ mod tests {
     }
 
     #[test]
+    fn transient_observer_loss_preserves_detection_but_requires_fresh_manual_dispatch_proof() {
+        use NativeUsageRefreshError::{DesktopConnecting, DesktopNotLinked, ObserverUnavailable};
+        let now = Instant::now();
+        let head = |id: &str| UnreadyUsageLimitTurn {
+            thread_id: id.into(),
+            turn_id: format!("{id}-turn"),
+            model: None,
+            read_at_ms: chrono::Utc::now().timestamp_millis(),
+        };
+        let snapshot = || NativeUsageLimitSnapshot {
+            ready_interrupted_turns: vec![head("ready")],
+            loadable_usage_limit_turns: vec![NativeLoadableRecoveryTurn::from_turn_for_test(head(
+                "loadable",
+            ))],
+            ..Default::default()
+        };
+        for first in [ObserverUnavailable, DesktopConnecting] {
+            let mut states = RecoveryStates::default();
+            states.apply_native_usage_limit_snapshot_at(Some(snapshot()), now);
+            let clicked = ribbon_recovery_tickets(&states, now);
+            assert_eq!(clicked.len(), 2);
+            assert!(clicked.values().all(|ticket| ticket.eligible));
+            states.apply_native_usage_limit_scan_failure(first, now);
+            let count = states.usage_limit_resume_count_at(now);
+            let summary = count.inventory_summary();
+            assert_eq!(summary.scan_error, Some(first));
+            assert_eq!(
+                (summary.detected, summary.ready, summary.loadable),
+                (2, 0, 0)
+            );
+            assert_eq!((summary.interrupted, summary.interrupted_ready), (1, 0));
+            assert!(clicked
+                .values()
+                .all(|ticket| ticket.dispatch_binding(&states, now).is_err()));
+            let later = now + Duration::from_secs(5);
+            states.apply_native_usage_limit_scan_failure(DesktopConnecting, later);
+            states.apply_native_usage_limit_snapshot_at(
+                Some(NativeUsageLimitSnapshot::default()),
+                later,
+            );
+            let count = states.usage_limit_resume_count_at(later);
+            assert_eq!(count.bulk_recovery.detected_count, 2);
+            assert!(ribbon_recovery_tickets(&states, later)
+                .values()
+                .all(|ticket| !ticket.eligible));
+            let expired = now + NATIVE_USAGE_LIMIT_CONFIRMATION_TTL + Duration::from_millis(1);
+            assert_eq!(
+                states
+                    .usage_limit_resume_count_at(expired)
+                    .bulk_recovery
+                    .detected_count,
+                0
+            );
+            states.apply_native_usage_limit_snapshot_at(Some(snapshot()), later);
+            let summary = states
+                .usage_limit_resume_count_at(later)
+                .inventory_summary();
+            assert_eq!(
+                (summary.detected, summary.ready, summary.loadable),
+                (2, 1, 1)
+            );
+            states.apply_native_usage_limit_scan_failure(first, later);
+            states.apply_native_usage_limit_scan_failure(DesktopNotLinked, later);
+            assert_eq!(
+                states
+                    .usage_limit_resume_count_at(later)
+                    .bulk_recovery
+                    .detected_count,
+                0
+            );
+        }
+    }
+
+    #[test]
     fn only_current_confirmed_interrupted_heads_are_counted() {
         let now = Instant::now();
         let ready = UnreadyUsageLimitTurn {
             thread_id: "manual-play".into(),
             turn_id: "manual-turn".into(),
+            model: None,
             read_at_ms: chrono::Utc::now().timestamp_millis(),
         };
         let snapshot = || NativeUsageLimitSnapshot {
@@ -6134,9 +7803,13 @@ mod tests {
     fn interrupted_projection_exposes_passive_heads_for_manual_opening_and_deduplicates_saved_rows()
     {
         let now = Instant::now();
+        let live = saved_head(1, 11);
+        let saved = saved_head(2, 22);
+        let unconfirmed = saved_head(3, 33);
         let head = UnreadyUsageLimitTurn {
-            thread_id: "passive-thread".into(),
-            turn_id: "passive-turn".into(),
+            thread_id: live.thread_id.to_string(),
+            turn_id: live.turn_id.to_string(),
+            model: None,
             read_at_ms: chrono::Utc::now().timestamp_millis(),
         };
         let mut states = RecoveryStates::default();
@@ -6152,29 +7825,225 @@ mod tests {
         assert!(projection.interrupted_heads.is_empty());
         assert_eq!(projection.open_interrupted_heads.len(), 1);
 
-        let projection = projection.with_saved_interrupted_heads([
-            (head.thread_id.clone(), head.turn_id.clone()),
-            ("saved-thread".into(), "saved-turn".into()),
-            ("saved-thread".into(), "saved-turn".into()),
-        ]);
+        let projection = projection.with_saved_interrupted_heads(
+            [live, saved_head(1, 10), saved, saved],
+            true,
+            [live, saved],
+        );
+        assert_eq!(projection.interrupted_count, 2);
+        assert_eq!(projection.saved_interrupted_unconfirmed_count, 0);
+        let summary = projection.inventory_summary();
+        assert_eq!(
+            (
+                summary.interrupted,
+                summary.interrupted_ready,
+                summary.saved
+            ),
+            (2, 0, 1)
+        );
+        assert_eq!(summary.saved_scan, "partial");
+        assert_eq!(
+            serde_json::to_value(&projection).unwrap()["savedInterruptedScanInProgress"],
+            true
+        );
         assert_eq!(projection.saved_interrupted_heads.len(), 1);
         assert_eq!(
             projection.saved_interrupted_heads[0].thread_id,
-            "saved-thread"
+            saved.thread_id.to_string()
         );
 
         let ready = UsageLimitResumeCount {
             interrupted_heads: vec![head.clone()],
             ..Default::default()
         }
-        .with_saved_interrupted_heads([
-            (head.thread_id.clone(), head.turn_id.clone()),
-            ("saved-ready-thread".into(), "saved-ready-turn".into()),
-        ]);
+        .with_saved_interrupted_heads([live, saved], false, [unconfirmed, unconfirmed]);
+        assert_eq!(ready.interrupted_count, 3);
+        assert_eq!(ready.saved_interrupted_unconfirmed_count, 1);
+        let summary = ready.inventory_summary();
+        assert_eq!(summary.interrupted_live, 1);
+        assert_eq!(summary.saved_unconfirmed, 1);
+        assert_eq!(
+            (
+                summary.interrupted,
+                summary.interrupted_ready,
+                summary.saved
+            ),
+            (3, 1, 1)
+        );
+        assert_eq!(summary.saved_scan, "complete");
+        assert_eq!(
+            UsageLimitResumeCount::default()
+                .with_saved_interrupted_unavailable()
+                .inventory_summary()
+                .saved_scan,
+            "unavailable"
+        );
         assert_eq!(ready.saved_interrupted_heads.len(), 1);
         assert_eq!(
             ready.saved_interrupted_heads[0].thread_id,
-            "saved-ready-thread"
+            saved.thread_id.to_string()
+        );
+    }
+
+    fn saved_head(thread: u128, turn: u128) -> SavedThreadHead {
+        SavedThreadHead {
+            thread_id: uuid::Uuid::from_u128(thread),
+            turn_id: uuid::Uuid::from_u128(turn),
+        }
+    }
+
+    #[test]
+    fn saved_projection_excludes_only_the_fresh_displaced_head_across_rotating_scans() {
+        use crate::codex_desktop::DisplacedSavedInterruption;
+
+        let now = Instant::now();
+        let read_at_ms = chrono::Utc::now().timestamp_millis() - 10;
+        let stale = saved_head(1, 11);
+        let replaced = saved_head(2, 21);
+        let unconfirmed = saved_head(3, 31);
+        let expired = saved_head(4, 41);
+        let future = saved_head(5, 51);
+        let stale_unconfirmed = saved_head(6, 61);
+        let receipt = |head, read_at_ms| DisplacedSavedInterruption { head, read_at_ms };
+        let mut states = RecoveryStates::default();
+        states.apply_native_usage_limit_snapshot_at(
+            Some(NativeUsageLimitSnapshot {
+                displaced_saved_interruptions: vec![
+                    receipt(stale, read_at_ms),
+                    receipt(stale, read_at_ms - 1_000),
+                    receipt(saved_head(2, 20), read_at_ms),
+                    receipt(expired, read_at_ms - 31_000),
+                    receipt(future, read_at_ms + 60_000),
+                    receipt(stale_unconfirmed, read_at_ms),
+                ],
+                ..Default::default()
+            }),
+            now,
+        );
+        states.apply_native_usage_limit_snapshot_at(
+            Some(NativeUsageLimitSnapshot::default()),
+            now + Duration::from_millis(1),
+        );
+        let project = |states: &RecoveryStates, now| {
+            states
+                .usage_limit_resume_count_at(now)
+                .with_saved_interrupted_heads(
+                    [stale, replaced],
+                    false,
+                    [unconfirmed, expired, future, stale_unconfirmed],
+                )
+        };
+        assert_eq!(
+            states.displaced_saved_interruptions[&stale].read_at_ms,
+            read_at_ms
+        );
+        let count = project(&states, now + Duration::from_millis(1));
+        assert_eq!(count.interrupted_count, 4);
+        assert_eq!(
+            count.saved_interrupted_heads[0].turn_id,
+            replaced.turn_id.to_string()
+        );
+        assert_eq!(count.saved_interrupted_unconfirmed_count, 3);
+        assert_eq!(
+            count.bulk_recovery.ready_count + count.bulk_recovery.loadable_count,
+            0
+        );
+
+        let expired_count = project(&states, now + NATIVE_USAGE_LIMIT_CONFIRMATION_TTL);
+        assert_eq!(expired_count.interrupted_count, 6);
+        states.clear_native_usage_limit_snapshot();
+        assert_eq!(project(&states, now).interrupted_count, 6);
+    }
+
+    #[test]
+    fn interrupted_ready_and_dispatch_respect_prior_epoch_send_evidence() {
+        let now = Instant::now();
+        let head = UnreadyUsageLimitTurn {
+            thread_id: "old-receipt-thread".into(),
+            turn_id: "stopped-turn".into(),
+            model: None,
+            read_at_ms: chrono::Utc::now().timestamp_millis(),
+        };
+        let mut states = RecoveryStates::default();
+        states.apply_native_usage_limit_snapshot_at(
+            Some(NativeUsageLimitSnapshot {
+                ready_interrupted_turns: vec![head.clone()],
+                complete: true,
+                ..Default::default()
+            }),
+            now,
+        );
+        let clicked = ready_interrupted_resume_heads(&states, now).pop().unwrap();
+        for (status, base, blocker) in [
+            (
+                OwnerContinuationStatus::Submitted,
+                "stopped-turn",
+                "already_submitted",
+            ),
+            (
+                OwnerContinuationStatus::Uncertain,
+                "stopped-turn",
+                "submission_uncertain",
+            ),
+            (
+                OwnerContinuationStatus::Committing,
+                "other-turn",
+                "owner_busy",
+            ),
+        ] {
+            states
+                .get_mut(&head.thread_id)
+                .unwrap()
+                .continuations
+                .insert(
+                    "prior".into(),
+                    ContinuationTransaction {
+                        intent: ContinuationIntent::OwnerContinue,
+                        operation_id: "prior".into(),
+                        action_epoch: "prior-epoch".into(),
+                        base_turn_id: base.into(),
+                        status,
+                        accepted_turn_id: None,
+                        budget_reconciled: false,
+                        superseded_auto_recovery_id: None,
+                    },
+                );
+            let projection = states.usage_limit_resume_count_at(now);
+            assert_eq!(projection.interrupted_count, 1);
+            assert!(projection.interrupted_heads.is_empty());
+            assert!(ready_interrupted_resume_heads(&states, now).is_empty());
+            assert_eq!(
+                interrupted_epoch(&states, &clicked, now).unwrap_err().1,
+                blocker
+            );
+        }
+        let prior = states
+            .get_mut(&head.thread_id)
+            .unwrap()
+            .continuations
+            .get_mut("prior")
+            .unwrap();
+        prior.base_turn_id = head.turn_id;
+        prior.status = OwnerContinuationStatus::Refused;
+        assert_eq!(
+            states
+                .usage_limit_resume_count_at(now)
+                .interrupted_heads
+                .len(),
+            1
+        );
+        assert!(interrupted_epoch(&states, &clicked, now).is_ok());
+    }
+
+    #[test]
+    fn attached_recovery_attempts_report_existing_outcomes_distinctly() {
+        assert_eq!(
+            attached_attempt(OwnerContinuationStatus::Submitted),
+            (UsageLimitResumeOutcome::Skipped, "already_submitted")
+        );
+        assert_eq!(
+            attached_attempt(OwnerContinuationStatus::Refused),
+            (UsageLimitResumeOutcome::Skipped, "already_settled")
         );
     }
 
@@ -6184,17 +8053,26 @@ mod tests {
         let ready = UnreadyUsageLimitTurn {
             thread_id: "dispatch-ready-thread".into(),
             turn_id: "dispatch-ready-turn".into(),
-            read_at_ms: chrono::Utc::now().timestamp_millis(),
+            model: None,
+            read_at_ms: chrono::Utc::now().timestamp_millis() - 1000,
         };
         let passive = UnreadyUsageLimitTurn {
             thread_id: "dispatch-passive-thread".into(),
             turn_id: "dispatch-passive-turn".into(),
+            model: None,
             read_at_ms: ready.read_at_ms,
         };
         let mut states = RecoveryStates::default();
         states.apply_native_usage_limit_snapshot_at(
             Some(NativeUsageLimitSnapshot {
-                interrupted_turns: vec![ready.clone(), passive.clone()],
+                interrupted_turns: vec![
+                    ready.clone(),
+                    passive.clone(),
+                    UnreadyUsageLimitTurn {
+                        read_at_ms: ready.read_at_ms + 20,
+                        ..ready.clone()
+                    },
+                ],
                 ready_interrupted_turns: vec![ready.clone()],
                 ..Default::default()
             }),
@@ -6205,6 +8083,586 @@ mod tests {
         assert_eq!(heads.len(), 1);
         assert_eq!(heads[0].thread_id, ready.thread_id);
         assert_eq!(heads[0].turn_id, ready.turn_id);
+        assert_eq!(heads[0].read_at_ms, ready.read_at_ms);
+        let mut earlier_click = heads[0].clone();
+        earlier_click.read_at_ms -= 1;
+        states.get_mut(&ready.thread_id).unwrap().last_action_at_ms = earlier_click.read_at_ms;
+        assert_eq!(
+            interrupted_epoch(&states, &earlier_click, now).unwrap_err(),
+            (UsageLimitResumeOutcome::Skipped, "turn_changed")
+        );
+        assert!(interrupted_epoch(&states, &heads[0], now).is_ok());
+    }
+
+    #[test]
+    fn partial_current_heads_withdraw_only_contradicted_cached_recovery() {
+        use crate::codex_desktop::NativeUsageLimitPeerHead;
+
+        let now = Instant::now();
+        let now_ms = 60_000;
+        let receipt = |thread_id: &str, turn_id: &str, read_at_ms| UnreadyUsageLimitTurn {
+            thread_id: thread_id.into(),
+            turn_id: turn_id.into(),
+            model: None,
+            read_at_ms,
+        };
+        let head = |thread, turn, at, blocks_same_turn| NativeUsageLimitPeerHead {
+            turn: receipt(thread, turn, at),
+            blocks_same_turn,
+        };
+        let usage_limit = |thread_id: &str, observed_at_ms| ObservedUsageLimitTurn {
+            thread_id: thread_id.into(),
+            turn_id: "old-turn".into(),
+            model: Some("gpt-test".into()),
+            model_provider: None,
+            observed_at_ms,
+        };
+        let mut states = RecoveryStates::default();
+        merge_native_usage_limit_candidates_at(
+            &mut states.threads,
+            NativeUsageLimitSnapshot {
+                candidates: vec![
+                    usage_limit("replaced", 59_000),
+                    usage_limit("expired-head", 20_000),
+                ],
+                ready_interrupted_turns: vec![
+                    receipt("blocked", "old-turn", 59_000),
+                    receipt("unlisted", "old-turn", 59_000),
+                ],
+                loadable_usage_limit_turns: vec![
+                    NativeLoadableRecoveryTurn::from_turn_for_test(receipt(
+                        "cold-replaced",
+                        "old-turn",
+                        59_000,
+                    )),
+                    NativeLoadableRecoveryTurn::from_turn_for_test(receipt(
+                        "matching", "old-turn", 59_000,
+                    )),
+                    NativeLoadableRecoveryTurn::from_turn_for_test(receipt(
+                        "older-head",
+                        "old-turn",
+                        59_000,
+                    )),
+                ],
+                ..Default::default()
+            },
+            now,
+            now_ms,
+        );
+        let counts = states.usage_limit_resume_count_at(now).bulk_recovery;
+        assert_eq!((counts.ready_count, counts.loadable_count), (4, 3));
+
+        merge_native_usage_limit_candidates_at(
+            &mut states.threads,
+            NativeUsageLimitSnapshot {
+                current_thread_heads: vec![
+                    head("replaced", "new-turn", 59_100, false),
+                    head("expired-head", "new-turn", 29_999, false),
+                    head("blocked", "old-turn", 59_000, true),
+                    head("cold-replaced", "new-turn", 59_100, false),
+                    head("matching", "old-turn", 59_100, false),
+                    head("older-head", "new-turn", 58_999, true),
+                ],
+                scan_in_progress: true,
+                ..Default::default()
+            },
+            now,
+            now_ms,
+        );
+        let counts = states.usage_limit_resume_count_at(now).bulk_recovery;
+        assert_eq!((counts.ready_count, counts.loadable_count), (2, 2));
+        let tickets = ribbon_recovery_tickets(&states, now);
+        for thread in ["expired-head", "unlisted", "matching", "older-head"] {
+            assert!(tickets[thread].eligible, "{thread}");
+        }
+    }
+
+    #[test]
+    fn partial_passive_scan_preserves_but_never_extends_verified_interrupted_head() {
+        let now = Instant::now();
+        let head = UnreadyUsageLimitTurn {
+            thread_id: "stable-ready-thread".into(),
+            turn_id: "stable-ready-turn".into(),
+            model: None,
+            read_at_ms: chrono::Utc::now().timestamp_millis() - 1000,
+        };
+        let mut states = RecoveryStates::default();
+        states.apply_native_usage_limit_snapshot_at(
+            Some(NativeUsageLimitSnapshot {
+                interrupted_turns: vec![head.clone()],
+                ready_interrupted_turns: vec![head.clone()],
+                ..Default::default()
+            }),
+            now,
+        );
+        let passive = UnreadyUsageLimitTurn {
+            read_at_ms: head.read_at_ms + 1,
+            ..head.clone()
+        };
+        states.apply_native_usage_limit_snapshot_at(
+            Some(NativeUsageLimitSnapshot {
+                interrupted_turns: vec![passive.clone()],
+                scan_in_progress: true,
+                ..Default::default()
+            }),
+            now + Duration::from_millis(1),
+        );
+
+        let state = states.get(&head.thread_id).expect("head state");
+        assert!(state.manual_recovery.as_ref().is_some_and(|manual| {
+            manual.readiness == ManualRecoveryReadiness::Ready
+                && manual.turn.turn_id == head.turn_id
+        }));
+        let heads = ready_interrupted_resume_heads(&states, now + Duration::from_millis(1));
+        assert_eq!(heads.len(), 1);
+        assert_eq!(heads[0].turn_id, head.turn_id);
+        assert_eq!(heads[0].read_at_ms, head.read_at_ms);
+        assert_eq!(
+            interrupted_epoch(
+                &states,
+                &heads[0],
+                now + NATIVE_USAGE_LIMIT_CONFIRMATION_TTL
+            )
+            .unwrap_err(),
+            (UsageLimitResumeOutcome::Deferred, "observation_expired")
+        );
+        states.apply_native_usage_limit_snapshot_at(
+            Some(NativeUsageLimitSnapshot {
+                interrupted_turns: vec![passive.clone()],
+                complete: true,
+                ..Default::default()
+            }),
+            now,
+        );
+        assert_eq!(
+            interrupted_epoch(&states, &heads[0], now).unwrap_err(),
+            (UsageLimitResumeOutcome::Deferred, "thread_not_loaded")
+        );
+        states.apply_native_usage_limit_snapshot_at(
+            Some(NativeUsageLimitSnapshot {
+                ready_interrupted_turns: vec![passive.clone()],
+                complete: true,
+                ..Default::default()
+            }),
+            now,
+        );
+        assert!(interrupted_epoch(&states, &heads[0], now).is_ok());
+        let mut stale = heads[0].clone();
+        stale.turn_id = "previous-turn".into();
+        assert_eq!(
+            interrupted_epoch(&states, &stale, now).unwrap_err(),
+            (UsageLimitResumeOutcome::Skipped, "turn_changed")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ribbon_waits_for_all_pages_before_resolving_the_clicked_batch() {
+        let states = std::cell::RefCell::new(RecoveryStates::default());
+        let now = Instant::now();
+        let read_at_ms = chrono::Utc::now().timestamp_millis() - 10;
+        let mut pages = [2, 4, 6].into_iter();
+        let mut clicked = HashMap::new();
+        let started = tokio::time::Instant::now();
+        refresh_ribbon_inventory(
+            || {
+                let count = pages.next().expect("no rescan after completion");
+                let mut states = states.borrow_mut();
+                states.apply_native_usage_limit_snapshot_at(
+                    Some(NativeUsageLimitSnapshot {
+                        ready_interrupted_turns: (0..count)
+                            .map(|i| UnreadyUsageLimitTurn {
+                                thread_id: format!("page-thread-{i}"),
+                                turn_id: format!("page-turn-{i}"),
+                                model: None,
+                                read_at_ms,
+                            })
+                            .collect(),
+                        scan_in_progress: count < 6,
+                        complete: count == 6,
+                        ..Default::default()
+                    }),
+                    now,
+                );
+                if count == 2 {
+                    clicked = ribbon_recovery_tickets(&states, now);
+                }
+                std::future::ready(Ok(()))
+            },
+            || {
+                states
+                    .borrow()
+                    .current_native_usage_limit_scan(now)
+                    .map(|scan| scan.scan_in_progress)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
+        assert_eq!(clicked.len(), 2);
+        refresh_ribbon_tickets(&mut clicked, &states.borrow(), now);
+        assert_eq!(clicked.len(), 6);
+        assert!(clicked
+            .values()
+            .all(|ticket| ticket.resolve(&states.borrow(), now).is_ok()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ribbon_scan_deadline_is_shared_and_distinct_from_desktop_loss() {
+        use crate::codex_guardian::NativeUsageRefreshError::{ObserverUnavailable, ScanTimedOut};
+        let mut reads = 0;
+        let started = tokio::time::Instant::now();
+        let error = refresh_ribbon_inventory(
+            || {
+                reads += 1;
+                std::future::ready(Ok(()))
+            },
+            || Some(true),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, ScanTimedOut);
+        assert_eq!(started.elapsed(), NATIVE_USAGE_LIMIT_CONFIRMATION_TTL);
+        assert!(reads <= 61);
+        let report = deferred_refresh("usage-limit", 6, error);
+        assert_eq!(report.deferred, 6);
+        assert_eq!(report.blockers["scan_in_progress"], 6);
+        assert_eq!(report.desktop_unavailable + report.submitted, 0);
+        assert_eq!(
+            refresh_ribbon_inventory(|| std::future::ready(Ok(())), || None).await,
+            Err(ObserverUnavailable)
+        );
+    }
+
+    #[test]
+    fn bulk_recovery_deduplicates_mixed_receipts_and_saved_threads() {
+        let now = Instant::now();
+        let read_at_ms = chrono::Utc::now().timestamp_millis() - 100;
+        let head = |id| UnreadyUsageLimitTurn {
+            thread_id: saved_head(id, id + 10).thread_id.to_string(),
+            turn_id: saved_head(id, id + 10).turn_id.to_string(),
+            model: None,
+            read_at_ms,
+        };
+        let loaded_usage = head(1);
+        let cold_usage = head(2);
+        let loaded_interruption = head(3);
+        let cold_interruption = head(4);
+        let detected_interruption = head(5);
+        let unrelated = head(6);
+        let mut states = RecoveryStates::default();
+        states.apply_native_usage_limit_snapshot_at(
+            Some(NativeUsageLimitSnapshot {
+                candidates: vec![ObservedUsageLimitTurn {
+                    thread_id: loaded_usage.thread_id.clone(),
+                    turn_id: loaded_usage.turn_id.clone(),
+                    observed_at_ms: read_at_ms,
+                    model: Some("gpt-test".into()),
+                    model_provider: None,
+                }],
+                ready_interrupted_turns: vec![loaded_interruption.clone()],
+                interrupted_turns: vec![cold_interruption.clone(), detected_interruption.clone()],
+                loadable_interrupted_turns: [loaded_interruption.clone(), cold_interruption]
+                    .into_iter()
+                    .map(NativeLoadableRecoveryTurn::from_turn_for_test)
+                    .collect(),
+                loadable_usage_limit_turns: [loaded_usage.clone(), cold_usage.clone()]
+                    .into_iter()
+                    .map(NativeLoadableRecoveryTurn::from_turn_for_test)
+                    .collect(),
+                unloaded_failure_turns: vec![unrelated.clone()],
+                complete: true,
+                ..Default::default()
+            }),
+            now,
+        );
+        let counts = states
+            .usage_limit_resume_count_at(now)
+            .with_saved_interrupted_heads(
+                [
+                    saved_head(1, 21),
+                    saved_head(2, 22),
+                    saved_head(3, 23),
+                    saved_head(7, 27),
+                    saved_head(7, 27),
+                ],
+                false,
+                [saved_head(1, 21), saved_head(2, 22)],
+            );
+        assert_eq!(counts.count, 1);
+        assert_eq!(counts.saved_interrupted_unconfirmed_count, 0);
+        let inventory = counts.inventory_summary();
+        assert_eq!(
+            (inventory.detected, inventory.ready, inventory.loadable),
+            (6, 2, 2)
+        );
+        assert_eq!(
+            serde_json::to_value(&counts).unwrap()["bulkRecovery"],
+            serde_json::json!({ "detectedCount": 6, "loadableCount": 2, "readyCount": 2 })
+        );
+        let mut tickets = ribbon_recovery_tickets(&states, now);
+        refresh_ribbon_tickets(&mut tickets, &states, now);
+        assert_eq!(tickets.len(), 4);
+        assert!(!tickets.contains_key(&unrelated.thread_id));
+        assert!(matches!(
+            tickets[&loaded_usage.thread_id].resolve(&states, now),
+            Ok(RibbonRecoverySource::UsageLimit(_))
+        ));
+        assert!(matches!(
+            tickets[&loaded_interruption.thread_id].resolve(&states, now),
+            Ok(RibbonRecoverySource::Manual(manual))
+                if manual.readiness == ManualRecoveryReadiness::Ready
+        ));
+        assert!(matches!(
+            tickets[&cold_usage.thread_id].resolve(&states, now),
+            Ok(RibbonRecoverySource::Manual(manual))
+                if manual.kind == ManualRecoveryKind::UsageLimit
+        ));
+        assert!(!tickets.contains_key(&detected_interruption.thread_id));
+    }
+
+    #[test]
+    fn bulk_recovery_preserves_clicked_turn_and_action_across_the_refreshed_sweep() {
+        let now = Instant::now();
+        let original = UnreadyUsageLimitTurn {
+            thread_id: "bulk-replacement-thread".into(),
+            turn_id: "bulk-original-turn".into(),
+            model: None,
+            read_at_ms: chrono::Utc::now().timestamp_millis() - 100,
+        };
+        let mut states = RecoveryStates::default();
+        states.apply_native_usage_limit_snapshot_at(
+            Some(NativeUsageLimitSnapshot {
+                loadable_usage_limit_turns: vec![NativeLoadableRecoveryTurn::from_turn_for_test(
+                    original.clone(),
+                )],
+                ..Default::default()
+            }),
+            now,
+        );
+        let mut clicked = ribbon_recovery_tickets(&states, now);
+        let replacement = UnreadyUsageLimitTurn {
+            turn_id: "bulk-replacement-turn".into(),
+            read_at_ms: original.read_at_ms + 1,
+            ..original.clone()
+        };
+        let discovered = UnreadyUsageLimitTurn {
+            thread_id: "bulk-discovered-thread".into(),
+            ..replacement.clone()
+        };
+        states.apply_native_usage_limit_snapshot_at(
+            Some(NativeUsageLimitSnapshot {
+                loadable_usage_limit_turns: [replacement, discovered.clone()]
+                    .into_iter()
+                    .map(NativeLoadableRecoveryTurn::from_turn_for_test)
+                    .collect(),
+                ..Default::default()
+            }),
+            now,
+        );
+        refresh_ribbon_tickets(&mut clicked, &states, now);
+        assert_eq!(clicked.len(), 2);
+        assert_eq!(
+            clicked[&original.thread_id].resolve(&states, now).err(),
+            Some((UsageLimitResumeOutcome::Skipped, "turn_changed"))
+        );
+        assert!(clicked[&discovered.thread_id].resolve(&states, now).is_ok());
+        states.apply_native_usage_limit_snapshot_at(
+            Some(NativeUsageLimitSnapshot {
+                conflicting_thread_ids: vec![discovered.thread_id.clone()],
+                ..Default::default()
+            }),
+            now,
+        );
+        assert_eq!(
+            clicked[&discovered.thread_id].resolve(&states, now).err(),
+            Some((UsageLimitResumeOutcome::Skipped, "binding_changed"))
+        );
+        advance_action_epoch(states.get_mut(&discovered.thread_id).unwrap());
+        assert_eq!(
+            clicked[&discovered.thread_id].resolve(&states, now).err(),
+            Some((UsageLimitResumeOutcome::Skipped, "turn_changed"))
+        );
+        let report = deferred_refresh(
+            "bulk recovery",
+            clicked.len(),
+            crate::codex_guardian::NativeUsageRefreshError::DesktopNotLinked,
+        );
+        assert_eq!(report.candidate_count, 2);
+        assert_eq!(report.deferred, report.candidate_count);
+        assert_eq!(report.desktop_unavailable, report.candidate_count);
+        assert_eq!(report.submitted + report.skipped + report.uncertain, 0);
+    }
+
+    #[test]
+    fn bulk_recovery_adds_a_newly_ready_thread_only_for_its_original_head() {
+        let now = Instant::now();
+        let read_at_ms = chrono::Utc::now().timestamp_millis() - 100;
+        let stopped = |thread_id: &str| UnreadyUsageLimitTurn {
+            thread_id: thread_id.into(),
+            turn_id: "stopped-turn".into(),
+            model: None,
+            read_at_ms,
+        };
+        let unchanged = stopped("unchanged");
+        let replaced = stopped("replaced");
+        let mut states = RecoveryStates::default();
+        states.apply_native_usage_limit_snapshot_at(
+            Some(NativeUsageLimitSnapshot {
+                interrupted_turns: vec![unchanged.clone(), replaced.clone()],
+                ..Default::default()
+            }),
+            now,
+        );
+        let mut clicked = ribbon_recovery_tickets(&states, now);
+        assert!(clicked.values().all(|ticket| !ticket.eligible));
+
+        states.apply_native_usage_limit_snapshot_at(
+            Some(NativeUsageLimitSnapshot {
+                ready_interrupted_turns: vec![
+                    unchanged.clone(),
+                    UnreadyUsageLimitTurn {
+                        turn_id: "new-interruption".into(),
+                        read_at_ms: read_at_ms + 1,
+                        ..replaced
+                    },
+                ],
+                ..Default::default()
+            }),
+            now,
+        );
+        refresh_ribbon_tickets(&mut clicked, &states, now);
+        assert_eq!(clicked.len(), 1);
+        assert!(clicked[&unchanged.thread_id].resolve(&states, now).is_ok());
+    }
+
+    #[test]
+    fn bulk_dispatch_uses_fresh_load_receipts_for_newly_eligible_heads() {
+        let now = Instant::now();
+        let head = UnreadyUsageLimitTurn {
+            thread_id: "newly-loadable-thread".into(),
+            turn_id: "stopped-turn".into(),
+            model: None,
+            read_at_ms: chrono::Utc::now().timestamp_millis() - 100,
+        };
+        let mut states = RecoveryStates::default();
+        states.apply_native_usage_limit_snapshot_at(
+            Some(NativeUsageLimitSnapshot {
+                interrupted_turns: vec![head.clone()],
+                ..Default::default()
+            }),
+            now,
+        );
+        let mut clicked = ribbon_recovery_tickets(&states, now);
+        let receipt = UnreadyUsageLimitTurn {
+            read_at_ms: head.read_at_ms + 1,
+            ..head.clone()
+        };
+        states.apply_native_usage_limit_snapshot_at(
+            Some(NativeUsageLimitSnapshot {
+                loadable_interrupted_turns: vec![NativeLoadableRecoveryTurn::from_turn_for_test(
+                    receipt.clone(),
+                )],
+                complete: true,
+                ..Default::default()
+            }),
+            now,
+        );
+        refresh_ribbon_tickets(&mut clicked, &states, now);
+        let ticket = &clicked[&head.thread_id];
+        assert!(matches!(
+            &ticket.binding,
+            RibbonRecoveryBinding::Manual { head: original, .. } if original == &head
+        ));
+        assert!(matches!(
+            ticket.dispatch_binding(&states, now),
+            Ok(RibbonRecoveryBinding::Manual {
+                head: verified, readiness: ManualRecoveryReadiness::Loadable, ..
+            }) if verified == receipt
+        ));
+
+        let clicked_while_cold = ribbon_recovery_tickets(&states, now);
+        states.apply_native_usage_limit_snapshot_at(
+            Some(NativeUsageLimitSnapshot {
+                ready_interrupted_turns: vec![UnreadyUsageLimitTurn {
+                    read_at_ms: receipt.read_at_ms + 1,
+                    ..receipt.clone()
+                }],
+                complete: true,
+                ..Default::default()
+            }),
+            now,
+        );
+        assert!(matches!(
+            clicked_while_cold[&head.thread_id].dispatch_binding(&states, now),
+            Ok(RibbonRecoveryBinding::Manual {
+                head: original, readiness: ManualRecoveryReadiness::Loadable, ..
+            }) if original == receipt
+        ));
+    }
+
+    #[test]
+    fn loadable_batch_keeps_the_clicked_receipts_fresh_across_inventory_refreshes() {
+        let now = Instant::now();
+        let read_at_ms = 100_000;
+        let receipts: Vec<_> = (0..11)
+            .map(|index| UnreadyUsageLimitTurn {
+                thread_id: format!("saved-thread-{index}"),
+                turn_id: format!("stopped-turn-{index}"),
+                model: None,
+                read_at_ms,
+            })
+            .collect();
+        let publish = |states: &mut RecoveryStates, elapsed_ms| {
+            merge_native_usage_limit_candidates_at(
+                states,
+                NativeUsageLimitSnapshot {
+                    loadable_interrupted_turns: receipts
+                        .iter()
+                        .cloned()
+                        .map(|turn| NativeLoadableRecoveryTurn {
+                            turn,
+                            verified_at_ms: read_at_ms + elapsed_ms,
+                        })
+                        .collect(),
+                    complete: true,
+                    ..Default::default()
+                },
+                now + Duration::from_millis(elapsed_ms as u64),
+                read_at_ms + elapsed_ms,
+            );
+        };
+        let mut states = RecoveryStates::default();
+        publish(&mut states, 0);
+        let mut clicked = ribbon_recovery_tickets(&states, now);
+        for elapsed_ms in [25_000, 50_000, 75_000] {
+            publish(&mut states, elapsed_ms);
+        }
+        let dispatch_at = now + Duration::from_secs(76);
+        refresh_ribbon_tickets(&mut clicked, &states, dispatch_at);
+
+        assert_eq!(
+            states
+                .usage_limit_resume_count_at(dispatch_at)
+                .bulk_recovery
+                .loadable_count,
+            11
+        );
+        assert_eq!(clicked.len(), 11);
+        for receipt in &receipts {
+            assert!(matches!(
+                clicked[&receipt.thread_id].dispatch_binding(&states, dispatch_at),
+                Ok(RibbonRecoveryBinding::Manual {
+                    head, readiness: ManualRecoveryReadiness::Loadable, ..
+                }) if head == *receipt
+            ));
+        }
+        assert_eq!(
+            states
+                .usage_limit_resume_count_at(now + Duration::from_secs(106))
+                .bulk_recovery
+                .loadable_count,
+            0
+        );
     }
 
     #[test]
@@ -6213,6 +8671,7 @@ mod tests {
         let receipt = UnreadyUsageLimitTurn {
             thread_id: "unloaded-failure-thread".into(),
             turn_id: "unloaded-failure-turn".into(),
+            model: None,
             read_at_ms: chrono::Utc::now().timestamp_millis(),
         };
         let observed = || NativeUsageLimitSnapshot {
@@ -6283,12 +8742,14 @@ mod tests {
         let receipt = UnreadyUsageLimitTurn {
             thread_id: "overlap-thread".into(),
             turn_id: "overlap-turn".into(),
+            model: None,
             read_at_ms: 1000,
         };
         let ready = ObservedUsageLimitTurn {
             thread_id: receipt.thread_id.clone(),
             turn_id: receipt.turn_id.clone(),
             model: Some("gpt-test".into()),
+            model_provider: None,
             observed_at_ms: 999,
         };
         let mut states = RecoveryStates::default();
@@ -6364,12 +8825,14 @@ mod tests {
         let unloaded = UnreadyUsageLimitTurn {
             thread_id: "conflicting-unloaded-thread".into(),
             turn_id: "unloaded-head".into(),
+            model: None,
             read_at_ms: 1000,
         };
         let ready = ObservedUsageLimitTurn {
             thread_id: unloaded.thread_id.clone(),
             turn_id: "new-head".into(),
             model: Some("gpt-test".into()),
+            model_provider: None,
             observed_at_ms: 1001,
         };
         let mut states = RecoveryStates::default();
@@ -6434,6 +8897,7 @@ mod tests {
         let receipt = UnreadyUsageLimitTurn {
             thread_id: "delayed-interruption-thread".into(),
             turn_id: "delayed-interruption-turn".into(),
+            model: None,
             read_at_ms,
         };
         let snapshot = || NativeUsageLimitSnapshot {
@@ -6485,6 +8949,7 @@ mod tests {
             thread_id: "native-unready-thread".into(),
             turn_id: "failed-turn".into(),
             model: Some("gpt-test".into()),
+            model_provider: None,
             observed_at_ms: 200,
         };
         let proxy = ObservedUsageLimitTurn {
@@ -6516,6 +8981,7 @@ mod tests {
         let unready = |turn: &ObservedUsageLimitTurn, read_at_ms| UnreadyUsageLimitTurn {
             thread_id: turn.thread_id.clone(),
             turn_id: turn.turn_id.clone(),
+            model: None,
             read_at_ms,
         };
         states.apply_native_usage_limit_snapshot(Some(NativeUsageLimitSnapshot {
@@ -6557,6 +9023,7 @@ mod tests {
             thread_id: "disputed-thread".into(),
             turn_id: "failed-turn".into(),
             model: Some("gpt-test".into()),
+            model_provider: None,
             observed_at_ms: 200,
         };
         let unrelated = ObservedUsageLimitTurn {
@@ -6618,6 +9085,7 @@ mod tests {
             thread_id: "reconfirmed-thread".into(),
             turn_id: "failed-turn".into(),
             model: Some("gpt-test".into()),
+            model_provider: None,
             observed_at_ms: 200,
         };
         let reconfirmed = ObservedUsageLimitTurn {
@@ -6634,6 +9102,7 @@ mod tests {
             unready_turns: vec![UnreadyUsageLimitTurn {
                 thread_id: turn.thread_id.clone(),
                 turn_id: turn.turn_id.clone(),
+                model: None,
                 read_at_ms,
             }],
             ..Default::default()
@@ -6643,6 +9112,98 @@ mod tests {
         assert_eq!(states.usage_limit_resume_count().count, 1);
 
         states.apply_native_usage_limit_snapshot(Some(blocker(301)));
+        assert_eq!(states.usage_limit_resume_count().count, 0);
+    }
+
+    #[test]
+    fn native_usage_limit_merge_preserves_known_providers_and_blocks_disagreement() {
+        let without_provider: ObservedUsageLimitTurn = serde_json::from_value(serde_json::json!({
+            "threadId": "provider-merge-thread",
+            "turnId": "failed-turn",
+            "model": "gpt-test",
+            "observedAtMs": 100
+        }))
+        .unwrap();
+        let with_provider: ObservedUsageLimitTurn = serde_json::from_value(serde_json::json!({
+            "threadId": "provider-merge-thread",
+            "turnId": "failed-turn",
+            "model": "gpt-test",
+            "modelProvider": "openai",
+            "observedAtMs": 200
+        }))
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&with_provider).unwrap()["modelProvider"],
+            "openai"
+        );
+        let other_provider = ObservedUsageLimitTurn {
+            model_provider: Some("other-provider".into()),
+            ..with_provider.clone()
+        };
+        for mut turns in [
+            vec![without_provider.clone(), with_provider.clone()],
+            vec![with_provider.clone(), without_provider.clone()],
+        ] {
+            let mut states = RecoveryStates::default();
+            states.replace_native_usage_limit_snapshot(turns.clone(), Vec::new(), true);
+            let merged = &eligible_usage_limit_candidate(&states[without_provider.thread_id()])
+                .unwrap()
+                .turn;
+            assert_eq!(merged.model_provider.as_deref(), Some("openai"));
+            assert_eq!(merged.observed_at_ms, 100);
+
+            turns.push(other_provider.clone());
+            turns.push(without_provider.clone());
+            states.replace_native_usage_limit_snapshot(turns, Vec::new(), false);
+            assert_eq!(states.usage_limit_resume_count().count, 0);
+        }
+    }
+
+    #[test]
+    fn native_usage_limit_merge_blocks_proxy_confirmations_from_different_providers() {
+        let ticket = ObservedUsageLimitTurn {
+            thread_id: "provider-proxy-merge-thread".into(),
+            turn_id: "failed-turn".into(),
+            model: Some("gpt-test".into()),
+            model_provider: None,
+            observed_at_ms: 100,
+        };
+        let confirmed = ObservedUsageLimitTurn {
+            model_provider: Some("openai".into()),
+            ..ticket.clone()
+        };
+        let conflict = ObservedUsageLimitTurn {
+            model_provider: Some("other-provider".into()),
+            ..ticket.clone()
+        };
+        let publish = |states: &mut RecoveryStates, candidates, main_chat_proxy_turns| {
+            states.apply_native_usage_limit_snapshot(Some(NativeUsageLimitSnapshot {
+                candidates,
+                main_chat_proxy_turns,
+                complete: false,
+                ..Default::default()
+            }));
+        };
+        let mut states = RecoveryStates::default();
+        states
+            .entry(ticket.thread_id.clone())
+            .or_default()
+            .usage_limit = Some(UsageLimitCandidate {
+            turn: ticket.clone(),
+            proxy_observed_at: Some(Instant::now()),
+            native_evidence: NativeUsageLimitEvidence::Absent,
+        });
+        publish(
+            &mut states,
+            vec![confirmed.clone()],
+            vec![ticket.clone(), confirmed.clone()],
+        );
+        assert_eq!(states.usage_limit_resume_count().count, 1);
+        publish(&mut states, vec![confirmed.clone()], vec![conflict.clone()]);
+        assert_eq!(states.usage_limit_resume_count().count, 0);
+        publish(&mut states, Vec::new(), vec![confirmed.clone()]);
+        assert_eq!(states.usage_limit_resume_count().count, 1);
+        publish(&mut states, Vec::new(), vec![ticket, confirmed, conflict]);
         assert_eq!(states.usage_limit_resume_count().count, 0);
     }
 
@@ -6757,6 +9318,7 @@ mod tests {
             thread_id: "proxy-native-conflict".into(),
             turn_id: "same-turn".into(),
             model: Some("proxy-model".into()),
+            model_provider: None,
             observed_at_ms: 100,
         };
         let conflicting = ObservedUsageLimitTurn {
@@ -6827,6 +9389,7 @@ mod tests {
             thread_id: "native-count-thread".into(),
             turn_id: "native-count-turn".into(),
             model: Some("gpt-test".into()),
+            model_provider: None,
             observed_at_ms: 100,
         };
         states.replace_native_usage_limit_snapshot(
@@ -6844,16 +9407,21 @@ mod tests {
         let confirmed_evidence = confirmed_candidate.native_evidence.clone();
 
         // Temporary unavailability invalidates scan coverage, not exact turn evidence.
-        assert!(!states.apply_native_usage_limit_snapshot(None));
+        states.apply_native_usage_limit_scan_failure(
+            NativeUsageRefreshError::ObserverUnavailable,
+            Instant::now(),
+        );
         assert_eq!(
             serde_json::to_value(states.usage_limit_resume_count()).unwrap(),
             serde_json::json!({
                 "count": 1,
+                "bulkRecovery": {"detectedCount": 1, "loadableCount": 0, "readyCount": 1},
                 "interruptedCount": 0,
                 "unloadedFailureCount": 0,
                 "proxyFailureCount": 0,
                 "complete": false,
                 "scanState": "unverified",
+                "scanError": "observerUnavailable",
             })
         );
         assert_eq!(
@@ -6923,6 +9491,7 @@ mod tests {
                 serde_json::to_value(count).unwrap(),
                 serde_json::json!({
                     "count": 0,
+                    "bulkRecovery": {"detectedCount": 0, "loadableCount": 0, "readyCount": 0},
                     "interruptedCount": 0,
                     "unloadedFailureCount": 0,
                     "proxyFailureCount": 0,
@@ -6932,7 +9501,7 @@ mod tests {
                 })
             );
 
-            let verified_at = states.native_usage_limit_scan.as_ref().unwrap().verified_at;
+            let verified_at = states.native_usage_limit_scan.as_ref().unwrap().observed_at;
             assert_eq!(
                 states
                     .usage_limit_resume_count_at(verified_at + NATIVE_USAGE_LIMIT_CONFIRMATION_TTL)
@@ -6953,12 +9522,31 @@ mod tests {
             serde_json::to_value(states.usage_limit_resume_count()).unwrap(),
             serde_json::json!({
                 "count": 0,
+                "bulkRecovery": {"detectedCount": 0, "loadableCount": 0, "readyCount": 0},
                 "interruptedCount": 0,
                 "unloadedFailureCount": 0,
                 "proxyFailureCount": 0,
                 "complete": false,
                 "scanState": "unverified",
             })
+        );
+    }
+
+    #[test]
+    fn usage_limit_count_expires_a_connection_error_without_a_success_receipt() {
+        let mut states = RecoveryStates::default();
+        let now = Instant::now();
+        let error = NativeUsageRefreshError::DesktopNotLinked;
+        states.apply_native_usage_limit_scan_failure(error, now);
+
+        let expires_at = now + NATIVE_USAGE_LIMIT_CONFIRMATION_TTL;
+        let current = states.usage_limit_resume_count_at(expires_at);
+        assert_eq!(current.scan_error, Some(error));
+        assert!(current.scan_verified_at_ms.is_none());
+        assert!(states.current_native_usage_limit_scan(expires_at).is_none());
+        assert_eq!(
+            states.usage_limit_resume_count_at(expires_at + Duration::from_millis(1)),
+            UsageLimitResumeCount::default(),
         );
     }
 
@@ -6996,7 +9584,7 @@ mod tests {
 
         // So does a receipt that outlived its confirmation window.
         states.replace_native_usage_limit_snapshot(Vec::new(), Vec::new(), true);
-        let verified_at = states.native_usage_limit_scan.as_ref().unwrap().verified_at;
+        let verified_at = states.native_usage_limit_scan.as_ref().unwrap().observed_at;
         let expired_at = verified_at + NATIVE_USAGE_LIMIT_CONFIRMATION_TTL + Duration::from_secs(1);
         assert_eq!(
             states.usage_limit_resume_count_at(expired_at).scan_state,
@@ -7010,6 +9598,7 @@ mod tests {
             thread_id: "model-less-admission-thread".into(),
             turn_id: "model-less-admission-turn".into(),
             model: None,
+            model_provider: None,
             observed_at_ms: 100,
         };
         let confirmed = ObservedUsageLimitTurn {
@@ -7085,6 +9674,7 @@ mod tests {
             thread_id: "displaced-durable-thread".into(),
             turn_id: "displaced-durable-turn".into(),
             model: None,
+            model_provider: None,
             observed_at_ms: 100,
         };
         let now = Instant::now();
@@ -7140,6 +9730,7 @@ mod tests {
                         turn_id: "failed-turn".into(),
                         observed_at_ms: 100,
                         model: model.map(str::to_owned),
+                        model_provider: None,
                     },
                     proxy_observed_at: Some(Instant::now()),
                     native_evidence: NativeUsageLimitEvidence::Absent,
@@ -7164,6 +9755,7 @@ mod tests {
             thread_id: "proxy-count-thread".into(),
             turn_id: "proxy-count-turn".into(),
             model: Some("gpt-test".into()),
+            model_provider: None,
             observed_at_ms: 200,
         };
         let observed_at = Instant::now();
@@ -7229,6 +9821,12 @@ mod tests {
             states.usage_limit_resume_count(),
             UsageLimitResumeCount {
                 count: 1,
+                bulk_recovery: BulkRecoveryCount {
+                    detected_count: 1,
+                    ready_count: 1,
+                    ..Default::default()
+                },
+                detected_thread_ids: HashSet::from([turn.thread_id.clone()]),
                 ..Default::default()
             }
         );
@@ -7332,7 +9930,7 @@ mod tests {
     #[test]
     fn proxy_failure_handoff_accepts_only_canonical_local_uuid_path_segments() {
         let canonical = "01932270-8f3a-71c0-8170-0f66f90ca499";
-        assert!(canonical_local_thread_id(canonical).is_some());
+        assert!(canonical_local_uuid(canonical).is_some());
         for invalid in [
             "01932270-8F3A-71C0-8170-0F66F90CA499",
             "019322708f3a71c081700f66f90ca499",
@@ -7344,7 +9942,7 @@ mod tests {
             "../new",
             "codex://threads/new",
         ] {
-            assert!(canonical_local_thread_id(invalid).is_none(), "{invalid}");
+            assert!(canonical_local_uuid(invalid).is_none(), "{invalid}");
         }
     }
 
@@ -7445,6 +10043,7 @@ mod tests {
             thread_id: "vetoed-proxy-thread".into(),
             turn_id: "failed-proxy-turn".into(),
             model: Some("gpt-test".into()),
+            model_provider: None,
             observed_at_ms: 200,
         };
         let mut states = RecoveryStates::default();
@@ -7492,6 +10091,7 @@ mod tests {
             thread_id: "proxy-observation-thread".into(),
             turn_id: "proxy-observation-turn".into(),
             model: Some("gpt-test".into()),
+            model_provider: None,
             observed_at_ms: 200,
         };
         let mut states = RecoveryStates::default();
@@ -7604,6 +10204,7 @@ mod tests {
             thread_id: "native-stale-thread".into(),
             turn_id: "native-stale-turn".into(),
             model: None,
+            model_provider: None,
             observed_at_ms: 300,
         };
         let mut states = RecoveryStates::default();
@@ -7611,7 +10212,7 @@ mod tests {
 
         let stale_at = Instant::now();
         let now = stale_at + NATIVE_USAGE_LIMIT_CONFIRMATION_TTL + Duration::from_secs(1);
-        states.native_usage_limit_scan.as_mut().unwrap().verified_at = stale_at;
+        states.native_usage_limit_scan.as_mut().unwrap().observed_at = stale_at;
         let candidate = states
             .get_mut(&turn.thread_id)
             .unwrap()
@@ -7658,6 +10259,7 @@ mod tests {
             thread_id: "native-clear-thread".into(),
             turn_id: "native-clear-turn".into(),
             model: Some("gpt-test".into()),
+            model_provider: None,
             observed_at_ms: 300,
         };
         let mut states = RecoveryStates::default();
@@ -7688,6 +10290,7 @@ mod tests {
                     thread_id: epoch.thread_id.clone(),
                     turn_id: "next-turn".into(),
                     model: Some("gpt-test".into()),
+                    model_provider: None,
                     observed_at_ms: 100,
                 },
                 proxy_observed_at: None,
@@ -7778,6 +10381,7 @@ mod tests {
                 thread_id: thread_id.clone(),
                 turn_id: "next-turn".into(),
                 model: Some("gpt-test".into()),
+                model_provider: None,
                 observed_at_ms,
             };
             let publish = |states: &mut RecoveryStates, turn| {
@@ -8451,6 +11055,7 @@ mod tests {
             thread_id: context.desktop_thread_id.clone(),
             turn_id: context.desktop_turn_id.clone().unwrap(),
             model: Some(context.desktop_model.clone()),
+            model_provider: None,
             observed_at_ms: context.observed_at_ms,
         };
         let candidate = UsageLimitCandidate {
@@ -8582,6 +11187,7 @@ mod tests {
             thread_id: context.desktop_thread_id.clone(),
             turn_id: context.desktop_turn_id.clone().unwrap(),
             model: Some(context.desktop_model.clone()),
+            model_provider: None,
             observed_at_ms: context.observed_at_ms,
         };
         recovery_states()
@@ -9550,6 +12156,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn interrupted_resume_defers_when_readiness_races_a_new_active_thread() {
+        let active = Ok(crate::codex_desktop::CodexContinuationResult {
+            submitted: false,
+            mutation_attempted: false,
+            usage_limit_deferred: false,
+            turn_id: None,
+            debug_port: None,
+            target_id: None,
+            message: "The interrupted Codex thread is still active".into(),
+        });
+        let (epoch, operation) = owner_test_operation("interrupted-active");
+        assert_eq!(
+            finish_ribbon_attempt(&operation, None, Some(active.clone())),
+            (UsageLimitResumeOutcome::Deferred, "thread_active")
+        );
+        assert!(read_owner_continuation_receipt(&operation.operation_id).is_none());
+        let OwnerContinuationReservation::Reserved(retry) =
+            reserve_owner_continuation(&epoch, &operation.base_turn_id, "interrupted-retry")
+                .unwrap()
+        else {
+            panic!("a positive no-send must not block the next explicit click");
+        };
+
+        let terminal = Ok(crate::codex_desktop::CodexContinuationResult {
+            message: "The latest Codex turn is completed".into(),
+            ..active.unwrap()
+        });
+        assert_eq!(
+            finish_ribbon_attempt(&retry, None, Some(terminal)),
+            (UsageLimitResumeOutcome::Skipped, "turn_changed")
+        );
+        cleanup_owner_test(&epoch);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn deadline_distinguishes_active_thread_from_unrecoverable_latest_turn() {
         for (name, message, expected) in [
@@ -9564,7 +12205,7 @@ mod tests {
                 "latest_turn_not_recoverable",
             ),
         ] {
-            let context = context(name, 1);
+            let context = exact_usage_limit_context(name, 1);
             assert_eq!(reserve_recovery(&context), Some(1));
             let started = tokio::time::Instant::now();
             let mut diagnostics = Vec::new();
@@ -9594,6 +12235,102 @@ mod tests {
             assert_eq!(reserve_recovery(&context), Some(1));
             mark_turn_completed(&context.desktop_thread_id);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn checks_the_exact_active_turn_once_after_the_readiness_deadline() {
+        for (name, settles) in [
+            ("recovery-exact-active-late-idle", true),
+            ("recovery-exact-active-still-busy", false),
+        ] {
+            let context = exact_usage_limit_context(name, 1);
+            assert_eq!(reserve_recovery(&context), Some(1));
+            let started = tokio::time::Instant::now();
+            let recheck_at = DESKTOP_READY_TIMEOUT + DESKTOP_LATE_IDLE_DELAY;
+            let mut late_checks = 0;
+            let mut diagnostics = Vec::new();
+            run_turn_recovery_with_deadline_reporter(
+                context.clone(),
+                "response_failed",
+                1,
+                |candidate, attempt| {
+                    assert_eq!(candidate.recovery_id, context.recovery_id);
+                    assert_eq!(candidate.desktop_turn_id, context.desktop_turn_id);
+                    assert_eq!(attempt, 1);
+                    let elapsed = started.elapsed();
+                    let late = elapsed >= DESKTOP_READY_TIMEOUT;
+                    if late {
+                        assert_eq!(elapsed, recheck_at);
+                        late_checks += 1;
+                    }
+                    let submitted = late && settles;
+                    if submitted {
+                        assert!(authorize_reserved_recovery(&candidate));
+                    }
+                    std::future::ready(Ok(crate::codex_desktop::CodexContinuationResult {
+                        submitted,
+                        mutation_attempted: submitted,
+                        usage_limit_deferred: false,
+                        turn_id: submitted.then(|| "continued-turn".to_string()),
+                        debug_port: None,
+                        target_id: None,
+                        message: if submitted {
+                            "Continuation submitted to the interrupted Codex thread"
+                        } else {
+                            DESKTOP_EXACT_TURN_ACTIVE
+                        }
+                        .into(),
+                    }))
+                },
+                |_, _| true,
+                |_, attempt, commit_started, blocker| {
+                    diagnostics.push((attempt, commit_started, blocker));
+                },
+            )
+            .await;
+            assert_eq!(started.elapsed(), recheck_at);
+            assert_eq!(late_checks, 1);
+            assert!(!recovery_is_active(&context));
+            if settles {
+                assert!(diagnostics.is_empty());
+                assert_eq!(reserve_recovery(&context), None);
+            } else {
+                assert_eq!(diagnostics, vec![(1, false, "thread_active")]);
+                assert_eq!(reserve_recovery(&context), Some(1));
+            }
+            mark_turn_completed(&context.desktop_thread_id);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refuses_a_replaced_base_turn_without_polling_or_charging() {
+        let context = exact_usage_limit_context("recovery-replaced-base-turn", 1);
+        assert_eq!(reserve_recovery(&context), Some(1));
+        let mut checks = 0;
+        run_turn_recovery_with_deadline_reporter(
+            context.clone(),
+            "response_failed",
+            1,
+            |_, _| {
+                checks += 1;
+                std::future::ready(Ok(crate::codex_desktop::CodexContinuationResult {
+                    submitted: false,
+                    mutation_attempted: false,
+                    usage_limit_deferred: false,
+                    turn_id: None,
+                    debug_port: None,
+                    target_id: None,
+                    message: DESKTOP_HEAD_CHANGED.into(),
+                }))
+            },
+            |_, _| true,
+            |_, _, _, _| panic!("a replaced base turn is a cancellation"),
+        )
+        .await;
+        assert_eq!(checks, 1);
+        assert!(!recovery_is_active(&context));
+        assert_eq!(reserve_recovery(&context), Some(1));
+        mark_turn_completed(&context.desktop_thread_id);
     }
 
     #[tokio::test(start_paused = true)]
@@ -9635,6 +12372,10 @@ mod tests {
             ("target REDACTED: CDP continuation commit failed: REDACTED", "desktop_evaluation_failed"),
             ("target REDACTED: continuation is still pending; no second submission was attempted", "desktop_preparation_unresponsive"),
             ("No Codex Desktop CDP target was found", "desktop_target_unavailable"),
+            ("Codex did not confirm loading the recoverable chat", "thread_load_unconfirmed"),
+            ("target REDACTED: This Codex renderer does not have a current loadable chat", "observation_unavailable"),
+            ("The Codex thread could not be confirmed", "observation_unavailable"),
+            ("The Codex thread is not ready for continuation", "observation_unavailable"),
             ("REDACTED arbitrary renderer details", "desktop_readiness_unknown"),
         ] {
             assert_eq!(desktop_readiness_blocker(message), expected, "{message}");

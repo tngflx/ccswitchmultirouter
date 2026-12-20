@@ -32,6 +32,7 @@ export interface CockpitCardItem {
   content: ReactNode;
   width?: "wide" | "full";
   placeFirstIfNew?: boolean;
+  legacyIds?: readonly string[];
 }
 
 const collisionDetection: CollisionDetection = (args) => {
@@ -47,10 +48,17 @@ function readStoredOrder(items: CockpitCardItem[]) {
       window.localStorage.getItem(COCKPIT_CARD_ORDER_KEY) ?? "null",
     );
     if (!Array.isArray(stored)) return ids;
-    const valid = new Set(
-      stored.filter(
-        (id): id is string => typeof id === "string" && ids.includes(id),
+    const canonicalIds = new Map(
+      items.flatMap(({ id, legacyIds = [] }) =>
+        [id, ...legacyIds].map((alias) => [alias, id] as const),
       ),
+    );
+    const valid = new Set(
+      stored.flatMap((id) => {
+        const canonical =
+          typeof id === "string" ? canonicalIds.get(id) : undefined;
+        return canonical ? [canonical] : [];
+      }),
     );
     const missing = items.filter(({ id }) => !valid.has(id));
     return [

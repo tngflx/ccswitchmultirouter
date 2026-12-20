@@ -121,10 +121,9 @@ pub(crate) fn response_message_item_id(response_id: &str) -> String {
 /// before replaying mixed-provider history to an OpenAI official Responses
 /// endpoint. Plain reasoning is inlined by removing its synthetic ID: OpenAI
 /// otherwise treats any `rs_*` ID as stored server state and rejects it under
-/// `store: false`. Other invalid vendor IDs are mapped deterministically so
-/// retries and prompt-cache prefixes stay stable. Encrypted reasoning is left
-/// untouched because its opaque payload can be bound to the original provider
-/// and item identity.
+/// `store: false`. Other invalid vendor IDs are removed. Tool replay pairs
+/// calls and outputs by `call_id`. Encrypted reasoning keeps its original ID
+/// because its opaque payload can be bound to the provider and item identity.
 pub(crate) fn normalize_replayed_item_ids_for_openai(body: &mut Value) -> usize {
     let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) else {
         return 0;
@@ -159,28 +158,16 @@ pub(crate) fn normalize_replayed_item_ids_for_openai(body: &mut Value) -> usize 
         }) else {
             continue;
         };
-        let Some(id) = item
-            .get("id")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-        else {
+        let Some(id) = item.get("id").and_then(Value::as_str) else {
             continue;
         };
         if id.starts_with(required_prefix) {
             continue;
         }
-        if item_type == "message" {
-            if let Some(object) = item.as_object_mut() {
-                object.remove("id");
-                changed += 1;
-            }
-            continue;
+        if let Some(object) = item.as_object_mut() {
+            object.remove("id");
+            changed += 1;
         }
-        item["id"] = json!(format!(
-            "{required_prefix}ccswitch_{}",
-            short_sha256_hex(id.as_bytes())
-        ));
-        changed += 1;
     }
     changed
 }
@@ -1291,7 +1278,16 @@ fn reasoning_requested(body: &Value) -> Option<bool> {
         ));
     }
 
-    body.get("reasoning").map(|value| !value.is_null())
+    // Summary and visibility preferences alone leave the provider default intact.
+    let reasoning = body.get("reasoning")?;
+    if reasoning.as_object().is_some_and(|fields| {
+        fields
+            .keys()
+            .all(|key| matches!(key.as_str(), "summary" | "exclude"))
+    }) {
+        return None;
+    }
+    Some(!reasoning.is_null())
 }
 
 fn map_reasoning_effort(effort: &str, mode: Option<&str>) -> Option<&'static str> {
@@ -4850,6 +4846,27 @@ mod tests {
     }
 
     #[test]
+    fn responses_to_chat_keeps_summary_and_exclude_independent_of_reasoning_intent() {
+        let config = CodexChatReasoningConfig {
+            supports_thinking: Some(true),
+            supports_effort: Some(false),
+            thinking_param: Some("reasoning.enabled".to_string()),
+            ..Default::default()
+        };
+        for reasoning in [
+            json!({}),
+            json!({"summary": "auto"}),
+            json!({"exclude": true}),
+            json!({"summary": "detailed", "exclude": false}),
+        ] {
+            let input = json!({"model": "boolean-model", "input": "hello", "reasoning": reasoning});
+            let result = responses_to_chat_completions_with_reasoning(input, Some(&config))
+                .expect("boolean capability conversion");
+            assert!(result.get("reasoning").is_none(), "{reasoning}");
+        }
+    }
+
+    #[test]
     fn openrouter_wire_boolean_without_disable_contract_keeps_mandatory_reasoning() {
         let config = CodexChatReasoningConfig {
             supports_thinking: Some(true),
@@ -7277,7 +7294,7 @@ mod tests {
     }
 
     #[test]
-    fn openai_request_normalizes_noncanonical_replayed_web_search_ids() {
+    fn openai_request_drops_noncanonical_replayed_web_search_ids() {
         let mut body = json!({
             "model": "gpt-5.6-sol",
             "input": [
@@ -7297,9 +7314,7 @@ mod tests {
         });
 
         assert_eq!(normalize_replayed_item_ids_for_openai(&mut body), 1);
-        assert!(body["input"][0]["id"]
-            .as_str()
-            .is_some_and(|id| id.starts_with("ws_")));
+        assert!(body["input"][0].get("id").is_none());
         assert_eq!(body["input"][1]["id"], "ws_official_unchanged");
     }
 
@@ -7326,7 +7341,7 @@ mod tests {
     }
 
     #[test]
-    fn openai_request_inlines_plain_reasoning_and_normalizes_tool_call_ids() {
+    fn openai_request_inlines_plain_reasoning_and_drops_foreign_tool_item_ids() {
         let mut body = json!({
             "model": "gpt-5.6-sol",
             "input": [
@@ -7350,18 +7365,29 @@ mod tests {
                     "call_id": "call_2",
                     "name": "apply_patch",
                     "input": "*** Begin Patch"
+                },
+                {
+                    "id": "fc_official",
+                    "type": "function_call",
+                    "call_id": "call_3"
+                },
+                {
+                    "id": "ctc_official",
+                    "type": "custom_tool_call",
+                    "call_id": "call_4"
                 }
             ]
         });
 
         assert_eq!(normalize_replayed_item_ids_for_openai(&mut body), 3);
         assert!(body["input"][0].get("id").is_none());
-        assert!(body["input"][1]["id"]
-            .as_str()
-            .is_some_and(|id| id.starts_with("fc_")));
-        assert!(body["input"][2]["id"]
-            .as_str()
-            .is_some_and(|id| id.starts_with("ctc_")));
+        assert!(body["input"][1].get("id").is_none());
+        assert_eq!(body["input"][1]["call_id"], "call_1");
+        assert!(body["input"][2].get("id").is_none());
+        assert_eq!(body["input"][2]["call_id"], "call_2");
+        assert_eq!(body["input"][3]["id"], "fc_official");
+        assert_eq!(body["input"][4]["id"], "ctc_official");
+        assert_eq!(normalize_replayed_item_ids_for_openai(&mut body), 0);
     }
 
     #[test]

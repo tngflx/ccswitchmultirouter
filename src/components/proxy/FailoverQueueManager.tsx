@@ -67,41 +67,35 @@ export function FailoverQueueManager({
   };
 
   // 添加供应商到队列
-  const handleAddProvider = async () => {
+  const handleAddProvider = () => {
     if (!selectedProviderId) return;
-
-    try {
-      await addToQueue.mutateAsync({
-        appType,
-        providerId: selectedProviderId,
-      });
-      setSelectedProviderId("");
-      toast.success(
-        t("proxy.failoverQueue.addSuccess", "已添加到故障转移队列"),
-        { closeButton: true },
-      );
-    } catch (error) {
-      toast.error(
-        t("proxy.failoverQueue.addFailed", "添加失败") + ": " + String(error),
-      );
-    }
+    addToQueue.mutate(
+      { appType, providerId: selectedProviderId },
+      {
+        onSuccess: () => {
+          setSelectedProviderId("");
+          toast.success(
+            t("proxy.failoverQueue.addSuccess", "已添加到故障转移队列"),
+            { closeButton: true },
+          );
+        },
+      },
+    );
   };
 
   // 从队列移除供应商
-  const handleRemoveProvider = async (providerId: string) => {
-    try {
-      await removeFromQueue.mutateAsync({ appType, providerId });
-      toast.success(
-        t("proxy.failoverQueue.removeSuccess", "已从故障转移队列移除"),
-        { closeButton: true },
-      );
-    } catch (error) {
-      toast.error(
-        t("proxy.failoverQueue.removeFailed", "移除失败") +
-          ": " +
-          String(error),
-      );
-    }
+  const handleRemoveProvider = (providerId: string) => {
+    removeFromQueue.mutate(
+      { appType, providerId },
+      {
+        onSuccess: () => {
+          toast.success(
+            t("proxy.failoverQueue.removeSuccess", "已从故障转移队列移除"),
+            { closeButton: true },
+          );
+        },
+      },
+    );
   };
 
   if (isQueueLoading) {

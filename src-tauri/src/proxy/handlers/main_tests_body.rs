@@ -288,6 +288,20 @@
     }
 
     #[tokio::test]
+    async fn local_congestion_has_actionable_redacted_error_and_paced_retry() {
+        let error = crate::proxy::error::ProxyError::AdmissionQueueTimeout {
+            provider_id: "internal-route-fixture".into(),
+            max_in_flight: 2,
+            waited_ms: 30_000,
+        };
+        let body = super::codex_proxy_error_json("Example", "model", "/responses", &error);
+        assert_eq!(body["error"]["code"], "cc_switch_admission_queue_timeout");
+        assert!(body["error"]["message"].as_str().unwrap().contains("local queue"));
+        assert!(!body.to_string().contains("internal-route-fixture"));
+        assert!(error.retry_after_secs().unwrap() > 1);
+    }
+
+    #[tokio::test]
     async fn upstream_error_policy_survives_final_response_processing() {
         use crate::proxy::{
             codex_turn_recovery::{
@@ -693,6 +707,7 @@
                 .collect::<Vec<_>>();
             let frames = super::create_resilient_responses_sse_frames(
                 Box::pin(futures::stream::iter(chunks)),
+                Some(200),
                 None,
                 None,
                 true,
@@ -702,6 +717,7 @@
                 frames,
                 history.clone(),
                 request.clone(),
+                Some("legacy".to_string()),
                 collector.clone(),
             )
             .collect::<Vec<_>>()
@@ -711,7 +727,7 @@
 
             let mut follow_up = json!({"previous_response_id":"resp_messages","input":[
                 {"type":"function_call_output","call_id":"call_status","output":"ok"}]});
-            assert_eq!(history.enrich_request(&mut follow_up).await, 1);
+            assert_eq!(history.enrich_request(&mut follow_up).await, 2);
             assert_eq!(follow_up["input"][0], request["input"][0]);
             assert_eq!(follow_up["input"][1]["call_id"], "call_status");
             if let Some(collector) = collector {
@@ -3575,7 +3591,7 @@ data: [DONE]\n\n";
         assert_eq!(response.headers()["content-type"], "application/json");
         assert!(response
             .extensions()
-            .get::<super::RebuiltNativeCodexResponsesSse>()
+            .get::<super::FramedCodexResponsesSse>()
             .is_none());
         assert_eq!(
             response.into_body().collect().await.unwrap().to_bytes(),
@@ -4356,6 +4372,29 @@ data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_deepseek\",\"
         assert_eq!(body["error"].get("upstream_status"), Some(&Value::Null));
         assert_eq!(body["error"]["provider"], "OpenAI Official");
         assert_eq!(body["error"]["model"], "gpt-5.6-sol");
+    }
+
+    #[test]
+    fn codex_responses_account_capability_error_names_the_upstream() {
+        let error = ProxyError::UpstreamError {
+            status: 400,
+            body: Some(
+                json!({"error": {
+                    "type": "invalid_request_error",
+                    "message": "gpt-6.2-sol requires Responses for tool calls; this account only supports Chat Completions"
+                }})
+                .to_string(),
+            ),
+        };
+        let body = codex_proxy_error_json("Sublyx", "gpt-6.2-sol", "/responses", &error);
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.contains("account capability mismatch"));
+        assert!(!message.contains("CC Switch local proxy failed"));
+        assert!(message.contains("Provider: Sublyx"));
+        assert!(message.contains("endpoint: /responses"));
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert_eq!(codex_proxy_error_status("/responses", &error), StatusCode::BAD_REQUEST);
+        assert_eq!(error.retry_after_secs(), None);
     }
 
     async fn codex_error_test_context() -> RequestContext {
@@ -6334,7 +6373,7 @@ data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_deepseek\",\"
         use tokio::time::{sleep, timeout, Instant};
 
         let failure = Bytes::from_static(
-            b"event: error\ndata: {\"type\":\"error\",\"error\":{\"code\":\"gateway_concurrency_limit\",\"message\":\"fixture gateway is busy\"}}\n\n",
+            b"event: error\ndata: {\"type\":\"error\",\"error\":{\"code\":\"server_is_overloaded\",\"type\":\"server_is_overloaded\",\"message\":\"Servers are currently overloaded\"}}\n\n",
         );
         for (protocol, replay) in [
             (
@@ -6396,6 +6435,7 @@ data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_deepseek\",\"
                     super::CodexChatToResponsesTransformContext {
                         ctx: &ctx,
                         state: &state,
+                        history_request: json!({"input": []}),
                         is_stream: true,
                         is_compaction: false,
                         connection_guard: None,
@@ -6412,14 +6452,19 @@ data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_deepseek\",\"
             }
             .unwrap();
 
-            // Poll the real client body: only downstream Responses events, not
-            // the proxy's comment keepalives, reset its useful idle window.
+            let response = super::with_codex_responses_keepalives(response);
+            // The proxy's internal retry deadline follows Responses events.
+            // Client keepalives count as events only on the delivered body.
             let body = timeout(deadline, response.into_body().collect())
                 .await
                 .unwrap_or_else(|_| panic!("{protocol} retry missed the dispatch deadline"))
                 .unwrap()
                 .to_bytes();
             let body = std::str::from_utf8(&body).unwrap();
+            assert!(
+                body.contains("event: ping\ndata: {\"type\":\"ping\"}\n\n"),
+                "{protocol}"
+            );
             assert!(body.contains("event: response.completed"), "{protocol}: {body}");
             assert!(body.contains("recovered-output"), "{protocol}: {body}");
             let dispatches = dispatches.lock().unwrap();
@@ -6431,8 +6476,303 @@ data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_deepseek\",\"
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn native_codex_capacity_retry_survives_parsed_sse_idle_timeout() {
+        use crate::proxy::{
+            hyper_client::ProxyResponse,
+            providers::streaming_retry::StreamReconnector,
+            sse::{strip_sse_field, BoundedSseFrames, SseFrame},
+        };
+        use std::{sync::Mutex, time::Duration};
+        use tokio::time::{sleep, timeout, Instant};
+
+        let (_, state, mut ctx) = transformed_stream_log_fixture().await;
+        ctx.app_config.capacity_retry_enabled = true;
+        ctx.app_config.streaming_first_byte_timeout = 60;
+        ctx.app_config.streaming_idle_timeout = 60;
+
+        let created = Bytes::from_static(
+            b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_fixture\",\"status\":\"in_progress\"}}\n\n",
+        );
+        let capacity = Bytes::from_static(
+            b"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_is_overloaded\",\"type\":\"server_is_overloaded\",\"message\":\"Servers are currently overloaded\"}}}\n\n",
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "content-type",
+            HeaderValue::from_static("text/event-stream"),
+        );
+        let started = Instant::now();
+        let dispatches = Arc::new(Mutex::new(Vec::new()));
+        let record_dispatch = dispatches.clone();
+        let replay_headers = headers.clone();
+        let replay_created = created.clone();
+        let reconnector = StreamReconnector::new(
+            Box::new(move || {
+                record_dispatch.lock().unwrap().push(started.elapsed());
+                let headers = replay_headers.clone();
+                let created = replay_created.clone();
+                Box::pin(async move {
+                    let replay = async_stream::stream! {
+                        yield Ok(created);
+                        sleep(Duration::from_secs(100)).await;
+                        yield Ok(Bytes::from_static(concat!(
+                            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"recovered-output\"}\n\n",
+                            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_fixture\",\"status\":\"completed\"}}\n\n",
+                        ).as_bytes()));
+                    };
+                    Ok(ProxyResponse::streamed(StatusCode::OK, headers, replay))
+                })
+            }),
+            Duration::from_secs(60),
+        )
+        .with_capacity_retry(true);
+        let upstream = super::CodexTransformUpstream {
+            response: ProxyResponse::streamed(
+                StatusCode::OK,
+                headers,
+                futures::stream::iter([Ok(created), Ok(capacity)]),
+            ),
+            stream_reconnect: Some(reconnector),
+        };
+        let response =
+            super::handle_native_codex_responses(upstream, &ctx, &state, true, None, false)
+                .await
+                .unwrap();
+        let response = super::with_codex_responses_keepalives(response);
+
+        // Model the Codex timeout around the next parsed event. Comment-only
+        // frames never reach this consumer, even if they keep HTTP active.
+        let mut body = response.into_body().into_data_stream();
+        let events = async_stream::stream! {
+            let mut frames = BoundedSseFrames::default();
+            while let Some(chunk) = body.next().await {
+                let chunk = chunk.expect("client body must stay open");
+                let mut input = chunk.as_ref();
+                while let Some(frame) = frames.read(&mut input) {
+                    let SseFrame::Complete(frame) = frame else {
+                        panic!("oversized fixture frame");
+                    };
+                    let text = std::str::from_utf8(&frame).unwrap();
+                    if let Some(data) = text.lines().find_map(|line| strip_sse_field(line, "data")) {
+                        let event = text.lines().find_map(|line| strip_sse_field(line, "event"));
+                        let data = serde_json::from_str::<Value>(data).unwrap();
+                        yield (event.unwrap_or("message").to_owned(), data);
+                    }
+                }
+            }
+        };
+        futures::pin_mut!(events);
+        let client_idle = Duration::from_secs(300);
+        let mut parsed = Vec::new();
+        while let Some(event) = timeout(client_idle, events.next())
+            .await
+            .expect("Codex waited 300 seconds for a parsed SSE event")
+        {
+            parsed.push(event);
+        }
+
+        let dispatches = dispatches.lock().unwrap();
+        assert_eq!(dispatches.len(), 1, "{dispatches:?}");
+        assert!(
+            (Duration::from_secs(210)..Duration::from_secs(240)).contains(&dispatches[0]),
+            "{dispatches:?}"
+        );
+        assert!(started.elapsed() > client_idle);
+        assert_eq!(
+            parsed
+                .iter()
+                .filter(|(event, _)| event == "response.created")
+                .count(),
+            1
+        );
+        assert!(parsed
+            .iter()
+            .any(|(event, data)| event == "ping" && data == &json!({"type": "ping"})));
+        assert!(parsed.iter().any(|(event, data)| {
+            event == "response.output_text.delta" && data["delta"] == "recovered-output"
+        }));
+        assert!(!parsed.iter().any(|(event, _)| event == "response.failed"));
+        assert_eq!(parsed.last().unwrap().0, "response.completed");
+    }
+
+    #[tokio::test]
+    async fn hosted_responses_keepalives_require_locally_framed_body() {
+        let (_, state, ctx) = transformed_stream_log_fixture().await;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            super::HOSTED_TOOL_STREAM_RESPONSE_HEADER,
+            HeaderValue::from_static("true"),
+        );
+        let data = Bytes::from_static(b"data: {\"type\":\"fixture\"}\n");
+        let comment = Bytes::from_static(b": ping\n\n");
+
+        for framed_responses in [false, true] {
+            let chunks = if framed_responses {
+                vec![Ok(comment.clone())]
+            } else {
+                vec![Ok(data.clone()), Ok(comment.clone())]
+            };
+            let upstream = super::CodexTransformUpstream {
+                response: super::ProxyResponse::Streamed {
+                    status: StatusCode::OK,
+                    headers: headers.clone(),
+                    stream: Box::pin(futures::stream::iter(chunks)),
+                    framed_responses,
+                },
+                stream_reconnect: None,
+            };
+            let response = super::handle_codex_chat_to_responses_transform(
+                upstream,
+                super::CodexChatToResponsesTransformContext {
+                    ctx: &ctx,
+                    state: &state,
+                    history_request: json!({"input": []}),
+                    is_stream: true,
+                    is_compaction: false,
+                    connection_guard: None,
+                    tool_context: Default::default(),
+                    http_recovery: None,
+                },
+            )
+            .await
+            .unwrap();
+            let body = super::with_codex_responses_keepalives(response)
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes();
+            let expected = if framed_responses {
+                b"event: ping\ndata: {\"type\":\"ping\"}\n\n".as_slice()
+            } else {
+                b"data: {\"type\":\"fixture\"}\n: ping\n\n".as_slice()
+            };
+            assert_eq!(body.as_ref(), expected);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn codex_keepalive_window_only_renews_after_sse_data() {
+        use std::time::Duration;
+        use tokio::time::sleep;
+
+        let ping = Bytes::from_static(b": ping\n\n");
+        let data = Bytes::from_static(b"data: {\"type\":\"response.in_progress\"}\n\n");
+        let body = axum::body::Body::from_stream(async_stream::stream! {
+            yield Ok::<_, std::io::Error>(ping.clone());
+            sleep(Duration::from_secs(200)).await;
+            yield Ok(Bytes::from_static(b": upstream is still connected\n\n"));
+            sleep(Duration::from_secs(110)).await;
+            yield Ok(ping.clone());
+            yield Ok(data);
+            yield Ok(ping);
+        });
+        let response = super::FramedCodexResponsesSse::mark(axum::response::Response::new(body));
+        let body = super::with_codex_responses_keepalives(response)
+            .into_body()
+            .into_data_stream();
+        let chunks: Vec<_> = futures::TryStreamExt::try_collect(body).await.unwrap();
+        assert_eq!(
+            chunks,
+            [
+                Bytes::from_static(b"event: ping\ndata: {\"type\":\"ping\"}\n\n"),
+                Bytes::from_static(b": upstream is still connected\n\n"),
+                Bytes::from_static(b": ping\n\n"),
+                Bytes::from_static(b"data: {\"type\":\"response.in_progress\"}\n\n"),
+                Bytes::from_static(b"event: ping\ndata: {\"type\":\"ping\"}\n\n"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn messages_responses_logs_named_cancellation_without_rewriting_sse() {
+        use crate::proxy::hyper_client::ProxyResponse;
+
+        let (db, state, ctx) = transformed_stream_log_fixture().await;
+        let frame = Bytes::from_static(
+            b"event: response.cancelled\ndata: {\"response\":{\"status\":\"cancelled\"}}\n\n",
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "content-type",
+            HeaderValue::from_static("text/event-stream"),
+        );
+        let response = super::handle_codex_messages_responses(
+            super::CodexTransformUpstream {
+                response: ProxyResponse::buffered(StatusCode::OK, headers, frame.clone()),
+                stream_reconnect: None,
+            },
+            &ctx,
+            &state,
+            true,
+            None,
+            json!({"input":"fixture"}),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            frame
+        );
+        let (status, error, output_tokens, _) = transformed_stream_log(&db).await.unwrap();
+        assert_eq!(status, 502);
+        assert!(error.is_some_and(|error| error.contains("response.cancelled")));
+        assert_eq!(output_tokens, 0);
+    }
+
     fn transformed_usage_chunk() -> Bytes {
         Bytes::from_static(b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"transformed-fixture\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n\n")
+    }
+
+    #[tokio::test]
+    async fn native_responses_persists_typed_transport_failure_through_client_mapping() {
+        for desktop_mapping in [false, true] {
+            let (db, state, ctx) = transformed_stream_log_fixture().await;
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "content-type",
+                HeaderValue::from_static("text/event-stream"),
+            );
+            let chunks = futures::stream::iter([
+                Ok(Bytes::from_static(
+                    b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"fixture\"}\n\n",
+                )),
+                Err(std::io::Error::other("unexpected EOF during chunked encoding")),
+            ]);
+            let response = super::handle_native_codex_responses(
+                super::CodexTransformUpstream {
+                    response: super::ProxyResponse::streamed(StatusCode::OK, headers, chunks),
+                    stream_reconnect: None,
+                },
+                &ctx,
+                &state,
+                true,
+                None,
+                desktop_mapping,
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert!(String::from_utf8_lossy(&body).contains("\"code\":\"stream_error\""));
+            assert_eq!(transformed_stream_log(&db).await.unwrap().0, 502);
+
+            let conn = db.conn.lock().unwrap();
+            let row: (String, String, u16, String) = conn
+                .query_row(
+                    "SELECT failure_source, failure_code, upstream_status, request_health_trace
+                     FROM proxy_request_logs WHERE provider_id = 'transformed-stream-provider'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(row.0, "transport");
+            assert_eq!(row.1, "upstream_chunked_eof");
+            assert_eq!(row.2, 200);
+            assert_eq!(row.3, ctx.request_health_trace);
+        }
     }
 
     async fn transformed_stream_log(db: &Database) -> Option<(u16, Option<String>, u32, String)> {

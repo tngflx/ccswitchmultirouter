@@ -135,6 +135,7 @@ export interface RequestHealthSnapshot {
 export interface RequestHealthThroughputWindow {
   sampleCount: number;
   outputTokensPerSecondP50: number | null;
+  outputTokensPerSecondMax: number | null;
   ttftP50Ms: number | null;
   ttftP95Ms: number | null;
   inputTokensP50: number | null;
@@ -144,6 +145,8 @@ export interface RequestHealthThroughputSignals {
   rateLimited: number;
   upstreamUnavailable: number;
   streamInterrupted: number;
+  localQueue?: number;
+  protocolMismatch?: number;
 }
 
 export interface RequestHealthThroughputCohort {
@@ -185,6 +188,71 @@ export interface RequestHealthThroughputMetrics {
     { scannedRows: number; sampleCapped: boolean }
   >;
   cohorts: RequestHealthThroughputCohort[];
+}
+
+export type RequestHealthAgentScope = "all" | "main" | "subagent";
+
+export interface RequestHealthCohort {
+  requestCount: number;
+  successfulRequests: number;
+  failedRequests: number;
+  rateLimited: number;
+  capacityErrors: number;
+  localQueue?: number;
+  latencyP95Ms: number | null;
+  firstTokenP95Ms: number | null;
+}
+
+export interface RequestHealthCohorts {
+  main: RequestHealthCohort;
+  subAgent: RequestHealthCohort;
+  unknown?: RequestHealthCohort;
+}
+
+export interface RequestRuntimeCohort {
+  requests: number | null;
+  upstreamSuccesses: number | null;
+  upstream429s: number | null;
+  upstreamResponses?: number | null;
+  capacityEvents: number | null;
+  admissionObservedRequests: number | null;
+  queueWaitP95Ms: number | null;
+  admissionReacquisitions: number | null;
+}
+
+export interface RequestRuntimeSnapshot {
+  capturedAt: string;
+  startedAt: string;
+  retainedRequests: number;
+  limit: number;
+  sampleCapped: boolean;
+  diagnosticsEnabled: boolean;
+  cohorts: {
+    main: RequestRuntimeCohort;
+    subAgent: RequestRuntimeCohort;
+    unknown: RequestRuntimeCohort;
+  };
+}
+
+export interface RequestContextIntegrity {
+  observedRequests?: number;
+  usableRequests?: number;
+  usageUnavailable?: number;
+  missingInputTokens?: number;
+  cacheTokenViolations?: number;
+  semanticsCounts?: Record<string, number>;
+  markedChildren?: number;
+  scopeObservedRequests?: number | null;
+  ownThreadRequests?: number | null;
+  legacyScopeRequests?: number | null;
+  missingOrAmbiguousRequests?: number | null;
+  historyObservedRequests?: number | null;
+  restoredItems?: number | null;
+  enrichedItems?: number | null;
+  duplicateObservedRequests?: number | null;
+  exactDuplicatesDropped?: number | null;
+  taskObservedRequests?: number | null;
+  tasksForwarded?: number | null;
 }
 
 /** Sanitized tripwire hit: category bits only, never detected text. */
@@ -258,6 +326,8 @@ export interface RequestHealthOpenAIStatus {
 
 export interface RequestHealthOverview {
   capturedAt: string;
+  runtime?: RequestRuntimeSnapshot;
+  contextIntegrity?: RequestContextIntegrity;
   throughput?: RequestHealthThroughputMetrics | null;
   requestLog: {
     loggingEnabled: boolean | null;
@@ -270,20 +340,54 @@ export interface RequestHealthOverview {
       usageUnavailable?: number;
       failed: number;
       rateLimited: number;
+      localQueue?: number;
+      capacityErrors?: number;
       serverErrors: number;
       latencyP95Ms: number | null;
       firstTokenP95Ms: number | null;
+      cohorts?: RequestHealthCohorts;
       recentFailures: {
         requestId: string | null;
+        sessionId?: string | null;
+        sessionTitle?: string | null;
+        providerId?: string | null;
+        providerName?: string | null;
+        model?: string | null;
+        requestModel?: string | null;
+        category?: string;
+        failureSource?:
+          "upstream_sse" | "upstream_http" | "transport" | "proxy";
+        failureCode?: string;
+        upstreamStatus?: number;
+        traceId?: string;
+        error?: string | null;
         appType: string;
         at: string;
         statusCode: number;
         recordedError: boolean;
         streaming: boolean;
         latencyMs: number;
+        firstTokenMs?: number | null;
+        durationMs?: number | null;
+        inputTokens?: number | null;
+        outputTokens?: number | null;
       }[];
     } | null;
   };
+  admission?: {
+    routes: number;
+    active: number;
+    effectiveLimit: number;
+    ceiling: number;
+    waiting: number;
+    oldestWaitMs: number | null;
+    waitBudgetMs: number;
+    nearTimeout: boolean;
+    coolingRoutes: number;
+    maxCooldownRemainingMs: number | null;
+    probeUps: number;
+    capacityDowngrades: number;
+  } | null;
   retries: {
     streamScheduled: number;
     streamDispatched: number;
@@ -453,6 +557,12 @@ export interface StreamRetryActivity {
   providerId: string;
   reasonClass: string | null;
   retryAfterSeconds?: number;
+}
+
+export interface CodexBulkRecoveryCounts {
+  detectedCount: number;
+  loadableCount: number;
+  readyCount: number;
 }
 
 export type CodexModelPickerReadiness =

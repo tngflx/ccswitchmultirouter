@@ -84,7 +84,7 @@ const codexOwnerRemoteToolStatus = (value) => {
 };
 const codexOwnerRemoteThreadStatus = (thread) => {
   const source = codexOwnerRemoteOwnData(thread, "status");
-  const type = codexOwnerRemoteOwnData(source, "type");
+  const type = codexContinuationThreadStatusType(source);
   const flags = codexOwnerRemoteOwnData(source, "activeFlags");
   const flagCount = codexOwnerRemoteArrayLength(flags);
   if (flags !== undefined && flagCount === null) return "unknown";
@@ -133,6 +133,26 @@ const codexOwnerRemotePendingFields = Object.freeze([
   "waitingOnApproval",
   "waitingOnUserInput",
 ]);
+const codexOwnerRemoteStatusMetadata = (value) => {
+  if (!value || typeof value !== "object") return value;
+  const metadata = {
+    type: codexContinuationThreadStatusType(value),
+  };
+  const flags = codexOwnerRemoteOwnData(value, "activeFlags");
+  if (flags === undefined) return metadata;
+  if (!Array.isArray(flags)) {
+    metadata.activeFlags =
+      flags === null || typeof flags === "boolean" ? flags : null;
+    return metadata;
+  }
+  const flagCount = codexOwnerRemoteArrayLength(flags);
+  if (flagCount === null || flagCount > 8)
+    throw new Error("owner_remote_unreadable_status");
+  metadata.activeFlags = [];
+  for (let index = 0; index < flagCount; index += 1)
+    metadata.activeFlags.push(codexOwnerRemoteOwnData(flags, String(index)));
+  return metadata;
+};
 const codexOwnerRemoteThreadMetadata = (thread) => {
   const metadata = {};
   for (const key of [
@@ -143,13 +163,15 @@ const codexOwnerRemoteThreadMetadata = (thread) => {
     ...codexOwnerRemotePendingFields,
   ]) {
     const value = codexOwnerRemoteOwnData(thread, key);
-    if (value !== undefined) metadata[key] = value;
+    if (value !== undefined)
+      metadata[key] =
+        key === "status" ? codexOwnerRemoteStatusMetadata(value) : value;
   }
   return metadata;
 };
 const codexOwnerRemoteMetadataSignature = (thread) => {
   const status = codexOwnerRemoteOwnData(thread, "status");
-  const rawType = codexOwnerRemoteOwnData(status, "type");
+  const rawType = codexContinuationThreadStatusType(status);
   const type = ["idle", "active", "systemError", "notLoaded"].includes(rawType)
     ? rawType
     : "unknown";
@@ -220,7 +242,11 @@ const codexOwnerRemoteDataField = (value, key) => {
 };
 const codexOwnerRemoteFailureCategory = (turn) => {
   const status = codexOwnerRemoteDataField(turn, "status");
-  if (!status.present || !["failed", "interrupted"].includes(status.value))
+  const statusValue =
+    status.present && !status.unsafe
+      ? codexContinuationTurnStatus(status.value)
+      : undefined;
+  if (!status.present || !["failed", "interrupted"].includes(statusValue))
     return undefined;
   const projected = codexOwnerRemoteDataField(turn, "failure");
   if (projected.present && !projected.unsafe) {
@@ -271,7 +297,9 @@ const codexOwnerRemoteTurnMetadata = (turn) => {
   const metadata = {};
   for (const key of ["id", "status"]) {
     const value = codexOwnerRemoteOwnData(turn, key);
-    if (value !== undefined) metadata[key] = value;
+    if (value !== undefined)
+      metadata[key] =
+        key === "status" ? codexContinuationTurnStatus(value) : value;
   }
   const failure = codexOwnerRemoteFailureCategory(turn);
   if (failure) metadata.failure = failure;
@@ -294,9 +322,9 @@ const codexOwnerRemoteTurnSignature = (turn) =>
     ? JSON.stringify([
         codexOwnerRemoteOwnData(turn, "id"),
         ["completed", "failed", "interrupted", "inProgress"].includes(
-          codexOwnerRemoteOwnData(turn, "status"),
+          codexContinuationTurnStatus(codexOwnerRemoteOwnData(turn, "status")),
         )
-          ? codexOwnerRemoteOwnData(turn, "status")
+          ? codexContinuationTurnStatus(codexOwnerRemoteOwnData(turn, "status"))
           : "unknown",
         codexOwnerRemoteTurnModelSignature(turn),
         codexOwnerRemoteFailureCategory(turn)?.category || "none",

@@ -657,7 +657,7 @@ vi.mock("@tauri-apps/api/core", () => ({
       case "get_codex_oauth_models":
         return [];
       case "get_codex_subagent_concurrency":
-        return { effective: 6, configured: null, defaulted: true };
+        return { effective: 2, configured: null, defaulted: true };
       default:
         throw new Error(
           `Unexpected Tauri command in V2 editor test: ${command}`,
@@ -2959,7 +2959,7 @@ describe("Codex Sub-Agent V2 reasoning bulk controls and scroll containment", ()
     expect(action).toBeDisabled();
     expect(
       screen.getByText(
-        "Selected max for supported profiles (1). Save to apply.",
+        "Selected Max for supported profiles (1). Save to keep these settings.",
       ),
     ).toBeVisible();
     expect(
@@ -4149,8 +4149,6 @@ describe("Codex Sub-Agent V2 persisted interactions", () => {
   });
 
   it("defaults a newly Fixed Sub-Agent to requested High while retaining saved explicit Max", async () => {
-    // New-profile defaults do not turn an omitted global override into High.
-    // This scenario deliberately starts with an explicitly saved High override.
     ipcState.providers.router.settingsConfig.codexRouting.subagentReasoningEffort =
       "high";
     const profiles =
@@ -4163,6 +4161,15 @@ describe("Codex Sub-Agent V2 persisted interactions", () => {
     expect(
       screen.getByRole("combobox", { name: "All Sub-Agent reasoning effort" }),
     ).toHaveValue("high");
+    expect(
+      flash.getByText(
+        "The plan applies high to this model. The profile policy is preserved.",
+      ),
+    ).toBeVisible();
+    expect(flash.queryByText(/Delegated effort may inherit/)).toBeNull();
+    expect(
+      flash.getByText("When the plan uses profile settings"),
+    ).toBeVisible();
     await chooseOption(user, flash.getByLabelText("Reasoning policy"), "fixed");
     expect(flash.getByLabelText("Model reasoning effort")).toHaveValue("high");
     await saveV2(user);
@@ -4190,6 +4197,11 @@ describe("Codex Sub-Agent V2 persisted interactions", () => {
     expect(
       within(flashRegion()).getByLabelText("Model reasoning effort"),
     ).toHaveValue("max");
+    expect(
+      within(flashRegion()).getByText(
+        "The plan applies high to this model. The profile policy is preserved.",
+      ),
+    ).toBeVisible();
     expect(
       screen.getByRole("combobox", { name: "All Sub-Agent reasoning effort" }),
     ).toHaveValue("high");
@@ -4252,6 +4264,9 @@ describe("Codex Sub-Agent V2 persisted interactions", () => {
     const flash = within(await openProfile(user, "deepseek-v4-flash"));
     const policy = flash.getByLabelText("Reasoning policy");
     expect(policy).toHaveValue("delegated");
+    expect(flash.queryByText(/The plan applies high/)).toBeNull();
+    expect(flash.queryByText("When the plan uses profile settings")).toBeNull();
+    expect(flash.getByText(/Delegated effort may inherit/)).toBeVisible();
     expect(
       within(policy).queryByRole("option", { name: "Fixed effort" }),
     ).not.toBeInTheDocument();
@@ -4264,6 +4279,8 @@ describe("Codex Sub-Agent V2 persisted interactions", () => {
   });
 
   it("warns that delegated effort can inherit expensive parent settings without changing the saved policy", async () => {
+    ipcState.providers.router.settingsConfig.codexRouting.subagentReasoningEffort =
+      "profile";
     ipcState.providers.router.settingsConfig.codexRouting.subagentV2.profiles[
       "repository-scout"
     ].reasoning = { policy: "delegated" };

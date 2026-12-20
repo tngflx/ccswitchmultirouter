@@ -743,6 +743,7 @@ mod tests {
                 None,
                 Some(telemetry()),
                 false,
+                None,
             )?;
         }
         let conn = lock_conn!(db.conn);

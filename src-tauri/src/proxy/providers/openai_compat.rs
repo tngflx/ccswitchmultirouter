@@ -286,10 +286,18 @@ pub(crate) fn normalize_codex_responses_passthrough_request_for_transport(
 ///   `encrypted_content` 回放字段。Codex 历史里的 reasoning 大多只存 summary +
 ///   官方密文（无 content），原样透传会被上游 400 拒绝
 ///   （reasoning_text must be passed back to the API）。
-/// - 可读文本优先级：`content`（字符串或带 text 的 parts）> `summary`；
-///   两者都无可读文本（只剩不透明密文）时直接丢弃该 item——密文对任何第三方
-///   都不可用，保留只会招致拒绝。
+/// - 可读文本优先级：`content`（字符串或带 text 的 parts）> `summary`。
+#[cfg(test)]
 pub(crate) fn normalize_third_party_responses_reasoning_items(request_body: Value) -> Value {
+    normalize_third_party_responses_reasoning_items_with_placeholder(request_body, false)
+}
+
+/// DeepSeek requires a reasoning part when replaying a thinking-mode tool
+/// step. A single space preserves the item when the only data is encrypted.
+pub(crate) fn normalize_third_party_responses_reasoning_items_with_placeholder(
+    request_body: Value,
+    placeholder_for_encrypted_only: bool,
+) -> Value {
     let Value::Object(mut body) = request_body else {
         return request_body;
     };
@@ -300,7 +308,9 @@ pub(crate) fn normalize_third_party_responses_reasoning_items(request_body: Valu
 
     let mut normalized_items = Vec::with_capacity(items.len());
     for item in items.drain(..) {
-        if let Some(normalized) = normalize_third_party_responses_reasoning_item(item) {
+        if let Some(normalized) =
+            normalize_third_party_responses_reasoning_item(item, placeholder_for_encrypted_only)
+        {
             normalized_items.push(normalized);
         }
     }
@@ -360,10 +370,13 @@ pub(crate) fn normalize_third_party_responses_reasoning_content_for_strict_schem
 ///   返回:
 /// - `Some(item)`: 归一化后的 item，`content` 保证携带可读 reasoning_text，
 ///   `summary` 保留为 Responses schema 要求的空数组。
-/// - `None`: item 没有任何可读 reasoning 文本（只有不透明密文），应丢弃。
+/// - `None`: item 没有可读 reasoning 文本且不适用占位符。
 ///   副作用:
 /// - 无。
-fn normalize_third_party_responses_reasoning_item(item: Value) -> Option<Value> {
+fn normalize_third_party_responses_reasoning_item(
+    item: Value,
+    placeholder_for_encrypted_only: bool,
+) -> Option<Value> {
     let Value::Object(mut object) = item else {
         return Some(item);
     };
@@ -371,7 +384,25 @@ fn normalize_third_party_responses_reasoning_item(item: Value) -> Option<Value> 
         return Some(Value::Object(object));
     }
 
-    let text = third_party_reasoning_readable_text(&object)?;
+    let text = third_party_reasoning_readable_text(&object).or_else(|| {
+        if !placeholder_for_encrypted_only {
+            return None;
+        }
+        let has_encrypted_content = object
+            .get("encrypted_content")
+            .and_then(Value::as_str)
+            .is_some_and(|encrypted| !encrypted.trim().is_empty());
+        let has_placeholder =
+            object
+                .get("content")
+                .and_then(Value::as_array)
+                .is_some_and(|parts| {
+                    parts.len() == 1
+                        && parts[0].get("type").and_then(Value::as_str) == Some("reasoning_text")
+                        && parts[0].get("text").and_then(Value::as_str) == Some(" ")
+                });
+        (has_encrypted_content || has_placeholder).then(|| " ".to_owned())
+    })?;
 
     object.insert(
         "content".to_string(),
@@ -2356,7 +2387,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_oauth_responses_normalizer_rewrites_third_party_web_search_id_for_official_replay() {
+    fn codex_oauth_responses_normalizer_drops_third_party_web_search_id_for_official_replay() {
         // A managed Codex OAuth route is materialized with a temporary route ID,
         // so the later built-in-provider gate does not run. The OAuth boundary
         // itself must canonicalize replay metadata before ChatGPT validates it.
@@ -2373,10 +2404,7 @@ mod tests {
             false,
         );
 
-        let id = normalized["input"][0]["id"]
-            .as_str()
-            .expect("web search item ID");
-        assert!(id.starts_with("ws_ccswitch_"), "unexpected ID: {id}");
+        assert!(normalized["input"][0].get("id").is_none());
         assert_eq!(normalized["input"][0]["type"], "web_search_call");
         assert_eq!(normalized["input"][0]["status"], "completed");
         assert_eq!(normalized["input"][0]["action"]["type"], "search");

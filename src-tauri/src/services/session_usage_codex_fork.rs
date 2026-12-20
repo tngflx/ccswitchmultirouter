@@ -176,7 +176,7 @@ fn read_record_with(
             observer(&record);
         }
     });
-    Ok(Some(record))
+    Ok(Some(super::normalize_token_usage_record(record)))
 }
 
 fn token_usage_signature(record: &Value) -> Option<&Value> {
@@ -586,6 +586,7 @@ pub(super) fn certify_copied_rollout(
     };
     let parent_string = parent_id.hyphenated().to_string();
     let Some(candidates) = rollout_index
+        .paths
         .get(&parent_string)
         .filter(|paths| !paths.is_empty())
     else {
@@ -594,16 +595,24 @@ pub(super) fn certify_copied_rollout(
     let mut matching_parent = false;
     let mut last_reason = None;
     for candidate in candidates {
+        let input = match rollout_index.readable(candidate) {
+            Ok(input) => input,
+            Err(_) => {
+                last_reason = Some("fork 复制验证无法读取压缩父 rollout");
+                continue;
+            }
+        };
         match compare_parent(
             child_path,
             complete_bytes,
             child_before,
-            candidate,
+            input.path(),
             child_id,
             parent_id,
             &boundary,
         ) {
             Ok(()) => {
+                input.validate().map_err(AppError::Config)?;
                 matching_parent = true;
                 break;
             }
@@ -701,8 +710,8 @@ mod tests {
         settings["ordinal"] = json!(copied_records + 1);
         records.push(settings);
         write(&child, &records);
-        let mut index = RolloutIndex::new();
-        index.insert(PARENT.to_string(), vec![parent]);
+        let mut index = RolloutIndex::default();
+        index.paths.insert(PARENT.to_string(), vec![parent]);
         (directory, child, index)
     }
 
@@ -791,7 +800,7 @@ mod tests {
                 &child,
                 stamp.size,
                 stamp,
-                &index[PARENT][0],
+                &index.paths[PARENT][0],
                 uuid::Uuid::parse_str(CHILD).unwrap(),
                 uuid::Uuid::parse_str(PARENT).unwrap(),
                 &boundary,
@@ -837,7 +846,7 @@ mod tests {
         let (_directory, child, index) = fixture(&parent, &parent);
         let mut file = File::options()
             .append(true)
-            .open(&index[PARENT][0])
+            .open(&index.paths[PARENT][0])
             .unwrap();
         file.write_all(b"{invalid-json}\n").unwrap();
         drop(file);
@@ -1023,7 +1032,7 @@ mod tests {
         }
         stale_records[1]["payload"]["info"]["total_token_usage"]["output_tokens"] = json!(999);
         write(&stale, &stale_records);
-        index.get_mut(PARENT).unwrap().insert(0, stale);
+        index.paths.get_mut(PARENT).unwrap().insert(0, stale);
 
         assert_eq!(
             proof(&child, &index),
@@ -1151,7 +1160,7 @@ mod tests {
     fn declared_parent_prefix_ordinals_must_be_contiguous() {
         let parent = vec![meta(PARENT, None), token()];
         let (_directory, child, index) = fixture(&parent, &parent);
-        rewrite(&index[PARENT][0], |records| {
+        rewrite(&index.paths[PARENT][0], |records| {
             records[1]["ordinal"] = json!(7)
         });
         assert!(matches!(

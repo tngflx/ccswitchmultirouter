@@ -388,6 +388,12 @@ impl ProxyServer {
         }
     }
 
+    pub(crate) async fn codex_admission_snapshot(
+        &self,
+    ) -> crate::proxy::provider_router::CodexAdmissionSnapshot {
+        self.state.provider_router.codex_admission_snapshot().await
+    }
+
     pub async fn get_status(&self) -> ProxyStatus {
         let mut status = self.state.status.read().await.clone();
 

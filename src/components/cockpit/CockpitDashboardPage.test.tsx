@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import type { ComponentProps, ReactNode } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
 import {
@@ -10,6 +10,7 @@ import {
 } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { CodexAgentActivityStatus } from "@/lib/api/codexAgentActivity";
+import { useRequestHealthOverview } from "@/hooks/useRequestHealthDiagnostics";
 import type { CodexAgentActivityQuery } from "./CodexAgentActivityCards";
 import { CockpitDashboardPage } from "./CockpitDashboardPage";
 
@@ -26,6 +27,12 @@ vi.mock("@/hooks/useRequestHealthDiagnostics", () => ({
     error: null,
     refresh: vi.fn(),
   }),
+  useRequestHealthOverview: vi.fn(() => ({
+    data: undefined,
+    isRefreshing: false,
+    failed: false,
+    refresh: vi.fn(),
+  })),
 }));
 
 vi.mock("@/components/codex/StreamRetryActivityPanel", () => ({
@@ -56,7 +63,9 @@ vi.mock("@/components/settings/RequestHealthPanel", () => ({
     retryActivity?: ReactNode;
     codexCompatibility?: ReactNode;
     codexStorageHygiene?: ReactNode;
-    codexAgentActivity?: ReactNode;
+    codexAgentActivity?: ComponentProps<
+      typeof import("@/components/settings/RequestHealthPanel").RequestHealthPanel
+    >["codexAgentActivity"];
     codexGuidelineSignals?: ReactNode;
     onRefresh: () => void;
   }) => (
@@ -66,7 +75,9 @@ vi.mock("@/components/settings/RequestHealthPanel", () => ({
       </button>
       {codexCompatibility}
       {codexStorageHygiene}
-      {codexAgentActivity}
+      {typeof codexAgentActivity === "function"
+        ? codexAgentActivity(undefined, null)
+        : codexAgentActivity}
       {codexGuidelineSignals}
       {retryActivity}
     </div>
@@ -119,10 +130,11 @@ describe("CockpitDashboardPage", () => {
     ).toBeVisible();
   });
 
-  it("opens retry activity when navigation targets it after mount", async () => {
+  it("shows retry activity inline without requiring a toggle", async () => {
     const view = mount();
 
-    expect(screen.queryByTestId("retry-activity-panel")).toBeNull();
+    expect(screen.getByTestId("retry-activity-panel")).toBeVisible();
+
     view.rerender(<CockpitDashboardPage initialSection="retryActivity" />);
 
     await waitFor(() => {
@@ -160,6 +172,7 @@ describe("CockpitDashboardPage", () => {
       screen.queryByText("cockpitDashboard.agentActivity.started"),
     ).toBeNull();
     expect(invoke).toHaveBeenCalledTimes(1);
+    expect(useRequestHealthOverview).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole("button", { name: "Refresh Cockpit" }));
     expect(await screen.findByText("agent-test")).toBeVisible();

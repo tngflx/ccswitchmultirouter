@@ -2,7 +2,8 @@
 
 use crate::error::AppError;
 use crate::services::model_pricing::{
-    LocalModelPricingReload, ModelPricingInfo, ModelsDevSyncConfig, ModelsDevSyncState,
+    AutomaticModelPricingInfo, LocalModelPricingReload, ModelPricingInfo, ModelsDevSyncConfig,
+    ModelsDevSyncState,
 };
 use crate::services::usage_stats::*;
 use crate::store::AppState;
@@ -158,6 +159,17 @@ pub async fn get_request_detail(
     run_db_blocking(db, move |db| db.get_request_detail(&request_id)).await
 }
 
+/// Return model identifiers observed in local request history for automatic
+/// pricing synchronization. The frontend uses these IDs in addition to the
+/// bounded common catalog selection.
+#[tauri::command]
+pub async fn get_active_pricing_model_ids(
+    state: State<'_, AppState>,
+) -> Result<Vec<String>, AppError> {
+    let db = state.db.clone();
+    run_db_blocking(db, move |db| db.get_active_pricing_model_ids()).await
+}
+
 /// 获取 Codex 子 Agent 的本地会话流量统计。
 ///
 /// 该统计来自 Codex JSONL/SQLite 会话同步数据，不混入真实代理转发日志。
@@ -253,6 +265,10 @@ pub fn update_model_pricing(
             output_cost_per_million: output_cost,
             cache_read_cost_per_million: cache_read_cost,
             cache_creation_cost_per_million: cache_creation_cost,
+            source: "manual".to_string(),
+            source_model_key: None,
+            fetched_at: None,
+            confidence: "configured".to_string(),
         },
     )?;
     Ok(())
@@ -262,7 +278,7 @@ pub fn update_model_pricing(
 #[tauri::command]
 pub fn update_model_pricing_batch(
     state: State<'_, AppState>,
-    entries: Vec<ModelPricingInfo>,
+    entries: Vec<AutomaticModelPricingInfo>,
 ) -> Result<usize, AppError> {
     crate::services::model_pricing::update_model_pricing_batch(&state.db, entries)
 }

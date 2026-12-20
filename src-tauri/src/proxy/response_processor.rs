@@ -16,6 +16,7 @@ use super::{
             NativeResponsesEvidence, NativeResponsesTerminalDisposition,
         },
     },
+    request_health::failure::{FailureCause, FailureDiagnostic, FailureSource},
     server::ProxyState,
     sse::{strip_sse_field, BoundedSseFrames, SseFrame},
     usage::parser::TokenUsage,
@@ -38,23 +39,43 @@ use tokio::sync::Mutex;
 
 // ============================================================================
 
-fn codex_sse_failure_summary(events: &[Value]) -> Option<String> {
+pub(super) fn is_codex_sse_failure_event(kind: &str) -> bool {
+    matches!(
+        kind,
+        "error"
+            | "response.error"
+            | "response.failed"
+            | "response.cancelled"
+            | "response.canceled"
+            | "response.aborted"
+    )
+}
+
+pub(super) fn project_sse_type(event: &str, payload: &mut Value) {
+    if payload.is_object() && payload.get("type").is_none() {
+        payload["type"] = Value::String(event.to_owned());
+    }
+}
+
+fn codex_sse_failure(events: &[Value]) -> Option<(&str, &Value)> {
     events.iter().find_map(|event| {
         let kind = event.get("type").and_then(Value::as_str)?;
-        if !matches!(kind, "error" | "response.error" | "response.failed") { return None; }
-        let code = event.pointer("/response/error/code")
-            .or_else(|| event.pointer("/error/code"))
-            .or_else(|| event.get("code"))
-            .and_then(Value::as_str).unwrap_or("upstream_error");
-        let safe_code = match code {
-            "invalid_prompt" | "invalid_encrypted_content" | "context_length_exceeded"
-            | "rate_limit_exceeded" | "server_error" | "insufficient_quota"
-            | "bio_policy" | "cyber_policy" | "misalignment_policy_violation"
-            | "upstream_terminal_event_missing" => code,
-            _ => "upstream_error",
-        };
-        Some(format!("SSE {kind}: {safe_code}; HTTP success does not imply stream success; see codex-router.log / scoped error capture"))
+        is_codex_sse_failure_event(kind).then_some((kind, event))
     })
+}
+
+fn codex_sse_summary(kind: &str, cause: FailureCause) -> String {
+    let safe_code = cause.code.map_or("upstream_error", |code| code.as_str());
+    format!("SSE {kind}: {safe_code}; HTTP success does not imply stream success; see codex-router.log / scoped error capture")
+}
+
+#[cfg(test)]
+fn codex_sse_failure_summary(events: &[Value]) -> Option<String> {
+    let (kind, event) = codex_sse_failure(events)?;
+    Some(codex_sse_summary(
+        kind,
+        FailureCause::upstream_response(FailureSource::UpstreamSse, kind, event),
+    ))
 }
 // 响应头处理
 // ============================================================================
@@ -258,7 +279,7 @@ pub(crate) async fn handle_non_streaming_with_history(
     state: &ProxyState,
     parser_config: &UsageParserConfig,
     _connection_guard: Option<ActiveConnectionGuard>,
-    history: Option<(&CodexChatHistoryStore, &Value)>,
+    history: Option<(&CodexChatHistoryStore, &Value, Option<&str>)>,
 ) -> Result<Response, ProxyError> {
     // 整包超时：仅在故障转移开启且配置值非零时生效
     let body_timeout = if history.is_none()
@@ -283,8 +304,8 @@ pub(crate) async fn handle_non_streaming_with_history(
     let parsed = (logging_enabled || history.is_some())
         .then(|| serde_json::from_slice::<Value>(&body_bytes).ok())
         .flatten();
-    if let (Some((store, request)), Some(value)) = (history, parsed.as_ref()) {
-        store.record_exchange(request, value).await;
+    if let (Some((store, request, Some(scope))), Some(value)) = (history, parsed.as_ref()) {
+        store.record_exchange_scoped(scope, request, value).await;
     }
     if logging_enabled {
         if let Some(json_value) = parsed.as_ref() {
@@ -423,7 +444,7 @@ type UsageCallbackWithTiming = Arc<
             Vec<Value>,
             Option<u64>,
             Option<u64>,
-            Option<StreamFailure>,
+            StreamFailures,
             VisibleTiming,
             u32,
             Option<CompletedCodexResponse>,
@@ -563,7 +584,7 @@ pub(super) fn effort_with_response(
 
 #[derive(Clone, Copy, Debug)]
 enum StreamFailure {
-    Transport,
+    Transport(FailureCause),
     FirstByteTimeout,
     IdleTimeout,
 }
@@ -571,18 +592,35 @@ enum StreamFailure {
 impl StreamFailure {
     fn status_code(self) -> u16 {
         match self {
-            Self::Transport => 502,
+            Self::Transport(_) => 502,
             Self::FirstByteTimeout | Self::IdleTimeout => 504,
         }
     }
 
     fn summary(self) -> &'static str {
         match self {
-            Self::Transport => "stream transport failure",
+            Self::Transport(_) => "stream transport failure",
             Self::FirstByteTimeout => "stream first-byte timeout",
             Self::IdleTimeout => "stream idle timeout",
         }
     }
+
+    fn cause(self) -> FailureCause {
+        match self {
+            Self::Transport(cause) => cause,
+            Self::FirstByteTimeout => {
+                FailureCause::new(FailureSource::Proxy, "stream_first_byte_timeout")
+            }
+            Self::IdleTimeout => FailureCause::new(FailureSource::Proxy, "stream_idle_timeout"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct StreamFailures {
+    body: Option<StreamFailure>,
+    terminal: Option<FailureCause>,
+    terminal_upstream_status: Option<u16>,
 }
 
 /// SSE 使用量收集器
@@ -603,7 +641,7 @@ struct SseUsageCollectorInner {
     #[cfg(test)]
     decoded_frames: std::sync::atomic::AtomicUsize,
     finished: AtomicBool,
-    failure: std::sync::atomic::AtomicU8,
+    failures: std::sync::Mutex<StreamFailures>,
     /// Category bits from the bounded instruction tripwire. No text is retained.
     suspicious_flags: AtomicU32,
     scanned_bytes: AtomicUsize,
@@ -648,7 +686,7 @@ impl SseUsageCollector {
                 #[cfg(test)]
                 decoded_frames: std::sync::atomic::AtomicUsize::new(0),
                 finished: AtomicBool::new(false),
-                failure: std::sync::atomic::AtomicU8::new(0),
+                failures: Default::default(),
                 suspicious_flags: AtomicU32::new(0),
                 scanned_bytes: AtomicUsize::new(0),
             }),
@@ -806,20 +844,15 @@ impl SseUsageCollector {
     }
 
     fn mark_failure(&self, failure: StreamFailure) {
-        let code = match failure {
-            StreamFailure::Transport => 1,
-            StreamFailure::FirstByteTimeout => 2,
-            StreamFailure::IdleTimeout => 3,
-        };
-        self.inner.failure.store(code, Ordering::Release);
+        if let Ok(mut failures) = self.inner.failures.lock() {
+            failures.body = Some(failure);
+        }
     }
 
-    fn failure(&self) -> Option<StreamFailure> {
-        match self.inner.failure.load(Ordering::Acquire) {
-            1 => Some(StreamFailure::Transport),
-            2 => Some(StreamFailure::FirstByteTimeout),
-            3 => Some(StreamFailure::IdleTimeout),
-            _ => None,
+    pub(super) fn observe_native_failure(&self, cause: FailureCause, upstream_status: Option<u16>) {
+        if let Ok(mut failures) = self.inner.failures.lock() {
+            failures.terminal = Some(cause);
+            failures.terminal_upstream_status = upstream_status;
         }
     }
 
@@ -859,11 +892,17 @@ impl SseUsageCollector {
             .codex_completion
             .as_ref()
             .and_then(|completion| completion.lock().ok()?.completed.take());
+        let failures = self
+            .inner
+            .failures
+            .lock()
+            .map(|failures| *failures)
+            .unwrap_or_default();
         (self.inner.on_complete)(
             events,
             first_token_ms,
             duration_ms,
-            self.failure(),
+            failures,
             visible_timing,
             self.inner.suspicious_flags.load(Ordering::Relaxed),
             codex_completion,
@@ -974,7 +1013,7 @@ fn create_usage_collector_with_policy(
             move |events,
                   first_token_ms,
                   duration_ms,
-                  transport_failure,
+                  failures,
                   visible_timing,
                   suspicious_flags,
                   completion| {
@@ -988,22 +1027,47 @@ fn create_usage_collector_with_policy(
                         },
                     );
                 }
-                let stream_error = (app_type_str == "codex")
-                    .then(|| codex_sse_failure_summary(&events))
+                let terminal = (app_type_str == "codex")
+                    .then(|| codex_sse_failure(&events))
                     .flatten();
-                let status_code = if let Some(failure) = transport_failure {
-                    if (200..300).contains(&status_code) {
-                        failure.status_code()
-                    } else {
-                        status_code
-                    }
-                } else if stream_error.is_some() && (200..300).contains(&status_code) {
-                    502
+                let terminal_cause = failures.terminal.or_else(|| {
+                    terminal.map(|(kind, event)| {
+                        FailureCause::upstream_response(FailureSource::UpstreamSse, kind, event)
+                    })
+                });
+                let error_message = terminal_cause
+                    .map(|cause| {
+                        codex_sse_summary(
+                            terminal.map_or("response.failed", |(kind, _)| kind),
+                            cause,
+                        )
+                    })
+                    .or_else(|| failures.body.map(|failure| failure.summary().to_string()));
+                let upstream_status = if failures.terminal.is_some() {
+                    failures.terminal_upstream_status
+                } else {
+                    Some(status_code)
+                };
+                let failure_diagnostic = terminal_cause
+                    .or_else(|| failures.body.map(StreamFailure::cause))
+                    .or_else(|| {
+                        (!(200..300).contains(&status_code)).then_some(FailureCause {
+                            source: FailureSource::UpstreamHttp,
+                            code: None,
+                        })
+                    })
+                    .map(|cause| {
+                        FailureDiagnostic::new(cause, upstream_status, &request_health_trace)
+                    });
+                let status_code = if (200..300).contains(&status_code) {
+                    failures
+                        .body
+                        .map(StreamFailure::status_code)
+                        .or_else(|| terminal_cause.map(|_| 502))
+                        .unwrap_or(status_code)
                 } else {
                     status_code
                 };
-                let error_message = stream_error
-                    .or_else(|| transport_failure.map(|failure| failure.summary().to_string()));
                 let parsed_usage = stream_parser(&events);
                 let failed = !(200..300).contains(&status_code) || error_message.is_some();
                 let usable_usage = parsed_usage
@@ -1087,6 +1151,7 @@ fn create_usage_collector_with_policy(
                         error_message,
                         codex_effort,
                         usage_unavailable,
+                        failure_diagnostic,
                     )
                     .await;
                 });
@@ -1146,6 +1211,7 @@ fn spawn_log_usage(
             None,
             codex_effort,
             usage_unavailable,
+            None,
         )
         .await;
     });
@@ -1183,6 +1249,7 @@ async fn log_usage_internal(
     error_message: Option<String>,
     codex_effort: Option<CodexEffortTelemetry>,
     usage_unavailable: bool,
+    failure: Option<FailureDiagnostic>,
 ) {
     use super::usage::logger::UsageLogger;
 
@@ -1226,6 +1293,7 @@ async fn log_usage_internal(
         error_message,
         codex_effort,
         usage_unavailable,
+        failure,
     ) {
         log::warn!("[USG-001] 记录使用量失败: {e}");
     }
@@ -1430,7 +1498,13 @@ fn create_logged_stream(
                                                     if super::suspicious_instruction::enabled() {
                                                         c.observe_suspicious_instructions(&data);
                                                     }
-                                                    let collect = parse_usage && c.should_collect(&data);
+                                                    // A named terminal can have no type, error, or usage in its JSON.
+                                                    let failure_event = event_name.filter(|name| {
+                                                        c.inner.codex_completion.is_some()
+                                                            && is_codex_sse_failure_event(name)
+                                                    });
+                                                    let collect = parse_usage
+                                                        && (failure_event.is_some() || c.should_collect(&data));
                                                     let measure = c.may_contain_visible_text(&data);
                                                     let observe_completion =
                                                         matches!(event_text, std::borrow::Cow::Borrowed(_))
@@ -1447,11 +1521,11 @@ fn create_logged_stream(
                                                                     c.observe_codex_completion(event_name, &json_value);
                                                                 }
                                                                 if collect {
-                                                                    if event_name == Some("response.completed")
-                                                                        && json_value.is_object()
-                                                                        && json_value.get("type").is_none()
-                                                                    {
-                                                                        json_value["type"] = Value::String("response.completed".into());
+                                                                    let usage_event = failure_event.or_else(|| {
+                                                                        event_name.filter(|name| *name == "response.completed")
+                                                                    });
+                                                                    if let Some(name) = usage_event {
+                                                                        project_sse_type(name, &mut json_value);
                                                                     }
                                                                     c.push(json_value).await;
                                                                 }
@@ -1483,7 +1557,7 @@ fn create_logged_stream(
                     let chain = super::error::error_chain_message(&e);
                     log::error!("[{tag}] 流错误: {chain}");
                     if let Some(c) = collector.as_ref() {
-                        c.mark_failure(StreamFailure::Transport);
+                        c.mark_failure(StreamFailure::Transport(FailureCause::transport_chain(&chain)));
                     }
                     yield Err(std::io::Error::other(e));
                     break;
@@ -2262,45 +2336,128 @@ mod tests {
         assert_eq!(usage.model.as_deref(), Some("model-a"));
         assert_eq!(usage.message_id.as_deref(), Some("resp-failed"));
     }
+
     #[tokio::test]
-    async fn codex_sse_failure_is_persisted_with_usage_and_session() -> Result<(), AppError> {
-        let db = Arc::new(Database::memory().unwrap());
-        insert_provider(&db, "failed-provider", "codex", ProviderMeta::default()).unwrap();
-        let state = build_state(db.clone());
-        let error = codex_sse_failure_summary(&[
-            serde_json::json!({"type":"response.failed","response":{"error":{"code":"invalid_prompt","message":"private"}}}),
-        ]);
-        log_usage_internal(
-            &state,
-            "failed-provider",
-            "codex",
-            "model",
-            "model",
-            "model",
-            TokenUsage {
-                output_tokens: 5,
-                ..TokenUsage::default()
-            },
-            10,
-            None,
-            None,
-            true,
-            502,
-            Some("task-session".to_string()),
-            error,
-            None,
-            false,
-        )
-        .await;
-        let connection = crate::database::lock_conn!(db.conn);
-        let row: (u16, String, u32, String) = connection.query_row(
-            "SELECT status_code, error_message, output_tokens, session_id FROM proxy_request_logs WHERE provider_id='failed-provider'", [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).unwrap();
-        assert_eq!(row.0, 502);
-        assert!(row.1.contains("invalid_prompt"));
-        assert!(!row.1.contains("private"));
-        assert_eq!(row.2, 5);
-        assert_eq!(row.3, "task-session");
+    async fn codex_named_sse_failure_is_persisted_with_usage_and_session() -> Result<(), AppError> {
+        for (name, data, code, tokens) in [
+            (
+                "response.failed",
+                r#"{"response":{"error":{"code":"invalid_prompt","message":"redacted fixture detail"},"usage":{"input_tokens":10,"output_tokens":5}}}"#,
+                "invalid_prompt",
+                5,
+            ),
+            (
+                "response.failed",
+                r#"{"response":{"error":{"code":"fixture_unrecognized_code","message":"redacted fixture detail"},"usage":{"input_tokens":10,"output_tokens":5}}}"#,
+                "upstream_error",
+                5,
+            ),
+            (
+                "response.cancelled",
+                r#"{"response":{"status":"cancelled"}}"#,
+                "cancelled",
+                0,
+            ),
+            (
+                "error",
+                r#"{"error":{"type":"service_unavailable_error","message":"redacted fixture detail"}}"#,
+                "service_unavailable_error",
+                0,
+            ),
+            (
+                "response.failed",
+                r#"{"response":{"error":{"code":"rate_limit_error"}}}"#,
+                "rate_limit_error",
+                0,
+            ),
+            (
+                "response.failed",
+                r#"{"response":{"error":{"type":"usage_limit_reached"}}}"#,
+                "usage_limit_reached",
+                0,
+            ),
+            (
+                "response.failed",
+                r#"{"response":{"error":{"type":"permission_denied"}}}"#,
+                "permission_denied",
+                0,
+            ),
+        ] {
+            let (db, state, context) = stream_log_fixture().await;
+            let collector = create_usage_collector(
+                &context,
+                &state,
+                200,
+                &crate::proxy::handler_config::CODEX_PARSER_CONFIG,
+            );
+            let frame = Bytes::from(format!("event: {name}\ndata: {data}\n\n"));
+            let upstream = futures::stream::iter([Ok(frame.clone())]);
+            let output = create_logged_passthrough_stream(
+                upstream,
+                context.tag,
+                collector.clone(),
+                NO_STREAM_TIMEOUT,
+                None,
+            )
+            .collect::<Vec<_>>()
+            .await;
+            assert_eq!(output.len(), 1);
+            assert_eq!(output[0].as_ref().unwrap(), &frame);
+            assert_eq!(
+                collector
+                    .unwrap()
+                    .inner
+                    .decoded_frames
+                    .load(Ordering::Relaxed),
+                1
+            );
+
+            let (status, error, output_tokens) = persisted_stream_log(&db).await;
+            assert_eq!(status, 502, "{name}");
+            assert_eq!(output_tokens, tokens, "{name}");
+            let error = error.expect("a named terminal failure needs a Cockpit diagnostic");
+            assert!(
+                error.starts_with(&format!("SSE {name}: {code};")),
+                "{error}"
+            );
+            assert!(!error.contains("fixture_unrecognized_code"), "{error}");
+            assert!(!error.contains("redacted fixture detail"), "{error}");
+            let connection = crate::database::lock_conn!(db.conn);
+            let (session_id, source, stored_code, upstream_status, trace, request_id): (
+                String,
+                String,
+                Option<String>,
+                u16,
+                String,
+                String,
+            ) = connection
+                .query_row(
+                    "SELECT session_id, failure_source, failure_code, upstream_status,
+                     request_health_trace, request_id FROM proxy_request_logs
+                     WHERE provider_id = 'stream-provider'",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                        ))
+                    },
+                )
+                .unwrap();
+            assert_eq!(session_id, context.session_id);
+            assert_eq!(source, "upstream_sse");
+            assert_eq!(
+                stored_code.as_deref(),
+                (code != "upstream_error").then_some(code)
+            );
+            assert_eq!(upstream_status, 200);
+            assert_eq!(trace, context.request_health_trace);
+            assert_ne!(trace, request_id);
+        }
         Ok(())
     }
     #[test]
@@ -2676,6 +2833,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .await;
 
@@ -2750,6 +2908,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .await;
 
@@ -2834,6 +2993,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .await;
 

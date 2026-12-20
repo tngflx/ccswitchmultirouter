@@ -18,6 +18,28 @@ pub struct FailoverQueueItem {
     pub provider_notes: Option<String>,
 }
 
+pub(super) fn ensure_active_failover_has_provider(
+    tx: &rusqlite::Transaction<'_>,
+    app_type: &str,
+) -> Result<(), AppError> {
+    let empty_active_queue: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM proxy_config
+                       WHERE app_type = ?1 AND auto_failover_enabled != 0)
+            AND NOT EXISTS(SELECT 1 FROM providers
+                           WHERE app_type = ?1 AND in_failover_queue = 1)",
+        [app_type],
+        |row| row.get(0),
+    )?;
+    if empty_active_queue {
+        return Err(AppError::localized(
+            "failover.last_provider",
+            "请先添加其他供应商到队列或关闭自动故障转移，再移除最后一个供应商。",
+            "Add another provider to the queue or disable automatic failover before removing the last provider.",
+        ));
+    }
+    Ok(())
+}
+
 impl Database {
     /// 获取故障转移队列（按 sort_index 排序）
     pub fn get_failover_queue(&self, app_type: &str) -> Result<Vec<FailoverQueueItem>, AppError> {
@@ -67,21 +89,22 @@ impl Database {
         app_type: &str,
         provider_id: &str,
     ) -> Result<(), AppError> {
-        let conn = lock_conn!(self.conn);
-
-        // 1. 从队列中移除
-        conn.execute(
-            "UPDATE providers SET in_failover_queue = 0 WHERE id = ?1 AND app_type = ?2",
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn.transaction()?;
+        let removed = tx.execute(
+            "UPDATE providers SET in_failover_queue = 0
+             WHERE id = ?1 AND app_type = ?2 AND in_failover_queue = 1",
             rusqlite::params![provider_id, app_type],
-        )
-        .map_err(|e| AppError::Database(e.to_string()))?;
+        )?;
+        if removed > 0 {
+            ensure_active_failover_has_provider(&tx, app_type)?;
+        }
 
-        // 2. 清除该供应商的健康状态（退出队列后不再需要健康监控）
-        conn.execute(
+        tx.execute(
             "DELETE FROM provider_health WHERE provider_id = ?1 AND app_type = ?2",
             rusqlite::params![provider_id, app_type],
-        )
-        .map_err(|e| AppError::Database(e.to_string()))?;
+        )?;
+        tx.commit()?;
 
         log::info!("已从故障转移队列移除供应商 {provider_id} ({app_type}), 并清除其健康状态");
 
@@ -90,13 +113,17 @@ impl Database {
 
     /// 清空故障转移队列
     pub fn clear_failover_queue(&self, app_type: &str) -> Result<(), AppError> {
-        let conn = lock_conn!(self.conn);
-
-        conn.execute(
-            "UPDATE providers SET in_failover_queue = 0 WHERE app_type = ?1",
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn.transaction()?;
+        let removed = tx.execute(
+            "UPDATE providers SET in_failover_queue = 0
+             WHERE app_type = ?1 AND in_failover_queue = 1",
             [app_type],
-        )
-        .map_err(|e| AppError::Database(e.to_string()))?;
+        )?;
+        if removed > 0 {
+            ensure_active_failover_has_provider(&tx, app_type)?;
+        }
+        tx.commit()?;
 
         Ok(())
     }

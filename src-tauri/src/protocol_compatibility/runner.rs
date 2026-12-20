@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::proxy::providers::codex_chat_common::split_leading_think_block;
-use crate::proxy::providers::codex_request::CodexRequestOptions;
+use crate::proxy::providers::codex_request::{is_deepseek_api_url, CodexRequestOptions};
 use crate::proxy::providers::codex_terminal::{
     classify_chat_terminal, classify_native_responses_terminal,
     streamed_tool_arguments_are_complete, ChatTerminalEvidence, NativeResponsesEvidence,
@@ -346,6 +346,9 @@ where
     let mut tool_schema_evidence = ToolSchemaEvidence::Unspecified;
     let mut history_replay = match transport {
         TransportKind::OpenAiChat => HistoryReplay::ChatReasoningContent,
+        TransportKind::OpenAiResponses if is_deepseek_api_url(candidate.endpoint.as_str()) => {
+            HistoryReplay::ResponsesReasoningTextContent
+        }
         TransportKind::OpenAiResponses => HistoryReplay::NativeOnly,
     };
     let mut adaptations = Vec::new();
@@ -800,6 +803,7 @@ where
     )
     .await;
     if transport == TransportKind::OpenAiResponses
+        && history_replay == HistoryReplay::NativeOnly
         && is_bounded_replay_shape_rejection(&continuation)
     {
         history_replay = HistoryReplay::ResponsesReasoningTextContent;

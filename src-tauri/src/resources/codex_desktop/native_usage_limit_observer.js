@@ -4,6 +4,9 @@ const codexNativeUsageLimitPageSize = 32;
 const codexNativeUsageLimitMaxDiscoveryPages = 8;
 const codexNativeUsageLimitConcurrentReads = 8;
 const codexNativeUsageLimitColdHeadBudget = codexNativeUsageLimitPageSize;
+const codexNativeSavedProbeLimit = 16;
+const codexNativeSilentRecheckLimit = 4;
+const codexNativeSilentRecheckIntervalMs = 2000;
 // Return before the guardian's four-second CDP deadline.
 const codexNativeUsageLimitBridgeWaitMs = 3000;
 const codexNativeUsageLimitPendingFreshnessMs = 30000;
@@ -57,6 +60,345 @@ const codexNativeUsageLimitCurrentSources = () =>
   codexContinuationLocalClients()
     .map(codexNativeUsageLimitSourceForClient)
     .filter(codexNativeUsageLimitSourceIsCurrent);
+
+// Desktop omits nextCursor on terminal loaded-session pages, including a
+// terminal page that fills the requested limit.
+const readCodexLoadedThreadPage = (response) => ({
+  ...codexOwnerRemoteReadPage(response, "data", codexNativeUsageLimitPageSize, {
+    allowMissingCursor: true,
+  }),
+  nextCursor: codexContinuationPageCursor(response, true),
+});
+
+const codexShutdownMaxRecoveryThreads = 256;
+const codexShutdownSourceIds = new WeakMap();
+let codexShutdownRendererId = null;
+let codexShutdownNextSourceId = 0;
+let codexShutdownPreviousSignature = null;
+let codexShutdownRevision = 0;
+
+const codexShutdownThreadStatus = (thread) => {
+  const rawStatus = codexContinuationOwnData(thread, "status");
+  const status = codexContinuationThreadStatusType(rawStatus);
+  const pending = codexOwnerContinuationPendingState(thread);
+  if (
+    !["active", "idle", "systemError", "notLoaded"].includes(status) ||
+    pending === "unknown"
+  )
+    throw new Error("Codex shutdown thread activity is unknown");
+  return [status, pending];
+};
+
+const readCodexShutdownLoadedThreads = async (source, ensureCurrent) => {
+  const threads = new Set();
+  const cursors = new Set();
+  let cursor = null;
+  for (let i = 0; i < codexNativeUsageLimitMaxDiscoveryPages; i += 1) {
+    ensureCurrent(source.request);
+    const { response, request } = await readOwnedCodexContinuationRequest(
+      source.client,
+      "thread/loaded/list",
+      { cursor, limit: codexNativeUsageLimitPageSize },
+    );
+    ensureCurrent(request);
+    const { values, length, nextCursor } = readCodexLoadedThreadPage(response);
+    for (let row = 0; row < length; row += 1) {
+      const threadId = codexOwnerRemoteId(
+        codexContinuationOwnData(values, String(row)),
+      );
+      if (!threadId || threads.has(threadId))
+        throw new Error("Codex shutdown thread inventory changed");
+      threads.add(threadId);
+    }
+    cursor = nextCursor;
+    if (cursor === null) return threads;
+    if (cursors.has(cursor)) break;
+    cursors.add(cursor);
+  }
+  throw new Error("Codex shutdown inventory exceeded the read budget");
+};
+
+const codexShutdownHasPendingJob = () =>
+  Object.values(state.codexContinuationJobs).some(
+    (job) =>
+      codexContinuationOwnData(job, "runtimeGeneration") ===
+        state.runtimeGeneration &&
+      codexContinuationOwnData(job, "status") !== "completed",
+  );
+
+state.collectCodexShutdownActivity = async (input) => {
+  const recoveryThreadIds = Array.isArray(input)
+    ? input
+    : codexContinuationOwnData(input, "recoveryThreadIds");
+  const handoffToken = Array.isArray(input)
+    ? undefined
+    : codexContinuationOwnData(input, "handoffToken");
+  let reserved = false;
+  let verified = false;
+  const latestHeads = new Map();
+  let active = false;
+  let pendingWork = false;
+  let observedThreads = 0;
+  let allThreadsTerminal = false;
+  let terminalFailures = 0;
+  const incomplete = () => ({
+    complete: false,
+    active,
+    allThreadsTerminal: false,
+    pendingWork: active || pendingWork,
+    observedThreads: 0,
+    terminalFailures: 0,
+    latestHeads: [],
+    revision: "",
+  });
+  const sources = codexNativeUsageLimitCurrentSources();
+  const generation = state.runtimeGeneration;
+  const acknowledgementRevision = codexNativeUsageLimitAcknowledgementRevision;
+  const mutationRevision = codexShutdownAdmission.mutationRevision;
+  let expired = false;
+  let timer;
+
+  const ensureCurrent = () => {
+    const clients = state.appServerClients;
+    const current = codexNativeUsageLimitCurrentSources();
+    if (
+      expired ||
+      generation !== state.runtimeGeneration ||
+      acknowledgementRevision !==
+        codexNativeUsageLimitAcknowledgementRevision ||
+      mutationRevision !== codexShutdownAdmission.mutationRevision ||
+      codexShutdownAdmission.mutationsInFlight !== 0 ||
+      (reserved &&
+        (!codexShutdownHandoffIsActive() ||
+          codexShutdownAdmission.lease.token !== handoffToken)) ||
+      !continuationInstallationIsCurrent() ||
+      state.scopedAppServerScopeScanComplete === false ||
+      !Array.isArray(clients) ||
+      clients.some(
+        (client) =>
+          codexContinuationOwnData(client, "hostId") !== "local" ||
+          !sources.some((source) => source.client === client),
+      ) ||
+      current.length !== sources.length ||
+      !sources.every((source) => current.includes(source))
+    )
+      throw new Error("Codex shutdown request source changed");
+  };
+
+  const readSource = async (source) => {
+    const ensureSource = (request) => {
+      ensureCurrent();
+      if (request !== source.request)
+        throw new Error("Codex shutdown request hook changed");
+    };
+    const readLoadedThreads = () =>
+      readCodexShutdownLoadedThreads(source, ensureSource);
+    const loaded = await readLoadedThreads();
+    let sourceAllThreadsTerminal = loaded.size > 0;
+    let sourceTerminalFailures = 0;
+    let sourcePendingWork = false;
+    const references = new Set(recoveryThreadIds);
+    const ids = [...new Set([...loaded, ...references])].sort();
+    const heads = [];
+    for (let i = 0; i < ids.length; i += codexNativeUsageLimitConcurrentReads) {
+      const batch = ids.slice(i, i + codexNativeUsageLimitConcurrentReads);
+      heads.push(
+        ...(await Promise.all(
+          batch.map(async (threadId) => {
+            const isRecoveryReference = references.has(threadId);
+            const { thread } = await readBoundedCodexContinuationThread(
+              source.client,
+              threadId,
+              (request = source.request) => ensureSource(request),
+              isRecoveryReference,
+            );
+            const [status, pending] = codexShutdownThreadStatus(thread);
+            const head = thread.turns[0];
+            const turnId =
+              head && codexOwnerRemoteId(codexContinuationOwnData(head, "id"));
+            const turnStatus =
+              head &&
+              codexContinuationTurnStatus(
+                codexContinuationOwnData(head, "status"),
+              );
+            const working =
+              status === "active" ||
+              pending === "blocked" ||
+              turnStatus === "inProgress";
+            active ||= working;
+            sourcePendingWork ||= working;
+            const terminal =
+              status !== "active" &&
+              pending === "clear" &&
+              ["completed", "interrupted", "failed"].includes(turnStatus);
+            if (terminal && turnStatus !== "completed")
+              sourceTerminalFailures += 1;
+            if (loaded.has(threadId)) {
+              sourceAllThreadsTerminal &&= terminal;
+            }
+            if (
+              (isRecoveryReference && !head) ||
+              (head &&
+                (!turnId ||
+                  ![
+                    "completed",
+                    "interrupted",
+                    "failed",
+                    "inProgress",
+                  ].includes(turnStatus))) ||
+              (!working &&
+                status === "systemError" &&
+                !["failed", "interrupted"].includes(turnStatus)) ||
+              (loaded.has(threadId) && status === "notLoaded")
+            )
+              throw new Error("Codex shutdown latest turn is unavailable");
+            if (!working) {
+              const confirmed = await readExactCodexContinuationThread(
+                source.client,
+                threadId,
+                false,
+              );
+              ensureSource(confirmed.request);
+              const [currentStatus, currentPending] = codexShutdownThreadStatus(
+                confirmed.thread,
+              );
+              active ||=
+                currentStatus === "active" || currentPending === "blocked";
+              sourcePendingWork ||=
+                currentStatus === "active" || currentPending === "blocked";
+              if (currentStatus !== status || currentPending !== pending)
+                throw new Error("Codex shutdown thread activity changed");
+            }
+            const blockingFailure =
+              isRecoveryReference &&
+              !working &&
+              !!classifyCodexBlockingTurn(head, true);
+            const latest = [
+              turnId ?? null,
+              turnStatus ?? null,
+              blockingFailure,
+            ];
+            const prior = latestHeads.get(threadId);
+            if (prior?.some((value, index) => value !== latest[index]))
+              throw new Error(
+                "Codex shutdown clients disagree on the latest turn",
+              );
+            latestHeads.set(threadId, latest);
+            return [threadId, status, pending, ...latest];
+          }),
+        )),
+      );
+    }
+    const confirmedLoaded = await readLoadedThreads();
+    if (
+      confirmedLoaded.size !== loaded.size ||
+      [...loaded].some((threadId) => !confirmedLoaded.has(threadId))
+    )
+      throw new Error("Codex shutdown inventory changed during the read");
+    if (!codexShutdownSourceIds.has(source))
+      codexShutdownSourceIds.set(source, ++codexShutdownNextSourceId);
+    return [
+      codexShutdownSourceIds.get(source),
+      [...loaded].sort(),
+      heads,
+      sourceAllThreadsTerminal,
+      sourcePendingWork,
+      sourceTerminalFailures,
+    ];
+  };
+
+  try {
+    if (handoffToken !== undefined) {
+      reserved = reserveCodexShutdownHandoff(handoffToken);
+      if (!reserved) return incomplete();
+    }
+    codexShutdownRendererId ??= createCodexUserActionId();
+    if (
+      !codexShutdownRendererId ||
+      !sources.length ||
+      sources.length > codexNativeUsageLimitConcurrentReads ||
+      !Array.isArray(recoveryThreadIds) ||
+      recoveryThreadIds.length > codexShutdownMaxRecoveryThreads ||
+      Array.from(recoveryThreadIds).some(
+        (threadId) => !codexOwnerRemoteId(threadId),
+      )
+    )
+      return incomplete();
+    ensureCurrent();
+    const continuationPending = codexShutdownHasPendingJob();
+    active ||= continuationPending;
+    pendingWork ||= continuationPending;
+    const sourceReports = await Promise.race([
+      Promise.all(sources.map(readSource)),
+      new Promise((resolve) => {
+        timer = setTimeout(
+          () => resolve(null),
+          codexNativeUsageLimitBridgeWaitMs,
+        );
+      }),
+    ]);
+    if (!sourceReports) return incomplete();
+    ensureCurrent();
+    const continuationPendingAfterRead = codexShutdownHasPendingJob();
+    active ||= continuationPendingAfterRead;
+    pendingWork ||= continuationPendingAfterRead;
+    const [firstSource] = sourceReports;
+    if (!firstSource) return incomplete();
+    const [
+      ,
+      firstLoaded,
+      firstHeads,
+      firstTerminal,
+      firstSourcePending,
+      firstFailures,
+    ] = firstSource;
+    if (
+      sourceReports.some(
+        ([, loaded, heads, terminal, sourcePending, failures]) =>
+          JSON.stringify(loaded) !== JSON.stringify(firstLoaded) ||
+          JSON.stringify(heads.map(([threadId]) => threadId).sort()) !==
+            JSON.stringify(firstHeads.map(([threadId]) => threadId).sort()) ||
+          terminal !== firstTerminal ||
+          sourcePending !== firstSourcePending ||
+          failures !== firstFailures,
+      )
+    )
+      return incomplete();
+    observedThreads = firstHeads.length;
+    allThreadsTerminal = firstLoaded.length > 0 && firstTerminal;
+    terminalFailures = firstFailures;
+    pendingWork ||= firstSourcePending;
+    const revisions = sourceReports;
+    const signature = JSON.stringify([
+      generation,
+      acknowledgementRevision,
+      mutationRevision,
+      revisions.sort(),
+    ]);
+    if (signature !== codexShutdownPreviousSignature) {
+      codexShutdownPreviousSignature = signature;
+      codexShutdownRevision += 1;
+    }
+    verified = true;
+    return {
+      complete: true,
+      active,
+      allThreadsTerminal,
+      pendingWork,
+      observedThreads,
+      terminalFailures,
+      latestHeads: [...latestHeads].sort().map(([id, head]) => [id, ...head]),
+      revision: `${codexShutdownRendererId}:${codexShutdownRevision}`,
+      ...(reserved ? { handoffToken } : {}),
+    };
+  } catch {
+    return incomplete();
+  } finally {
+    expired = true;
+    clearTimeout(timer);
+    if (reserved && !verified) state.releaseCodexShutdownHandoff(handoffToken);
+  }
+};
 
 const codexNativeUsageLimitScanIsCurrent = (scan) =>
   codexNativeUsageLimitScan === scan &&
@@ -140,6 +482,18 @@ const codexNativeUsageLimitAcknowledgementIsCurrent = (
     age <= codexNativeUsageLimitAcknowledgementGraceMs &&
     codexNativeUsageLimitSourceIsCurrent(acknowledgement.source) &&
     codexNativeUsageLimitActionIsCurrent(threadId, acknowledgement.userAction)
+  );
+};
+
+const codexNativeUsageLimitHasPendingAcknowledgement = (threadId, now) => {
+  const acknowledgement = codexNativeUsageLimitAcknowledgements.get(threadId);
+  return (
+    acknowledgement &&
+    codexNativeUsageLimitAcknowledgementIsCurrent(
+      threadId,
+      acknowledgement,
+      now,
+    )
   );
 };
 
@@ -350,14 +704,7 @@ const codexNativeUsageLimitReadLoaded = async (scan, source) => {
       result.request !== source.request
     )
       throw new Error("Codex loaded-session source changed");
-    const page = codexOwnerRemoteReadPage(
-      result.response,
-      "data",
-      codexNativeUsageLimitPageSize,
-      // Codex Desktop omits nextCursor on terminal loaded-session pages,
-      // including a terminal page that fills the requested limit.
-      { allowMissingCursor: true },
-    );
+    const page = readCodexLoadedThreadPage(result.response);
     for (let row = 0; row < page.length; row += 1) {
       const threadId = codexOwnerRemoteId(
         codexContinuationOwnData(page.values, String(row)),
@@ -367,9 +714,7 @@ const codexNativeUsageLimitReadLoaded = async (scan, source) => {
       seenThreads.add(threadId);
       threads.add(threadId);
     }
-    const nextCursor = codexContinuationPageCursor(result.response, true);
-    if (nextCursor === undefined)
-      throw new Error("Codex loaded-session cursor is unavailable");
+    const { nextCursor } = page;
     if (cursors.has(nextCursor))
       throw new Error("Codex loaded-session cursor repeated");
     cursors.add(nextCursor);
@@ -396,12 +741,20 @@ const codexNativeUsageLimitReadLoaded = async (scan, source) => {
   return { threads, candidateThreads, complete: false };
 };
 
+const codexNativeUsageLimitUntimestampedHead = (thread, previous) =>
+  codexContinuationOwnData(thread, "updatedAt") == null &&
+  (!previous || previous.runningProof === false);
+
 const codexNativeUsageLimitReadPersisted = async (scan, source) => {
   const pagination = codexNativeUsageLimitPaginationFor(
     codexNativeUsageLimitPersistedPagination,
     scan,
     source,
   );
+  // A prior scan may have omitted timestamp-free rows from earlier pages.
+  if (scan.includeColdHeads && pagination.includeColdHeads === false)
+    codexNativeUsageLimitResetPagination(scan, pagination, true);
+  pagination.includeColdHeads = scan.includeColdHeads;
   const resumedFromCursor = pagination.cursor !== null;
   const rereadThreads = new Set();
   // A persisted-list receipt is a snapshot of the page that returned it.
@@ -453,12 +806,19 @@ const codexNativeUsageLimitReadPersisted = async (scan, source) => {
       );
     } catch (error) {
       if (error instanceof CodexContinuationReadUnavailable) {
+        // Reset clears the accumulated map. Only keep rows validated in
+        // this pass, never rows inherited from a previous cursor window.
+        const partialUnloadedThreads = new Map();
+        for (const threadId of rereadThreads) {
+          const listed = unloadedThreads.get(threadId);
+          if (listed) partialUnloadedThreads.set(threadId, listed);
+        }
         codexNativeUsageLimitResetPagination(scan, pagination, true);
         return {
           threads: rereadThreads,
           rereadThreads,
           readStates,
-          unloadedThreads,
+          unloadedThreads: partialUnloadedThreads,
           candidateThreads,
           resumedFromCursor,
           complete: false,
@@ -503,27 +863,6 @@ const codexNativeUsageLimitReadPersisted = async (scan, source) => {
         throw new Error("Codex persisted-session binding is unavailable");
       seenThreads.add(threadId);
       rereadThreads.add(threadId);
-      // The loaded list and saved listing are separate snapshots. Include
-      // timestamped settled rows in the bounded sweep when the former misses
-      // them. Only an exact thread/read and latest turn can confirm a failure.
-      const status = codexContinuationOwnData(
-        codexContinuationOwnData(thread, "status"),
-        "type",
-      );
-      const updatedAt = codexContinuationOwnData(thread, "updatedAt");
-      if (
-        (status === "notLoaded" ||
-          ((status === "idle" || status === "systemError") &&
-            Number.isSafeInteger(updatedAt) &&
-            updatedAt > 0)) &&
-        codexUsageLimitThreadOwnership(thread) !== "excluded"
-      ) {
-        unloadedThreads.set(threadId, {
-          status,
-          updatedAt: Number.isSafeInteger(updatedAt) ? updatedAt : null,
-          pendingState: codexOwnerContinuationPendingState(thread),
-        });
-      }
       const receiptDescriptor = Object.getOwnPropertyDescriptor(
         readStatesValue,
         threadId,
@@ -531,11 +870,44 @@ const codexNativeUsageLimitReadPersisted = async (scan, source) => {
       if (receiptDescriptor && !Object.hasOwn(receiptDescriptor, "value"))
         throw new Error("Codex persisted-session read state is unavailable");
       const receipt = receiptDescriptor?.value;
+      const revision = codexContinuationOwnData(receipt, "revision");
+      const explicitlyRead = codexContinuationReadStateIsExplicitlyRead(
+        receiptDescriptor,
+        receipt,
+      );
+      // A saved row may have no timestamp and no unread anchor after
+      // relaunch. A read receipt guides inspection, not recovery permission.
+      const status = codexContinuationThreadStatusType(
+        codexContinuationOwnData(thread, "status"),
+      );
+      const updatedAt = codexContinuationOwnData(thread, "updatedAt");
+      const previous = codexNativeUsageLimitTurns.get(threadId)?.get(source);
+      const untimestampedColdHead =
+        scan.includeColdHeads &&
+        (!receiptDescriptor || explicitlyRead) &&
+        codexNativeUsageLimitUntimestampedHead(thread, previous);
+      if (
+        (status === "notLoaded" ||
+          ((status === "idle" || status === "systemError") &&
+            (untimestampedColdHead ||
+              (Number.isSafeInteger(updatedAt) && updatedAt > 0)))) &&
+        (untimestampedColdHead && status !== "notLoaded"
+          ? codexUsageLimitThreadOwnership(thread) === "main"
+          : codexUsageLimitThreadOwnership(thread) !== "excluded")
+      ) {
+        unloadedThreads.set(threadId, {
+          status,
+          updatedAt: Number.isSafeInteger(updatedAt) ? updatedAt : null,
+          model: codexContinuationOwnData(thread, "model"),
+          modelProvider: codexContinuationOwnData(thread, "modelProvider"),
+          readRevision: explicitlyRead ? (revision ?? null) : undefined,
+          pendingState: codexOwnerContinuationPendingState(thread),
+        });
+      }
       const anchor = codexContinuationOwnData(receipt, "firstUnread");
       const turnId = codexOwnerRemoteId(
         codexContinuationOwnData(anchor, "turnId"),
       );
-      const revision = codexContinuationOwnData(receipt, "revision");
       if (
         codexContinuationOwnData(anchor, "type") === "turn" &&
         turnId &&
@@ -595,8 +967,10 @@ const codexNativeUsageLimitReadPersisted = async (scan, source) => {
   };
 };
 
-const codexNativeUsageLimitInspectionIsFresh = (scan, inspected) => {
+const codexNativeUsageLimitInspectionIsFresh = (scan, inspected, threadId) => {
   if (!inspected) return false;
+  if (scan.probeIds.has(threadId) && inspected.scanId !== scan.sharedScanId)
+    return false;
   const age = Date.now() - inspected.checkedAtMs;
   // Finish a paginated sweep before spending its budget on expired misses.
   return (
@@ -604,6 +978,83 @@ const codexNativeUsageLimitInspectionIsFresh = (scan, inspected) => {
     (age < codexNativeUsageLimitPendingFreshnessMs ||
       (scan.sharedScanId !== null && inspected.scanId === scan.sharedScanId))
   );
+};
+
+const readCodexNativeUsageLimitInspectionActions = () => {
+  if (
+    !codexContinuationActionDocumentReady ||
+    codexContinuationActionPersistenceIsUncertain()
+  )
+    return null;
+  try {
+    return {
+      persisted: readCodexContinuationActionDocument().actions,
+      local: codexContinuationActionOwnFields(
+        readCodexContinuationLocalActionProjection(true),
+      ),
+    };
+  } catch {
+    return null;
+  }
+};
+
+const codexNativeLoadableRecoveryIsFresh = (readAtMs, now) =>
+  Number.isSafeInteger(readAtMs) &&
+  readAtMs > 0 &&
+  now >= readAtMs &&
+  now - readAtMs <= codexNativeUsageLimitPendingFreshnessMs;
+
+const codexNativeLoadableRecoverySourcesAgree = (known, current) =>
+  known?.length === current.length &&
+  current.every((source) => known.includes(source));
+
+const codexNativeLoadableRecoveryHead = (
+  turn,
+  previous,
+  kind,
+  unloaded,
+  sources,
+) => {
+  const prior = previous?.loadableRecovery;
+  // The receipt binds the clicked turn. Each successful read extends its
+  // verification while the exact binding, user action, and sources agree.
+  const carryReceipt =
+    prior?.kind === kind &&
+    previous.observedAtMs &&
+    previous.turnId === turn.turnId &&
+    previous.model === turn.model &&
+    previous.modelProvider === turn.modelProvider &&
+    previous.unreadRevision === turn.unreadRevision &&
+    previous.source === turn.source &&
+    codexNativeUsageLimitSameAction(previous.userAction, turn.userAction) &&
+    codexNativeLoadableRecoveryIsFresh(
+      previous.verifiedAtMs,
+      turn.verifiedAtMs,
+    ) &&
+    codexNativeLoadableRecoverySourcesAgree(
+      previous.loadableRecoverySources,
+      sources,
+    );
+  const actionAtMs = Math.max(
+    turn.userAction.localAtMs ?? 0,
+    turn.userAction.persistedAtMs ?? 0,
+  );
+  const issueReceipt =
+    unloaded &&
+    turn.verifiedAtMs > actionAtMs &&
+    (!prior || turn.verifiedAtMs > prior.readAtMs);
+  return {
+    ...turn,
+    loadableRecoveryKind: kind,
+    ...(carryReceipt
+      ? {
+          loadableRecovery: prior,
+          loadableRecoverySources: previous.loadableRecoverySources,
+        }
+      : issueReceipt
+        ? { loadableRecovery: { kind, readAtMs: turn.verifiedAtMs } }
+        : {}),
+  };
 };
 
 const codexNativeUsageLimitReadTurn = async (
@@ -616,12 +1067,16 @@ const codexNativeUsageLimitReadTurn = async (
   turnHeads,
   fallbackReadState,
   candidateCarriedFromPersistedScan,
-  persistedThread,
+  listedThread,
+  listedAsLoaded,
   onUnloadedCandidate,
 ) => {
   const userAction = captureCodexOwnerUserActionEvidence(threadId);
   if (!userAction) throw new Error("Codex user-action evidence is unavailable");
-  const metadataReadAtMs = turnHeads ? Date.now() : null;
+  const reportPeerHead = scan.currentThreadHeads && listedAsLoaded;
+  const savedTurnId = scan.savedProbes.get(threadId);
+  const metadataReadAtMs =
+    turnHeads || reportPeerHead || savedTurnId ? Date.now() : null;
   const {
     thread,
     request,
@@ -641,16 +1096,28 @@ const codexNativeUsageLimitReadTurn = async (
     !codexNativeUsageLimitActionIsCurrent(threadId, userAction)
   )
     throw new Error("Codex thread evidence changed while reading metadata");
-  const status = codexContinuationOwnData(
-    codexContinuationOwnData(thread, "status"),
-    "type",
-  );
+  const rawStatus = codexContinuationOwnData(thread, "status");
+  const status = codexContinuationThreadStatusType(rawStatus);
+  const rawStatusType =
+    rawStatus && typeof rawStatus === "object"
+      ? codexContinuationOwnData(rawStatus, "type")
+      : rawStatus;
+  const isPausedStatus = rawStatusType === "paused";
   const readAcknowledgement = () => {
     const acknowledgement = codexNativeUsageLimitAcknowledgements.get(threadId);
     return acknowledgement?.source === source ? acknowledgement : null;
   };
   const ownership = codexUsageLimitThreadOwnership(thread);
   if (ownership !== "main") {
+    if (!listedAsLoaded && listedThread) {
+      source.inspectedIdleHeads.set(threadId, {
+        persistedThread: listedThread,
+        userAction,
+        excluded: ownership === "excluded",
+        checkedAtMs: Date.now(),
+        scanId: scan.sharedScanId,
+      });
+    }
     if (readAcknowledgement())
       codexNativeUsageLimitAcknowledgements.delete(threadId);
     // An exact ownership exclusion also applies to candidates other
@@ -664,6 +1131,14 @@ const codexNativeUsageLimitReadTurn = async (
   if (!["active", "idle", "systemError", "notLoaded"].includes(status))
     throw new Error("Codex thread status is unavailable");
   if (status === "notLoaded") onUnloadedCandidate?.();
+  // A chat can be evicted between listing and reading. The exact read
+  // still permits reporting a saved head, never starting an unloaded turn.
+  const persistedThread =
+    !listedAsLoaded || (scan.includeColdHeads && status === "notLoaded")
+      ? listedThread
+      : undefined;
+  const savedProbe = scan.savedProbes.has(threadId);
+  const canReadSavedHead = Boolean(persistedThread) || savedProbe;
 
   const acknowledgement = readAcknowledgement();
   const priorObservation =
@@ -698,17 +1173,20 @@ const codexNativeUsageLimitReadTurn = async (
       readAcknowledgement,
       turnHeads,
       metadataReadAtMs,
+      reportPeerHead,
       readStateOmitted,
       readStateIsExplicitlyRead,
       fallbackReadState,
       candidateCarriedFromPersistedScan,
-      persistedThread,
+      canReadSavedHead,
+      savedProbe,
+      savedTurnId,
       inspectColdHead,
     });
   const needsProxyHead = hasProxyTicket && status !== "notLoaded";
   const settled = status === "idle" || status === "systemError";
   const needsKnownHead =
-    (settled || (status === "notLoaded" && persistedThread)) &&
+    (settled || (status === "notLoaded" && canReadSavedHead)) &&
     (unreadTurn || previous?.unreadRevision || previous?.observedAtMs);
   if (
     status !== "active" &&
@@ -720,7 +1198,7 @@ const codexNativeUsageLimitReadTurn = async (
     if (hasProxyTicket && status === "notLoaded")
       coldProxyPeers?.set(source, readLatestTurn);
     else idlePeers?.set(source, readLatestTurn);
-    if (!settled && !(status === "notLoaded" && persistedThread)) return null;
+    if (!settled && !(status === "notLoaded" && canReadSavedHead)) return null;
     const updatedAt = codexContinuationOwnData(thread, "updatedAt");
     const knownStop = [
       userAction.localMethod,
@@ -729,7 +1207,11 @@ const codexNativeUsageLimitReadTurn = async (
     const inspectColdHead =
       readStateIsExplicitlyRead ||
       (status === "idle" && knownStop) ||
-      persistedThread ||
+      isPausedStatus ||
+      canReadSavedHead ||
+      (scan.includeColdHeads &&
+        readStateOmitted &&
+        codexNativeUsageLimitUntimestampedHead(thread, previous)) ||
       (Number.isSafeInteger(updatedAt) && updatedAt > 0);
     if (!inspectColdHead) return null;
     const inspected = source.inspectedIdleHeads.get(threadId);
@@ -739,8 +1221,10 @@ const codexNativeUsageLimitReadTurn = async (
       inspected?.status === status &&
       inspected.pendingState === pendingState &&
       inspected.readStateIsExplicitlyRead === readStateIsExplicitlyRead &&
+      inspected.persistedThread?.readRevision === listedThread?.readRevision &&
+      inspected.savedTurnId === savedTurnId &&
       codexNativeUsageLimitSameAction(inspected.userAction, userAction) &&
-      codexNativeUsageLimitInspectionIsFresh(scan, inspected)
+      codexNativeUsageLimitInspectionIsFresh(scan, inspected, threadId)
     )
       return null;
     if (scan.remainingColdHeads === 0) {
@@ -749,15 +1233,19 @@ const codexNativeUsageLimitReadTurn = async (
     }
     scan.remainingColdHeads -= 1;
     idlePeers?.delete(source);
+    coldProxyPeers?.delete(source);
     const result = await readLatestTurn(true);
     if (result && !result.observedAtMs && !result.readFailed) {
+      // Keep the oldest unchecked heads first for the next bounded sample.
+      source.inspectedIdleHeads.delete(threadId);
       source.inspectedIdleHeads.set(threadId, {
         updatedAt,
         status,
         pendingState,
         readStateIsExplicitlyRead,
         userAction,
-        persistedThread,
+        persistedThread: listedThread,
+        savedTurnId,
         checkedAtMs: Date.now(),
         scanId: scan.sharedScanId,
       });
@@ -781,11 +1269,14 @@ const codexNativeUsageLimitReadLatestTurn = async ({
   readAcknowledgement,
   turnHeads,
   metadataReadAtMs,
+  reportPeerHead,
   readStateOmitted,
   readStateIsExplicitlyRead,
   fallbackReadState,
   candidateCarriedFromPersistedScan,
-  persistedThread,
+  canReadSavedHead,
+  savedProbe,
+  savedTurnId,
   inspectColdHead,
 }) => {
   const threadModelField = codexOwnerRemoteOwnData(thread, "model");
@@ -805,7 +1296,7 @@ const codexNativeUsageLimitReadLatestTurn = async ({
     priorObservation &&
     priorObservation.modelProvider !== modelProvider;
   const proxyTurns = turnHeads && scan.proxyTurnsByThread.get(threadId);
-  if (providerChanged && !proxyTurns)
+  if (providerChanged && !proxyTurns && !savedTurnId)
     return {
       ...priorObservation,
       modelProvider,
@@ -849,7 +1340,9 @@ const codexNativeUsageLimitReadLatestTurn = async ({
   const isSettled = status === "idle" || status === "systemError";
   const turn = codexContinuationOwnData(values, "0");
   const turnId = codexOwnerRemoteId(codexContinuationOwnData(turn, "id"));
-  const turnStatus = codexContinuationOwnData(turn, "status");
+  const turnStatus = codexContinuationTurnStatus(
+    codexContinuationOwnData(turn, "status"),
+  );
   const turnModelField = codexOwnerRemoteOwnData(turn, "model");
   const turnModel = codexOwnerRemoteId(turnModelField);
   if (
@@ -902,13 +1395,46 @@ const codexNativeUsageLimitReadLatestTurn = async ({
     modelEvidence.every((value) => value == null || value === model);
   const pendingState = codexOwnerContinuationPendingState(thread);
   const pendingStateIsClear = modelIsConsistent && pendingState === "clear";
+  const activityMatches =
+    (status === "active") === (turnStatus === "inProgress");
+  if (
+    savedTurnId &&
+    activityMatches &&
+    modelIsConsistent &&
+    (turnId !== savedTurnId || turnStatus !== "interrupted")
+  ) {
+    scan.displacedSavedInterruptions.push({
+      source,
+      userAction,
+      threadId,
+      turnId: savedTurnId,
+      readAtMs: metadataReadAtMs,
+    });
+  }
+  if (
+    reportPeerHead &&
+    status !== "notLoaded" &&
+    modelIsConsistent &&
+    activityMatches
+  ) {
+    let heads = scan.currentThreadHeads.get(threadId);
+    if (!heads) {
+      heads = new Map();
+      scan.currentThreadHeads.set(threadId, heads);
+    }
+    heads.set(source, {
+      turnId,
+      userAction,
+      readAtMs: metadataReadAtMs,
+      blocksSameTurn:
+        turnStatus === "inProgress" ||
+        turnStatus === "completed" ||
+        pendingState === "blocked",
+    });
+  }
   // The metadata and head can straddle a state change. Wait for the latest
   // turn to agree with the thread's loaded activity before displacing proof.
-  if (
-    turnHeads &&
-    (status !== "notLoaded" || proxyTurns) &&
-    (status === "active") === (turnStatus === "inProgress")
-  )
+  if (turnHeads && (status !== "notLoaded" || proxyTurns) && activityMatches)
     turnHeads.set(source, {
       unloaded: status === "notLoaded",
       turnId,
@@ -1001,6 +1527,7 @@ const codexNativeUsageLimitReadLatestTurn = async ({
     model,
     modelProvider,
     userAction,
+    savedProbe,
     unreadRevision:
       unreadTurn?.revision ??
       (readStateOmitted &&
@@ -1012,29 +1539,44 @@ const codexNativeUsageLimitReadLatestTurn = async ({
   // A peer without running proof can verify the failure binding or contradict
   // it. Its terminal observation cannot qualify a turn on its own.
   const rejectedTurn = { ...currentTurn, runningProof: false };
+  const observationAtMs = turnHeads ? metadataReadAtMs : Date.now();
   const error = Object.getOwnPropertyDescriptor(turn, "error");
   if (
-    (isSettled || (status === "notLoaded" && persistedThread)) &&
+    (isSettled || (status === "notLoaded" && canReadSavedHead)) &&
     turnStatus === "interrupted" &&
     pendingStateIsClear &&
     (!error || (Object.hasOwn(error, "value") && error.value == null))
   ) {
     // The app can expose Play for a silent interruption, including a user's
     // Stop. Report the stopped head without authorizing a replacement turn.
-    return {
-      ...rejectedTurn,
-      interrupted: true,
-      unreadRevision: undefined,
-      observedAtMs:
-        priorObservation?.turnId === turnId && priorObservation.interrupted
-          ? priorObservation.observedAtMs
-          : metadataReadAtMs,
-      verifiedAtMs: metadataReadAtMs,
-      unloaded: status === "notLoaded",
-    };
+    return codexNativeLoadableRecoveryHead(
+      {
+        ...rejectedTurn,
+        interrupted: true,
+        unreadRevision: undefined,
+        observedAtMs:
+          priorObservation?.turnId === turnId && priorObservation.interrupted
+            ? priorObservation.observedAtMs
+            : observationAtMs,
+        verifiedAtMs: observationAtMs,
+        unloaded: status === "notLoaded",
+      },
+      priorObservation,
+      "interrupted",
+      scan.includeColdHeads && status === "notLoaded",
+      scan.sources,
+    );
   }
   const unreadReceiptUnavailable =
     unreadTurn == null && fallbackReadState == null;
+  // A continued listing cannot attest an earlier unread receipt. An exact
+  // limit first verified without one can be rechecked on its own evidence.
+  const independentLimit =
+    priorObservation?.turnId === turnId &&
+    !priorObservation.unreadRevision &&
+    (priorObservation.coldUsageLimit ||
+      (priorObservation.unloadedFailure &&
+        priorObservation.loadableRecoveryKind === "usageLimit"));
   const dismissed = source.dismissedUnreadTurns.get(threadId);
   if (
     dismissed &&
@@ -1053,7 +1595,7 @@ const codexNativeUsageLimitReadLatestTurn = async ({
   if (
     source.dismissedUnreadTurns.has(threadId) ||
     (unreadReceiptUnavailable &&
-      (candidateCarriedFromPersistedScan ||
+      ((candidateCarriedFromPersistedScan && !independentLimit) ||
         (!readStateOmitted && typeof previous?.unreadRevision === "string") ||
         (readStateOmitted &&
           status !== "notLoaded" &&
@@ -1113,8 +1655,7 @@ const codexNativeUsageLimitReadLatestTurn = async ({
   // usage-limit failure on the latest loaded turn is still exact evidence.
   const eligibleUsageLimitWithoutReceipt =
     ((inspectColdHead && !previous && !scan.proxyTurnsByThread.has(threadId)) ||
-      (priorObservation?.coldUsageLimit &&
-        priorObservation.turnId === turnId) ||
+      independentLimit ||
       (priorObservation?.unloadedFailure &&
         priorObservation.turnId === turnId)) &&
     readStateOmitted &&
@@ -1127,14 +1668,30 @@ const codexNativeUsageLimitReadLatestTurn = async ({
   // An unread receipt binds a turn, but it cannot override pending work on
   // any peer. Keep running proof so the turn can qualify once work settles.
   if (!pendingStateIsClear) return hasRunningProof ? currentTurn : rejectedTurn;
+  const exactUsageLimit =
+    failureKind === "usageLimit" &&
+    model != null &&
+    (unreadTurn == null || unreadTurn.turnId === turnId);
+  const loadableUsageLimit = (observation) =>
+    exactUsageLimit
+      ? codexNativeLoadableRecoveryHead(
+          observation,
+          priorObservation,
+          "usageLimit",
+          scan.includeColdHeads &&
+            status === "notLoaded" &&
+            observation.unloadedFailure === true,
+          scan.sources,
+        )
+      : observation;
   if (status === "notLoaded") {
     // A cold peer can corroborate an exact, settled failure without its own
     // unread receipt. A saved failure can also be reported for opening in Codex.
     const unloadedFailure =
-      persistedThread &&
+      canReadSavedHead &&
       failureKind !== "missing" &&
       codexNativeUsageLimitTurnFollowsUserAction(userAction, turn, turnId);
-    return {
+    return loadableUsageLimit({
       ...(hasRunningProof ? currentTurn : rejectedTurn),
       settledUsageLimit: eligibleUnreadTurn || canCorroborateWithoutReceipt,
       ...(unloadedFailure
@@ -1144,11 +1701,11 @@ const codexNativeUsageLimitReadLatestTurn = async ({
               priorObservation?.unloadedFailure &&
               priorObservation.turnId === turnId
                 ? priorObservation.observedAtMs
-                : metadataReadAtMs,
-            verifiedAtMs: metadataReadAtMs,
+                : observationAtMs,
+            verifiedAtMs: observationAtMs,
           }
         : {}),
-    };
+    });
   }
   const verifiedAtMs = Date.now();
   if (!hasRunningProof) {
@@ -1157,11 +1714,11 @@ const codexNativeUsageLimitReadLatestTurn = async ({
       !eligibleExplicitReadTurn &&
       !eligibleUsageLimitWithoutReceipt
     )
-      return {
+      return loadableUsageLimit({
         ...rejectedTurn,
         settledUsageLimit: canCorroborateWithoutReceipt,
-      };
-    return {
+      });
+    return loadableUsageLimit({
       ...rejectedTurn,
       ...(eligibleUsageLimitWithoutReceipt ? { coldUsageLimit: true } : {}),
       ...(eligibleUnreadTurn ? { unreadRevision: unreadTurn.revision } : {}),
@@ -1173,13 +1730,13 @@ const codexNativeUsageLimitReadLatestTurn = async ({
           ? (priorObservation.observedAtMs ?? verifiedAtMs)
           : verifiedAtMs,
       verifiedAtMs,
-    };
+    });
   }
-  return {
+  return loadableUsageLimit({
     ...currentTurn,
     observedAtMs: previousTurn?.observedAtMs ?? verifiedAtMs,
     verifiedAtMs,
-  };
+  });
 };
 
 const readCodexNativeUsageLimitMarkers = () => {
@@ -1200,7 +1757,10 @@ const codexNativeUsageLimitStoredBindingForThread = (
   let candidate;
   let reportedFailure;
   let conflicting = false;
+  let conflictingLoadableKind = false;
   let unreadable = false;
+  const unsettledTurns = [];
+  let expired = false;
   for (const turn of observations.values()) {
     if (
       turn.unlistedAtMs != null ||
@@ -1217,15 +1777,21 @@ const codexNativeUsageLimitStoredBindingForThread = (
       continue;
     }
     if (!turn.observedAtMs && !turn.settledUsageLimit) {
-      conflicting = true;
+      // An active or otherwise unsettled head is an unready observation. It
+      // cannot authorize recovery by itself. If another renderer has already
+      // proved a failure for this same thread, retain the conflict fence below
+      // so the peer cannot authorize a replacement from a stale view.
+      unsettledTurns.push(turn);
       continue;
     }
     if (
       turn.observedAtMs &&
       (now < turn.verifiedAtMs ||
         now - turn.verifiedAtMs > codexNativeUsageLimitPendingFreshnessMs)
-    )
+    ) {
+      expired = true;
       continue;
+    }
     if (
       reportedFailure &&
       (reportedFailure.turnId !== turn.turnId ||
@@ -1238,6 +1804,11 @@ const codexNativeUsageLimitStoredBindingForThread = (
           reportedFailure.model !== turn.model))
     )
       conflicting = true;
+    if (
+      reportedFailure &&
+      reportedFailure.loadableRecoveryKind !== turn.loadableRecoveryKind
+    )
+      conflictingLoadableKind = true;
     if (
       !reportedFailure ||
       (reportedFailure.model == null && turn.model != null)
@@ -1255,7 +1826,19 @@ const codexNativeUsageLimitStoredBindingForThread = (
     )
       candidate = turn;
   }
-  if (!candidate) return null;
+  if (!candidate) return expired ? { expired: true } : null;
+  if (unsettledTurns.length) {
+    const unsettledMatchesCandidate = unsettledTurns.every(
+      (turn) =>
+        turn.turnId === candidate.turnId &&
+        turn.modelProvider === candidate.modelProvider &&
+        (turn.model == null ||
+          candidate.model == null ||
+          turn.model === candidate.model),
+    );
+    if (unsettledMatchesCandidate) return null;
+    conflicting = true;
+  }
   // A verified disagreement can invalidate this thread even in a partial
   // snapshot. An unreadable peer only defers this renderer's endorsement.
   if (conflicting) return { conflicting: true };
@@ -1265,7 +1848,10 @@ const codexNativeUsageLimitStoredBindingForThread = (
     if (!markers || Object.hasOwn(markers, `${threadId}:${candidate.turnId}`))
       return null;
   }
-  return { candidate };
+  return {
+    candidate,
+    loadablePeersAgree: !conflictingLoadableKind && !expired,
+  };
 };
 
 const codexNativeUsageLimitBindingForThread = (
@@ -1302,37 +1888,119 @@ state.getCodexNativeInterruptedTurnReceipt = (
   return actionAtMs > readAtMs ? null : receipt;
 };
 
-const codexNativeUsageLimitPendingVerification = (
+const readCodexNativeLoadableRecoveryReceipt = (
   threadId,
   turnId,
-  model,
-  observedAtMs,
+  readAtMs,
+  kind,
   client,
+  readBinding,
 ) => {
-  const scan = codexNativeUsageLimitScan;
+  const now = Date.now();
   if (
-    !scan?.pendingSharedThreads?.has(threadId) ||
-    !codexNativeUsageLimitScanIsCurrent(scan)
+    !Number.isSafeInteger(readAtMs) ||
+    readAtMs <= 0 ||
+    codexNativeUsageLimitScan?.invalidatedThreads.has(threadId) ||
+    codexNativeUsageLimitScan?.excludedThreads.has(threadId)
   )
-    return;
-  const candidate = codexNativeUsageLimitStoredBindingForThread(
-    threadId,
-    Date.now(),
-    readCodexNativeUsageLimitMarkers,
-  )?.candidate;
-  // Only use prior evidence to wait for work already in flight. The caller
-  // must check the reconciled observation again before any continuation.
+    return null;
+  if (codexNativeUsageLimitHasPendingAcknowledgement(threadId, now))
+    return null;
+  const binding = readBinding(threadId, now, readCodexNativeUsageLimitMarkers);
+  const candidate = binding?.candidate;
+  const receipt = candidate?.loadableRecovery;
   if (
     !candidate ||
-    candidate.interrupted ||
-    candidate.unloadedFailure ||
+    !binding?.loadablePeersAgree ||
     candidate.turnId !== turnId ||
-    candidate.observedAtMs !== observedAtMs ||
-    (candidate.model !== null && candidate.model !== model) ||
-    (client && candidate.source.client !== client)
+    (client !== undefined && candidate.source.client !== client) ||
+    receipt?.kind !== kind ||
+    !codexNativeLoadableRecoveryIsFresh(candidate.verifiedAtMs, now) ||
+    receipt.readAtMs !== readAtMs ||
+    !codexNativeLoadableRecoverySourcesAgree(
+      candidate.loadableRecoverySources,
+      codexNativeUsageLimitCurrentSources(),
+    )
   )
-    return;
+    return null;
+  const { source, userAction, model, modelProvider, unreadRevision } =
+    candidate;
+  return {
+    threadId,
+    turnId,
+    readAtMs,
+    source,
+    userAction,
+    model,
+    modelProvider,
+    ...(unreadRevision ? { unreadRevision } : {}),
+  };
+};
 
+state.getCodexNativeLoadableRecoveryReceipt = (
+  threadId,
+  turnId,
+  readAtMs,
+  kind,
+  client,
+) =>
+  readCodexNativeLoadableRecoveryReceipt(
+    threadId,
+    turnId,
+    readAtMs,
+    kind,
+    client,
+    codexNativeUsageLimitBindingForThread,
+  );
+
+// A missing receipt alone can also mean a changed or active head. Only a
+// complete, agreeing scan can identify a window that does not own the turn.
+const codexNativeInterruptedPeerCheck = (threadId, turnId, readAtMs) => {
+  const scan = codexNativeUsageLimitScan;
+  const action = readCodexOwnerUserActionEvidence(threadId);
+  if (!scan || !action || codexNativeInterruptedReceipts.has(threadId))
+    return null;
+  return (snapshot) => {
+    if (
+      snapshot?.complete !== true ||
+      scan.superseded ||
+      (codexNativeUsageLimitScan && codexNativeUsageLimitScan !== scan) ||
+      !scan.sources.every(codexNativeUsageLimitSourceIsCurrent) ||
+      scan.invalidatedThreads.has(threadId) ||
+      scan.excludedThreads.has(threadId) ||
+      snapshot.conflictingThreadIds?.includes(threadId) ||
+      codexNativeInterruptedReceipts.has(threadId) ||
+      codexNativeUsageLimitAcknowledgements.has(threadId) ||
+      !codexNativeUsageLimitActionIsCurrent(threadId, action) ||
+      codexContinuationHasNewerUserAction(threadId, readAtMs)
+    )
+      return false;
+    const markers = readCodexNativeUsageLimitMarkers();
+    if (!markers || Object.hasOwn(markers, `${threadId}:${turnId}`))
+      return false;
+    if (!codexNativeUsageLimitTurns.has(threadId))
+      return codexNativeUsageLimitHasCurrentHeadCoverage(scan, threadId);
+    const peer = codexNativeUsageLimitBindingForThread(
+      threadId,
+      Date.now(),
+    )?.candidate;
+    return (
+      peer?.unloaded === true &&
+      peer.interrupted === true &&
+      peer.turnId === turnId
+    );
+  };
+};
+
+const codexNativeUsageLimitPendingThread = (threadId) => {
+  const scan = codexNativeUsageLimitScan;
+  return scan?.pendingSharedThreads?.has(threadId) &&
+    codexNativeUsageLimitScanIsCurrent(scan)
+    ? scan
+    : null;
+};
+
+const waitForCodexNativeUsageLimitThread = (scan, threadId) => {
   const waiters = scan.sharedThreadWaiters;
   const existing = waiters.get(threadId);
   if (existing) return existing.promise;
@@ -1351,6 +2019,76 @@ const codexNativeUsageLimitPendingVerification = (
   );
   waiters.set(threadId, { promise, settle });
   return promise;
+};
+
+const codexNativeLoadableRecoveryPendingVerification = (
+  threadId,
+  turnId,
+  readAtMs,
+  kind,
+  client,
+) => {
+  const scan = codexNativeUsageLimitPendingThread(threadId);
+  if (!scan) return;
+  // The previous binding determines whether waiting can help. Authorizing
+  // either RPC requires a receipt from the reconciled observation.
+  const prior = readCodexNativeLoadableRecoveryReceipt(
+    threadId,
+    turnId,
+    readAtMs,
+    kind,
+    client,
+    codexNativeUsageLimitStoredBindingForThread,
+  );
+  if (!prior) return;
+  return waitForCodexNativeUsageLimitThread(scan, threadId).then((reviewed) => {
+    if (!reviewed) return false;
+    const current = state.getCodexNativeLoadableRecoveryReceipt(
+      threadId,
+      turnId,
+      readAtMs,
+      kind,
+      client,
+    );
+    return (
+      !!current &&
+      current.source === prior.source &&
+      current.model === prior.model &&
+      current.modelProvider === prior.modelProvider &&
+      current.unreadRevision === prior.unreadRevision &&
+      codexNativeUsageLimitSameAction(prior.userAction, current.userAction)
+    );
+  });
+};
+
+const codexNativeUsageLimitPendingVerification = (
+  threadId,
+  turnId,
+  model,
+  observedAtMs,
+  client,
+) => {
+  const scan = codexNativeUsageLimitPendingThread(threadId);
+  if (!scan) return;
+  const candidate = codexNativeUsageLimitStoredBindingForThread(
+    threadId,
+    Date.now(),
+    readCodexNativeUsageLimitMarkers,
+  )?.candidate;
+  // Only use prior evidence to wait for work already in flight. The caller
+  // must check the reconciled observation again before any continuation.
+  if (
+    !candidate ||
+    candidate.interrupted ||
+    candidate.unloadedFailure ||
+    candidate.turnId !== turnId ||
+    candidate.observedAtMs !== observedAtMs ||
+    (candidate.model !== null && candidate.model !== model) ||
+    (client && candidate.source.client !== client)
+  )
+    return;
+
+  return waitForCodexNativeUsageLimitThread(scan, threadId);
 };
 
 const projectCodexNativeUsageLimitCandidate = ({
@@ -1421,6 +2159,46 @@ const codexNativeUsageLimitSameProxyTurn = (left, right) =>
   left.turnId === right.turnId &&
   left.observedAtMs === right.observedAtMs &&
   left.requestModel === right.requestModel;
+
+const codexNativeUsageLimitProjectCurrentHeads = (scan, now) => {
+  const currentThreadHeads = [];
+  for (const [threadId, heads] of scan.currentThreadHeads ?? []) {
+    for (const [source, head] of heads) {
+      const { turnId, readAtMs, blocksSameTurn, userAction } = head;
+      if (
+        now >= readAtMs &&
+        now - readAtMs <= codexNativeUsageLimitPendingFreshnessMs &&
+        codexNativeUsageLimitSourceIsCurrent(source) &&
+        codexNativeUsageLimitActionIsCurrent(threadId, userAction)
+      )
+        currentThreadHeads.push({ threadId, turnId, readAtMs, blocksSameTurn });
+    }
+  }
+  return currentThreadHeads.length ? { currentThreadHeads } : {};
+};
+
+const codexNativeUsageLimitProjectDisplacedSavedInterruptions = (scan, now) => {
+  const receipts = new Map();
+  for (const {
+    source,
+    userAction,
+    threadId,
+    turnId,
+    readAtMs,
+  } of scan.displacedSavedInterruptions) {
+    if (
+      scan.savedProbes.get(threadId) !== turnId ||
+      now < readAtMs ||
+      now - readAtMs > codexNativeUsageLimitPendingFreshnessMs ||
+      (receipts.get(threadId)?.readAtMs ?? 0) >= readAtMs ||
+      !codexNativeUsageLimitSourceIsCurrent(source) ||
+      !codexNativeUsageLimitActionIsCurrent(threadId, userAction)
+    )
+      continue;
+    receipts.set(threadId, { threadId, turnId, readAtMs });
+  }
+  return [...receipts.values()];
+};
 
 const codexNativeUsageLimitUnreadyTurns = (scan, proxyTurnsByThread, now) => {
   const unreadyTurns = [];
@@ -1604,7 +2382,13 @@ const codexNativeUsageLimitProxyEvidence = (
         if (!peersAgree) continue;
         const markers = readMarkers();
         if (markers && !Object.hasOwn(markers, `${threadId}:${proxy.turnId}`))
-          mainChatProxyTurns.push({ ...receipt, model });
+          mainChatProxyTurns.push(
+            projectCodexNativeUsageLimitCandidate({
+              ...receipt,
+              model,
+              modelProvider: first.modelProvider,
+            }),
+          );
       }
     }
   }
@@ -1671,6 +2455,24 @@ const scanCodexNativeUsageLimitCandidates = async (scan) => {
     const freshListings = new Map();
     let allThreadsRead = true;
     let listingReadFailed = false;
+    if (scan.includeColdHeads) {
+      const now = Date.now();
+      // Keep verifying an observed saved chat even after its hint rotates out.
+      for (const [threadId, observations] of codexNativeUsageLimitTurns) {
+        for (const turn of observations.values()) {
+          if (
+            turn.savedProbe &&
+            turn.observedAtMs &&
+            codexNativeUsageLimitSourceIsCurrent(turn.source) &&
+            codexNativeLoadableRecoveryIsFresh(turn.verifiedAtMs, now)
+          ) {
+            if (!scan.savedProbes.has(threadId))
+              scan.savedProbes.set(threadId, turn.turnId);
+            break;
+          }
+        }
+      }
+    }
     for (const source of sources) {
       const loaded = loadedBySource.get(source);
       const persisted = persistedBySource.get(source);
@@ -1697,6 +2499,9 @@ const scanCodexNativeUsageLimitCandidates = async (scan) => {
           persisted: persisted.threads,
         });
       const discovered = new Set(loaded?.threads ?? []);
+      // The saved DB supplies only IDs. A current owned client can read a
+      // chat by ID even when neither paginated listing returns it.
+      for (const threadId of scan.savedProbes.keys()) discovered.add(threadId);
       for (const threadId of loaded?.candidateThreads ?? [])
         discovered.add(threadId);
       // Prioritize exact failures before the bounded sweep of saved chats.
@@ -1730,14 +2535,16 @@ const scanCodexNativeUsageLimitCandidates = async (scan) => {
       // not established that the row is absent.
       if (loaded?.complete && persisted?.complete) {
         for (const threadId of loaded.retiredCandidateThreads ?? []) {
-          if (persisted.threads.has(threadId)) continue;
+          if (persisted.threads.has(threadId) || scan.savedProbes.has(threadId))
+            continue;
           const observations = codexNativeUsageLimitTurns.get(threadId);
           observations?.delete(source);
           if (observations && !observations.size)
             codexNativeUsageLimitTurns.delete(threadId);
         }
         for (const threadId of persisted.retiredCandidateThreads ?? []) {
-          if (loaded.threads.has(threadId)) continue;
+          if (loaded.threads.has(threadId) || scan.savedProbes.has(threadId))
+            continue;
           const observations = codexNativeUsageLimitTurns.get(threadId);
           observations?.delete(source);
           if (observations && !observations.size)
@@ -1814,6 +2621,68 @@ const scanCodexNativeUsageLimitCandidates = async (scan) => {
       }
     }
     const prioritizedThreads = new Set(threadSources.keys());
+    // Saved history only prioritizes a live lookup. Source membership,
+    // ownership and turn evidence still come from the current Codex client.
+    if (scan.includeColdHeads && scan.sharedScanId !== null) {
+      let remaining = codexNativeSilentRecheckLimit;
+      for (const [source, persisted] of persistedBySource) {
+        if (
+          !persisted?.complete ||
+          source.sampledScanId === scan.sharedScanId ||
+          now - source.sampledAtMs < codexNativeSilentRecheckIntervalMs
+        )
+          continue;
+        source.sampledScanId = scan.sharedScanId;
+        source.sampledAtMs = now;
+        for (const [threadId, inspected] of source.inspectedIdleHeads) {
+          if (remaining === 0) break;
+          if (
+            inspected.excluded ||
+            inspected.readFailed ||
+            inspected.scanId === scan.sharedScanId ||
+            now - inspected.checkedAtMs < codexNativeSilentRecheckIntervalMs ||
+            scan.probeIds.has(threadId) ||
+            !persisted.unloadedThreads.has(threadId)
+          )
+            continue;
+          scan.probeIds.add(threadId);
+          remaining -= 1;
+        }
+      }
+      for (const threadId of scan.probeIds) {
+        if (threadSources.has(threadId)) continue;
+        for (const [source, persisted] of persistedBySource) {
+          if (!persisted?.unloadedThreads.has(threadId)) continue;
+          if (
+            source.inspectedIdleHeads.get(threadId)?.scanId ===
+            scan.sharedScanId
+          )
+            continue;
+          threadSources.set(threadId, new Set([source]));
+          break;
+        }
+      }
+    }
+    const cachedExcludedThreads = new Set();
+    let inspectionActions;
+    const inspectedActionIsCurrent = ({ userAction, readFailed }) => {
+      if (readFailed && !userAction) return true;
+      if (!userAction) return false;
+      if (inspectionActions === undefined)
+        inspectionActions = readCodexNativeUsageLimitInspectionActions();
+      if (!inspectionActions) return false;
+      const { threadId } = userAction;
+      const persisted = inspectionActions.persisted[threadId];
+      const local = inspectionActions.local[threadId];
+      return (
+        userAction.localActionId === (local?.actionId ?? null) &&
+        userAction.localMethod === (local?.method ?? null) &&
+        userAction.localAtMs === (local?.atMs ?? null) &&
+        userAction.persistedActionId === (persisted?.actionId ?? null) &&
+        userAction.persistedMethod === (persisted?.method ?? null) &&
+        userAction.persistedAtMs === (persisted?.atMs ?? null)
+      );
+    };
     // Saved rows can have neither a local action nor an unread receipt after
     // relaunch. Sample their latest heads within a separate metadata budget.
     for (const [source, persisted] of persistedBySource) {
@@ -1823,10 +2692,15 @@ const scanCodexNativeUsageLimitCandidates = async (scan) => {
         if (
           inspected?.persistedThread?.status === listed.status &&
           inspected?.persistedThread?.updatedAt === listed.updatedAt &&
+          inspected?.persistedThread?.model === listed.model &&
+          inspected?.persistedThread?.modelProvider === listed.modelProvider &&
+          inspected?.persistedThread?.readRevision === listed.readRevision &&
           inspected?.persistedThread?.pendingState === listed.pendingState &&
-          codexNativeUsageLimitInspectionIsFresh(scan, inspected)
+          codexNativeUsageLimitInspectionIsFresh(scan, inspected, threadId) &&
+          inspectedActionIsCurrent(inspected)
         ) {
           if (inspected.readFailed) allThreadsRead = false;
+          if (inspected.excluded) cachedExcludedThreads.add(threadId);
           continue;
         }
         if (!threadSources.has(threadId))
@@ -1841,6 +2715,9 @@ const scanCodexNativeUsageLimitCandidates = async (scan) => {
         if (persisted?.unloadedThreads.has(threadId)) clients.add(source);
       }
     }
+    for (const threadId of cachedExcludedThreads) {
+      if (!threadSources.has(threadId)) scan.excludedThreads.add(threadId);
+    }
     // A window that already finished this sweep only needs to recheck
     // tracked turns, new membership, and newly available unread receipts.
     const discovered = Array.from(threadSources);
@@ -1850,6 +2727,7 @@ const scanCodexNativeUsageLimitCandidates = async (scan) => {
           const needsRead =
             !previous ||
             previous.size !== clients.size ||
+            scan.savedProbes.has(threadId) ||
             previousScan.invalidatedThreads.has(threadId) ||
             scan.proxyTurnsByThread.has(threadId) ||
             codexNativeUsageLimitTurns.has(threadId) ||
@@ -1934,7 +2812,13 @@ const scanCodexNativeUsageLimitCandidates = async (scan) => {
                 : null;
             const observe = async (source, read) => {
               const turn = await read.catch(() => {
-                allThreadsRead = false;
+                const unlistedProbe =
+                  scan.savedProbes.has(threadId) &&
+                  !loadedBySource.get(source)?.threads.has(threadId) &&
+                  !persistedBySource.get(source)?.threads.has(threadId);
+                // A missing hinted chat can stay unconfirmed independently
+                // of a successful live inventory for the other chats.
+                if (!unlistedProbe) allThreadsRead = false;
                 const persistedThread = persistedBySource
                   .get(source)
                   ?.unloadedThreads?.get(threadId);
@@ -1963,11 +2847,6 @@ const scanCodexNativeUsageLimitCandidates = async (scan) => {
             for (const source of listedSources) {
               const prior = previous?.get(source);
               const persisted = persistedBySource.get(source);
-              const persistedThread = loadedBySource
-                .get(source)
-                ?.threads.has(threadId)
-                ? undefined
-                : persisted?.unloadedThreads.get(threadId);
               const candidateCarriedFromPersistedScan =
                 persisted?.resumedFromCursor === true &&
                 persisted.candidateThreads?.has(threadId) === true &&
@@ -1984,7 +2863,8 @@ const scanCodexNativeUsageLimitCandidates = async (scan) => {
                   turnHeads,
                   persisted?.readStates.get(threadId),
                   candidateCarriedFromPersistedScan,
-                  persistedThread,
+                  persisted?.unloadedThreads.get(threadId),
+                  loadedBySource.get(source)?.threads.has(threadId),
                   prior?.observedAtMs
                     ? () => {
                         previouslyCountedSourceUnloaded = true;
@@ -2056,6 +2936,16 @@ const scanCodexNativeUsageLimitCandidates = async (scan) => {
             }
             // Reconcile a thread's clients together so a faster response
             // cannot briefly publish a conflicting candidate.
+            if (
+              allSourcesListed ||
+              (scan.savedProbes.has(threadId) &&
+                listedSources.size === sources.length)
+            ) {
+              for (const turn of observations.values()) {
+                if (turn.loadableRecovery && !turn.readFailed)
+                  turn.loadableRecoverySources = sources;
+              }
+            }
             if (observations.size)
               codexNativeUsageLimitTurns.set(threadId, observations);
             else codexNativeUsageLimitTurns.delete(threadId);
@@ -2173,11 +3063,17 @@ const codexNativeUsageLimitSameRecheckInputs = (previous, current) =>
   });
 
 const codexNativeUsageLimitProjectScan = (scan, now, readMarkers) => {
+  let expiredHeads = false;
   const candidates = [];
   const interruptedTurns = [];
   const readyInterruptedTurns = [];
   const unloadedFailureTurns = [];
-  const conflictingThreadIds = [];
+  const loadableInterruptedTurns = [];
+  const loadableUsageLimitTurns = [];
+  const conflictingThreadIds = new Set(scan.excludedThreads);
+  const currentSources = scan.includeColdHeads
+    ? codexNativeUsageLimitCurrentSources()
+    : [];
   const threadIds =
     scan.threadSources?.keys() ?? codexNativeUsageLimitTurns.keys();
   for (const threadId of threadIds) {
@@ -2186,54 +3082,90 @@ const codexNativeUsageLimitProjectScan = (scan, now, readMarkers) => {
       now,
       readMarkers,
     );
+    if (binding?.expired) expiredHeads = true;
+    const candidate = binding?.candidate;
     if (
       binding?.conflicting ||
       scan.invalidatedThreads.has(threadId) ||
-      scan.excludedThreads.has(threadId)
-    )
-      conflictingThreadIds.push(threadId);
-    else if (binding?.candidate?.interrupted) {
-      const { turnId, verifiedAtMs } = binding.candidate;
+      scan.excludedThreads.has(threadId) ||
+      (candidate &&
+        codexNativeUsageLimitHasPendingAcknowledgement(threadId, now))
+    ) {
+      codexNativeInterruptedReceipts.delete(threadId);
+      conflictingThreadIds.add(threadId);
+      continue;
+    }
+    if (candidate?.interrupted) {
+      const { turnId, verifiedAtMs } = candidate;
       interruptedTurns.push({ threadId, turnId, readAtMs: verifiedAtMs });
-      if (!binding.candidate.unloadedFailure && !binding.candidate.unloaded) {
+      if (!candidate.unloadedFailure && !candidate.unloaded) {
         const receipt = {
           threadId,
           turnId,
           readAtMs: verifiedAtMs,
           verifiedAtMs,
-          source: binding.candidate.source,
-          userAction: binding.candidate.userAction,
-          model: binding.candidate.model,
-          modelProvider: binding.candidate.modelProvider,
+          source: candidate.source,
+          userAction: candidate.userAction,
+          model: candidate.model,
+          modelProvider: candidate.modelProvider,
         };
         codexNativeInterruptedReceipts.set(threadId, receipt);
         readyInterruptedTurns.push({
           threadId,
           turnId,
           readAtMs: verifiedAtMs,
+          model: candidate.model,
         });
       } else codexNativeInterruptedReceipts.delete(threadId);
-    } else if (binding?.candidate?.unloadedFailure) {
+    } else if (candidate?.unloadedFailure) {
       codexNativeInterruptedReceipts.delete(threadId);
-      const { turnId, verifiedAtMs } = binding.candidate;
+      const { turnId, verifiedAtMs } = candidate;
       unloadedFailureTurns.push({ threadId, turnId, readAtMs: verifiedAtMs });
-    } else if (binding?.candidate) {
+    } else if (candidate) {
       codexNativeInterruptedReceipts.delete(threadId);
-      candidates.push(projectCodexNativeUsageLimitCandidate(binding.candidate));
+      candidates.push(projectCodexNativeUsageLimitCandidate(candidate));
     } else codexNativeInterruptedReceipts.delete(threadId);
+    const receipt = candidate?.loadableRecovery;
+    if (
+      scan.includeColdHeads &&
+      (candidate?.unloaded || candidate?.unloadedFailure) &&
+      binding.loadablePeersAgree &&
+      receipt &&
+      codexNativeLoadableRecoveryIsFresh(candidate.verifiedAtMs, now) &&
+      codexNativeLoadableRecoverySourcesAgree(
+        candidate.loadableRecoverySources,
+        currentSources,
+      )
+    ) {
+      const head = {
+        threadId,
+        turnId: candidate.turnId,
+        readAtMs: receipt.readAtMs,
+        verifiedAtMs: candidate.verifiedAtMs,
+        model: candidate.model,
+      };
+      if (receipt.kind === "interrupted") loadableInterruptedTurns.push(head);
+      else loadableUsageLimitTurns.push(head);
+    }
   }
   return {
+    expiredHeads,
     candidates,
     interruptedTurns,
     readyInterruptedTurns,
     unloadedFailureTurns,
-    conflictingThreadIds,
+    loadableInterruptedTurns,
+    loadableUsageLimitTurns,
+    conflictingThreadIds: [...conflictingThreadIds],
   };
 };
 
 state.collectCodexNativeUsageLimitCandidates = async (
   proxyTurns = [],
   sharedScanId = codexNativeUsageLimitSharedScanId,
+  includeColdHeads = false,
+  includePeerHeads = false,
+  savedProbeHeads = [],
 ) => {
   if (
     codexNativeUsageLimitScan &&
@@ -2251,6 +3183,22 @@ state.collectCodexNativeUsageLimitCandidates = async (
     if (codexNativeUsageLimitScan) {
       codexNativeUsageLimitScan.superseded = true;
       codexNativeUsageLimitScan = null;
+    }
+  }
+  const savedProbes = new Map();
+  if (
+    includeColdHeads &&
+    sharedScanId !== null &&
+    Array.isArray(savedProbeHeads)
+  ) {
+    for (const head of savedProbeHeads.slice(0, codexNativeSavedProbeLimit)) {
+      const threadId = codexOwnerRemoteId(
+        codexContinuationOwnData(head, "threadId"),
+      );
+      const turnId = codexOwnerRemoteId(
+        codexContinuationOwnData(head, "turnId"),
+      );
+      if (threadId && turnId) savedProbes.set(threadId, turnId);
     }
   }
   const proxyTurnsByThread = new Map();
@@ -2291,12 +3239,15 @@ state.collectCodexNativeUsageLimitCandidates = async (
     const now = Date.now();
     const age = now - previousScan?.reportedCompleteAtMs;
     const canReuse =
+      (!includeColdHeads || previousScan?.includeColdHeads) &&
+      (!includePeerHeads || previousScan?.currentThreadHeads) &&
       sources.length === previousScan?.sources.length &&
       sources.every((source) => previousScan.sources.includes(source)) &&
       age >= 0 &&
       age <= codexNativeUsageLimitPendingFreshnessMs;
     if (
       canReuse &&
+      savedProbes.size === 0 &&
       !codexNativeUsageLimitTurns.size &&
       !codexNativeUsageLimitAcknowledgements.size &&
       !previousScan.invalidatedThreads.size
@@ -2314,6 +3265,9 @@ state.collectCodexNativeUsageLimitCandidates = async (
         return {
           candidates: [],
           complete: true,
+          ...(includePeerHeads
+            ? codexNativeUsageLimitProjectCurrentHeads(previousScan, now)
+            : {}),
           ...(previousScan.excludedThreads.size
             ? { conflictingThreadIds: [...previousScan.excludedThreads] }
             : {}),
@@ -2325,6 +3279,7 @@ state.collectCodexNativeUsageLimitCandidates = async (
       : null;
     if (
       canReuse &&
+      savedProbes.size === 0 &&
       previousScan.recheckedCandidates &&
       !previousScan.unreadyHeads.size &&
       codexNativeUsageLimitSameRecheckInputs(
@@ -2335,6 +3290,7 @@ state.collectCodexNativeUsageLimitCandidates = async (
       // Let the peer finish this sweep after one fresh head recheck. Reuse
       // only while the same exact candidates still pass their proof checks.
       const {
+        expiredHeads,
         candidates,
         interruptedTurns,
         readyInterruptedTurns,
@@ -2342,6 +3298,7 @@ state.collectCodexNativeUsageLimitCandidates = async (
         conflictingThreadIds,
       } = codexNativeUsageLimitProjectScan(previousScan, now, readMarkers);
       if (
+        !expiredHeads &&
         !interruptedTurns.length &&
         !unloadedFailureTurns.length &&
         candidates.length === previousScan.recheckedCandidates.length &&
@@ -2367,6 +3324,9 @@ state.collectCodexNativeUsageLimitCandidates = async (
         return {
           candidates,
           complete: true,
+          ...(includePeerHeads
+            ? codexNativeUsageLimitProjectCurrentHeads(previousScan, now)
+            : {}),
           ...(conflictingThreadIds.length ? { conflictingThreadIds } : {}),
           ...(readyInterruptedTurns.length ? { readyInterruptedTurns } : {}),
           ...(staleProxyTurns.length ? { staleProxyTurns } : {}),
@@ -2381,6 +3341,9 @@ state.collectCodexNativeUsageLimitCandidates = async (
       sources,
       generation: state.runtimeGeneration,
       sharedScanId,
+      includeColdHeads: includeColdHeads === true,
+      savedProbes: new Map(),
+      probeIds: new Set(),
       threadSources: null,
       previousScan: canReuse ? previousScan : null,
       recheckInputs,
@@ -2390,12 +3353,21 @@ state.collectCodexNativeUsageLimitCandidates = async (
       proxyTurnsByThread,
       proxyHeads: new Map(),
       unreadyHeads: new Map(),
+      currentThreadHeads: includePeerHeads === true ? new Map() : null,
       remainingColdHeads: codexNativeUsageLimitColdHeadBudget,
       remainingUnloadedReads: codexNativeUsageLimitColdHeadBudget,
       deferredColdHeads: false,
+      displacedSavedInterruptions: [],
     };
   }
   const scan = codexNativeUsageLimitScan;
+  // A saved sweep may advance while the native listing is still paginating.
+  // Merge its next bounded hint window into the same scan before the worker
+  // starts so an omitted chat does not wait for another native generation.
+  for (const [threadId, turnId] of savedProbes) {
+    scan.savedProbes.set(threadId, turnId);
+    scan.probeIds.add(threadId);
+  }
   // A proxy failure can be recorded after a native scan has started. Add
   // newly observed threads to the in-flight scan so they receive a head read.
   // Keep an already-sampled thread's original proxy binding until the next
@@ -2428,21 +3400,26 @@ state.collectCodexNativeUsageLimitCandidates = async (
     // the next pass. Preserve independently confirmed candidates in the meantime.
     const sameSources =
       codexNativeUsageLimitCurrentSources().length === scan.sources.length;
-    const complete = completed === true && sameSources;
     const now = Date.now();
-    if (completed !== null && codexNativeUsageLimitScan === scan) {
-      if (complete && sharedScanId !== null) scan.reportedCompleteAtMs = now;
-      else codexNativeUsageLimitScan = null;
-    }
     // Keep recent evidence while the scan is pending. The next complete scan
     // replaces it, and continuation re-reads the exact turn before sending.
     const {
+      expiredHeads,
       candidates,
       interruptedTurns,
       readyInterruptedTurns,
       unloadedFailureTurns,
+      loadableInterruptedTurns,
+      loadableUsageLimitTurns,
       conflictingThreadIds,
     } = codexNativeUsageLimitProjectScan(scan, now, readMarkers);
+    // A slow enumeration can finish after an early head has expired. Finish
+    // the pass, but never cache that omission as a complete inventory.
+    const complete = completed === true && sameSources && !expiredHeads;
+    if (completed !== null && codexNativeUsageLimitScan === scan) {
+      if (complete && sharedScanId !== null) scan.reportedCompleteAtMs = now;
+      else codexNativeUsageLimitScan = null;
+    }
     if (
       complete &&
       candidates.length &&
@@ -2460,7 +3437,10 @@ state.collectCodexNativeUsageLimitCandidates = async (
       sameSources &&
       !complete &&
       !scan.listingReadFailed &&
-      (completed === null || scan.moreListingPages || scan.deferredColdHeads);
+      (completed === null ||
+        scan.moreListingPages ||
+        scan.deferredColdHeads ||
+        (completed === true && expiredHeads));
     const {
       staleProxyTurns = [],
       completedProxyTurns = [],
@@ -2479,20 +3459,31 @@ state.collectCodexNativeUsageLimitCandidates = async (
     const unreadyTurns = sameSources
       ? codexNativeUsageLimitUnreadyTurns(scan, proxyTurnsByThread, now)
       : [];
+    const displacedSavedInterruptions = sameSources
+      ? codexNativeUsageLimitProjectDisplacedSavedInterruptions(scan, now)
+      : [];
     return {
       candidates,
       complete,
+      ...(sameSources && includePeerHeads
+        ? codexNativeUsageLimitProjectCurrentHeads(scan, now)
+        : {}),
       ...(scanInProgress ? { scanInProgress: true } : {}),
       ...(conflictingThreadIds.length ? { conflictingThreadIds } : {}),
       ...(interruptedTurns.length ? { interruptedTurns } : {}),
       ...(readyInterruptedTurns.length ? { readyInterruptedTurns } : {}),
       ...(unloadedFailureTurns.length ? { unloadedFailureTurns } : {}),
+      ...(loadableInterruptedTurns.length ? { loadableInterruptedTurns } : {}),
+      ...(loadableUsageLimitTurns.length ? { loadableUsageLimitTurns } : {}),
       ...(staleProxyTurns.length ? { staleProxyTurns } : {}),
       ...(completedProxyTurns.length ? { completedProxyTurns } : {}),
       ...(blockedProxyTurns.length ? { blockedProxyTurns } : {}),
       ...(unlistedProxyTurns.length ? { unlistedProxyTurns } : {}),
       ...(mainChatProxyTurns.length ? { mainChatProxyTurns } : {}),
       ...(unreadyTurns.length ? { unreadyTurns } : {}),
+      ...(displacedSavedInterruptions.length
+        ? { displacedSavedInterruptions }
+        : {}),
     };
   } finally {
     clearTimeout(timer);

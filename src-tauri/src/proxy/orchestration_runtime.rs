@@ -318,9 +318,7 @@ impl From<ProxyError> for ProfileFailure {
     fn from(error: ProxyError) -> Self {
         let allow_direct = match &error {
             // These errors prove this role was not dispatched.
-            ProxyError::NoAvailableProvider
-            | ProxyError::AllProvidersCircuitOpen
-            | ProxyError::AdmissionQueueTimeout { .. } => true,
+            ProxyError::NoAvailableProvider | ProxyError::AllProvidersCircuitOpen => true,
             ProxyError::UpstreamError {
                 status,
                 body: Some(body),
@@ -1560,6 +1558,17 @@ fn responses_tool_sse(value: &Value) -> Result<Bytes, ProxyError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn local_queue_timeout_cannot_fall_back_to_another_dispatch() {
+        let failure =
+            super::ProfileFailure::from(crate::proxy::error::ProxyError::AdmissionQueueTimeout {
+                provider_id: "fixture".into(),
+                max_in_flight: 2,
+                waited_ms: 30000,
+            });
+        assert!(!failure.allow_direct);
+    }
+
     use super::*;
 
     #[test]

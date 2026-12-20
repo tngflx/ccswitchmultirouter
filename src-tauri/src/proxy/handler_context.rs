@@ -8,6 +8,7 @@ use crate::proxy::{
     cockpit_effort::CodexEffortTelemetry,
     extract_session_id,
     forwarder::RequestForwarder,
+    providers::codex_chat_history::history_scope_for_request,
     server::ProxyState,
     types::{AppProxyConfig, CopilotOptimizerConfig, OptimizerConfig, RectifierConfig},
     ProxyError,
@@ -70,6 +71,11 @@ pub struct RequestContext {
     pub session_id: String,
     /// Session ID 是否由客户端提供。生成的 UUID 不能作为上游缓存 key，否则每个请求都会换 key。
     pub session_client_provided: bool,
+    /// Namespace for Responses-to-Chat history. Marked children only receive
+    /// a namespace when their own thread identity is present and consistent.
+    pub codex_history_scope: Option<String>,
+    /// Admission outcome observer retained through response stream processing.
+    pub(crate) codex_admission: Option<Arc<crate::proxy::forwarder::CodexAdmissionRetryHandle>>,
     /// Stable per-request correlation id shared by request health and response usage.
     pub request_health_trace: String,
     codex_effort: Option<CodexEffortSlot>,
@@ -147,6 +153,9 @@ impl RequestContext {
         // 提取 Session ID
         let session_result = extract_session_id(headers, body, app_type_str);
         let session_id = session_result.session_id.clone();
+        let codex_history_scope = (app_type_str == "codex")
+            .then(|| history_scope_for_request(headers, body, &session_id))
+            .flatten();
 
         log::debug!(
             "[{}] Session ID: {} (from {:?}, client_provided: {})",
@@ -203,6 +212,8 @@ impl RequestContext {
             app_type,
             session_id,
             session_client_provided: session_result.client_provided,
+            codex_history_scope,
+            codex_admission: None,
             request_health_trace: uuid::Uuid::new_v4().to_string(),
             codex_effort,
             preserve_codex_client_originator,
@@ -244,6 +255,9 @@ impl RequestContext {
             .to_string();
         let session_result = extract_session_id(headers, body, app_type_str);
         let session_id = session_result.session_id.clone();
+        let codex_history_scope = (app_type_str == "codex")
+            .then(|| history_scope_for_request(headers, body, &session_id))
+            .flatten();
         let current_provider_id = current_provider_id_for_context(&app_type, &provider);
 
         log::debug!(
@@ -268,6 +282,8 @@ impl RequestContext {
             app_type,
             session_id,
             session_client_provided: session_result.client_provided,
+            codex_history_scope,
+            codex_admission: None,
             request_health_trace: uuid::Uuid::new_v4().to_string(),
             codex_effort,
             preserve_codex_client_originator: false,

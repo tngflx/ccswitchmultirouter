@@ -562,6 +562,37 @@ fn copied_root_idle_parent_imports_only_live_last_or_total_delta() -> Result<(),
 
 #[test]
 #[serial_test::serial]
+fn copied_root_requires_matching_compressed_parent_history() -> Result<(), AppError> {
+    clear_codex_replay_caches();
+    let dir = tempdir().unwrap();
+    let parent = rollout(dir.path(), PARENT).with_extension("jsonl.zst");
+    let child = rollout(dir.path(), CHILD);
+    let mut history = parent_history(false);
+    write_child_records(&child, &complete_child(&history, false));
+    let write_compressed_parent = |records: &[Value]| {
+        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        for record in records {
+            writeln!(encoder, "{record}").unwrap();
+        }
+        fs::write(&parent, encoder.finish().unwrap()).unwrap();
+    };
+    write_compressed_parent(&history);
+    let db = Database::memory()?;
+    let result = sync(&db, &child, &parent)?;
+    assert!(!result.deferred);
+    assert_eq!(result.imported, 1);
+    assert_eq!(rows(&db)?, vec![expected_live(2, 60)]);
+
+    history[3] = token(120, None, "2026-07-10T03:00:03Z");
+    number_records(&mut history);
+    write_compressed_parent(&history);
+    let fresh_db = Database::memory()?;
+    let result = sync(&fresh_db, &child, &parent)?;
+    assert_unverified(&fresh_db, &child, &result)
+}
+
+#[test]
+#[serial_test::serial]
 fn copied_root_live_old_signature_after_new_owned_turn_is_not_replay() -> Result<(), AppError> {
     clear_codex_replay_caches();
     let dir = tempdir().unwrap();

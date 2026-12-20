@@ -1,13 +1,5 @@
 import { useEffect, useState } from "react";
-import { ChevronDown, RadioTower } from "lucide-react";
-import { useTranslation } from "react-i18next";
 import { RequestHealthPanel } from "@/components/settings/RequestHealthPanel";
-import { Button } from "@/components/ui/button";
-import {
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
-} from "@/components/ui/collapsible";
 import { useRequestHealthDiagnostics } from "@/hooks/useRequestHealthDiagnostics";
 import { StreamRetryActivityPanel } from "@/components/codex/StreamRetryActivityPanel";
 import {
@@ -28,21 +20,26 @@ export function CockpitDashboardPage({
   initialSection?: CockpitDashboardSection;
   onOpenRecoverySettings?: () => void;
 }) {
-  const { t } = useTranslation();
   const { snapshot, isRefreshing, error, refresh } =
     useRequestHealthDiagnostics(true);
   const agentActivity = useCodexAgentActivity();
   const refreshAgentActivity = () => {
     void agentActivity.refetch({ cancelRefetch: false });
   };
-  const [retryActivityOpen, setRetryActivityOpen] = useState(
-    initialSection === "retryActivity",
-  );
   const [watchdogRefreshVersion, setWatchdogRefreshVersion] = useState(0);
   const [watchdogLoading, setWatchdogLoading] = useState(false);
 
   useEffect(() => {
-    setRetryActivityOpen(initialSection === "retryActivity");
+    if (initialSection !== "retryActivity") return;
+    const section = document.querySelector(
+      '[data-cockpit-section="retryActivity"]',
+    );
+    let ancestor = section?.parentElement;
+    while (ancestor) {
+      if (ancestor instanceof HTMLDetailsElement) ancestor.open = true;
+      ancestor = ancestor.parentElement;
+    }
+    section?.scrollIntoView({ block: "start" });
   }, [initialSection]);
 
   return (
@@ -60,9 +57,11 @@ export function CockpitDashboardPage({
           onRefreshCleanup={refreshAgentActivity}
         />
       }
-      codexAgentActivity={
-        <CodexSubAgentActivityCard activity={agentActivity} />
-      }
+      codexAgentActivity={(overview, drilldowns) => (
+        <CodexSubAgentActivityCard activity={agentActivity} overview={overview}>
+          {drilldowns}
+        </CodexSubAgentActivityCard>
+      )}
       codexGuidelineSignals={
         <CodexGuidelineSignalsCard activity={agentActivity} />
       }
@@ -79,30 +78,9 @@ export function CockpitDashboardPage({
         onLoadingChange: setWatchdogLoading,
       }}
       retryActivity={
-        <Collapsible
-          open={retryActivityOpen}
-          onOpenChange={setRetryActivityOpen}
-          className="space-y-3"
-        >
-          <CollapsibleTrigger asChild>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="group gap-2"
-            >
-              <RadioTower className="h-4 w-4" aria-hidden="true" />
-              {t("streamRetry.activity.tabDescription")}
-              <ChevronDown
-                aria-hidden="true"
-                className="h-4 w-4 transition-transform group-data-[state=open]:rotate-180"
-              />
-            </Button>
-          </CollapsibleTrigger>
-          <CollapsibleContent>
-            <StreamRetryActivityPanel />
-          </CollapsibleContent>
-        </Collapsible>
+        <div data-cockpit-section="retryActivity" className="space-y-3">
+          <StreamRetryActivityPanel />
+        </div>
       }
     />
   );

@@ -723,15 +723,13 @@ pub fn resolve_subagent_reasoning_capability(
         }
     }
 
-    let selectable_set = provider_effort_set.iter().copied().collect::<HashSet<_>>();
-    let codex_selectable_efforts: Vec<_> = CodexReasoningEffort::ORDERED
-        .into_iter()
+    let mut codex_selectable_efforts: Vec<_> = provider_accepted_efforts
+        .iter()
+        .copied()
         // P2：none 先按 disable capability 处理，不作为普通正向 effort 暴露给
         // Codex 选择（UI/spawn_agent 的可选档位不含 none；关闭走 disable 路径）。
         .filter(|effort| *effort != CodexReasoningEffort::None)
-        .filter(|effort| selectable_set.contains(effort))
         .collect();
-    let mut codex_selectable_efforts = codex_selectable_efforts;
     if let Some(ultra) = capability
         .codex_ultra_orchestration
         .as_ref()
@@ -829,6 +827,10 @@ fn nearest_supported_effort(
     let target_rank = rank(effort)?;
     let mut best: Option<(usize, bool, CodexReasoningEffort)> = None;
     for candidate in supported {
+        // Only an explicit mapping may turn a positive request into a disable signal.
+        if *candidate == CodexReasoningEffort::None {
+            continue;
+        }
         let candidate_rank = rank(*candidate)?;
         let (distance, at_or_above) = if candidate_rank >= target_rank {
             (candidate_rank - target_rank, true)
@@ -2641,6 +2643,31 @@ mod tests {
             resolved.effort_map.get(&CodexReasoningEffort::Low),
             Some(&CodexReasoningEffort::Low),
             "native identity mappings are untouched"
+        );
+    }
+
+    #[test]
+    fn resolution_never_infers_disable_for_a_positive_effort() {
+        use CodexReasoningEffort as Effort;
+
+        let capability: CodexModelReasoningCapability = serde_json::from_value(json!({
+            "supported": true,
+            "supportedEfforts": ["none", "medium", "high"],
+            "disableAllowed": true,
+            "upstream": {
+                "format": "string",
+                "parameter": "reasoning_effort",
+                "effortMap": {"medium": "medium", "high": "high", "low": "none"}
+            }
+        }))
+        .expect("graded capability with an explicit disable mapping");
+        let resolved = resolve_subagent_reasoning_capability(Some(&capability));
+        assert_eq!(resolved.effort_map[&Effort::Minimal], Effort::Medium);
+        assert_eq!(resolved.effort_map[&Effort::None], Effort::None);
+        assert_eq!(resolved.effort_map[&Effort::Low], Effort::None);
+        assert_eq!(
+            resolved.codex_selectable_efforts,
+            efforts(&["medium", "high"])
         );
     }
 

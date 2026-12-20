@@ -5,6 +5,7 @@ use super::parser::TokenUsage;
 use crate::database::{Database, PRICING_SOURCE_REQUEST, PRICING_SOURCE_RESPONSE};
 use crate::error::AppError;
 use crate::proxy::cockpit_effort::CodexEffortTelemetry;
+use crate::proxy::request_health::failure::FailureDiagnostic;
 use crate::services::sql_helpers::{INPUT_TOKEN_SEMANTICS_FRESH, INPUT_TOKEN_SEMANTICS_TOTAL};
 use crate::services::usage_stats::{find_model_pricing_row, is_placeholder_pricing_model};
 use once_cell::sync::Lazy;
@@ -152,6 +153,7 @@ pub struct RequestLog {
     pub duration_ms: Option<u64>,
     pub status_code: u16,
     pub error_message: Option<String>,
+    pub(in crate::proxy) failure: Option<FailureDiagnostic>,
     pub session_id: Option<String>,
     /// 供应商类型 (claude, claude_auth, codex, gemini, gemini_cli, openrouter)
     pub provider_type: Option<String>,
@@ -272,6 +274,7 @@ impl<'a> UsageLogger<'a> {
             .error_message
             .as_deref()
             .map(|message| crate::proxy::codex_error_capture::redact(message, 4000));
+        let failure = log.failure.as_ref();
         let sql = format!(
             "{insert_verb} INTO proxy_request_logs (
                 request_id, provider_id, app_type, model, request_model, pricing_model,
@@ -280,8 +283,8 @@ impl<'a> UsageLogger<'a> {
                 input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd,
                 latency_ms, first_token_ms, duration_ms, status_code, error_message, session_id,
                 provider_type, is_streaming, cost_multiplier, created_at, codex_effort_telemetry,
-                usage_unavailable
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)"
+                usage_unavailable, failure_source, failure_code, upstream_status, request_health_trace
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32)"
         );
         let affected_rows = conn
             .execute(
@@ -315,6 +318,10 @@ impl<'a> UsageLogger<'a> {
                     created_at,
                     codex_effort,
                     log.usage_unavailable,
+                    failure.map(|failure| failure.cause.source.as_str()),
+                    failure.and_then(|failure| failure.cause.code.map(|code| code.as_str())),
+                    failure.and_then(|failure| failure.upstream_status),
+                    failure.and_then(|failure| failure.trace_id.map(|id| id.to_string())),
                 ],
             )
             .map_err(|e| AppError::Database(format!("记录请求日志失败: {e}")))?;
@@ -472,6 +479,7 @@ impl<'a> UsageLogger<'a> {
             duration_ms: None,
             status_code,
             error_message: Some(error_message),
+            failure: None,
             session_id: None,
             provider_type: None,
             is_streaming: false,
@@ -485,7 +493,7 @@ impl<'a> UsageLogger<'a> {
     ///
     /// 相比 log_error，这个方法接受更多参数以提供完整的请求上下文
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn log_error_with_context_and_effort(
+    pub(in crate::proxy) fn log_error_with_context_and_effort(
         &self,
         request_id: String,
         provider_id: String,
@@ -498,6 +506,7 @@ impl<'a> UsageLogger<'a> {
         session_id: Option<String>,
         provider_type: Option<String>,
         codex_effort: Option<CodexEffortTelemetry>,
+        failure: FailureDiagnostic,
     ) -> Result<(), AppError> {
         let request_model = model.clone();
         let log = RequestLog {
@@ -520,6 +529,7 @@ impl<'a> UsageLogger<'a> {
             duration_ms: None,
             status_code,
             error_message: Some(error_message),
+            failure: Some(failure),
             session_id,
             provider_type,
             is_streaming,
@@ -640,7 +650,7 @@ impl<'a> UsageLogger<'a> {
 
     /// 计算并记录请求
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn log_with_calculation_and_effort(
+    pub(in crate::proxy) fn log_with_calculation_and_effort(
         &self,
         request_id: String,
         provider_id: String,
@@ -660,6 +670,7 @@ impl<'a> UsageLogger<'a> {
         error_message: Option<String>,
         mut codex_effort: Option<CodexEffortTelemetry>,
         usage_unavailable: bool,
+        failure: Option<FailureDiagnostic>,
     ) -> Result<(), AppError> {
         let pricing = if usage_unavailable {
             None
@@ -707,6 +718,7 @@ impl<'a> UsageLogger<'a> {
             duration_ms,
             status_code,
             error_message,
+            failure,
             session_id,
             provider_type,
             is_streaming,
@@ -745,6 +757,7 @@ mod tests {
             duration_ms: Some(8),
             status_code: 200,
             error_message: None,
+            failure: None,
             session_id: None,
             provider_type: Some("codex".to_string()),
             is_streaming: true,
@@ -797,6 +810,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )?;
 
         // 验证记录已插入
@@ -997,6 +1011,7 @@ mod tests {
                 ..Default::default()
             }),
             true,
+            None,
         )?;
 
         let conn = crate::database::lock_conn!(db.conn);
@@ -1221,6 +1236,7 @@ mod tests {
             duration_ms: None,
             status_code: 200,
             error_message: None,
+            failure: None,
             session_id: None,
             provider_type: Some("grokbuild".to_string()),
             is_streaming: false,

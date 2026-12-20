@@ -39,11 +39,33 @@ pub fn actionable_upstream_error_message(status: u16, body: Option<&str>) -> Opt
     if let Some(message) = upstream_html_error_message(status, body) {
         return Some(message);
     }
-    if status != 403 {
+    if !matches!(status, 400 | 403) {
         return None;
     }
 
-    let normalized = body?.to_ascii_lowercase();
+    let body = body?;
+    if status == 400 {
+        let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
+        let message = match parsed.as_ref() {
+            Some(value) => value
+                .pointer("/error/message")
+                .or_else(|| value.get("message"))
+                .and_then(serde_json::Value::as_str)?,
+            None => body,
+        };
+        let normalized = message.to_ascii_lowercase();
+        if !normalized.contains("requires responses for tool calls")
+            || !normalized.contains("this account only supports chat completions")
+        {
+            return None;
+        }
+        let original = super::codex_error_capture::redact(message, 1000);
+        return Some(format!(
+            "Upstream HTTP 400: the provider reports an account capability mismatch. This model requires Responses for tool calls, but the selected upstream account only supports Chat Completions. Ask the provider to enable Responses tool calls for this account/model, or select an account/model that supports them. Retrying or changing the local proxy protocol cannot grant the missing account capability. Original upstream message (redacted): {original}"
+        ));
+    }
+
+    let normalized = body.to_ascii_lowercase();
     let is_zen_free_tier_rejection = normalized.contains("opencode")
         && normalized.contains("free tier")
         && normalized.contains("only be used")
@@ -68,7 +90,7 @@ pub fn map_proxy_error_to_status(error: &ProxyError) -> u16 {
     match error {
         // 服务状态错误：与 IntoResponse 保持一致
         ProxyError::AlreadyRunning => 409,
-        ProxyError::NotRunning => 503,
+        ProxyError::NotRunning | ProxyError::ShutdownInProgress => 503,
 
         // 上游错误：使用实际状态码
         ProxyError::UpstreamError { status, .. } => *status,
@@ -199,7 +221,7 @@ mod tests {
             waited_ms: 30_000,
         };
         assert_eq!(map_proxy_error_to_status(&error), 429);
-        assert_eq!(error.retry_after_secs(), Some(1));
+        assert_eq!(error.retry_after_secs(), Some(15));
     }
 
     #[test]
@@ -250,7 +272,7 @@ mod tests {
 
     #[test]
     fn upstream_html_error_message_omits_markup_and_names_the_upstream_gateway() {
-        for status in [403, 502, 520, 524] {
+        for status in [400, 403, 502, 520, 524] {
             let message = get_error_message(&ProxyError::UpstreamError {
                 status,
                 body: Some(
@@ -302,5 +324,76 @@ mod tests {
 
         assert!(message.contains("上游错误 (429)"));
         assert!(message.contains(body));
+    }
+
+    #[test]
+    fn responses_tool_account_rejection_has_upstream_capability_guidance() {
+        let original = "gpt-6.2-sol requires Responses for tool calls; this account only supports Chat Completions";
+        for body in [
+            original.to_string(),
+            serde_json::json!({"error": {"type": "invalid_request_error", "message": original}})
+                .to_string(),
+            serde_json::json!({"message": original.to_uppercase()}).to_string(),
+        ] {
+            let error = ProxyError::UpstreamError {
+                status: 400,
+                body: Some(body),
+            };
+            let message = get_error_message(&error);
+            assert!(message.contains("Upstream HTTP 400"), "{message}");
+            assert!(message.contains("account capability mismatch"), "{message}");
+            assert!(message.contains("Ask the provider to enable"), "{message}");
+            assert!(message.contains("select an account/model"), "{message}");
+            assert!(message.contains("cannot grant"), "{message}");
+            assert!(message
+                .to_ascii_lowercase()
+                .contains(&original.to_ascii_lowercase()));
+            assert!(!message.contains("local proxy failed"), "{message}");
+            assert_eq!(map_proxy_error_to_status(&error), 400);
+            assert_eq!(error.retry_after_secs(), None);
+        }
+    }
+
+    #[test]
+    fn responses_tool_account_rejection_preserves_only_a_safe_message_excerpt() {
+        let original = "gpt-6.2-sol requires Responses for tool calls; this account only supports Chat Completions";
+        let body = serde_json::json!({
+            "error": {"message": format!("{original}; diagnostic https://diagnostic.invalid/private-detail; {}", "x".repeat(2000))},
+            "request": {"input": "omitted request diagnostic"}
+        })
+        .to_string();
+        let message = actionable_upstream_error_message(400, Some(&body)).unwrap();
+        assert!(message.contains(original), "{message}");
+        assert!(message.contains("diagnostic [redacted]"), "{message}");
+        assert!(!message.contains("diagnostic.invalid"));
+        assert!(!message.contains("private-detail"));
+        assert!(message.ends_with(" [truncated]"), "{message}");
+        assert!(!message.contains("omitted request diagnostic"));
+        assert!(!message.contains(&"x".repeat(1001)));
+    }
+
+    #[test]
+    fn unrelated_responses_errors_and_other_statuses_keep_the_original_error() {
+        let capability_error = "gpt-6.2-sol requires Responses for tool calls; this account only supports Chat Completions";
+        for status in [401, 403, 404, 422, 429, 500, 502] {
+            assert!(actionable_upstream_error_message(status, Some(capability_error)).is_none());
+        }
+        for body in [
+            "gpt-6.2-sol requires Responses for tool calls",
+            "this account only supports Chat Completions",
+            "Responses tool calls failed: invalid tool schema",
+            "gpt-6.2-sol requires Responses for tool calls; this account supports Responses",
+            "gpt-6.2-sol requires Chat Completions for tool calls; this account only supports Responses",
+            r#"{"error":{"message":"Invalid tool schema"},"input":"requires Responses for tool calls; this account only supports Chat Completions"}"#,
+        ] {
+            assert!(actionable_upstream_error_message(400, Some(body)).is_none());
+            assert!(get_error_message(&ProxyError::UpstreamError {
+                status: 400,
+                body: Some(body.to_string()),
+            })
+            .contains(body));
+        }
+        assert!(actionable_upstream_error_message(400, None).is_none());
+        assert!(actionable_upstream_error_message(400, Some("")).is_none());
     }
 }

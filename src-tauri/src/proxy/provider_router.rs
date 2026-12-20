@@ -12,21 +12,141 @@ use crate::database::{Database, ProviderRevision};
 use crate::error::AppError;
 use crate::provider::Provider;
 use crate::proxy::circuit_breaker::{AllowResult, CircuitBreaker, CircuitBreakerConfig};
+use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::str::FromStr;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
-use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
-use tokio::time::timeout;
+use std::time::Duration;
+use tokio::sync::RwLock;
+use tokio::time::Instant;
+
+use super::codex_admission::{AdmissionPermit, SessionGate};
 
 use super::codex_traffic_policy::resolve_codex_traffic_policy;
 use super::error::ProxyError;
 use super::providers::{CodexV2RouteIndex, ResolvedCodexRoute};
 
 const MAX_CACHED_CODEX_ROUTERS: usize = 4;
+const MAX_CODEX_PROVIDER_COOLDOWNS: usize = 1024;
+
+/// Shared pause after a provider-reported concurrency rejection. A first
+/// rejection pauses briefly to let the rejected upstream stream close; repeated
+/// rejections inside the escalation window back off to the longer cap.
+pub(super) const CODEX_PROVIDER_CAPACITY_COOLDOWN_BASE: Duration = Duration::from_secs(15);
+pub(super) const CODEX_PROVIDER_CAPACITY_COOLDOWN_MAX: Duration = Duration::from_secs(60);
+const CODEX_PROVIDER_CAPACITY_ESCALATION_WINDOW: Duration = Duration::from_secs(120);
+/// Shared pause after a confirmed name-resolution failure. This is deliberately
+/// shorter than capacity pressure so a transient DNS blip does not stall a
+/// healthy route for a full delivery window.
+pub(super) const CODEX_PROVIDER_DNS_COOLDOWN_BASE: Duration = Duration::from_secs(2);
+pub(super) const CODEX_PROVIDER_DNS_COOLDOWN_MAX: Duration = Duration::from_secs(30);
+const CODEX_PROVIDER_DNS_ESCALATION_WINDOW: Duration = Duration::from_secs(60);
+
+struct CooldownState {
+    // None means an unrepresentably distant deadline: fail closed until cancelled.
+    deadline: Option<Duration>,
+    capacity_streak: u32,
+    last_capacity_at: Option<Duration>,
+    dns_streak: u32,
+    last_dns_at: Option<Duration>,
+}
+
+/// Stores only monotonic timing state, never request headers or credentials.
+pub(super) struct CodexProviderCooldown {
+    epoch: tokio::time::Instant,
+    state: Mutex<CooldownState>,
+}
+
+impl CodexProviderCooldown {
+    fn extend_at(state: &mut CooldownState, now: Duration, delay: Duration) {
+        if delay == Duration::MAX {
+            state.deadline = None;
+            return;
+        }
+        if let Some(current) = state.deadline {
+            state.deadline = now.checked_add(delay).map(|next| current.max(next));
+        }
+    }
+
+    pub(super) fn extend(&self, delay: Duration) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = self.epoch.elapsed();
+        Self::extend_at(&mut state, now, delay);
+    }
+
+    pub(super) fn extend_capacity_pressure(&self) -> Duration {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = self.epoch.elapsed();
+        let escalated = state.last_capacity_at.is_some_and(|last| {
+            now.saturating_sub(last) <= CODEX_PROVIDER_CAPACITY_ESCALATION_WINDOW
+        });
+        let streak = if escalated {
+            state.capacity_streak.saturating_add(1).max(1)
+        } else {
+            1
+        };
+        state.capacity_streak = streak;
+        state.last_capacity_at = Some(now);
+        let delay = match streak {
+            1 => CODEX_PROVIDER_CAPACITY_COOLDOWN_BASE,
+            2 => CODEX_PROVIDER_CAPACITY_COOLDOWN_BASE
+                .saturating_mul(2)
+                .min(CODEX_PROVIDER_CAPACITY_COOLDOWN_MAX),
+            _ => CODEX_PROVIDER_CAPACITY_COOLDOWN_MAX,
+        };
+        Self::extend_at(&mut state, now, delay);
+        delay
+    }
+
+    pub(super) fn extend_dns_failure(&self) -> Duration {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = self.epoch.elapsed();
+        let escalated = state
+            .last_dns_at
+            .is_some_and(|last| now.saturating_sub(last) <= CODEX_PROVIDER_DNS_ESCALATION_WINDOW);
+        let streak = if escalated {
+            state.dns_streak.saturating_add(1).max(1)
+        } else {
+            1
+        };
+        state.dns_streak = streak;
+        state.last_dns_at = Some(now);
+        let delay = match streak {
+            1 => CODEX_PROVIDER_DNS_COOLDOWN_BASE,
+            2 => CODEX_PROVIDER_DNS_COOLDOWN_BASE.saturating_mul(2),
+            3 => CODEX_PROVIDER_DNS_COOLDOWN_BASE.saturating_mul(4),
+            4 => CODEX_PROVIDER_DNS_COOLDOWN_BASE.saturating_mul(8),
+            _ => CODEX_PROVIDER_DNS_COOLDOWN_MAX,
+        }
+        .min(CODEX_PROVIDER_DNS_COOLDOWN_MAX);
+        Self::extend_at(&mut state, now, delay);
+        delay
+    }
+
+    pub(super) fn remaining(&self) -> Duration {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .deadline
+            .map(|deadline| deadline.saturating_sub(self.epoch.elapsed()))
+            .unwrap_or(Duration::MAX)
+    }
+
+    pub(super) async fn wait(&self) {
+        loop {
+            let remaining = self.remaining();
+            if remaining.is_zero() {
+                return;
+            }
+            // Chunk very large hints so the platform timer cannot overflow. The
+            // deadline is re-read after each sleep, including concurrent extensions.
+            tokio::time::sleep(remaining.min(Duration::from_secs(3600))).await;
+        }
+    }
+}
 
 pub(super) struct CodexV2RoutePlan {
     pub(super) index: CodexV2RouteIndex,
@@ -64,8 +184,27 @@ fn codex_v2_compile_error(error: CodexRoutingCompileError) -> ProxyError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CodexAdmissionQueueTimeout {
     pub provider_id: String,
+    /// Effective adaptive limit at timeout, not the configured ceiling.
     pub max_in_flight: usize,
     pub waited_ms: u64,
+}
+
+/// Aggregate, identifier-free runtime pressure metrics for Cockpit diagnostics.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CodexAdmissionSnapshot {
+    pub routes: usize,
+    pub active: usize,
+    pub effective_limit: usize,
+    pub ceiling: usize,
+    pub waiting: usize,
+    pub oldest_wait_ms: Option<u64>,
+    pub wait_budget_ms: u64,
+    pub near_timeout: bool,
+    pub cooling_routes: usize,
+    pub max_cooldown_remaining_ms: Option<u64>,
+    pub probe_ups: u64,
+    pub capacity_downgrades: u64,
 }
 
 /// 供应商路由器
@@ -76,7 +215,8 @@ pub struct ProviderRouter {
     circuit_breakers: Arc<RwLock<HashMap<String, Arc<CircuitBreaker>>>>,
     /// Shared Codex admission gates. Permits are retained by the forwarder for the
     /// complete response lifetime, including streamed bodies.
-    codex_route_admission: Arc<RwLock<HashMap<String, Arc<Semaphore>>>>,
+    codex_route_admission: Arc<RwLock<HashMap<String, Arc<SessionGate>>>>,
+    codex_provider_cooldowns: Mutex<HashMap<String, Arc<CodexProviderCooldown>>>,
     codex_v2_routes: Mutex<VecDeque<CachedCodexV2Routes>>,
     codex_v2_compile: Mutex<()>,
     #[cfg(test)]
@@ -90,6 +230,7 @@ impl ProviderRouter {
             db,
             circuit_breakers: Arc::new(RwLock::new(HashMap::new())),
             codex_route_admission: Arc::new(RwLock::new(HashMap::new())),
+            codex_provider_cooldowns: Mutex::new(HashMap::new()),
             codex_v2_routes: Mutex::new(VecDeque::new()),
             codex_v2_compile: Mutex::new(()),
             #[cfg(test)]
@@ -240,11 +381,60 @@ impl ProviderRouter {
         ))
     }
 
-    pub async fn acquire_codex_route_admission(
+    pub(super) fn codex_provider_cooldown(
+        &self,
+        provider: &Provider,
+    ) -> Result<Arc<CodexProviderCooldown>, ProxyError> {
+        let key = resolve_codex_traffic_policy(provider).admission_key;
+        let mut cooldowns = self
+            .codex_provider_cooldowns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(cooldown) = cooldowns.get(&key) {
+            return Ok(cooldown.clone());
+        }
+        // Keep active request identities even before a 429, so every dispatched
+        // request has a reserved slot for recording its response. Never evict an
+        // active deadline or fall back to blocking unrelated providers.
+        cooldowns.retain(|_, cooldown| {
+            Arc::strong_count(cooldown) > 1 || !cooldown.remaining().is_zero()
+        });
+        if cooldowns.len() >= MAX_CODEX_PROVIDER_COOLDOWNS {
+            return Err(ProxyError::RequestHealthBlocked(
+                "Codex provider cooldown capacity reached; retry after active requests or cooldowns finish"
+                    .to_string(),
+            ));
+        }
+        let cooldown = Arc::new(CodexProviderCooldown {
+            epoch: tokio::time::Instant::now(),
+            state: Mutex::new(CooldownState {
+                deadline: Some(Duration::ZERO),
+                capacity_streak: 0,
+                last_capacity_at: None,
+                dns_streak: 0,
+                last_dns_at: None,
+            }),
+        });
+        cooldowns.insert(key, cooldown.clone());
+        Ok(cooldown)
+    }
+
+    #[cfg(test)]
+    pub(super) async fn acquire_codex_route_admission(
         &self,
         provider: &Provider,
         app_type: &str,
-    ) -> Result<Option<OwnedSemaphorePermit>, CodexAdmissionQueueTimeout> {
+    ) -> Result<Option<AdmissionPermit>, CodexAdmissionQueueTimeout> {
+        self.acquire_codex_session_admission(provider, app_type, "fixture")
+            .await
+    }
+
+    pub(crate) async fn acquire_codex_session_admission(
+        &self,
+        provider: &Provider,
+        app_type: &str,
+        session: &str,
+    ) -> Result<Option<AdmissionPermit>, CodexAdmissionQueueTimeout> {
         if app_type != "codex" {
             return Ok(None);
         }
@@ -252,42 +442,139 @@ impl ProviderRouter {
         if !policy.admission_enabled {
             return Ok(None);
         }
-        let max_in_flight = policy.max_in_flight;
-        let admission_target = policy.admission_key;
-        let key = format!("{app_type}:{admission_target}:limit={max_in_flight}");
-        let existing = {
-            let gates = self.codex_route_admission.read().await;
-            gates.get(&key).cloned()
-        };
-        let semaphore = if let Some(existing) = existing {
-            existing
+        // A limit edit must not create a second gate alongside active streams.
+        let existing = self
+            .codex_route_admission
+            .read()
+            .await
+            .get(&policy.admission_key)
+            .cloned();
+        let gate = if let Some(gate) = existing {
+            gate
         } else {
             let mut gates = self.codex_route_admission.write().await;
-            gates
-                .entry(key)
-                .or_insert_with(|| Arc::new(Semaphore::new(max_in_flight)))
-                .clone()
+            gates.entry(policy.admission_key).or_default().clone()
         };
-        match semaphore.clone().try_acquire_owned() {
-            Ok(permit) => Ok(Some(permit)),
-            Err(tokio::sync::TryAcquireError::NoPermits) => {
-                let wait_started = Instant::now();
-                match timeout(policy.max_queue_wait, semaphore.acquire_owned()).await {
-                    Ok(Ok(permit)) => Ok(Some(permit)),
-                    Ok(Err(_)) | Err(_) => Err(CodexAdmissionQueueTimeout {
-                        provider_id: provider.id.clone(),
-                        max_in_flight,
-                        waited_ms: wait_started.elapsed().as_millis().min(u128::from(u64::MAX))
-                            as u64,
-                    }),
-                }
-            }
-            Err(tokio::sync::TryAcquireError::Closed) => Err(CodexAdmissionQueueTimeout {
-                provider_id: provider.id.clone(),
+        let wait_started = Instant::now();
+        let max_in_flight = policy.max_in_flight;
+        match gate
+            .acquire(
+                session,
                 max_in_flight,
-                waited_ms: 0,
+                policy.max_queue_wait,
+                policy.adaptive_queue_wait,
+                true,
+            )
+            .await
+        {
+            Some(permit) => Ok(Some(permit)),
+            None => Err(CodexAdmissionQueueTimeout {
+                provider_id: provider.id.clone(),
+                max_in_flight: gate.effective_limit(),
+                waited_ms: wait_started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
             }),
         }
+    }
+
+    /// Feed a semantically completed Codex stream into the shared adaptive
+    /// route budget. Only the admission gate with the same target key changes.
+    pub(crate) async fn record_codex_route_success(&self, provider: &Provider) {
+        let policy = resolve_codex_traffic_policy(provider);
+        if !policy.admission_enabled {
+            return;
+        }
+        let gate = self
+            .codex_route_admission
+            .read()
+            .await
+            .get(&policy.admission_key)
+            .cloned();
+        if let Some(gate) = gate {
+            gate.record_successful_stream();
+        }
+    }
+
+    /// Read a bounded snapshot of active Codex route admission pressure.
+    /// Only numeric route state leaves this boundary; request bodies and
+    /// identifiers are never retained here.
+    pub(crate) async fn codex_admission_snapshot(&self) -> CodexAdmissionSnapshot {
+        let mut snapshot = CodexAdmissionSnapshot::default();
+        {
+            let gates = self.codex_route_admission.read().await;
+            snapshot.routes = gates.len();
+            for gate in gates.values() {
+                let gate = gate.snapshot();
+                snapshot.active = snapshot.active.saturating_add(gate.active);
+                snapshot.effective_limit = snapshot
+                    .effective_limit
+                    .saturating_add(gate.effective_limit);
+                snapshot.ceiling = snapshot.ceiling.saturating_add(gate.ceiling);
+                snapshot.waiting = snapshot.waiting.saturating_add(gate.waiting);
+                snapshot.wait_budget_ms = snapshot.wait_budget_ms.max(gate.wait_budget_ms);
+                snapshot.probe_ups = snapshot.probe_ups.saturating_add(gate.probe_ups);
+                snapshot.capacity_downgrades = snapshot
+                    .capacity_downgrades
+                    .saturating_add(gate.capacity_downgrades);
+                snapshot.near_timeout |= gate.near_timeout;
+                snapshot.oldest_wait_ms = match (snapshot.oldest_wait_ms, gate.oldest_wait_ms) {
+                    (Some(current), Some(next)) => Some(current.max(next)),
+                    (current, next) => current.or(next),
+                };
+            }
+        }
+        let cooldowns = self
+            .codex_provider_cooldowns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for cooldown in cooldowns.values() {
+            let remaining = cooldown.remaining();
+            if remaining.is_zero() {
+                continue;
+            }
+            snapshot.cooling_routes = snapshot.cooling_routes.saturating_add(1);
+            let remaining_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+            snapshot.max_cooldown_remaining_ms = Some(
+                snapshot
+                    .max_cooldown_remaining_ms
+                    .unwrap_or(0)
+                    .max(remaining_ms),
+            );
+        }
+        snapshot
+    }
+
+    /// Immediately downgrade the shared route budget and extend the shared
+    /// provider cooldown after `gateway_concurrency_limit` or
+    /// `gateway_queue_full` evidence.
+    pub(crate) async fn note_codex_provider_capacity_pressure(
+        &self,
+        provider: &Provider,
+    ) -> Result<(), ProxyError> {
+        let policy = resolve_codex_traffic_policy(provider);
+        if policy.admission_enabled {
+            let gate = self
+                .codex_route_admission
+                .read()
+                .await
+                .get(&policy.admission_key)
+                .cloned();
+            if let Some(gate) = gate {
+                gate.record_capacity_pressure();
+            }
+        }
+        let cooldown = self.codex_provider_cooldown(provider)?;
+        cooldown.extend_capacity_pressure();
+        Ok(())
+    }
+
+    /// Pause concurrent Codex sends after a confirmed DNS/name-resolution
+    /// failure. The cooldown is keyed by the resolved provider policy, so a
+    /// failing target does not block unrelated routes.
+    pub(crate) fn note_codex_provider_dns_failure(
+        &self,
+        provider: &Provider,
+    ) -> Result<Duration, ProxyError> {
+        Ok(self.codex_provider_cooldown(provider)?.extend_dns_failure())
     }
 
     /// Exposes the shared read-only database for request-local compatibility
@@ -622,6 +909,188 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn codex_admission_snapshot_reports_queue_probe_and_cooldown_pressure() {
+        use crate::provider::{CodexTrafficPolicy, ProviderMeta};
+
+        let router = ProviderRouter::new(Arc::new(Database::memory().unwrap()));
+        let mut provider = codex_target("snapshot", 1);
+        provider.meta = Some(ProviderMeta {
+            codex_traffic_policy: Some(CodexTrafficPolicy {
+                admission_enabled: Some(true),
+                max_in_flight: Some(2),
+                max_queue_wait_ms: Some(1_000),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let first = router
+            .acquire_codex_session_admission(&provider, "codex", "a")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut waiting = Box::pin(router.acquire_codex_session_admission(&provider, "codex", "b"));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        tokio::time::advance(Duration::from_millis(800)).await;
+        let snapshot = router.codex_admission_snapshot().await;
+        assert_eq!(snapshot.routes, 1);
+        assert_eq!(snapshot.active, 1);
+        assert_eq!(snapshot.effective_limit, 1);
+        assert_eq!(snapshot.ceiling, 2);
+        assert_eq!(snapshot.waiting, 1);
+        assert!(snapshot.oldest_wait_ms.is_some_and(|ms| ms >= 800));
+        assert_eq!(snapshot.wait_budget_ms, 1_000);
+        assert!(snapshot.near_timeout);
+        assert_eq!(snapshot.cooling_routes, 0);
+
+        drop(first);
+        drop(waiting.await.unwrap().unwrap());
+        router.record_codex_route_success(&provider).await;
+        tokio::time::advance(Duration::from_secs(120)).await;
+        for _ in 1..6 {
+            router.record_codex_route_success(&provider).await;
+        }
+        router
+            .note_codex_provider_capacity_pressure(&provider)
+            .await
+            .unwrap();
+        let snapshot = router.codex_admission_snapshot().await;
+        assert_eq!(snapshot.active, 0);
+        assert_eq!(snapshot.effective_limit, 1);
+        assert_eq!(snapshot.waiting, 0);
+        assert_eq!(snapshot.probe_ups, 1);
+        assert_eq!(snapshot.capacity_downgrades, 1);
+        assert_eq!(snapshot.cooling_routes, 1);
+        assert_eq!(
+            snapshot.max_cooldown_remaining_ms,
+            Some(u64::try_from(CODEX_PROVIDER_CAPACITY_COOLDOWN_BASE.as_millis()).unwrap())
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn capacity_pressure_cooldown_starts_short_and_escalates_within_window() {
+        let router = ProviderRouter::new(Arc::new(Database::memory().unwrap()));
+        let provider = codex_target("cooldown-escalation", 1);
+        let cooldown = router.codex_provider_cooldown(&provider).unwrap();
+
+        assert_eq!(cooldown.extend_capacity_pressure(), Duration::from_secs(15));
+        assert_eq!(cooldown.remaining(), Duration::from_secs(15));
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert_eq!(cooldown.extend_capacity_pressure(), Duration::from_secs(30));
+        assert_eq!(cooldown.remaining(), Duration::from_secs(30));
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert_eq!(cooldown.extend_capacity_pressure(), Duration::from_secs(60));
+        assert_eq!(cooldown.remaining(), Duration::from_secs(60));
+
+        tokio::time::advance(Duration::from_secs(130)).await;
+        assert_eq!(cooldown.extend_capacity_pressure(), Duration::from_secs(15));
+        assert_eq!(cooldown.remaining(), Duration::from_secs(15));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dns_failure_cooldown_is_short_and_escalates_within_window() {
+        let router = ProviderRouter::new(Arc::new(Database::memory().unwrap()));
+        let provider = codex_target("dns-cooldown", 1);
+        let cooldown = router.codex_provider_cooldown(&provider).unwrap();
+
+        assert_eq!(cooldown.extend_dns_failure(), Duration::from_secs(2));
+        assert_eq!(cooldown.remaining(), Duration::from_secs(2));
+        tokio::time::advance(Duration::from_millis(500)).await;
+        assert_eq!(cooldown.extend_dns_failure(), Duration::from_secs(4));
+        assert_eq!(cooldown.remaining(), Duration::from_secs(4));
+        tokio::time::advance(Duration::from_millis(500)).await;
+        assert_eq!(cooldown.extend_dns_failure(), Duration::from_secs(8));
+        assert_eq!(cooldown.remaining(), Duration::from_secs(8));
+        tokio::time::advance(Duration::from_millis(500)).await;
+        assert_eq!(cooldown.extend_dns_failure(), Duration::from_secs(16));
+        assert_eq!(cooldown.remaining(), Duration::from_secs(16));
+        tokio::time::advance(Duration::from_millis(500)).await;
+        assert_eq!(cooldown.extend_dns_failure(), Duration::from_secs(30));
+        assert_eq!(cooldown.remaining(), Duration::from_secs(30));
+
+        tokio::time::advance(Duration::from_secs(61)).await;
+        assert_eq!(cooldown.extend_dns_failure(), Duration::from_secs(2));
+        assert_eq!(cooldown.remaining(), Duration::from_secs(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dns_cooldown_isolated_and_does_not_downgrade_capacity() {
+        use crate::provider::{CodexTrafficPolicy, ProviderMeta};
+
+        let router = ProviderRouter::new(Arc::new(Database::memory().unwrap()));
+        let mut provider = codex_target("dns-isolation", 1);
+        provider.meta = Some(ProviderMeta {
+            codex_traffic_policy: Some(CodexTrafficPolicy {
+                admission_enabled: Some(true),
+                max_in_flight: Some(2),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let unrelated = codex_target("dns-unrelated", 1);
+
+        let _permit = router
+            .acquire_codex_session_admission(&provider, "codex", "dns-test")
+            .await
+            .unwrap()
+            .unwrap();
+        // Raise the adaptive limit above its floor so a downgrade is observable.
+        router.record_codex_route_success(&provider).await;
+        tokio::time::advance(Duration::from_secs(120)).await;
+        for _ in 1..6 {
+            router.record_codex_route_success(&provider).await;
+        }
+        let before = router.codex_admission_snapshot().await;
+        assert_eq!(before.effective_limit, 2);
+        assert_eq!(before.capacity_downgrades, 0);
+
+        assert_eq!(
+            router.note_codex_provider_dns_failure(&provider).unwrap(),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            router
+                .codex_provider_cooldown(&unrelated)
+                .unwrap()
+                .remaining(),
+            Duration::ZERO
+        );
+        let after = router.codex_admission_snapshot().await;
+        assert_eq!(after.effective_limit, 2);
+        assert_eq!(after.capacity_downgrades, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn codex_admission_timeout_reports_effective_limit_not_configured_ceiling() {
+        use crate::provider::{CodexTrafficPolicy, ProviderMeta};
+
+        let router = ProviderRouter::new(Arc::new(Database::memory().unwrap()));
+        let mut provider = codex_target("timeout-limit", 1);
+        provider.meta = Some(ProviderMeta {
+            codex_traffic_policy: Some(CodexTrafficPolicy {
+                admission_enabled: Some(true),
+                max_in_flight: Some(4),
+                max_queue_wait_ms: Some(100),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let _held = router
+            .acquire_codex_session_admission(&provider, "codex", "a")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut waiting = Box::pin(router.acquire_codex_session_admission(&provider, "codex", "b"));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        tokio::time::advance(Duration::from_millis(100)).await;
+        let timeout = match waiting.await {
+            Err(timeout) => timeout,
+            Ok(_) => panic!("second session should time out while the first holds the only slot"),
+        };
+        assert_eq!(timeout.max_in_flight, 1);
+        assert!(timeout.waited_ms >= 100);
+    }
+
     #[tokio::test]
     #[serial]
     async fn test_provider_router_creation() {
@@ -631,6 +1100,39 @@ mod tests {
 
         let breaker = router.get_or_create_circuit_breaker("claude:test").await;
         assert!(breaker.allow_request().await.allowed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn codex_provider_cooldown_registry_is_bounded_and_prunes_only_idle_expired_entries() {
+        let router = ProviderRouter::new(Arc::new(Database::memory().unwrap()));
+        let mut active = Vec::new();
+        for index in 0..MAX_CODEX_PROVIDER_COOLDOWNS {
+            active.push(
+                router
+                    .codex_provider_cooldown(&codex_target(&format!("target-{index}"), 0))
+                    .unwrap(),
+            );
+        }
+        let extra = codex_target("extra", 0);
+        assert!(matches!(
+            router.codex_provider_cooldown(&extra),
+            Err(ProxyError::RequestHealthBlocked(_))
+        ));
+        active[0].extend(Duration::from_secs(10));
+        drop(active);
+        let extra_cooldown = router.codex_provider_cooldown(&extra).unwrap();
+        assert_eq!(router.codex_provider_cooldowns.lock().unwrap().len(), 2);
+        let original = router
+            .codex_provider_cooldown(&codex_target("target-0", 0))
+            .unwrap();
+        assert_eq!(original.remaining(), Duration::from_secs(10));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        drop(original);
+        drop(extra_cooldown);
+        let _fresh = router
+            .codex_provider_cooldown(&codex_target("fresh", 0))
+            .unwrap();
+        assert_eq!(router.codex_provider_cooldowns.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

@@ -92,6 +92,14 @@
   },
   "categories": [
     {
+      "code": "account_protocol_mismatch",
+      "markers": [
+        "account protocol mismatch",
+        "account only supports chat completions",
+        "requires responses for tool calls"
+      ]
+    },
+    {
       "code": "response_pending",
       "markers": ["response pending"]
     },
@@ -151,6 +159,14 @@
     {
       "code": "context_length_exceeded",
       "markers": ["context length", "context window", "maximum context"]
+    },
+    {
+      "code": "gateway_concurrency_limit",
+      "markers": ["gateway concurrency limit"]
+    },
+    {
+      "code": "gateway_queue_full",
+      "markers": ["gateway queue full"]
     },
     {
       "code": "invalid_request_error",

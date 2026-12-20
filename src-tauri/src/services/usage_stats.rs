@@ -3324,6 +3324,24 @@ impl Database {
     }
 
     /// Recalculate stored zero-cost usage rows once pricing becomes available.
+    pub fn get_active_pricing_model_ids(&self) -> Result<Vec<String>, AppError> {
+        let conn = lock_conn!(self.conn);
+        let mut statement = conn.prepare(
+            "SELECT model FROM proxy_request_logs
+             WHERE model IS NOT NULL AND TRIM(model) <> ''
+             UNION
+             SELECT request_model FROM proxy_request_logs
+             WHERE request_model IS NOT NULL AND TRIM(request_model) <> ''
+             UNION
+             SELECT pricing_model FROM proxy_request_logs
+             WHERE pricing_model IS NOT NULL AND TRIM(pricing_model) <> ''
+             ORDER BY model",
+        )?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| AppError::Database(format!("读取已用模型失败: {error}")))
+    }
+
     pub(crate) fn backfill_missing_usage_costs(&self) -> Result<u64, AppError> {
         let conn = lock_conn!(self.conn);
         Self::backfill_missing_usage_costs_on_conn(&conn, None)
@@ -5230,6 +5248,46 @@ mod tests {
         assert_eq!(input_cost, "5.000000");
         assert_eq!(output_cost, "30.000000");
         assert_eq!(total_cost, "35.000000");
+
+        Ok(())
+    }
+
+    #[test]
+    fn backfill_missing_usage_costs_uses_gpt_6_3_astra_pricing() -> Result<(), AppError> {
+        let db = Database::memory()?;
+
+        {
+            let conn = lock_conn!(db.conn);
+            insert_usage_log(
+                &conn,
+                "codex-gpt-6-3-astra-zero-cost",
+                "codex",
+                "sublyx",
+                "gpt-6.3-astra",
+                "proxy",
+                1000,
+                1_000_000,
+                1_000_000,
+                0,
+                0,
+                200,
+                "0",
+            )?;
+        }
+
+        assert_eq!(db.backfill_missing_usage_costs()?, 1);
+
+        let conn = lock_conn!(db.conn);
+        let (input_cost, output_cost, total_cost): (String, String, String) = conn.query_row(
+            "SELECT input_cost_usd, output_cost_usd, total_cost_usd
+             FROM proxy_request_logs
+             WHERE request_id = 'codex-gpt-6-3-astra-zero-cost'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!(input_cost, "8.000000");
+        assert_eq!(output_cost, "40.000000");
+        assert_eq!(total_cost, "48.000000");
 
         Ok(())
     }

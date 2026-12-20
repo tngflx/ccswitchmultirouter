@@ -122,7 +122,7 @@ describe("useRequestHealthOverview", () => {
     expect(getRequestHealthOverviewMock).not.toHaveBeenCalled();
     rerender({ active: true });
     await waitFor(() => expect(result.current.data).toEqual(captured));
-    expect(getRequestHealthOverviewMock).toHaveBeenNthCalledWith(1, 1);
+    expect(getRequestHealthOverviewMock).toHaveBeenNthCalledWith(1, 1, "all");
     await act(async () => {
       await result.current.refresh();
     });
@@ -162,7 +162,7 @@ describe("useRequestHealthOverview", () => {
       expect(result.current.data?.throughput?.currentMinutes).toBe(1),
     );
     rerender(60);
-    expect(getRequestHealthOverviewMock).toHaveBeenNthCalledWith(2, 60);
+    expect(getRequestHealthOverviewMock).toHaveBeenNthCalledWith(2, 60, "all");
     expect(result.current.isRefreshing).toBe(true);
     expect(result.current.data?.requestLog).toEqual(captured.requestLog);
     expect(result.current.data?.throughput).toBeUndefined();
@@ -176,6 +176,43 @@ describe("useRequestHealthOverview", () => {
     await waitFor(() =>
       expect(result.current.data?.throughput?.currentMinutes).toBe(60),
     );
+  });
+
+  it("includes the selected agent scope in the query key and request", async () => {
+    getRequestHealthOverviewMock
+      .mockResolvedValueOnce(captured)
+      .mockResolvedValueOnce({ ...captured, capturedAt: "2026-12-06T09:00:00Z" });
+    const { result, rerender } = renderHook(
+      ({ scope }: { scope: "all" | "main" | "subagent" }) =>
+        useRequestHealthOverview(true, 1, scope),
+      { initialProps: { scope: "all" }, wrapper: createWrapper() },
+    );
+
+    await waitFor(() => expect(result.current.data).toEqual(captured));
+    rerender({ scope: "subagent" });
+    await waitFor(() =>
+      expect(result.current.data?.capturedAt).toBe("2026-12-06T09:00:00Z"),
+    );
+
+    expect(getRequestHealthOverviewMock).toHaveBeenNthCalledWith(1, 1, "all");
+    expect(getRequestHealthOverviewMock).toHaveBeenNthCalledWith(
+      2,
+      1,
+      "subagent",
+    );
+  });
+
+  it("deduplicates simultaneous overview reads when no snapshot is cached", async () => {
+    getRequestHealthOverviewMock.mockResolvedValue(captured);
+    const wrapper = createWrapper();
+    const first = renderHook(() => useRequestHealthOverview(true), { wrapper });
+    const second = renderHook(() => useRequestHealthOverview(true), { wrapper });
+
+    await waitFor(() => {
+      expect(first.result.current.data).toEqual(captured);
+      expect(second.result.current.data).toEqual(captured);
+    });
+    expect(getRequestHealthOverviewMock).toHaveBeenCalledTimes(1);
   });
 });
 

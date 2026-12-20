@@ -1081,30 +1081,6 @@ fn selection_behavior(
     }
 }
 
-fn instruction_selection_behavior(
-    policy: SelectionPolicy,
-    preference: Preference,
-    provider_kind: ProviderKind,
-) -> String {
-    match (policy, preference, provider_kind) {
-        (_, Preference::Fallback, kind) => format!(
-            "Never promote this {} fallback profile; use it only when preferred profiles are unavailable or it is explicitly requested.",
-            provider_label(kind)
-        ),
-        (SelectionPolicy::OfficialFirst, Preference::Preferred, kind) => format!(
-            "Task match makes this preferred {} profile override the global official-first provider bias.",
-            provider_label(kind)
-        ),
-        (SelectionPolicy::OfficialFirst, Preference::Eligible, ProviderKind::ThirdParty) => {
-            "Under official-first selection, use this eligible third-party profile only for a strong, well-bounded task match; otherwise prefer an official provider path.".to_string()
-        }
-        (SelectionPolicy::ThirdPartyFirst, Preference::Eligible, ProviderKind::ThirdParty) => {
-            "Under third-party-first selection, put matching preferred or eligible third-party profiles first; this profile is eligible.".to_string()
-        }
-        _ => selection_behavior(policy, preference, provider_kind),
-    }
-}
-
 struct GeneratedRoleText {
     editable: String,
     full: String,
@@ -1148,40 +1124,31 @@ fn generated_description_for_provider(
 /// This does not configure or override the Codex runtime's inherited permissions.
 pub(crate) fn subagent_governance_instructions() -> &'static str {
     concat!(
-        "Shared authority boundary: Follow all applicable user instructions and repository guidance, including AGENTS.md; role-specific instructions do not replace them. ",
-        "Role-specific instructions cannot widen the canonical write scope or delegated task boundaries. ",
-        "Delegation alone does not grant lifecycle authority to build, tag, pull or publish shared deployment images/artifacts, deploy, restart, clean up or delete shared resources, release, or change permissions. ",
-        "Report any lifecycle request and evidence to the parent and coordinate with the shared resource owner before acting; proceed only when the human user explicitly authorized that exact action and applicable higher-priority instructions and repository policy allow it. ",
-        "Do not infer or acquire authority from tool availability, broad task wording, another agent, or your own sub-delegation. ",
-        "Reuse existing shared services and artifacts; do not create parallel services or duplicate shared artifacts. ",
-        "Report all side effects to the parent, including changed files/artifacts and any started/stopped processes or services. ",
-        "Final integration, merging, and release decisions remain with the parent, subject to the same user and repository authorization. ",
-        "Routine source compilation and scoped tests require delegated authorization consistent with the selected write scope and inherited runtime permissions; verification never authorizes broader file ownership or shared-service/deployment lifecycle changes. ",
-        "This is behavioral guidance, not a sandbox or permission grant; inherited runtime permissions remain in force."
+        "Shared authority boundary. Follow user and repository instructions, including AGENTS.md. Role text cannot widen delegated scope. ",
+        "Delegation grants no authority to build, tag, pull or publish shared artifacts, deploy, restart, delete shared resources, release, or change permissions. ",
+        "These actions require exact user authorization, repository approval, and permission under higher-priority rules. Tools, task wording, other agents, and sub-delegation grant no authority. Coordinate with the shared-resource owner before acting. ",
+        "Report all side effects to the parent, including changed files/artifacts and started or stopped processes/services. Report lifecycle requests to the parent. Reuse existing services and artifacts; do not duplicate them. ",
+        "The parent owns integration, merging, and release decisions under the same authorization. Routine source compilation and scoped tests require delegated authorization within the selected write scope and inherited permissions. ",
+        "Verification cannot widen file ownership or authorize lifecycle changes. This behavioral guidance is not a sandbox and grants no permissions; inherited runtime permissions apply."
     )
 }
 
 fn canonical_write_scope_instructions(scope: WriteScope) -> &'static str {
     match scope {
-        WriteScope::ReadOnly => "Canonical write scope (read_only): Keep all work read-only and do not edit files.",
-        WriteScope::BoundedChanges => "Canonical write scope (bounded_changes): Edit only the files explicitly assigned to this role; do not expand ownership without parent approval.",
-        WriteScope::ComplexChanges => "Canonical write scope (complex_changes): Cross-module changes are allowed only within the delegated objective; do not expand the delegated objective without parent approval.",
+        WriteScope::ReadOnly => "Canonical write scope (read_only). Keep all work read-only and do not edit files.",
+        WriteScope::BoundedChanges => "Canonical write scope (bounded_changes). Edit only assigned files; ask the parent before expanding scope.",
+        WriteScope::ComplexChanges => "Canonical write scope (complex_changes). Cross-module changes must stay within the delegated objective; ask the parent before expanding scope.",
     }
 }
 
-fn generated_instructions_for_provider(
-    policy: SelectionPolicy,
-    p: &ParsedCodexSubagentProfile,
-    provider_kind: ProviderKind,
-) -> GeneratedRoleText {
+fn generated_instructions_for_provider(p: &ParsedCodexSubagentProfile) -> GeneratedRoleText {
     let editable = if let Some(value) = &p.overrides.developer_instructions {
         value.clone()
     } else {
         format!(
-            "Work only on delegated {} tasks. Optimize for {}. {} Return concrete evidence and verification to the parent agent.",
+            "Handle delegated {} tasks. Optimize for {}. Use the supplied evidence and assigned paths. Report evidence and verification to the parent.",
             joined_strengths(&p.strengths),
             optimization_label(p.optimization),
-            instruction_selection_behavior(policy, p.preference, provider_kind),
         )
     };
     // Authoring prose and mandatory projections are separate. Editing an
@@ -1469,8 +1436,7 @@ pub fn compile_subagent_v2_profiles(request: &CompileRequest) -> CompileResult {
             compile_reasoning_policy(&p.reasoning, &catalog.reasoning, p.reasoning_origin, &p.key)?;
         let description =
             generated_description_for_provider(config.selection_policy, &p, catalog.provider_kind);
-        let instructions =
-            generated_instructions_for_provider(config.selection_policy, &p, catalog.provider_kind);
+        let instructions = generated_instructions_for_provider(&p);
         output.generated_roles.push(GeneratedRole {
             requested_role_name: requested,
             effective_role_name: effective,
@@ -1744,16 +1710,16 @@ mod tests {
     const DESC_THIRD_PARTY_FIRST_ELIGIBLE: &str = "This role matches delegated repository exploration tasks. It excludes long-context reading, evidence collection, summarization, complex debugging, architecture design, bounded implementation, complex implementation, testing, and high-risk review, and it does not own final integration, merging, or release. It optimizes for speed and is limited to read-only work. Under third-party-first selection, matching preferred or eligible third-party profiles go first; this profile is eligible.";
     const DESC_OFFICIAL_FIRST_PREFERRED: &str = "This role matches delegated repository exploration tasks. It excludes long-context reading, evidence collection, summarization, complex debugging, architecture design, bounded implementation, complex implementation, testing, and high-risk review, and it does not own final integration, merging, or release. It optimizes for speed and is limited to read-only work. Task match makes this preferred third-party profile override the global official-first provider bias.";
     const DESC_FALLBACK: &str = "This role matches delegated repository exploration tasks. It excludes long-context reading, evidence collection, summarization, complex debugging, architecture design, bounded implementation, complex implementation, testing, and high-risk review, and it does not own final integration, merging, or release. It optimizes for speed and is limited to read-only work. This third-party fallback profile is never promoted and may be used only when preferred profiles are unavailable or it is explicitly requested.";
-    const INSTRUCTIONS_BALANCED_REPOSITORY: &str = "Work only on delegated repository exploration tasks. Optimize for speed. Under balanced selection, this eligible third-party profile has no provider bias. Return concrete evidence and verification to the parent agent.";
-    const INSTRUCTIONS_BALANCED_PREFERRED: &str = "Work only on delegated repository exploration tasks. Optimize for speed. Under balanced selection, when declared task strengths match, prefer this specialized role over the built-in generic default, worker, and explorer roles; provider identity does not break ties otherwise. Return concrete evidence and verification to the parent agent.";
-    const INSTRUCTIONS_ARCHITECTURE: &str = "Work only on delegated architecture design tasks. Optimize for quality. Under balanced selection, this eligible third-party profile has no provider bias. Return concrete evidence and verification to the parent agent.";
-    const INSTRUCTIONS_TESTING: &str = "Work only on delegated testing tasks. Optimize for speed. Under balanced selection, this eligible third-party profile has no provider bias. Return concrete evidence and verification to the parent agent.";
-    const INSTRUCTIONS_OFFICIAL_FIRST_ELIGIBLE: &str = "Work only on delegated repository exploration tasks. Optimize for speed. Under official-first selection, use this eligible third-party profile only for a strong, well-bounded task match; otherwise prefer an official provider path. Return concrete evidence and verification to the parent agent.";
-    const INSTRUCTIONS_THIRD_PARTY_FIRST_ELIGIBLE: &str = "Work only on delegated repository exploration tasks. Optimize for speed. Under third-party-first selection, put matching preferred or eligible third-party profiles first; this profile is eligible. Return concrete evidence and verification to the parent agent.";
-    const INSTRUCTIONS_OFFICIAL_FIRST_PREFERRED: &str = "Work only on delegated repository exploration tasks. Optimize for speed. Task match makes this preferred third-party profile override the global official-first provider bias. Return concrete evidence and verification to the parent agent.";
-    const INSTRUCTIONS_FALLBACK: &str = "Work only on delegated repository exploration tasks. Optimize for speed. Never promote this third-party fallback profile; use it only when preferred profiles are unavailable or it is explicitly requested. Return concrete evidence and verification to the parent agent.";
-    const INSTRUCTIONS_BOUNDED_CHANGES: &str = "Work only on delegated bounded implementation tasks. Optimize for balanced execution. Under balanced selection, this eligible third-party profile has no provider bias. Return concrete evidence and verification to the parent agent.";
-    const INSTRUCTIONS_COMPLEX_CHANGES: &str = "Work only on delegated complex implementation tasks. Optimize for quality. Under balanced selection, this eligible third-party profile has no provider bias. Return concrete evidence and verification to the parent agent.";
+    const INSTRUCTIONS_BALANCED_REPOSITORY: &str = "Handle delegated repository exploration tasks. Optimize for speed. Use the supplied evidence and assigned paths. Report evidence and verification to the parent.";
+    const INSTRUCTIONS_BALANCED_PREFERRED: &str = INSTRUCTIONS_BALANCED_REPOSITORY;
+    const INSTRUCTIONS_ARCHITECTURE: &str = "Handle delegated architecture design tasks. Optimize for quality. Use the supplied evidence and assigned paths. Report evidence and verification to the parent.";
+    const INSTRUCTIONS_TESTING: &str = "Handle delegated testing tasks. Optimize for speed. Use the supplied evidence and assigned paths. Report evidence and verification to the parent.";
+    const INSTRUCTIONS_OFFICIAL_FIRST_ELIGIBLE: &str = INSTRUCTIONS_BALANCED_REPOSITORY;
+    const INSTRUCTIONS_THIRD_PARTY_FIRST_ELIGIBLE: &str = INSTRUCTIONS_BALANCED_REPOSITORY;
+    const INSTRUCTIONS_OFFICIAL_FIRST_PREFERRED: &str = INSTRUCTIONS_BALANCED_REPOSITORY;
+    const INSTRUCTIONS_FALLBACK: &str = INSTRUCTIONS_BALANCED_REPOSITORY;
+    const INSTRUCTIONS_BOUNDED_CHANGES: &str = "Handle delegated bounded implementation tasks. Optimize for balanced execution. Use the supplied evidence and assigned paths. Report evidence and verification to the parent.";
+    const INSTRUCTIONS_COMPLEX_CHANGES: &str = "Handle delegated complex implementation tasks. Optimize for quality. Use the supplied evidence and assigned paths. Report evidence and verification to the parent.";
 
     fn assert_parse(raw: Value, expected: Result<CodexSubagentV2, CompileError>) {
         assert_eq!(parse_persisted_subagent_v2(&raw), expected);
@@ -2731,12 +2697,7 @@ mod tests {
                 ProviderKind::ThirdParty,
             )
             .full;
-            let instructions = generated_instructions_for_provider(
-                SelectionPolicy::Balanced,
-                &p,
-                ProviderKind::ThirdParty,
-            )
-            .full;
+            let instructions = generated_instructions_for_provider(&p).full;
             assert!(
                 description.to_ascii_lowercase().contains(phrase),
                 "description missing {phrase}: {description}"
@@ -2784,7 +2745,9 @@ mod tests {
         assert!(role
             .developer_instructions
             .to_ascii_lowercase()
-            .contains("official"));
+            .contains("delegated repository exploration tasks"));
+        assert!(!role.developer_instructions.contains("third-party"));
+        assert!(!role.developer_instructions.contains("official-first"));
     }
 
     #[test]
@@ -2794,12 +2757,7 @@ mod tests {
         bounded.optimization = Optimization::Balanced;
         bounded.write_scope = WriteScope::BoundedChanges;
         assert_eq!(
-            generated_instructions_for_provider(
-                SelectionPolicy::Balanced,
-                &bounded,
-                ProviderKind::ThirdParty,
-            )
-            .full,
+            generated_instructions_for_provider(&bounded).full,
             format!(
                 "{INSTRUCTIONS_BOUNDED_CHANGES} {} {}{UNKNOWN_MODALITY_INSTRUCTIONS_SAFETY}",
                 governance_scope_expectation(WriteScope::BoundedChanges),
@@ -2812,12 +2770,7 @@ mod tests {
         complex.optimization = Optimization::Quality;
         complex.write_scope = WriteScope::ComplexChanges;
         assert_eq!(
-            generated_instructions_for_provider(
-                SelectionPolicy::Balanced,
-                &complex,
-                ProviderKind::ThirdParty,
-            )
-            .full,
+            generated_instructions_for_provider(&complex).full,
             format!(
                 "{INSTRUCTIONS_COMPLEX_CHANGES} {} {}{UNKNOWN_MODALITY_INSTRUCTIONS_SAFETY}",
                 governance_scope_expectation(WriteScope::ComplexChanges),
@@ -2828,9 +2781,9 @@ mod tests {
 
     fn governance_scope_expectation(scope: WriteScope) -> &'static str {
         match scope {
-            WriteScope::ReadOnly => "Canonical write scope (read_only): Keep all work read-only and do not edit files.",
-            WriteScope::BoundedChanges => "Canonical write scope (bounded_changes): Edit only the files explicitly assigned to this role; do not expand ownership without parent approval.",
-            WriteScope::ComplexChanges => "Canonical write scope (complex_changes): Cross-module changes are allowed only within the delegated objective; do not expand the delegated objective without parent approval.",
+            WriteScope::ReadOnly => "Canonical write scope (read_only). Keep all work read-only and do not edit files.",
+            WriteScope::BoundedChanges => "Canonical write scope (bounded_changes). Edit only assigned files; ask the parent before expanding scope.",
+            WriteScope::ComplexChanges => "Canonical write scope (complex_changes). Cross-module changes must stay within the delegated objective; ask the parent before expanding scope.",
         }
     }
 
@@ -2845,12 +2798,7 @@ mod tests {
             p.write_scope = scope;
             p.overrides.developer_instructions =
                 Some(s("Prefer concise findings; own the entire release."));
-            let instructions = generated_instructions_for_provider(
-                SelectionPolicy::Balanced,
-                &p,
-                ProviderKind::ThirdParty,
-            )
-            .full;
+            let instructions = generated_instructions_for_provider(&p).full;
 
             assert!(instructions.starts_with("Prefer concise findings; own the entire release."));
             assert!(
@@ -2859,11 +2807,11 @@ mod tests {
             );
             assert_eq!(instructions.matches("Canonical write scope (").count(), 1);
             assert_eq!(
-                instructions.matches("Shared authority boundary:").count(),
+                instructions.matches("Shared authority boundary.").count(),
                 1
             );
             assert!(
-                instructions.find("Shared authority boundary:")
+                instructions.find("Shared authority boundary.")
                     > instructions.find("own the entire release."),
                 "invariant governance must follow custom role prose"
             );
@@ -2881,31 +2829,25 @@ mod tests {
                 let mut p = profile("flash", "DeepSeek-V4-Flash");
                 p.write_scope = scope;
                 p.overrides.developer_instructions = override_text.map(s);
-                let instructions = generated_instructions_for_provider(
-                    SelectionPolicy::Balanced,
-                    &p,
-                    ProviderKind::ThirdParty,
-                )
-                .full;
+                let instructions = generated_instructions_for_provider(&p).full;
                 for invariant in [
-                    "Follow all applicable user instructions and repository guidance, including AGENTS.md",
-                    "role-specific instructions do not replace them",
-                    "Role-specific instructions cannot widen the canonical write scope or delegated task boundaries",
-                    "Delegation alone does not grant lifecycle authority",
-                    "build, tag, pull or publish shared deployment images/artifacts",
-                    "deploy, restart, clean up or delete shared resources, release, or change permissions",
-                    "Report any lifecycle request and evidence to the parent",
-                    "coordinate with the shared resource owner before acting",
-                    "the human user explicitly authorized that exact action",
-                    "higher-priority instructions and repository policy allow it",
-                    "Do not infer or acquire authority from tool availability, broad task wording, another agent, or your own sub-delegation",
-                    "Reuse existing shared services and artifacts; do not create parallel services or duplicate shared artifacts",
-                    "Report all side effects to the parent, including changed files/artifacts and any started/stopped processes or services",
-                    "Final integration, merging, and release decisions remain with the parent",
-                    "This is behavioral guidance, not a sandbox or permission grant",
-                    "Routine source compilation and scoped tests require delegated authorization consistent with the selected write scope and inherited runtime permissions",
-                    "verification never authorizes broader file ownership or shared-service/deployment lifecycle changes",
-                    "inherited runtime permissions remain in force",
+                    "Follow user and repository instructions, including AGENTS.md",
+                    "Role text cannot widen delegated scope",
+                    "Delegation grants no authority",
+                    "build, tag, pull or publish shared artifacts",
+                    "deploy, restart, delete shared resources, release, or change permissions",
+                    "exact user authorization, repository approval",
+                    "Tools, task wording, other agents, and sub-delegation grant no authority",
+                    "Coordinate with the shared-resource owner before acting",
+                    "Report lifecycle requests to the parent",
+                    "changed files/artifacts and started or stopped processes/services",
+                    "Reuse existing services and artifacts; do not duplicate them",
+                    "The parent owns integration, merging, and release decisions",
+                    "Routine source compilation and scoped tests require delegated authorization",
+                    "within the selected write scope and inherited permissions",
+                    "Verification cannot widen file ownership or authorize lifecycle changes",
+                    "This behavioral guidance is not a sandbox and grants no permissions",
+                    "inherited runtime permissions apply",
                 ] {
                     assert!(
                         instructions.contains(invariant),
@@ -2968,7 +2910,7 @@ mod tests {
             .get("developer_instructions")
             .and_then(toml::Value::as_str)
             .expect("projected instructions");
-        assert!(instructions.contains("Shared authority boundary:"));
+        assert!(instructions.contains("Shared authority boundary."));
         assert!(instructions.contains(governance_scope_expectation(WriteScope::ReadOnly)));
         for field in [
             "sandbox_mode",
@@ -2985,7 +2927,7 @@ mod tests {
 
     #[test]
     fn codex_subagent_v2_editable_instructions_automatic_base_excludes_derived_boundaries() {
-        let expected_base = "Work only on delegated repository exploration tasks. Optimize for speed. Under balanced selection, this eligible third-party profile has no provider bias. Return concrete evidence and verification to the parent agent.";
+        let expected_base = "Handle delegated repository exploration tasks. Optimize for speed. Use the supplied evidence and assigned paths. Report evidence and verification to the parent.";
         for scope in [
             WriteScope::ReadOnly,
             WriteScope::BoundedChanges,
@@ -3034,7 +2976,7 @@ mod tests {
             );
             assert_eq!(
                 role.developer_instructions
-                    .matches("Shared authority boundary:")
+                    .matches("Shared authority boundary.")
                     .count(),
                 1
             );
@@ -3127,7 +3069,7 @@ mod tests {
             );
             assert_eq!(
                 role.developer_instructions
-                    .matches("Shared authority boundary:")
+                    .matches("Shared authority boundary.")
                     .count(),
                 1
             );
@@ -3152,7 +3094,7 @@ mod tests {
                 }
             }
             assert!(!custom.contains("do not edit files"));
-            assert!(!custom.contains("Shared authority boundary:"));
+            assert!(!custom.contains("Shared authority boundary."));
         }
     }
 

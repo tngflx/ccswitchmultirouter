@@ -1,5 +1,7 @@
 import type {
+  CodexSubagentExplicitReasoningEffort,
   CodexSubagentReasoningCapability,
+  CodexSubagentReasoningPolicy,
   CodexSubagentV2Config,
   CodexSubagentV2Profile,
 } from "@/types/codexSubagentV2";
@@ -22,19 +24,24 @@ const EXPLICIT_REASONING_EFFORTS = new Set([
   "ultra",
 ]);
 
-function hasModelAndReasoningShape(
+export function isExplicitSubagentReasoningEffort(
   value: unknown,
-): value is Pick<CodexSubagentV2Profile, "model" | "reasoning"> {
-  if (typeof value !== "object" || value === null) return false;
-  const candidate = value as {
-    model?: unknown;
-    reasoning?: { policy?: unknown } | null;
-  };
+): value is CodexSubagentExplicitReasoningEffort {
+  return typeof value === "string" && EXPLICIT_REASONING_EFFORTS.has(value);
+}
+
+export function isSubagentReasoningPolicy(
+  value: unknown,
+): value is CodexSubagentReasoningPolicy {
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    return false;
+  const { policy, effort } = value as Record<string, unknown>;
+  if (policy === "fixed") return isExplicitSubagentReasoningEffort(effort);
   return (
-    typeof candidate.model === "string" &&
-    typeof candidate.reasoning === "object" &&
-    candidate.reasoning !== null &&
-    typeof candidate.reasoning.policy === "string"
+    (policy === "delegated" ||
+      policy === "model_default" ||
+      policy === "disabled") &&
+    effort === undefined
   );
 }
 
@@ -47,13 +54,14 @@ export function normalizeUnavailableFixedReasoningPolicy(
   profile: CodexSubagentV2Profile,
   capability?: CodexSubagentReasoningCapability,
 ): CodexSubagentV2Profile {
-  if (profile.reasoning.policy !== "fixed" || !capability) return profile;
-  if (capability.supportKind === "unknown") return profile;
-
-  const selectableEfforts = capability.codexSelectableEfforts.filter((effort) =>
-    EXPLICIT_REASONING_EFFORTS.has(effort),
-  );
-  if (selectableEfforts.length > 0) return profile;
+  if (
+    !isSubagentReasoningPolicy(profile.reasoning) ||
+    profile.reasoning.policy !== "fixed" ||
+    !capability ||
+    capability.supportKind === "unknown" ||
+    capability.codexSelectableEfforts.some(isExplicitSubagentReasoningEffort)
+  )
+    return profile;
 
   return {
     ...profile,
@@ -88,7 +96,11 @@ export function normalizeUnavailableFixedReasoningPolicies(
   let changed = false;
   const profiles = Object.fromEntries(
     Object.entries(config.profiles).map(([profileKey, profile]) => {
-      if (!hasModelAndReasoningShape(profile)) {
+      if (
+        typeof profile?.model !== "string" ||
+        !isSubagentReasoningPolicy(profile.reasoning) ||
+        profile.reasoning.policy !== "fixed"
+      ) {
         return [profileKey, profile];
       }
       const normalized = normalizeUnavailableFixedReasoningPolicy(

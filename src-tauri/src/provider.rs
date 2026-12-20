@@ -602,7 +602,12 @@ pub enum CodexRejectionRetryMode {
 pub struct CodexTrafficPolicy {
     #[serde(rename = "admissionEnabled", skip_serializing_if = "Option::is_none")]
     pub admission_enabled: Option<bool>,
-    #[serde(rename = "maxInFlight", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "maxInFlight",
+        default,
+        deserialize_with = "deserialize_optional_integral_u16",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub max_in_flight: Option<u16>,
     #[serde(rename = "maxQueueWaitMs", skip_serializing_if = "Option::is_none")]
     pub max_queue_wait_ms: Option<u64>,
@@ -628,6 +633,27 @@ pub struct CodexTrafficPolicy {
         skip_serializing_if = "Option::is_none"
     )]
     pub rejection_max_delay_ms: Option<u64>,
+}
+
+fn deserialize_optional_integral_u16<'de, D>(deserializer: D) -> Result<Option<u16>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Number>::deserialize(deserializer)?;
+    value
+        .map(|number| {
+            let integer = number.as_u64().or_else(|| {
+                number.as_f64().and_then(|value| {
+                    (value.is_finite() && value >= 0.0 && value.fract() == 0.0)
+                        .then_some(value as u64)
+                        .filter(|integer| *integer as f64 == value)
+                })
+            });
+            integer
+                .and_then(|value| u16::try_from(value).ok())
+                .ok_or_else(|| serde::de::Error::custom("expected an integer from 0 to 65535"))
+        })
+        .transpose()
 }
 
 /// 供应商元数据
@@ -1334,6 +1360,39 @@ mod tests {
         let value = serde_json::to_value(&meta).expect("serialize ProviderMeta");
 
         assert!(value.get("pricingModelSource").is_none());
+    }
+
+    #[test]
+    fn provider_meta_accepts_integral_float_concurrency_and_keeps_siblings() {
+        let value = json!({
+            "providerType": "codex",
+            "pricingModelSource": "response",
+            "codexTrafficPolicy": {
+                "admissionEnabled": true,
+                "maxInFlight": 2.0
+            }
+        });
+        let decoded: ProviderMeta =
+            serde_json::from_value(value).expect("integral float concurrency decodes");
+
+        assert_eq!(decoded.provider_type.as_deref(), Some("codex"));
+        assert_eq!(decoded.pricing_model_source.as_deref(), Some("response"));
+        let policy = decoded
+            .codex_traffic_policy
+            .expect("traffic policy is preserved");
+        assert_eq!(policy.admission_enabled, Some(true));
+        assert_eq!(policy.max_in_flight, Some(2));
+    }
+
+    #[test]
+    fn provider_meta_rejects_non_integral_or_out_of_range_concurrency() {
+        for value in [json!(2.5), json!(-1.0), json!(65536.0)] {
+            let result = serde_json::from_value::<ProviderMeta>(json!({
+                "providerType": "codex",
+                "codexTrafficPolicy": {"maxInFlight": value}
+            }));
+            assert!(result.is_err(), "unexpectedly accepted {value}");
+        }
     }
 
     #[test]

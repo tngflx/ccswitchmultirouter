@@ -381,8 +381,9 @@
     return "";
   };
   const loadAppModule = async (namePart) => {
-    if (!state.modulePromises.has(namePart)) {
-      state.modulePromises.set(
+    const modulePromises = state.modulePromises;
+    if (!modulePromises.has(namePart)) {
+      modulePromises.set(
         namePart,
         Promise.resolve()
           .then(async () => {
@@ -391,21 +392,22 @@
             return await import(url);
           })
           .catch((error) => {
-            state.modulePromises.delete(namePart);
+            modulePromises.delete(namePart);
             throw error;
           }),
       );
     }
-    return await state.modulePromises.get(namePart);
+    return await modulePromises.get(namePart);
   };
   // Current Desktop uses numeric Rspack ESM entrypoints instead of the old
   // semantic Vite chunk names. Re-import only exact loaded same-origin entry
   // URLs (an ESM cache hit), then inspect their initialized module caches.
   const loadedWebpackEntryUrls = () =>
     codexLoadedWebpackEntryUrls(
-      // The selector considers only the first 64 script records.
+      // The selector considers the same bounded script inventory as the
+      // initialized namespace scanner.
       Array.prototype.slice
-        .call(document.scripts || [], 0, 64)
+        .call(document.scripts || [], 0, CODEX_WEBPACK_DISCOVERY_LIMIT)
         .map((script) => ({
           src: script.src,
           type: script.type,
@@ -742,6 +744,34 @@
         isLocalRequestClient(client),
     );
   };
+  const hasLiveScopedLocalClient = () => {
+    for (const client of state.appServerClients || []) {
+      if (
+        !currentAppServerOriginalRequest(client) ||
+        !isLocalRequestClient(client)
+      )
+        continue;
+      for (const owners of [
+        state.scopedAppServerClientOwners,
+        state.scopedAppServerRpcClientOwners,
+      ]) {
+        if (!(owners instanceof Map)) continue;
+        for (const current of owners.get(client) || []) {
+          try {
+            if (current()) return true;
+          } catch {}
+        }
+      }
+      const moduleOwners = state.moduleAppServerClientOwners;
+      if (moduleOwners instanceof Map) {
+        const tracked = Array.from(moduleOwners.values()).some(
+          (bindings) => bindings instanceof Map && bindings.has(client),
+        );
+        if (tracked && codexAppServerClientHasCurrentOwner(client)) return true;
+      }
+    }
+    return false;
+  };
   const legacyAppServerOriginalRequest = (client, sendRequest, version) => {
     // Releases before hook metadata used numbered versions and a named
     // wrapper. Both client markers can survive a native method replacement.
@@ -807,54 +837,63 @@
         params,
         options,
       ) {
-        rememberCodexUserTurnAction(method, params);
-        const normalizedParams = recoveryOnly
-          ? params
-          : normalizeAppServerRequestParams(method, params);
-        const acknowledgeTurnStart = captureCodexNativeUsageLimitTurnStart(
-          client,
+        if (!installationIsCurrent()) return original(method, params, options);
+        const finishShutdownMutation = beginCodexShutdownMutation(
           method,
-          normalizedParams,
-        );
-        if (recoveryOnly) {
-          const result = await original(method, params, options);
-          acknowledgeTurnStart?.(result);
-          return result;
-        }
-        const actualMethod = appServerMethod(method, params);
-        const modelListScope = captureModelListScope(
-          actualMethod,
-          normalizedParams,
-          client,
+          params,
         );
         try {
-          const result = await original(method, normalizedParams, options);
-          acknowledgeTurnStart?.(result);
-          return patchAppServerResult(
-            actualMethod,
-            result,
-            modelListScope,
+          rememberCodexUserTurnAction(method, params);
+          const normalizedParams = recoveryOnly
+            ? params
+            : normalizeAppServerRequestParams(method, params);
+          const acknowledgeTurnStart = captureCodexNativeUsageLimitTurnStart(
             client,
-            normalizedParams,
-          );
-        } catch (error) {
-          if (!isGuardianV2FeatureTomlError(error)) throw error;
-          const fallbackParams = guardianV2FallbackRequestParams(
             method,
             normalizedParams,
           );
-          if (fallbackParams === normalizedParams) throw error;
-          state.guardianV2FallbackCount =
-            (state.guardianV2FallbackCount || 0) + 1;
-          const result = await original(method, fallbackParams, options);
-          acknowledgeTurnStart?.(result);
-          return patchAppServerResult(
+          if (recoveryOnly) {
+            const result = await original(method, params, options);
+            acknowledgeTurnStart?.(result);
+            return result;
+          }
+          const actualMethod = appServerMethod(method, params);
+          const modelListScope = captureModelListScope(
             actualMethod,
-            result,
-            modelListScope,
+            normalizedParams,
             client,
-            fallbackParams,
           );
+          try {
+            const result = await original(method, normalizedParams, options);
+            acknowledgeTurnStart?.(result);
+            return patchAppServerResult(
+              actualMethod,
+              result,
+              modelListScope,
+              client,
+              normalizedParams,
+            );
+          } catch (error) {
+            if (!isGuardianV2FeatureTomlError(error)) throw error;
+            const fallbackParams = guardianV2FallbackRequestParams(
+              method,
+              normalizedParams,
+            );
+            if (fallbackParams === normalizedParams) throw error;
+            state.guardianV2FallbackCount =
+              (state.guardianV2FallbackCount || 0) + 1;
+            const result = await original(method, fallbackParams, options);
+            acknowledgeTurnStart?.(result);
+            return patchAppServerResult(
+              actualMethod,
+              result,
+              modelListScope,
+              client,
+              fallbackParams,
+            );
+          }
+        } finally {
+          finishShutdownMutation?.();
         }
       };
       Object.defineProperty(wrapper, "__ccSwitchRequestHook", {
@@ -1035,17 +1074,44 @@
     typeof performance?.now === "function" ? performance.now() : Date.now();
   let initialUsageLimitScanPending =
     typeof observeRecovery === "boolean" ? observeRecovery : false;
+  let initialUsageLimitScanPromise = null;
   const scanInitialUsageLimitIfReady = () => {
     // The next guardian poll may arrive after a turn already in progress has
     // failed. Start observing when discovery publishes a current local owner.
     if (
       !initialUsageLimitScanPending ||
+      initialUsageLimitScanPromise ||
       !installationIsCurrent() ||
       codexContinuationLocalClients().length === 0
     )
       return;
     initialUsageLimitScanPending = false;
-    void state.collectCodexNativeUsageLimitCandidates().catch(recordFailure);
+    let scanResult;
+    try {
+      scanResult = state.collectCodexNativeUsageLimitCandidates();
+    } catch (error) {
+      initialUsageLimitScanPending = true;
+      recordFailure(error);
+      return;
+    }
+    initialUsageLimitScanPromise = Promise.resolve(scanResult)
+      .then(
+        (snapshot) => {
+          if (!installationIsCurrent()) return;
+          // A null snapshot means that the renderer lost its current native
+          // source while the scan was starting. Keep the initial scan armed so
+          // the next heartbeat can attach to the same live client.
+          if (snapshot == null) initialUsageLimitScanPending = true;
+        },
+        (error) => {
+          if (!installationIsCurrent()) return;
+          initialUsageLimitScanPending = true;
+          recordFailure(error);
+        },
+      )
+      .finally(() => {
+        initialUsageLimitScanPromise = null;
+      });
   };
   const patchReactAppServerClients = async (startingNodes, patchedCaches) => {
     if (!installationIsCurrent()) return 0;
@@ -1289,6 +1355,8 @@
     state.reactRootObserver.observe(target, { childList: true, subtree: true });
   };
   let rebindRetainedRequestClients = true;
+  let appServerSignalsModule = null;
+  let appServerSignalsDiscoveryPending = false;
   const installAppServerPatch = async () => {
     if (!installationIsCurrent()) return;
     if (rebindRetainedRequestClients) {
@@ -1431,6 +1499,22 @@
       wallNow >= state.appServerModuleRetryAt
     ) {
       try {
+        const patchSignalsModule = (module) => {
+          const count = patchAppServerModuleClients(module, patchedCaches);
+          scanInitialUsageLimitIfReady();
+          updateAppServerPatchReadiness();
+          return count;
+        };
+        const discoverSignalsModule = async () => {
+          try {
+            const module = await loadAppModule("app-server-manager-signals-");
+            if (!installationIsCurrent()) return 0;
+            appServerSignalsModule = module;
+            return patchSignalsModule(module);
+          } catch {
+            return 0;
+          }
+        };
         // 26.1007+ merges the signal module into app-shared. Current Desktop
         // bundles export AppServerRegistry from app-server-manager-hooks, while
         // some older bundles keep only a runtime instance in app-initial.
@@ -1480,20 +1564,24 @@
               scopedPatched = await discover(initial);
             } catch {}
           }
-          if (recoveryOnly && scopedPatched === 0) {
-            try {
-              const module = await loadAppModule("app-server-manager-signals-");
-              scopedPatched = patchAppServerModuleClients(
-                module,
-                patchedCaches,
-              );
-              scanInitialUsageLimitIfReady();
-            } catch {}
-          }
+          if (recoveryOnly && scopedPatched === 0)
+            scopedPatched = await discoverSignalsModule();
           return scopedPatched;
         };
         try {
-          if (!state.scopedAppServerDiscoveryPromise) {
+          // A healthy client used to restart the same capped walk every 1.5s.
+          // Recheck the live hook before deferring only background discovery.
+          // Keep module exports, the heartbeat and native retries independent.
+          const canWait =
+            !state.scopedAppServerDiscoveryPromise &&
+            !recoveryOnly &&
+            codexCappedScopeScanCanWait(wallNow) &&
+            hasLiveScopedLocalClient();
+          if (canWait) updateAppServerPatchReadiness();
+          if (
+            !state.scopedAppServerDiscoveryPromise &&
+            !(canWait && state.appServerPatchInstalled)
+          ) {
             const discovery = discoverScopedModules();
             state.scopedAppServerDiscoveryPromise = discovery;
             void discovery.catch(recordFailure).finally(() => {
@@ -1506,12 +1594,21 @@
           modulePatched = state.scopedAppServerDiscovery?.clientCount || 0;
         } catch {}
         if (!recoveryOnly && modulePatched === 0) {
-          try {
-            const module = await loadAppModule("app-server-manager-signals-");
-            if (!installationIsCurrent()) return;
-            modulePatched = patchAppServerModuleClients(module, patchedCaches);
-            scanInitialUsageLimitIfReady();
-          } catch {}
+          if (appServerSignalsModule) {
+            modulePatched = patchSignalsModule(appServerSignalsModule);
+          } else if (!appServerSignalsDiscoveryPending) {
+            // Load the legacy module without blocking mounted React discovery.
+            // Once loaded, its live exports are checked on the usual cadence.
+            appServerSignalsDiscoveryPending = true;
+            void discoverSignalsModule()
+              .then((count) => {
+                if (count > 0 && installationIsCurrent())
+                  state.appServerModuleRetryAt = 0;
+              })
+              .finally(() => {
+                appServerSignalsDiscoveryPending = false;
+              });
+          }
         }
         if (!installationIsCurrent()) return;
         patched += modulePatched;

@@ -29,6 +29,8 @@ import { cn } from "@/lib/utils";
 import type {
   OpenAIResponsesContractStatus,
   RequestHealthConfig,
+  RequestHealthAgentScope,
+  RequestHealthOverview,
   RequestHealthSnapshot,
   ThroughputMinutes,
 } from "@/types/proxy";
@@ -108,7 +110,12 @@ export function RequestHealthPanel({
   retryActivity?: ReactNode;
   codexCompatibility?: ReactNode;
   codexStorageHygiene?: ReactNode;
-  codexAgentActivity?: ReactNode;
+  codexAgentActivity?:
+    | ReactNode
+    | ((
+        overview: RequestHealthOverview | undefined,
+        drilldowns: ReactNode,
+      ) => ReactNode);
   codexGuidelineSignals?: ReactNode;
   agentsTemplate?: ReactNode;
   codexAgentActivityLoading?: boolean;
@@ -121,7 +128,12 @@ export function RequestHealthPanel({
   const showStatus = mode !== "settings";
   const [throughputMinutes, setThroughputMinutes] =
     useState<ThroughputMinutes>(1);
-  const overview = useRequestHealthOverview(showStatus, throughputMinutes);
+  const [agentScope, setAgentScope] = useState<RequestHealthAgentScope>("all");
+  const overview = useRequestHealthOverview(
+    showStatus,
+    throughputMinutes,
+    agentScope,
+  );
   const isRefreshingStatus =
     isRefreshing ||
     overview.isRefreshing ||
@@ -761,6 +773,8 @@ export function RequestHealthPanel({
           overviewFailed={overview.failed}
           throughputMinutes={throughputMinutes}
           onThroughputMinutesChange={setThroughputMinutes}
+          agentScope={agentScope}
+          onAgentScopeChange={setAgentScope}
           snapshot={snapshot}
           observationsRefreshing={isRefreshing}
           observationsFailed={!!loadError}

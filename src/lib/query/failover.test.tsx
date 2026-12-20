@@ -2,6 +2,7 @@ import { act, renderHook } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { toast } from "sonner";
 import { failoverApi } from "@/lib/api/failover";
 import {
   useAddToFailoverQueue,
@@ -10,6 +11,8 @@ import {
   useSetAutoFailoverEnabled,
 } from "./failover";
 import { proxyKeys } from "./proxy";
+
+vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
 
 vi.mock("@/lib/api/failover", () => ({
   failoverApi: {
@@ -102,6 +105,36 @@ describe("failover queue mutations", () => {
     );
   });
 
+  it.each([
+    ["add", "unavailable", "添加失败"],
+    ["remove", "unavailable", "移除失败"],
+    [
+      "remove",
+      "failover.last_provider",
+      "请先添加其他供应商到队列或关闭自动故障转移，再移除最后一个供应商。",
+    ],
+  ])("reports a rejected %s once (%s)", async (action, error, message) => {
+    const { client, wrapper } = createWrapper();
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+    const adding = action === "add";
+    const api = adding
+      ? failoverApi.addToFailoverQueue
+      : failoverApi.removeFromFailoverQueue;
+    vi.mocked(api).mockRejectedValueOnce(error);
+    const { result } = renderHook(
+      adding ? useAddToFailoverQueue : useRemoveFromFailoverQueue,
+      { wrapper },
+    );
+    await act(async () => {
+      await expect(
+        result.current.mutateAsync({ appType: "codex", providerId: "p1" }),
+      ).rejects.toBe(error);
+    });
+    expect(toast.error).toHaveBeenCalledOnce();
+    expect(toast.error).toHaveBeenCalledWith(message);
+    expect(invalidate).not.toHaveBeenCalled();
+  });
+
   it("refreshes Codex write views after adding a provider", async () => {
     const { client, wrapper } = createWrapper();
     const invalidate = vi.spyOn(client, "invalidateQueries");
@@ -191,10 +224,9 @@ describe("failover queue mutations", () => {
 
 describe("failover toggle cache refresh", () => {
   const flag = ["autoFailoverEnabled", "codex"];
+  const appConfig = proxyKeys.appConfig("codex");
   const queue = ["failoverQueue", "codex"];
   const availableProviders = ["availableProvidersForFailover", "codex"];
-  const providerReads = ["providers", "codex"];
-  const adaptationSummaries = ["codex-provider-adaptation-summaries"];
   const projection = ["orchestration", "projection"];
 
   it.each([
@@ -202,13 +234,19 @@ describe("failover toggle cache refresh", () => {
       name: "lets the switch event refresh providers after enabling",
       enabled: true,
       fails: false,
-      expectedKeys: [flag, queue, availableProviders, proxyKeys.status],
+      expectedKeys: [
+        flag,
+        appConfig,
+        queue,
+        availableProviders,
+        proxyKeys.status,
+      ],
     },
     {
-      name: "refreshes only the failover flag after disabling",
+      name: "refreshes both policy reads after disabling",
       enabled: false,
       fails: false,
-      expectedKeys: [flag],
+      expectedKeys: [flag, appConfig],
     },
     {
       name: "reconciles a failed enable that might have changed providers",
@@ -216,17 +254,18 @@ describe("failover toggle cache refresh", () => {
       fails: true,
       expectedKeys: [
         flag,
+        appConfig,
         queue,
         availableProviders,
         proxyKeys.status,
-        providerReads,
-        adaptationSummaries,
-        projection,
       ],
     },
   ])("$name", async ({ enabled, fails, expectedKeys }) => {
     const { client, wrapper } = createWrapper();
     client.setQueryData(flag, !enabled);
+    client.setQueryData(appConfig, { autoFailoverEnabled: !enabled });
+    const otherConfig = proxyKeys.appConfig("claude");
+    client.setQueryData(otherConfig, { autoFailoverEnabled: !enabled });
     const invalidate = vi.spyOn(client, "invalidateQueries");
     const { result } = renderHook(() => useSetAutoFailoverEnabled(), {
       wrapper,
@@ -243,12 +282,17 @@ describe("failover toggle cache refresh", () => {
     });
 
     if (fails) {
-      expect(invalidate.mock.calls).toHaveLength(expectedKeys.length - 1);
+      expect(invalidate.mock.calls).toHaveLength(expectedKeys.length + 2);
       expect(
-        invalidate.mock.calls.slice(0, 4).map(([filters]) => filters?.queryKey),
-      ).toEqual(expectedKeys.slice(0, 4));
-      expectGroupedCodexProviderRefresh(invalidate.mock.calls, 4);
-      expect(invalidate.mock.calls[5]?.[0]).toEqual({
+        invalidate.mock.calls
+          .slice(0, expectedKeys.length)
+          .map(([filters]) => filters?.queryKey),
+      ).toEqual(expectedKeys);
+      expectGroupedCodexProviderRefresh(
+        invalidate.mock.calls,
+        expectedKeys.length,
+      );
+      expect(invalidate.mock.calls[expectedKeys.length + 1]?.[0]).toEqual({
         queryKey: projection,
       });
     } else {
@@ -257,5 +301,7 @@ describe("failover toggle cache refresh", () => {
       ).toEqual(expectedKeys);
     }
     expect(client.getQueryData(flag)).toBe(fails ? !enabled : enabled);
+    expect(client.getQueryState(appConfig)?.isInvalidated).toBe(true);
+    expect(client.getQueryState(otherConfig)?.isInvalidated).toBe(false);
   });
 });
