@@ -7,7 +7,7 @@ single documentation index for the repository. Regenerate with
 
 ## Scope And Limits
 
-- Parsed the complete content of all 477 remaining Markdown files, including fenced-code boundaries, headings, prose, links, status notes and task checkboxes.
+- Parsed the complete content of all 479 remaining Markdown files, including fenced-code boundaries, headings, prose, links, status notes and task checkboxes.
 - Indexed 151 supporting files by references and the image manifest. Images were not visually reverified; the HTML prototype was not executed.
 - The purpose excerpts below come from document content, not just filenames. Original-language wording is retained where it is the available evidence.
 - Dated logs, unchecked historical checklists and old successful test runs are not evidence of current implementation or live runtime health.
@@ -18,9 +18,9 @@ single documentation index for the repository. Regenerate with
 
 | Kind | What it actually does | Maintenance verdict |
 | --- | --- | --- |
-| Audit Records (63) | Dated investigation or release-verification evidence | Historical evidence; consolidate summaries without claiming fresh verification |
+| Audit Records (64) | Dated investigation or release-verification evidence | Historical evidence; consolidate summaries without claiming fresh verification |
 | Standalone References (6) | Specialized design or investigation | Candidate for moving into its matching existing topic |
-| Topic Guides (34) | Feature explanation or operational procedure | Keep one canonical topic; preserve translations |
+| Topic Guides (35) | Feature explanation or operational procedure | Keep one canonical topic; preserve translations |
 | Engineering History (3) | Retained project history or documentation policy | Keep concise/frozen; no per-chat continuation logs |
 | Release Notes (215) | Historical announcement and change list | Keep release history; not current implementation evidence |
 | Implementation Plans (48) | Task-by-task implementation or release recipe | Archive/consolidation candidate after checking unique rationale and open work |
@@ -138,6 +138,7 @@ implemented exactly this way. Guide/manual currency requires a separate code/UI 
 | [docs/audits/2026-11-17-reasoning-authority-reaudit.md](audits/2026-11-17-reasoning-authority-reaudit.md) | Reasoning authority and log re-audit — 2026-11-17. This audit follows Sublyx/OpenRouter capabilities through editing, normalization, selected-provider configuration, shared resolution, route/request conversion, Sub-Agent policy compilation, and native picker... Sections: Scope and evidence boundaries; Confirmed reasoning conflicts repaired in source; Additional diagnostic/import bugs repaired. | Historical evidence; consolidate summaries without claiming fresh verification |
 | [docs/audits/2026-11-17-reasoning-conflict-reaudit.md](audits/2026-11-17-reasoning-conflict-reaudit.md) | Reasoning / picker / logging conflict re-audit — November 17, 2026. User-authorized fast-forward pull: main, 55fba0ff6 -> 88366c5d9. Sections: Base and scope; Confirmed conflicting authorities addressed; Read-only runtime/log evidence. | Historical evidence; consolidate summaries without claiming fresh verification |
 | [docs/audits/2026-11-17-recovery-ownership-reaudit.md](audits/2026-11-17-recovery-ownership-reaudit.md) | Recovery and canonical-ownership re-audit — November 17, 2026. This source audit followed the reported P1 about the Rust production watchdog and legacy scheduled JavaScript guardian. It examined source ownership boundaries across Rust startup/settings/recovery, Node dev... Sections: Scope and evidence boundary; Answer to the original dual-owner report; Intended ownership diagram. | Historical evidence; consolidate summaries without claiming fresh verification |
+| [docs/audits/2026-12-18-codex-sublyx-admission-queue-postmortem.md](audits/2026-12-18-codex-sublyx-admission-queue-postmortem.md) | Codex Sublyx admission queue incident. On December 17, 2026, multiple Codex sessions showed: Sections: Summary; Evidence; Causal diagram. | Historical evidence; consolidate summaries without claiming fresh verification |
 
 ### Standalone References
 
@@ -186,6 +187,7 @@ implemented exactly this way. Guide/manual currency requires a separate code/UI 
 | [docs/guides/external-openai-api-relay-domain-guide-zh.md](guides/external-openai-api-relay-domain-guide-zh.md) | 第三方 Agent API 域名中转配置指南. 范围：本页只配置模型推理 API，不提供 Codex 当前会话查看、远程 Continue 或屏幕共享。 自有设备的无人值守查看与 Continue 采用单独的 Owner Remote 指南。Owner Remote 已实现独立的本机控制服务， 可在 设置 → 连接与恢复 → 远程连接（所有者访问） 中启用；默认关闭，需另行配置私有 HTTPS 链路并配对设备。 第三方 Agent API 的域名与 API ... Sections: 拓扑; 前置条件; 方案 A：中转机通过 Tailscale 回连 CC Switch. | Keep one canonical topic; preserve translations |
 | [docs/guides/gpt-app-thread-subagent-mechanism-2026-07-10.md](guides/gpt-app-thread-subagent-mechanism-2026-07-10.md) | 新版 GPT App（ChatGPT Codex）线程与多 Agent 机制实测报告. 核验日期：2026-07-10<br> 范围：Windows OpenAI.Codex 26.707.3748.0、本机 ~/.codex 运行数据、当前 CCSwitchMulti 代码和 OpenAI 公开文档。这里的“GPT App”特指用户正在使用的 ChatGPT Codex Windows 桌面端，不泛指所有 ChatGPT 网页会话。 Sections: 先给结论; 总体流程图; 1. 线程机制：UI、运行时与落盘. | Keep one canonical topic; preserve translations |
 | [docs/guides/proxy-guide-zh.md](guides/proxy-guide-zh.md) | CC Switch 代理功能使用指南. CC Switch 的代理功能是一个本地 HTTP 代理服务器，可以统一管理 Claude Code、Codex 和 Gemini CLI 的 API 请求。主要特性包括： Sections: 功能介绍; 快速开始; 自动故障转移. | Keep one canonical topic; preserve translations |
+| [docs/guides/reasoning-effort-benchmark.md](guides/reasoning-effort-benchmark.md) | Reasoning effort benchmark. Use scripts/compare-reasoning-efforts.mjs to compare recorded trials for one provider, served model, protocol, service tier, and cache policy. The script reads a JSON file or standard input and prints a JSON... Sections: Collect matched trials; Run the comparison; Use the results in Cockpit. | Keep one canonical topic; preserve translations |
 | [docs/guides/subagent-governance.md](guides/subagent-governance.md) | Sub-Agent governance: guidance is not a sandbox. CCSwitchMulti generates Sub-Agent role instructions and parent delegation instructions from the current routing plan. This is a behavioral governance layer: it makes task scope, resource ownership, repositor... Sections: What this feature controls; The controls are separate; What the governance hardening fixes. | Keep one canonical topic; preserve translations |
 | [docs/guides/subagent-reasoning-effort.md](guides/subagent-reasoning-effort.md) | Reversible Sub-Agent reasoning effort. In Codex MultiRouter → Sub-Agent → Sub-agent settings, use All Sub-Agent reasoning effort. Changing the selection saves it for the selected router plan: Sections: Configuration contract; Verifying the prepared request without exposing content. | Keep one canonical topic; preserve translations |
 
@@ -195,7 +197,7 @@ implemented exactly this way. Guide/manual currency requires a separate code/UI 
 | --- | --- | --- |
 | [docs/memory/README.md](memory/README.md) | Engineering Memory. journal.md records significant root causes, upstream-port verdicts, and milestone verification evidence, newest first. Record an outcome once, not every test rerun or chat continuation. Keep entries concise ... | Keep concise/frozen; no per-chat continuation logs |
 | [docs/memory/journal.md](memory/journal.md) | 2026-10-27 - Verify recovery through the real pnpm process ancestry. The first real supervisor-crash test failed even though direct Node fixtures passed. Native pnpm owns an ancestor Windows job; terminating its supervisor causes pnpm to exit, which also kills the detached wa... Sections: 2026-10-27 - Verify recovery through the real pnpm process anc...; 2026-10-23 - Preserve development recovery output after launch...; 2026-10-22 - Verify automatic continuation against installed C.... | Keep concise/frozen; no per-chat continuation logs |
-| [docs/memory/root-notes-archive.md](memory/root-notes-archive.md) | Archived root engineering notes. Consolidated on 2026-10-06. This file preserves the historical contents of internal Markdown notes that previously lived at repository root. Keep this archive frozen. New durable architectural rationale belo... Sections: codex-desktop-statsig-model-picker-root-cause-20260614.md; Runtime evidence; OAuth/account UI root cause. | Contains an explicit supersession note; 8 missing local link target(s); 19 absent literal source path(s) |
+| [docs/memory/root-notes-archive.md](memory/root-notes-archive.md) | Archived root engineering notes. Consolidated on 2026-10-06. This file preserves the historical contents of internal Markdown notes that previously lived at repository root. Keep this archive frozen. New durable architectural rationale belo... Sections: codex-desktop-statsig-model-picker-root-cause-20260614.md; Runtime evidence; OAuth/account UI root cause. | Contains an explicit supersession note; 8 missing local link target(s); 20 absent literal source path(s) |
 
 ### Release Notes
 
@@ -794,7 +796,7 @@ Anchors use a GitHub-style heading normalization; renderer-specific anchors may 
 | --- | --- |
 | None | None |
 
-### Literal Source Paths Absent From This Refork (48)
+### Literal Source Paths Absent From This Refork (49)
 
 This checks concrete inline-code source paths, not paths inside code examples.
 An absent path can describe the old checkout or a proposed new file, so it is
@@ -811,6 +813,7 @@ a review signal rather than an automatic documentation bug.
 | [docs/memory/root-notes-archive.md](memory/root-notes-archive.md) | `scripts/ccswitchmulti-guardian-core.ps1` |
 | [docs/memory/root-notes-archive.md](memory/root-notes-archive.md) | `scripts/install-ccswitchmulti-watchdog.ps1` |
 | [docs/memory/root-notes-archive.md](memory/root-notes-archive.md) | `scripts/tests/ccswitchmulti-watchdog.Tests.ps1` |
+| [docs/memory/root-notes-archive.md](memory/root-notes-archive.md) | `src/components/settings/WatchdogStatusPanel.tsx` |
 | [docs/memory/root-notes-archive.md](memory/root-notes-archive.md) | `scripts/tests/install-ccswitchmulti-transaction.Tests.ps1` |
 | [docs/memory/root-notes-archive.md](memory/root-notes-archive.md) | `scripts/invoke-ccswitchmulti-local-upgrade.ps1` |
 | [docs/memory/root-notes-archive.md](memory/root-notes-archive.md) | `scripts/export-latest-ccswitchmulti.ps1` |
