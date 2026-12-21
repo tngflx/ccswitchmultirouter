@@ -141,6 +141,23 @@ async function createFixtureScope() {
   };
 }
 
+async function waitForOwnedProcessSnapshot(scope, timeoutMs = 5_000) {
+  const deadline = Date.now() + timeoutMs;
+  let remaining = scope.queryProcesses();
+  while (Date.now() < deadline) {
+    const supervisors = remaining.filter(({ ProcessId }) =>
+      scope.fixtures.some(({ child }) => child.pid === ProcessId),
+    );
+    const watchdogs = remaining.filter(({ ProcessId }) =>
+      scope.fixtures.some(({ watcherPid }) => watcherPid === ProcessId),
+    );
+    if (supervisors.length === 1 && watchdogs.length === 1) return remaining;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    remaining = scope.queryProcesses();
+  }
+  return remaining;
+}
+
 // Real CIM and PowerShell startup run several times per replacement; concurrent
 // build/test load can legitimately take longer than an individual probe timeout.
 const windowsOnly = { skip: process.platform !== "win32", timeout: 60_000 };
@@ -232,7 +249,7 @@ test(
           scope.publish(second);
         },
       );
-      const remaining = scope.queryProcesses();
+      const remaining = await waitForOwnedProcessSnapshot(scope);
       assert.equal(
         remaining.some(({ ProcessId }) => ProcessId === first.child.pid),
         false,
@@ -334,7 +351,7 @@ test(
       assert.ok(actions[2].startsWith("enter:"));
       assert.equal(actions[3], actions[2].replace("enter:", "exit:"));
       assert.notEqual(actions[0], actions[2]);
-      const remaining = scope.queryProcesses();
+      const remaining = await waitForOwnedProcessSnapshot(scope);
       assert.equal(scope.readSession().supervisorPid, winners.at(-1).child.pid);
       assert.equal(
         remaining.filter(({ ProcessId }) =>
