@@ -776,6 +776,7 @@ mod tests {
                 upstream_successes: Some(1),
                 upstream_429s: Some(0),
                 queue_wait_ms: Some(0),
+                admission_acquisitions: Some(1),
                 admission_reacquisitions: Some(0),
                 history_scope: Some(HistoryScopeObservation::OwnThread),
                 history_restored_items: Some(0),
