@@ -9869,7 +9869,13 @@ mod tests {
             plain.to_string_lossy()
         );
 
-        fs::write(&compressed, encode(&original)).unwrap();
+        // Publish the restored archive with a new file identity. Two
+        // in-place writes can have the same size and filesystem timestamps.
+        let rejected_revision = FileRevision::read(&compressed).unwrap();
+        let replacement = dir.path().join("restored.jsonl.zst");
+        fs::write(&replacement, encode(&original)).unwrap();
+        fs::rename(&replacement, &compressed).unwrap();
+        assert_ne!(FileRevision::read(&compressed).unwrap(), rejected_revision);
         let archive_dir = dir.path().join("archived_sessions");
         fs::create_dir(&archive_dir).unwrap();
         let moved = archive_dir.join(compressed.file_name().unwrap());
@@ -9881,7 +9887,12 @@ mod tests {
             CODEX_DECODED_BYTES.with(|count| count.set(0));
             for _ in 0..3 {
                 let result = sync_test_file(&db, path, &[path])?;
-                assert_eq!((result.imported, result.deferred), (0, false));
+                assert_eq!(
+                    (result.imported, result.deferred),
+                    (0, false),
+                    "verified archive should keep its cursor at {}",
+                    path.display()
+                );
                 clear_codex_replay_caches();
             }
             CODEX_SNAPSHOT_PARSE_COUNT.with(|count| assert_eq!(count.get(), 0));
